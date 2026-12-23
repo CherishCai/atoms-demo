@@ -41,7 +41,7 @@ import {
   runArtifact,
   runTerminalCommand,
 } from '@/lib/sandboxClient';
-import { answerQuestion } from '@/lib/remoteData';
+import { answerQuestion, interruptSessionRemote } from '@/lib/remoteData';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import {
@@ -330,6 +330,9 @@ export default function SessionPage() {
       if (signalRef.current) {
         signalRef.current.cancelled = true;
         signalRef.current = null;
+        if (aguiSource() === 'remote') {
+          void interruptSessionRemote(sessionId).catch(() => {});
+        }
         interruptSession(sessionId);
       }
       if (runSignalRef.current) {
@@ -476,6 +479,10 @@ export default function SessionPage() {
     if (signalRef.current) {
       signalRef.current.cancelled = true;
       signalRef.current = null;
+    }
+    if (aguiSource() === 'remote') {
+      // 远端模式同时通知后端取消运行并立即重置会话状态，用户可马上发送新消息。
+      void interruptSessionRemote(sessionId).catch(() => {});
     }
     setRunActive(false);
     interruptSession(sessionId);

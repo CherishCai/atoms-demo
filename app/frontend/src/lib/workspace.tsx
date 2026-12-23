@@ -873,8 +873,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const applyEngineEvent = useCallback((event: EngineEvent) => {
     if (event.type === 'warning') {
-      // 非终止告警（如真实模型某阶段失败后回退演示文案）：只做轻提示，不改会话 / 消息状态。
-      toast('部分阶段已回退演示文案', { description: event.message, duration: 6000 });
+      // 非终止告警：工具循环触达上限会明确提示终止原因，其余阶段回退告警沿用原提示；不改会话状态。
+      const terminated = event.message.includes('工具调用已终止');
+      toast(terminated ? '工具调用已终止' : '部分阶段已回退演示文案', {
+        description: event.message,
+        duration: terminated ? 12000 : 6000,
+      });
     }
     dispatch({ type: 'engine_event', event });
   }, []);

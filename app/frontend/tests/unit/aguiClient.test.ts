@@ -241,6 +241,28 @@ describe('runAgUiSession (remote backend unavailable)', () => {
     expect(events.map((e) => e.type)).toEqual(['session_status', 'session_done']);
   });
 
+  it('settles with an error when the remote stream ends without a terminal event', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const body = streamOf(['data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n']);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body, { status: 200 }));
+    const onFallback = vi.fn();
+    const events: EngineEvent[] = [];
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '做一个工作台',
+      existingMessageCount: 0,
+      emit: (e) => events.push(e),
+      onFallback,
+      signal: { cancelled: false },
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events.map((e) => e.type)).toEqual(['session_status', 'error']);
+    const err = events[1];
+    expect(err).toMatchObject({ type: 'error', session_id: 'ses_1' });
+    if (err.type === 'error') expect(err.message).toContain('未收到完成信号');
+  });
+
   it('settles with an error event instead of replaying the demo after partial remote output', async () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
     const encoder = new TextEncoder();

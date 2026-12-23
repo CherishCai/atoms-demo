@@ -56,14 +56,27 @@ export async function runAgUiSession(opts: AgUiRunOptions): Promise<void> {
   const endpoint = getAgUiEndpoint();
   if (endpoint) {
     let received = false;
+    let terminal = false;
     const emit = (event: EngineEvent) => {
       received = true;
+      if (event.type === 'session_done' || event.type === 'error') terminal = true;
       opts.emit(event);
     };
     try {
       await runRemoteAgUi({ ...opts, emit }, endpoint);
       if (opts.signal.cancelled) return;
-      if (received) return;
+      if (received) {
+        // 远端流提前结束但未收到终止事件（服务端异常 / 连接被截断 / 超时）：补发 error 收尾，
+        // 避免会话一直停留在 running、页面一直等待最后结果。
+        if (!terminal) {
+          opts.emit({
+            type: 'error',
+            message: '后端流式响应已结束，但未收到完成信号（可能被中断或超时）',
+            session_id: opts.sessionId,
+          });
+        }
+        return;
+      }
       opts.onFallback?.('后端未返回可用的 AG-UI 事件');
     } catch (err) {
       if (opts.signal.cancelled) return;

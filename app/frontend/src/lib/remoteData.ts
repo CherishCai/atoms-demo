@@ -346,6 +346,11 @@ export async function answerQuestion(
   });
 }
 
+/** 中断远端会话正在进行的运行并立即回收状态（允许随后立即发送新消息）。 */
+export async function interruptSessionRemote(id: string): Promise<void> {
+  await request(`/sessions/${encodeURIComponent(id)}/interrupt`, { method: 'POST' });
+}
+
 export function listTasks(sessionId: string): Promise<Task[]> {
   return request<Task[]>(`/sessions/${encodeURIComponent(sessionId)}/tasks`);
 }

@@ -6,6 +6,7 @@ import {
   deleteProject,
   deleteSession,
   fetchSessionData,
+  interruptSessionRemote,
   isRemoteConflict,
   isRemoteDataEnabled,
   isRemoteNotFound,
@@ -209,6 +210,18 @@ describe('remoteData REST mapping', () => {
       project_id: 'prj_local',
       title: '会话',
     });
+  });
+
+  it('posts interrupt requests for running sessions', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await interruptSessionRemote('ses_running');
+
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/sessions/ses_running/interrupt`);
+    expect(calls[0].init?.method).toBe('POST');
   });
 
   it('posts question answers with snake_case fields', async () => {
