@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defaultRunCommand, runArtifact, runTerminalCommand, sandboxLabel } from '@/lib/sandboxClient';
+import { composeRunCommand, defaultRunCommand, runArtifact, runTerminalCommand, sandboxLabel } from '@/lib/sandboxClient';
 import type { EngineEvent, FileArtifact, RunRecord } from '@/lib/types';
 
 const ts = '2026-01-01T00:00:00.000Z';
@@ -63,6 +63,30 @@ describe('defaultRunCommand', () => {
     );
     expect(defaultRunCommand(file({ name: 'plain', path: '' }))).toBe(
       "ls -la && head -n 30 'plain'",
+    );
+  });
+});
+
+describe('composeRunCommand', () => {
+  const py = file({ name: 'sales_stats.py', path: 'scripts/sales_stats.py', language: 'python' });
+
+  it('appends trimmed arguments to the default command', () => {
+    expect(composeRunCommand(py)).toBe("python3 'scripts/sales_stats.py'");
+    expect(composeRunCommand(py, { args: '  data/sales.csv --top 10  ' })).toBe(
+      "python3 'scripts/sales_stats.py' data/sales.csv --top 10",
+    );
+  });
+
+  it('uses a full command override when provided', () => {
+    expect(
+      composeRunCommand(py, {
+        args: 'ignored',
+        command: "  python3 scripts/sales_stats.py data/sales.csv --category-col 品类  ",
+      }),
+    ).toBe('python3 scripts/sales_stats.py data/sales.csv --category-col 品类');
+    // 仅空白命令视为未提供，回退默认命令 + 参数。
+    expect(composeRunCommand(py, { command: '   ', args: '--help' })).toBe(
+      "python3 'scripts/sales_stats.py' --help",
     );
   });
 });

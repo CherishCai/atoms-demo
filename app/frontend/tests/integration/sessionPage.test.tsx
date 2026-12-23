@@ -38,6 +38,48 @@ describe('SessionPage integration', () => {
     expect(screen.getAllByText('调研报告.md').length).toBeGreaterThan(0);
   });
 
+  it('runs a file with appended arguments and with a full command override', async () => {
+    renderSession();
+    fireEvent.click(screen.getByRole('tab', { name: /文件/ }));
+    fireEvent.click(screen.getByRole('button', { name: '在代码面板打开 调研报告.md' }));
+    const codePanel = await screen.findByTestId('code-panel');
+    fireEvent.click(within(codePanel).getByRole('button', { name: '运行当前文件' }));
+    await waitFor(
+      () => expect(screen.getByTestId('run-status')).toHaveTextContent('运行成功 · 退出码 0'),
+      { timeout: 6000 },
+    );
+
+    // 追加运行参数。
+    fireEvent.change(screen.getByLabelText('运行参数'), { target: { value: '--verbose' } });
+    fireEvent.click(screen.getByTestId('run-with-options'));
+    await waitFor(
+      () =>
+        expect(screen.getByTestId('run-output')).toHaveTextContent(
+          "head -n 20 'docs/调研报告.md' --verbose",
+        ),
+      { timeout: 6000 },
+    );
+    await waitFor(
+      () => expect(screen.getByTestId('run-status')).toHaveTextContent('运行成功 · 退出码 0'),
+      { timeout: 6000 },
+    );
+
+    // 完整命令：切换时预填默认命令，可整体改写。
+    fireEvent.click(screen.getByRole('button', { name: '完整命令' }));
+    const commandInput = screen.getByLabelText('完整运行命令');
+    expect(commandInput).toHaveValue("wc -l 'docs/调研报告.md' && head -n 20 'docs/调研报告.md'");
+    fireEvent.change(commandInput, { target: { value: "wc -l 'docs/调研报告.md'" } });
+    fireEvent.click(screen.getByTestId('run-with-options'));
+    await waitFor(
+      () => expect(screen.getByTestId('run-output')).toHaveTextContent("$ wc -l 'docs/调研报告.md'"),
+      { timeout: 6000 },
+    );
+    await waitFor(
+      () => expect(screen.getByTestId('run-status')).toHaveTextContent('运行成功 · 退出码 0'),
+      { timeout: 6000 },
+    );
+  });
+
   it('shows the empty state for a missing session', () => {
     renderSession('/sessions/does_not_exist');
     expect(screen.getByText('会话不存在或已被删除')).toBeInTheDocument();

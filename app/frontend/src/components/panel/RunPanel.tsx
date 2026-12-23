@@ -4,6 +4,21 @@ import type { RunRecord } from '@/lib/types';
 import { sandboxLabel } from '@/lib/sandboxClient';
 import { cn } from '@/lib/utils';
 
+export type RunCommandMode = 'args' | 'command';
+
+/** 运行参数 / 完整命令设置入口的状态与回调（由会话页持有，切换页签后不丢失）。 */
+export interface RunCommandControls {
+  /** 目标文件的默认运行命令（用于提示与「完整命令」预填）。 */
+  defaultCommand?: string;
+  mode: RunCommandMode;
+  onModeChange: (mode: RunCommandMode) => void;
+  args: string;
+  onArgsChange: (value: string) => void;
+  command: string;
+  onCommandChange: (value: string) => void;
+  onRun: () => void;
+}
+
 interface RunPanelProps {
   /** Latest run for the session, or null before the first run. */
   run: RunRecord | null;
@@ -13,6 +28,8 @@ interface RunPanelProps {
   busy?: boolean;
   onRerun?: () => void;
   onClose: () => void;
+  /** 运行参数 / 完整命令设置入口。 */
+  controls?: RunCommandControls;
 }
 
 const STATUS_META: Record<RunRecord['status'], { label: string; className: string; icon: typeof CheckCircle2 }> = {
@@ -25,9 +42,10 @@ const STATUS_META: Record<RunRecord['status'], { label: string; className: strin
  * Sandbox run output: shows the command executed inside the session container, its live stdout /
  * stderr (driven by `run_output` events) and the final exit code.
  */
-export function RunPanel({ run, fileName, busy, onRerun, onClose }: RunPanelProps) {
+export function RunPanel({ run, fileName, busy, onRerun, onClose, controls }: RunPanelProps) {
   const status = run?.status ?? (busy ? 'running' : 'success');
   const meta = STATUS_META[status];
+  const controlsBusy = status === 'running' || Boolean(busy);
   const StatusIcon = meta.icon;
   const scrolling = run?.status === 'running';
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -88,6 +106,88 @@ export function RunPanel({ run, fileName, busy, onRerun, onClose }: RunPanelProp
           </button>
         </span>
       </div>
+
+      {controls && (
+        <form
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-black/40 bg-[#222222] px-3 py-1.5"
+          data-testid="run-command-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!controlsBusy) controls.onRun();
+          }}
+        >
+          <div
+            role="group"
+            aria-label="运行方式"
+            className="flex shrink-0 overflow-hidden rounded border border-white/10 text-[11px]"
+          >
+            <button
+              type="button"
+              aria-pressed={controls.mode === 'args'}
+              onClick={() => controls.onModeChange('args')}
+              disabled={controlsBusy}
+              className={cn(
+                'px-2 py-1 transition-colors disabled:opacity-50',
+                controls.mode === 'args'
+                  ? 'bg-[#3b82f6]/25 text-[#dbeafe]'
+                  : 'text-[#9d9d9d] hover:bg-white/10 hover:text-white',
+              )}
+            >
+              参数
+            </button>
+            <button
+              type="button"
+              aria-pressed={controls.mode === 'command'}
+              onClick={() => controls.onModeChange('command')}
+              disabled={controlsBusy}
+              className={cn(
+                'px-2 py-1 transition-colors disabled:opacity-50',
+                controls.mode === 'command'
+                  ? 'bg-[#3b82f6]/25 text-[#dbeafe]'
+                  : 'text-[#9d9d9d] hover:bg-white/10 hover:text-white',
+              )}
+            >
+              完整命令
+            </button>
+          </div>
+          {controls.mode === 'args' ? (
+            <input
+              value={controls.args}
+              onChange={(e) => controls.onArgsChange(e.target.value)}
+              disabled={controlsBusy}
+              placeholder="追加运行参数，例如：data/sales.csv --top 10"
+              aria-label="运行参数"
+              data-testid="run-args-input"
+              title={controls.defaultCommand ? `默认命令：${controls.defaultCommand}` : undefined}
+              className="min-w-[180px] flex-1 rounded border border-white/10 bg-[#1e1e1e] px-2 py-1 font-mono-num text-[11.5px] text-[#d4d4d4] placeholder:text-[#7a7a7a] focus:border-[#3b82f6] focus:outline-none disabled:opacity-50"
+            />
+          ) : (
+            <input
+              value={controls.command}
+              onChange={(e) => controls.onCommandChange(e.target.value)}
+              disabled={controlsBusy}
+              placeholder="完整运行命令，例如：python3 app/main.py --help"
+              aria-label="完整运行命令"
+              data-testid="run-command-input"
+              title={controls.defaultCommand ? `默认命令：${controls.defaultCommand}` : undefined}
+              className="min-w-[180px] flex-1 rounded border border-white/10 bg-[#1e1e1e] px-2 py-1 font-mono-num text-[11.5px] text-[#d4d4d4] placeholder:text-[#7a7a7a] focus:border-[#3b82f6] focus:outline-none disabled:opacity-50"
+            />
+          )}
+          <button
+            type="submit"
+            disabled={
+              controlsBusy ||
+              (controls.mode === 'command' && !controls.command.trim())
+            }
+            aria-label="按当前设置运行"
+            data-testid="run-with-options"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded bg-[#0e639c] px-2.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[#1177bb] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Play className="h-3 w-3" aria-hidden />
+            运行
+          </button>
+        </form>
+      )}
 
       {run?.command && (
         <div className="shrink-0 border-b border-black/40 px-3 py-1 font-mono-num text-[11.5px] text-[#9d9d9d]">

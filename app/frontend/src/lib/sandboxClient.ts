@@ -43,6 +43,18 @@ function sandboxRelPath(path: string): string {
   return parts.length ? parts.join('/') : 'artifact.txt';
 }
 
+/** 组合一次运行的完整命令：显式完整命令优先；否则在默认命令后追加参数。 */
+export function composeRunCommand(
+  file: FileArtifact,
+  options: { args?: string; command?: string } = {},
+): string {
+  const command = options.command?.trim();
+  if (command) return command;
+  const base = defaultRunCommand(file);
+  const args = options.args?.trim();
+  return args ? `${base} ${args}` : base;
+}
+
 /** 按产物类型推导默认运行命令（与后端 `sandbox::default_command_for` 保持一致）。 */
 export function defaultRunCommand(file: FileArtifact): string {
   const rel = sandboxRelPath(file.path || file.name);

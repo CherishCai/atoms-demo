@@ -79,6 +79,77 @@ describe('RunPanel', () => {
   });
 });
 
+describe('RunPanel command controls', () => {
+  const base = {
+    defaultCommand: "python3 'scripts/todo.py'",
+    mode: 'args' as const,
+    onModeChange: vi.fn(),
+    args: '',
+    onArgsChange: vi.fn(),
+    command: '',
+    onCommandChange: vi.fn(),
+    onRun: vi.fn(),
+  };
+
+  it('edits and submits appended arguments in args mode', () => {
+    const onArgsChange = vi.fn();
+    const onRun = vi.fn();
+    render(
+      <RunPanel
+        run={run()}
+        onClose={vi.fn()}
+        controls={{ ...base, onArgsChange, onRun }}
+      />,
+    );
+    expect(screen.getByTestId('run-command-bar')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '参数' })).toHaveAttribute('aria-pressed', 'true');
+    const input = screen.getByLabelText('运行参数');
+    expect(input).toHaveAttribute('title', "默认命令：python3 'scripts/todo.py'");
+    fireEvent.change(input, { target: { value: 'data/sales.csv --top 3' } });
+    expect(onArgsChange).toHaveBeenCalledWith('data/sales.csv --top 3');
+    fireEvent.click(screen.getByRole('button', { name: '按当前设置运行' }));
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('switches to full command mode, validates emptiness and disables while running', () => {
+    const onModeChange = vi.fn();
+    const onRun = vi.fn();
+    const props = { ...base, onModeChange, onRun };
+    const { rerender } = render(
+      <RunPanel run={run()} onClose={vi.fn()} controls={{ ...props, mode: 'args' }} />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '完整命令' }));
+    expect(onModeChange).toHaveBeenCalledWith('command');
+
+    rerender(
+      <RunPanel run={run()} onClose={vi.fn()} controls={{ ...props, mode: 'command', command: '' }} />,
+    );
+    expect(screen.getByLabelText('完整运行命令')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '按当前设置运行' })).toBeDisabled();
+
+    rerender(
+      <RunPanel
+        run={run()}
+        onClose={vi.fn()}
+        controls={{ ...props, mode: 'command', command: "python3 'scripts/todo.py' list" }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '按当前设置运行' }));
+    expect(onRun).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <RunPanel
+        run={run({ status: 'running', output: '', exit_code: null })}
+        onClose={vi.fn()}
+        controls={{ ...props, mode: 'command', command: "python3 'scripts/todo.py' list" }}
+      />,
+    );
+    expect(screen.getByLabelText('完整运行命令')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '按当前设置运行' })).toBeDisabled();
+  });
+});
+
 describe('TerminalPanel', () => {
   const baseProps = {
     lines,

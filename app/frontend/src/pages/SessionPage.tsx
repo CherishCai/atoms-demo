@@ -35,7 +35,13 @@ import { AGENT_MAP, agentDisplayName } from '@/lib/agents';
 import { formatTime } from '@/lib/format';
 import { runKeyOfStep, type DemoResumeState } from '@/lib/demoEngine';
 import { aguiSource, runAgUiSession } from '@/lib/aguiClient';
-import { runArtifact, runTerminalCommand } from '@/lib/sandboxClient';
+import {
+  composeRunCommand,
+  defaultRunCommand,
+  runArtifact,
+  runTerminalCommand,
+} from '@/lib/sandboxClient';
+import { answerQuestion } from '@/lib/remoteData';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import {
@@ -135,6 +141,9 @@ export default function SessionPage() {
   /** True while the dock fills the content area (terminal fullscreen mode, Esc exits). */
   const [dockFullscreen, setDockFullscreen] = useState(false);
   const [runBusy, setRunBusy] = useState(false);
+  const [runArgs, setRunArgs] = useState('');
+  const [runCommandMode, setRunCommandMode] = useState<'args' | 'command'>('args');
+  const [runCustomCommand, setRunCustomCommand] = useState('');
   const [terminalBusy, setTerminalBusy] = useState(false);
   const runSignalRef = useRef<{ cancelled: boolean } | null>(null);
   const terminalSignalRef = useRef<{ cancelled: boolean } | null>(null);
@@ -418,11 +427,21 @@ export default function SessionPage() {
   };
 
   const handleAnswerQuestion = (messageId: string, answer: QuestionAnswer) => {
+    if (aguiSource() === 'remote') {
+      // 远端模式由后端持有等待中的提问：提交回答后等待 question_update 事件同步状态；
+      // 倒计时到点由后端定时器自动按默认选项继续，这里不重复提交 expired。
+      if (answer.expired) return;
+      void answerQuestion(messageId, answer).catch((err) => {
+        toast('提交回答失败', {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      });
+      return;
+    }
     const pending = answerRef.current;
     if (!pending) return;
     answerRef.current = null;
     pending.resolve(answer);
-    void messageId;
   };
 
   /** Continues the interrupted run from the first unfinished step (mock), or restarts the round (remote). */
@@ -476,6 +495,14 @@ export default function SessionPage() {
     [files],
   );
   const latestRun = runs.length ? runs[runs.length - 1] : null;
+  /** 运行参数 / 完整命令设置入口作用的目标文件：优先上次运行的文件，否则回退 Rust 产物或最后一个文件。 */
+  const runTargetFile = useMemo(() => {
+    if (latestRun?.file_id) {
+      const hit = files.find((f) => f.id === latestRun.file_id);
+      if (hit) return hit;
+    }
+    return files.find((f) => f.language === 'rust') ?? files[files.length - 1] ?? null;
+  }, [latestRun, files]);
 
   /** Exports the current session (timeline, tasks, files, steps and runs) as a Markdown or JSON download. */
   const handleExport = (format: SessionExportFormat) => {
@@ -540,17 +567,49 @@ export default function SessionPage() {
       if (tab.kind && tab.kind !== 'file') return;
       const file = files.find((f) => f.id === tab.id);
       if (!file) return;
+      if (file.id !== runTargetFile?.id) {
+        setRunArgs('');
+        setRunCustomCommand('');
+      }
       runFile(file);
     },
-    [files, runFile],
+    [files, runTargetFile, runFile],
   );
 
   const handleRerun = useCallback(() => {
     if (!latestRun || latestRun.status === 'running') return;
-    const file = files.find((f) => f.id === latestRun.file_id) ?? files.find((f) => f.language === 'rust');
+    const file = files.find((f) => f.id === latestRun.file_id) ?? runTargetFile;
     if (!file) return;
     runFile(file, latestRun.command || undefined);
-  }, [latestRun, files, runFile]);
+  }, [latestRun, files, runTargetFile, runFile]);
+
+  const handleRunModeChange = useCallback(
+    (mode: 'args' | 'command') => {
+      setRunCommandMode(mode);
+      if (mode === 'command' && !runCustomCommand.trim() && runTargetFile) {
+        setRunCustomCommand(defaultRunCommand(runTargetFile));
+      }
+    },
+    [runCustomCommand, runTargetFile],
+  );
+
+  /** 按运行面板的参数 / 完整命令设置重新运行当前目标文件。 */
+  const handleRunWithOptions = useCallback(() => {
+    if (!runTargetFile || runBusy) return;
+    if (runCommandMode === 'command' && !runCustomCommand.trim()) {
+      toast('请输入完整运行命令', { description: '例如：python3 scripts/main.py data.csv' });
+      return;
+    }
+    const command = composeRunCommand(runTargetFile, {
+      args: runCommandMode === 'args' ? runArgs : undefined,
+      command: runCommandMode === 'command' ? runCustomCommand : undefined,
+    });
+    if (Array.from(command).length > 400) {
+      toast('命令过长', { description: '运行命令最多 400 个字符' });
+      return;
+    }
+    runFile(runTargetFile, command);
+  }, [runTargetFile, runBusy, runCommandMode, runArgs, runCustomCommand, runFile]);
 
   const handleTerminalSubmit = useCallback(
     (command: string) => {
@@ -951,6 +1010,16 @@ export default function SessionPage() {
                 fileNameForRun={(run) => files.find((f) => f.id === run?.file_id)?.name}
                 runBusy={runBusy}
                 onRerun={handleRerun}
+                runControls={{
+                  defaultCommand: runTargetFile ? defaultRunCommand(runTargetFile) : undefined,
+                  mode: runCommandMode,
+                  onModeChange: handleRunModeChange,
+                  args: runArgs,
+                  onArgsChange: setRunArgs,
+                  command: runCustomCommand,
+                  onCommandChange: setRunCustomCommand,
+                  onRun: handleRunWithOptions,
+                }}
                 terminalLines={terminalLines}
                 terminalBusy={terminalBusy}
                 terminalFileNames={terminalFileNames}

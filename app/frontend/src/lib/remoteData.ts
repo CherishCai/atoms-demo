@@ -14,6 +14,7 @@ import type {
   Message,
   ProcessStep,
   Project,
+  QuestionAnswer,
   RunRecord,
   Session,
   Task,
@@ -328,6 +329,22 @@ export function deleteMessage(id: string): Promise<void> {
 }
 
 // ===================== Tasks =====================
+
+/** 回答等待中的提问卡片（唤醒后端对应的流式协作请求）。 */
+export async function answerQuestion(
+  messageId: string,
+  answer: QuestionAnswer,
+): Promise<void> {
+  const payload: Record<string, unknown> = {};
+  if (answer.optionId) payload.option_id = answer.optionId;
+  if (answer.customText) payload.custom_text = answer.customText;
+  if (answer.skip) payload.skip = true;
+  if (answer.expired) payload.expired = true;
+  await request(`/messages/${encodeURIComponent(messageId)}/answer`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
 
 export function listTasks(sessionId: string): Promise<Task[]> {
   return request<Task[]>(`/sessions/${encodeURIComponent(sessionId)}/tasks`);

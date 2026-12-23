@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  answerQuestion,
   createProject,
   createSession,
   deleteProject,
@@ -208,6 +209,27 @@ describe('remoteData REST mapping', () => {
       project_id: 'prj_local',
       title: '会话',
     });
+  });
+
+  it('posts question answers with snake_case fields', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    await answerQuestion('msg_q1', { optionId: 'opt_prototype' });
+    await answerQuestion('msg_q2', { customText: '只做后端接口' });
+    await answerQuestion('msg_q3', { skip: true });
+
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/messages/msg_q1/answer`);
+    expect(calls[0].init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ option_id: 'opt_prototype' });
+    expect(calls[1].url).toBe(`${BASE}/api/messages/msg_q2/answer`);
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ custom_text: '只做后端接口' });
+    expect(calls[2].url).toBe(`${BASE}/api/messages/msg_q3/answer`);
+    expect(JSON.parse(String(calls[2].init?.body))).toEqual({ skip: true });
   });
 
   it('sends PATCH and DELETE for projects and sessions', async () => {

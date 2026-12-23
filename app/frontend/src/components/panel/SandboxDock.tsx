@@ -2,7 +2,7 @@ import { Maximize2, Minimize2, Play, SquareTerminal, X } from 'lucide-react';
 import type { RunRecord, TerminalLine } from '@/lib/types';
 import { sandboxLabel } from '@/lib/sandboxClient';
 import { cn } from '@/lib/utils';
-import { RunPanel } from './RunPanel';
+import { RunPanel, type RunCommandControls } from './RunPanel';
 import { TerminalPanel } from './TerminalPanel';
 
 export type DockTab = 'run' | 'terminal';
@@ -16,6 +16,8 @@ interface SandboxDockProps {
   fileNameForRun: (run: RunRecord | null) => string | undefined;
   runBusy?: boolean;
   onRerun?: () => void;
+  /** 运行参数 / 完整命令设置入口。 */
+  runControls?: RunCommandControls;
   terminalLines: TerminalLine[];
   terminalBusy?: boolean;
   /** Session file names / paths offered as `cat` / `head` / `wc` completion arguments. */
@@ -42,6 +44,7 @@ export function SandboxDock({
   fileNameForRun,
   runBusy,
   onRerun,
+  runControls,
   terminalLines,
   terminalBusy,
   terminalFileNames,
@@ -140,6 +143,7 @@ export function SandboxDock({
             busy={runBusy}
             onRerun={onRerun}
             onClose={onClose}
+            controls={runControls}
           />
         ) : (
           <TerminalPanel
