@@ -48,9 +48,8 @@ fn is_backend(kw: &str) -> bool {
 }
 
 fn is_frontend(kw: &str) -> bool {
-    ["前端", "react", "vue", "页面", "界面", "组件"]
-        .iter()
-        .any(|k| kw.contains(k))
+    // 与沙箱镜像选择共用同一套前端关键词，避免演示文案与镜像选择口径不一致。
+    crate::sandbox::is_frontend_prompt(kw)
 }
 
 fn is_doc(kw: &str) -> bool {

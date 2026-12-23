@@ -7,6 +7,9 @@ mod common;
 
 use axum::http::{Method, StatusCode};
 use common::*;
+use multiagent_backend::build_app;
+use multiagent_backend::sandbox::{self, Runtime};
+use multiagent_backend::state::AppState;
 use serde_json::json;
 
 async fn setup_session_with_file(app: &axum::Router, file_body: serde_json::Value) -> String {
@@ -615,4 +618,78 @@ async fn run_python_artifact_in_real_container_when_enabled() {
     let (status, _, _) = send(&app, req_delete(&format!("/api/sessions/{sid}"))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let _ = std::fs::remove_dir_all(&config.sandbox_workdir);
+}
+
+async fn create_session_with_user_message(app: &axum::Router, prompt: Option<&str>) -> String {
+    let (status, _, body) = send(
+        app,
+        req_json(Method::POST, "/api/projects", &json!({ "name": "镜像选择测试" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = str_field(&parse_json(&body), "id");
+    let (status, _, body) = send(
+        app,
+        req_json(Method::POST, "/api/sessions", &json!({ "project_id": pid, "title": "镜像选择" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = str_field(&parse_json(&body), "id");
+    if let Some(prompt) = prompt {
+        let (status, _, _) = send(
+            app,
+            req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                &json!({ "role": "user", "content": prompt }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    sid
+}
+
+#[tokio::test]
+async fn session_image_selects_node_for_frontend_requirement_and_default_otherwise() {
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.sandbox_image = "rust:1-bookworm".to_string();
+    config.sandbox_image_node = "node:24-bookworm".to_string();
+    let state = AppState::new(pool.clone(), config.clone(), None, Runtime::Simulated);
+    let app = build_app(state);
+
+    // 前端需求（首条用户消息命中前端关键词）→ Node 镜像。
+    let frontend_sid = create_session_with_user_message(&app, Some("帮我写一个 React 前端页面")).await;
+    assert_eq!(
+        sandbox::resolve_session_image(&pool, &config, &frontend_sid).await,
+        "node:24-bookworm"
+    );
+    // 其它需求 → 默认镜像。
+    let python_sid = create_session_with_user_message(&app, Some("写一个 Python 数据分析脚本")).await;
+    assert_eq!(
+        sandbox::resolve_session_image(&pool, &config, &python_sid).await,
+        "rust:1-bookworm"
+    );
+    // 尚无用户消息 → 默认镜像。
+    let empty_sid = create_session_with_user_message(&app, None).await;
+    assert_eq!(
+        sandbox::resolve_session_image(&pool, &config, &empty_sid).await,
+        "rust:1-bookworm"
+    );
+    // 会话级判定看首条用户消息：后续追问不改变镜像选择。
+    let (status, _, _) = send(
+        &app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{python_sid}/messages"),
+            &json!({ "role": "user", "content": "再补一个前端页面" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        sandbox::resolve_session_image(&pool, &config, &python_sid).await,
+        "rust:1-bookworm"
+    );
 }

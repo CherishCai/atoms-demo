@@ -28,8 +28,12 @@ pub struct Config {
     pub sandbox_enabled: bool,
     /// 容器运行时：`auto`（优先 podman，回退 docker）| `podman` | `docker` | `none`。
     pub sandbox_runtime: String,
-    /// 沙箱镜像（默认 `rust:1-bookworm`：官方 Rust 镜像，自带 python3 与 rustc/cargo）。
+    /// 沙箱默认镜像（默认 `rust:1-bookworm`：官方 Rust 镜像，自带 python3 与 rustc/cargo）。
     pub sandbox_image: String,
+    /// 前端需求会话使用的 Node 沙箱镜像（默认 `node:24-bookworm`，需提前拉取）。
+    pub sandbox_image_node: String,
+    /// 是否允许沙箱容器使用默认网络（`SANDBOX_NETWORK_ENABLED`，默认 false，即 `--network none`）。
+    pub sandbox_network_enabled: bool,
     /// 单条命令超时（毫秒）。
     pub sandbox_timeout_ms: u64,
     /// 容器内存限制（如 `512m`）。
@@ -99,6 +103,10 @@ impl Config {
                 .unwrap_or(true),
             sandbox_runtime: env_or("SANDBOX_RUNTIME", "auto"),
             sandbox_image: env_or("SANDBOX_IMAGE", "rust:1-bookworm"),
+            sandbox_image_node: env_or("SANDBOX_IMAGE_NODE", "node:24-bookworm"),
+            sandbox_network_enabled: lookup("SANDBOX_NETWORK_ENABLED")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(false),
             sandbox_timeout_ms: lookup("SANDBOX_TIMEOUT_MS")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(20_000),
@@ -140,6 +148,8 @@ mod tests {
         assert!(cfg.sandbox_enabled);
         assert_eq!(cfg.sandbox_runtime, "auto");
         assert_eq!(cfg.sandbox_image, "rust:1-bookworm");
+        assert_eq!(cfg.sandbox_image_node, "node:24-bookworm");
+        assert!(!cfg.sandbox_network_enabled);
         assert_eq!(cfg.sandbox_timeout_ms, 20_000);
         assert_eq!(cfg.sandbox_memory, "512m");
         assert_eq!(cfg.sandbox_cpus, "1");
@@ -180,6 +190,8 @@ mod tests {
             ("SANDBOX_ENABLED", "false"),
             ("SANDBOX_RUNTIME", "docker"),
             ("SANDBOX_IMAGE", "node:20"),
+            ("SANDBOX_IMAGE_NODE", "node:22-bookworm-slim"),
+            ("SANDBOX_NETWORK_ENABLED", "true"),
             ("SANDBOX_TIMEOUT_MS", "1500"),
             ("SANDBOX_MEMORY", "256m"),
             ("SANDBOX_CPUS", "2"),
@@ -200,6 +212,8 @@ mod tests {
         assert!(!cfg.sandbox_enabled);
         assert_eq!(cfg.sandbox_runtime, "docker");
         assert_eq!(cfg.sandbox_image, "node:20");
+        assert_eq!(cfg.sandbox_image_node, "node:22-bookworm-slim");
+        assert!(cfg.sandbox_network_enabled);
         assert_eq!(cfg.sandbox_timeout_ms, 1500);
         assert_eq!(cfg.sandbox_memory, "256m");
         assert_eq!(cfg.sandbox_cpus, "2");
@@ -225,6 +239,22 @@ mod tests {
         }
         for token in ["1", "true", "yes", "on", "anything"] {
             assert!(config_from(&[("SANDBOX_ENABLED", token)]).sandbox_enabled, "token={token}");
+        }
+    }
+
+    #[test]
+    fn sandbox_network_enabled_accepts_truthy_tokens_only() {
+        for token in ["1", "true", "TRUE", "yes", "On", " on "] {
+            assert!(
+                config_from(&[("SANDBOX_NETWORK_ENABLED", token)]).sandbox_network_enabled,
+                "token={token}"
+            );
+        }
+        for token in ["0", "false", "no", "off", "maybe", ""] {
+            assert!(
+                !config_from(&[("SANDBOX_NETWORK_ENABLED", token)]).sandbox_network_enabled,
+                "token={token}"
+            );
         }
     }
 

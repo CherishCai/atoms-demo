@@ -340,7 +340,8 @@ async fn run_command(
         .into_iter()
         .map(|f| (f.path, f.content))
         .collect();
-    let container = match sandbox::ensure_container(config, runtime, session_id, &mounted).await {
+    let image = sandbox::resolve_session_image(pool, config, session_id).await;
+    let container = match sandbox::ensure_container(config, runtime, session_id, &mounted, &image).await {
         Ok(container) => container,
         Err(err) => {
             tracing::warn!("工具 run_command 启动沙箱容器失败，回退模拟执行：{err}");

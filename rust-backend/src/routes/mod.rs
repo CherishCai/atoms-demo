@@ -593,6 +593,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "sandbox_runtime": st.runtime.as_str(),
         "sandbox_image": st.config.sandbox_image,
         "sandbox_enabled": st.config.sandbox_enabled,
+        "sandbox_network_enabled": st.config.sandbox_network_enabled,
     }))
 }
 
@@ -650,7 +651,8 @@ async fn run_session_artifact(
         .iter()
         .map(|f| (f.path.clone(), f.content.clone()))
         .collect();
-    let container = match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted).await {
+    let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
+    let container = match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
         Ok(c) => c,
         Err(msg) => {
             tracing::warn!("沙箱容器不可用，回退模拟运行：{msg}");
@@ -730,7 +732,8 @@ async fn terminal_command(
         .iter()
         .map(|f| (f.path.clone(), f.content.clone()))
         .collect();
-    let container = match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted).await {
+    let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
+    let container = match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
         Ok(c) => c,
         Err(msg) => {
             tracing::warn!("终端容器不可用，回退模拟模式：{msg}");

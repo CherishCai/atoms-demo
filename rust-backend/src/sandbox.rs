@@ -257,6 +257,64 @@ pub async fn detect_runtime(config: &Config) -> Runtime {
     Runtime::Simulated
 }
 
+/// 前端需求关键词（小写匹配）：命中后沙箱选用 Node 镜像，便于直接运行前端 / Node 产物。
+const FRONTEND_KEYWORDS: &[&str] = &[
+    "前端",
+    "react",
+    "vue",
+    "angular",
+    "svelte",
+    "页面",
+    "界面",
+    "组件",
+    "网页",
+    "小程序",
+    "node",
+    "nodejs",
+    "javascript",
+    "typescript",
+    "html",
+    "css",
+    "vite",
+    "next.js",
+    "nuxt",
+];
+
+/// 判断需求是否为前端方向（演示级关键词匹配，与演示编排共用）。
+pub fn is_frontend_prompt(prompt: &str) -> bool {
+    let kw = prompt.to_lowercase();
+    FRONTEND_KEYWORDS.iter().any(|keyword| kw.contains(keyword))
+}
+
+/// 按需求选择沙箱镜像：前端需求使用 `SANDBOX_IMAGE_NODE`，其余使用默认 `SANDBOX_IMAGE`。
+pub fn image_for_prompt<'a>(config: &'a Config, prompt: &str) -> &'a str {
+    let node_image = config.sandbox_image_node.trim();
+    if !node_image.is_empty() && is_frontend_prompt(prompt) {
+        node_image
+    } else {
+        config.sandbox_image.as_str()
+    }
+}
+
+/// 读取会话首条用户消息判断需求方向，返回本会话应使用的沙箱镜像。
+pub async fn resolve_session_image(
+    pool: &sqlx::SqlitePool,
+    config: &Config,
+    session_id: &str,
+) -> String {
+    let prompt = crate::repo::list_messages(pool, session_id)
+        .await
+        .ok()
+        .and_then(|messages| {
+            messages
+                .into_iter()
+                .find(|message| message.role == "user")
+                .map(|message| message.content)
+        })
+        .unwrap_or_default();
+    image_for_prompt(config, &prompt).to_string()
+}
+
 fn container_name(session_id: &str) -> String {
     format!("atoms-sbx-{}", session_id.replace(|c: char| !c.is_ascii_alphanumeric(), ""))
 }
@@ -274,12 +332,84 @@ fn host_workdir(config: &Config, session_id: &str) -> String {
     abs.join(session_id).to_string_lossy().into_owned()
 }
 
+/// 网络模式标签值：默认 `none`（`--network none`），开启 `SANDBOX_NETWORK_ENABLED` 后为 `default`（运行时默认网络）。
+fn network_mode_label(config: &Config) -> &'static str {
+    if config.sandbox_network_enabled { "default" } else { "none" }
+}
+
+async fn container_label(bin: &str, name: &str, label: &str) -> String {
+    let format = format!(r#"{{{{index .Config.Labels "{label}"}}}}"#);
+    Command::new(bin)
+        .args(["inspect", "-f", format.as_str(), name])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
 /// 确保会话容器存在并处于运行状态；返回容器名。模拟模式下返回 None。
+///
+/// `image` 为本会话应使用的镜像；与已有容器记录的镜像或网络模式不一致时重建容器（产物挂载在宿主机，不会丢失）。
+/// 非默认镜像启动失败时自动回退默认镜像 `config.sandbox_image`（例如 Node 镜像尚未拉取）。
 pub async fn ensure_container(
     config: &Config,
     runtime: Runtime,
     session_id: &str,
     files: &[(String, String)],
+    image: &str,
+) -> Result<Option<String>, String> {
+    if runtime == Runtime::Simulated {
+        return Ok(None);
+    }
+    // 非默认镜像不存在时直接回退默认镜像，避免每次运行都尝试切换并重建容器。
+    let effective_image = if image != config.sandbox_image.as_str()
+        && !image_exists(runtime.as_str(), image).await
+    {
+        tracing::warn!(
+            "沙箱镜像 {image} 不存在，回退默认镜像 {}",
+            config.sandbox_image
+        );
+        config.sandbox_image.as_str()
+    } else {
+        image
+    };
+    match ensure_container_with_image(config, runtime, session_id, files, effective_image).await {
+        Ok(container) => Ok(container),
+        Err(err) if effective_image != config.sandbox_image.as_str() => {
+            tracing::warn!(
+                "沙箱镜像 {effective_image} 启动失败，回退默认镜像 {}：{err}",
+                config.sandbox_image
+            );
+            ensure_container_with_image(
+                config,
+                runtime,
+                session_id,
+                files,
+                config.sandbox_image.as_str(),
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn image_exists(bin: &str, image: &str) -> bool {
+    Command::new(bin)
+        .args(["image", "inspect", image])
+        .output()
+        .await
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+async fn ensure_container_with_image(
+    config: &Config,
+    runtime: Runtime,
+    session_id: &str,
+    files: &[(String, String)],
+    image: &str,
 ) -> Result<Option<String>, String> {
     if runtime == Runtime::Simulated {
         return Ok(None);
@@ -297,7 +427,8 @@ pub async fn ensure_container(
         }
         let _ = std::fs::write(&target, content);
     }
-    // 容器已存在：检查是否在运行。
+    // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式是否与当前配置一致。
+    let network_mode = network_mode_label(config);
     let running = Command::new(bin)
         .args(["inspect", "-f", "{{.State.Running}}", name.as_str()])
         .output()
@@ -307,43 +438,61 @@ pub async fn ensure_container(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false);
     if running {
-        return Ok(Some(name));
+        let current_image = container_label(bin, &name, "atoms.image").await;
+        let current_network = container_label(bin, &name, "atoms.network").await;
+        if current_image == image && current_network == network_mode {
+            return Ok(Some(name));
+        }
+        tracing::info!(
+            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?}，期望 {image} / {network_mode}），重建容器",
+            current_image,
+            current_network
+        );
     }
-    // 清理已停止的同名容器后重新创建。
+    // 清理已停止或配置不一致的同名容器后重新创建。
     let _ = Command::new(bin).args(["rm", "-f", name.as_str()]).output().await;
     let mount = format!("{host_dir}:/workspace");
+    let image_label = format!("atoms.image={image}");
+    let network_label = format!("atoms.network={network_mode}");
+    let mut args: Vec<&str> = vec![
+        "run",
+        "-d",
+        "--name",
+        name.as_str(),
+        "--workdir",
+        "/workspace",
+        "-v",
+        mount.as_str(),
+        "--memory",
+        config.sandbox_memory.as_str(),
+        "--cpus",
+        config.sandbox_cpus.as_str(),
+        "--pids-limit",
+        "256",
+    ];
+    if !config.sandbox_network_enabled {
+        args.extend(["--network", "none"]);
+    }
+    args.extend([
+        "--label",
+        "atoms.sandbox=1",
+        "--label",
+        image_label.as_str(),
+        "--label",
+        network_label.as_str(),
+        image,
+        "sleep",
+        "infinity",
+    ]);
     let output = Command::new(bin)
-        .args([
-            "run",
-            "-d",
-            "--name",
-            name.as_str(),
-            "--workdir",
-            "/workspace",
-            "-v",
-            mount.as_str(),
-            "--memory",
-            config.sandbox_memory.as_str(),
-            "--cpus",
-            config.sandbox_cpus.as_str(),
-            "--pids-limit",
-            "256",
-            "--network",
-            "none",
-            "--label",
-            "atoms.sandbox=1",
-            config.sandbox_image.as_str(),
-            "sleep",
-            "infinity",
-        ])
+        .args(&args)
         .output()
         .await
         .map_err(|e| format!("无法启动 {bin}：{e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "{bin} 启动容器失败（请确认镜像 {} 已拉取）：{}",
-            config.sandbox_image,
+            "{bin} 启动容器失败（请确认镜像 {image} 已拉取）：{}",
             stderr.trim().chars().take(300).collect::<String>()
         ));
     }
@@ -724,10 +873,55 @@ mod tests {
         assert_eq!(detect_runtime(&explicit_sim).await, Runtime::Simulated);
     }
 
+    #[test]
+    fn image_for_prompt_selects_node_only_for_frontend_requirements() {
+        let cfg = config_from(&[
+            ("SANDBOX_IMAGE", "rust:1-bookworm"),
+            ("SANDBOX_IMAGE_NODE", "node:24-bookworm"),
+        ]);
+        for prompt in [
+            "帮我写一个 React 前端页面",
+            "用 Node 写一个脚本",
+            "做一个 HTML + CSS 网页",
+        ] {
+            assert!(is_frontend_prompt(prompt), "prompt={prompt}");
+            assert_eq!(image_for_prompt(&cfg, prompt), "node:24-bookworm");
+        }
+        for prompt in ["写一个 Python 数据分析脚本", "用 Rust 实现命令行工具", "帮我做一份方案文档"] {
+            assert!(!is_frontend_prompt(prompt), "prompt={prompt}");
+            assert_eq!(image_for_prompt(&cfg, prompt), "rust:1-bookworm");
+        }
+
+        // 未配置 Node 镜像时始终回退默认镜像。
+        let mut no_node = cfg.clone();
+        no_node.sandbox_image_node.clear();
+        assert_eq!(image_for_prompt(&no_node, "帮我写一个前端页面"), "rust:1-bookworm");
+    }
+
+    #[test]
+    fn network_mode_label_defaults_to_none_and_follows_config() {
+        assert_eq!(network_mode_label(&config_from(&[])), "none");
+        assert_eq!(
+            network_mode_label(&config_from(&[("SANDBOX_NETWORK_ENABLED", "true")])),
+            "default"
+        );
+        assert_eq!(
+            network_mode_label(&config_from(&[("SANDBOX_NETWORK_ENABLED", "false")])),
+            "none"
+        );
+    }
+
     #[tokio::test]
     async fn ensure_container_is_noop_when_simulated() {
         let cfg = simulated_config();
-        let result = ensure_container(&cfg, Runtime::Simulated, "ses_test", &[( "docs/a.md".into(), "# hi".into() )]).await;
+        let result = ensure_container(
+            &cfg,
+            Runtime::Simulated,
+            "ses_test",
+            &[("docs/a.md".into(), "# hi".into())],
+            image_for_prompt(&cfg, "demo"),
+        )
+        .await;
         assert_eq!(result, Ok(None));
     }
 

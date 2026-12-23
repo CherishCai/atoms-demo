@@ -27,6 +27,7 @@ async fn root_and_health_expose_service_metadata() {
     assert!(health["llm_model"].is_null());
     assert_eq!(health["sandbox_runtime"], "simulated");
     assert_eq!(health["sandbox_enabled"], false);
+    assert_eq!(health["sandbox_network_enabled"], false);
     assert_eq!(health["sandbox_image"], "rust:1-bookworm");
 }
 
