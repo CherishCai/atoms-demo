@@ -264,11 +264,23 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
     assert_eq!(step_list.len(), 5);
     assert!(step_list.iter().all(|s| s["status"] == "done"));
 
-    // 工具调用写入消息的 tools 字段
+    // 工具调用写入消息的 tools 字段，同时按发生顺序持久化过程分段（工具在前、正文在后）
     assert!(
         msgs.iter().any(|m| m["tools"].as_array().map(|a| !a.is_empty()).unwrap_or(false)),
         "expected persisted tool calls on some agent message"
     );
+    let segmented = msgs.iter().find(|m| {
+        m["segments"]
+            .as_array()
+            .map(|segs| segs.iter().any(|s| s["type"] == "tool") && segs.iter().any(|s| s["type"] == "message"))
+            .unwrap_or(false)
+    });
+    let segments = segmented
+        .and_then(|m| m["segments"].as_array())
+        .expect("expected persisted message segments");
+    let first_tool = segments.iter().position(|s| s["type"] == "tool").unwrap();
+    let last_message = segments.iter().rposition(|s| s["type"] == "message").unwrap();
+    assert!(first_tool < last_message, "tool segments should precede the reply: {segments:?}");
 }
 
 #[tokio::test]
@@ -563,6 +575,7 @@ async fn recover_after_failure_resets_running_session_and_children() {
         question: None,
         assignment: None,
         tools: None,
+        segments: None,
         parent_ref: None,
         created_at: now.clone(),
     };

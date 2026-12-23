@@ -50,8 +50,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/sessions/{id}/interrupt", post(interrupt_session))
         // Streaming run (SSE): POST with JSON body, or GET with ?prompt=
         .route("/sessions/{id}/stream", post(stream_session).get(stream_session_get))
-        // AG-UI 协议端点（SSE）：请求体为 RunAgentInput，响应为标准 AG-UI 1.0 事件流
-        .route("/ag-ui/sessions/{id}/stream", post(agui_stream_session))
+        // AG-UI 协议端点（SSE）：POST 发起一轮协作；GET 重连到进行中的运行并重放 / 续听事件流
+        .route(
+            "/ag-ui/sessions/{id}/stream",
+            post(agui_stream_session).get(agui_attach_session),
+        )
         // Messages
         .route(
             "/sessions/{id}/messages",
@@ -203,6 +206,28 @@ async fn agui_stream_session(
         st.runtime,
     );
     let agui_stream = agui::map_stream(events, thread_id, run_id);
+    Ok(response.keep_alive(Duration::from_secs(15)).stream(agui_stream))
+}
+
+/// `GET /api/ag-ui/sessions/{id}/stream`：重连到进行中的运行。
+///
+/// 响应先重放当前运行已产生的全部事件，再持续推送后续事件，直到运行结束；连接断开不会取消后台运行。
+/// 没有活动运行时返回 204，前端据此回退到快照状态。
+async fn agui_attach_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    let Some((events, run_id)) = orchestrator::attach_session_events(&id) else {
+        return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+    };
+    let accept = headers
+        .get(axum::http::header::ACCEPT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).to_string());
+    let response = SseResponse::negotiate(accept.as_deref())
+        .map_err(|err| AppError::BadRequest(err.to_string()))?;
+    let agui_stream = agui::map_stream(events, id, run_id);
     Ok(response.keep_alive(Duration::from_secs(15)).stream(agui_stream))
 }
 

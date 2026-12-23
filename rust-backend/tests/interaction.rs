@@ -363,3 +363,99 @@ async fn startup_recovery_resets_sessions_left_running() {
     // 没有残留时不重复回收。
     assert_eq!(orchestrator::recover_stale_running_sessions(&t.pool).await, 0);
 }
+
+fn agui_request(session_id: &str, prompt: &str) -> axum::http::Request<axum::body::Body> {
+    axum::http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/ag-ui/sessions/{session_id}/stream"))
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .body(axum::body::Body::from(
+            json!({
+                "threadId": session_id,
+                "runId": "run_reconnect",
+                "messages": [{ "id": "m1", "role": "user", "content": prompt }],
+                "state": {},
+                "tools": [],
+                "context": [],
+                "forwardedProps": {}
+            })
+            .to_string(),
+        ))
+        .expect("build ag-ui request")
+}
+
+fn agui_attach_request(session_id: &str) -> axum::http::Request<axum::body::Body> {
+    axum::http::Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/ag-ui/sessions/{session_id}/stream"))
+        .header("accept", "text/event-stream")
+        .body(axum::body::Body::empty())
+        .expect("build ag-ui attach request")
+}
+
+#[tokio::test]
+async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
+    let t = new_delay_app(1).await;
+    let sid = setup_session(&t.app).await;
+
+    let app_for_stream = t.app.clone();
+    let sid_for_stream = sid.clone();
+    let handle = tokio::spawn(async move {
+        send(&app_for_stream, agui_request(&sid_for_stream, "帮我做一个数据分析看板")).await
+    });
+    let q1 = wait_waiting_question(&t.pool, &sid, None).await;
+
+    // 模拟浏览器刷新：客户端连接断开（丢弃流），后台运行不应被取消或回收。
+    handle.abort();
+    let _ = handle.await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(parse_json(&body)["status"], "running", "disconnect must not cancel the run");
+
+    // 刷新后重新连接：GET AG-UI 流重放历史并继续监听，直到本轮结束。
+    let attach_app = t.app.clone();
+    let attach_sid = sid.clone();
+    let attach_handle = tokio::spawn(async move {
+        send(&attach_app, agui_attach_request(&attach_sid)).await
+    });
+
+    assert_eq!(
+        answer(&t.app, &q1, json!({ "option_id": "opt_note" })).await,
+        StatusCode::OK
+    );
+    let q2 = wait_waiting_question(&t.pool, &sid, Some(&q1)).await;
+    assert!(!attach_handle.is_finished(), "reattached stream should stay open");
+    assert_eq!(
+        answer(&t.app, &q2, json!({ "option_id": "opt_note" })).await,
+        StatusCode::OK
+    );
+
+    let (status, headers, body) = tokio::time::timeout(Duration::from_secs(5), attach_handle)
+        .await
+        .expect("reattached stream should finish")
+        .expect("attach task join");
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream")
+    );
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let types = agui_types(&frames);
+    assert_eq!(types.first().unwrap(), "RUN_STARTED");
+    assert_eq!(types.last().unwrap(), "RUN_FINISHED");
+    let custom = agui_custom_names(&frames);
+    assert!(contains(&custom, "message"), "history must be replayed: {custom:?}");
+    assert!(contains(&custom, "question_update"), "history must include updates: {custom:?}");
+    assert!(contains(&custom, "session_done"));
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(parse_json(&body)["status"], "done");
+
+    // 运行结束后没有活动运行可重连：返回 204。
+    let (status, _, _) = send(&t.app, agui_attach_request(&sid)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}

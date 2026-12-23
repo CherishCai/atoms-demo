@@ -45,6 +45,9 @@ pub struct Message {
     pub assignment: Option<serde_json::Value>,
     #[sqlx(json(nullable))]
     pub tools: Option<serde_json::Value>,
+    /// 有序过程分段（thinking / message / tool），与前端 `MessageSegment[]` 一致。
+    #[sqlx(json(nullable))]
+    pub segments: Option<serde_json::Value>,
     pub parent_ref: Option<String>,
     pub created_at: String,
 }
@@ -137,6 +140,8 @@ pub enum EngineEvent {
     SessionTitle { session_id: String, title: String, source: String },
     MessageStart { message: Message },
     MessageDelta { message_id: String, delta: String },
+    /// 模型思考过程增量（思考、正文与工具卡片按事件顺序渲染）。
+    ThinkingDelta { message_id: String, delta: String },
     MessageEnd { message_id: String, kind: Option<String> },
     /// 提问卡片状态更新（已回答 / 跳过 / 自动继续），`question` 为更新后的完整 Clarification 对象。
     QuestionUpdate { message_id: String, question: serde_json::Value },
@@ -182,6 +187,7 @@ impl EngineEvent {
             EngineEvent::SessionTitle { .. } => "session_title",
             EngineEvent::MessageStart { .. } => "message_start",
             EngineEvent::MessageDelta { .. } => "message_delta",
+            EngineEvent::ThinkingDelta { .. } => "thinking_delta",
             EngineEvent::MessageEnd { .. } => "message_end",
             EngineEvent::QuestionUpdate { .. } => "question_update",
             EngineEvent::AssignmentUpdate { .. } => "assignment_update",
@@ -249,6 +255,8 @@ pub struct CreateMessage {
     pub assignment: Option<serde_json::Value>,
     /// 工具调用列表，结构同前端 `ToolCall[]`。
     pub tools: Option<serde_json::Value>,
+    /// 有序过程分段，结构同前端 `MessageSegment[]`。
+    pub segments: Option<serde_json::Value>,
     /// 嵌套回复的父消息 id。
     pub parent_ref: Option<String>,
 }
@@ -261,6 +269,7 @@ pub struct UpdateMessage {
     pub question: Option<serde_json::Value>,
     pub assignment: Option<serde_json::Value>,
     pub tools: Option<serde_json::Value>,
+    pub segments: Option<serde_json::Value>,
     pub parent_ref: Option<String>,
 }
 

@@ -273,7 +273,7 @@ pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), AppError>
 
 pub async fn list_messages(pool: &SqlitePool, session_id: &str) -> Result<Vec<Message>, AppError> {
     let rows = sqlx::query_as::<_, Message>(
-        "SELECT id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, parent_ref, created_at \
+        "SELECT id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, segments, parent_ref, created_at \
          FROM messages WHERE session_id = ? ORDER BY seq ASC",
     )
     .bind(session_id)
@@ -284,7 +284,7 @@ pub async fn list_messages(pool: &SqlitePool, session_id: &str) -> Result<Vec<Me
 
 pub async fn get_message(pool: &SqlitePool, id: &str) -> Result<Message, AppError> {
     sqlx::query_as::<_, Message>(
-        "SELECT id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, parent_ref, created_at \
+        "SELECT id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, segments, parent_ref, created_at \
          FROM messages WHERE id = ?",
     )
     .bind(id)
@@ -312,8 +312,8 @@ fn json_text(value: Option<&serde_json::Value>, field: &str) -> Result<Option<St
 
 pub async fn insert_message(pool: &SqlitePool, message: &Message) -> Result<(), AppError> {
     sqlx::query(
-        "INSERT INTO messages (id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, parent_ref, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, segments, parent_ref, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&message.id)
     .bind(&message.session_id)
@@ -328,6 +328,7 @@ pub async fn insert_message(pool: &SqlitePool, message: &Message) -> Result<(), 
     .bind(json_text(message.question.as_ref(), "question")?)
     .bind(json_text(message.assignment.as_ref(), "assignment")?)
     .bind(json_text(message.tools.as_ref(), "tools")?)
+    .bind(json_text(message.segments.as_ref(), "segments")?)
     .bind(&message.parent_ref)
     .bind(&message.created_at)
     .execute(pool)
@@ -360,6 +361,7 @@ pub async fn create_message(
         question: input.question,
         assignment: input.assignment,
         tools: input.tools,
+        segments: input.segments,
         parent_ref: input.parent_ref,
         created_at: now_iso(),
     };
@@ -393,9 +395,13 @@ pub async fn update_message(
         Some(t) => Some(t),
         None => current.tools,
     };
+    let segments = match input.segments {
+        Some(s) => Some(s),
+        None => current.segments,
+    };
     let parent_ref = input.parent_ref.or(current.parent_ref);
     sqlx::query(
-        "UPDATE messages SET content = ?, status = ?, kind = ?, question = ?, assignment = ?, tools = ?, parent_ref = ? WHERE id = ?",
+        "UPDATE messages SET content = ?, status = ?, kind = ?, question = ?, assignment = ?, tools = ?, segments = ?, parent_ref = ? WHERE id = ?",
     )
     .bind(&content)
     .bind(&status)
@@ -403,6 +409,7 @@ pub async fn update_message(
     .bind(json_text(question.as_ref(), "question")?)
     .bind(json_text(assignment.as_ref(), "assignment")?)
     .bind(json_text(tools.as_ref(), "tools")?)
+    .bind(json_text(segments.as_ref(), "segments")?)
     .bind(&parent_ref)
     .bind(id)
     .execute(pool)
@@ -414,6 +421,7 @@ pub async fn update_message(
         question,
         assignment,
         tools,
+        segments,
         parent_ref,
         ..current
     })
@@ -478,6 +486,20 @@ pub async fn save_message_tools(
 ) -> Result<(), AppError> {
     sqlx::query("UPDATE messages SET tools = ? WHERE id = ?")
         .bind(serde_json::to_string(tools).unwrap_or_else(|_| "[]".to_string()))
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 覆盖写入消息的有序过程分段（`segments` 为 MessageSegment 数组）。
+pub async fn save_message_segments(
+    pool: &SqlitePool,
+    id: &str,
+    segments: &serde_json::Value,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE messages SET segments = ? WHERE id = ?")
+        .bind(serde_json::to_string(segments).unwrap_or_else(|_| "[]".to_string()))
         .bind(id)
         .execute(pool)
         .await?;

@@ -440,3 +440,73 @@ async fn tool_loop_caps_total_calls_and_terminates_with_warning() {
     assert_eq!(reply["status"], "done");
     assert_eq!(reply["tools"].as_array().unwrap().len(), 256);
 }
+
+#[tokio::test]
+async fn thinking_message_and_tools_are_ordered_and_persisted_as_segments() {
+    use adk_rust::Part;
+
+    let (t, _llm) = new_scripted_app(Box::new(|req| {
+        if has_function_response(req) {
+            return vec![text_response("已完成文件写入。")];
+        }
+        vec![LlmResponse {
+            content: Some(Content {
+                role: "model".to_string(),
+                parts: vec![
+                    Part::Thinking {
+                        thinking: "先写文件再回复".to_string(),
+                        signature: None,
+                    },
+                    Part::FunctionCall {
+                        name: "write_file".to_string(),
+                        args: json!({ "path": "scripts/ordered.py", "content": "print(1)\n" }),
+                        id: Some("call_ordered".into()),
+                        thought_signature: None,
+                    },
+                ],
+            }),
+            partial: false,
+            turn_complete: false,
+            ..Default::default()
+        }]
+    }))
+    .await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+    let frames = stream_follow_up(&t.app, &sid, "写一个脚本").await;
+
+    let names: Vec<String> = frames
+        .iter()
+        .map(|f| f.event.clone().unwrap_or_default())
+        .collect();
+    let i_think = names.iter().position(|n| n == "thinking_delta").expect("thinking_delta event");
+    let i_tool = names.iter().position(|n| n == "tool_update").expect("tool_update event");
+    let i_text = names.iter().position(|n| n == "message_delta").expect("message_delta event");
+    assert!(i_think < i_tool, "thinking must precede tool calls: {names:?}");
+    assert!(i_tool < i_text, "tool calls must precede the final text: {names:?}");
+    let thinking: String = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("thinking_delta"))
+        .filter_map(|f| f.data["delta"].as_str())
+        .collect();
+    assert_eq!(thinking, "先写文件再回复");
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let msg = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["content"].as_str().unwrap_or("").contains("已完成文件写入"))
+        .expect("final agent message");
+    let content = msg["content"].as_str().unwrap();
+    assert!(!content.contains("先写文件再回复"), "thinking must not pollute content");
+    let segments = msg["segments"].as_array().expect("segments persisted");
+    let kinds: Vec<&str> = segments
+        .iter()
+        .map(|s| s["type"].as_str().unwrap_or(""))
+        .collect();
+    let pos = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap_or(999);
+    assert!(pos("thinking") < pos("tool"), "segments: {kinds:?}");
+    assert!(pos("tool") < pos("message"), "segments: {kinds:?}");
+    assert_eq!(segments[pos("thinking")]["content"], "先写文件再回复");
+}

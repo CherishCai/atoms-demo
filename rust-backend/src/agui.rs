@@ -30,6 +30,8 @@ pub const CUSTOM_QUESTION_UPDATE: &str = "question_update";
 pub const CUSTOM_ASSIGNMENT_UPDATE: &str = "assignment_update";
 /// 工具调用完整对象（含 action / target / note / input / output / status）。
 pub const CUSTOM_TOOL_UPDATE: &str = "tool_update";
+/// 模型思考过程增量（与正文、工具卡片按发生顺序交错下发）。
+pub const CUSTOM_THINKING_DELTA: &str = "thinking_delta";
 /// 任务新增或状态更新。
 pub const CUSTOM_TASK_UPDATE: &str = "task_update";
 /// 产出文件。`file` 携带完整 FileArtifact（`status=streaming` 时内容为空，后续由 `file_delta` 追加）。
@@ -203,6 +205,10 @@ impl AgUiMapper {
                     out.push(Event::text_message_content(message_id.clone(), delta.clone()));
                 }
             }
+            EngineEvent::ThinkingDelta { message_id, delta } => out.push(Event::custom(
+                CUSTOM_THINKING_DELTA,
+                json!({ "messageId": message_id, "delta": delta }),
+            )),
             EngineEvent::MessageEnd { message_id, .. } => {
                 // 空内容的流式消息也要成对出现 START / END。
                 let need_open = self
@@ -520,6 +526,7 @@ mod tests {
             question: None,
             assignment: None,
             tools: None,
+            segments: None,
             parent_ref: None,
             created_at: "2026-01-01T00:00:00.000Z".to_string(),
         }
@@ -788,6 +795,23 @@ mod tests {
             kind: Some("normal".into()),
         });
         assert!(same_types(&end2, &[text_start(), text_end()]));
+    }
+
+    #[test]
+    fn thinking_delta_maps_to_custom_without_closing_open_text() {
+        let mut mapper = opened_mapper();
+        mapper.map(&EngineEvent::MessageStart {
+            message: msg("msg_s", "agent", Some("lead"), None, "", "streaming"),
+        });
+        mapper.map(&EngineEvent::MessageDelta {
+            message_id: "msg_s".into(),
+            delta: "正文".into(),
+        });
+        let out = mapper.map(&EngineEvent::ThinkingDelta {
+            message_id: "msg_s".into(),
+            delta: "思考".into(),
+        });
+        assert!(same_types(&out, &[custom()]));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use async_stream::stream;
 use axum::response::sse::Event;
 use futures_util::{Stream, StreamExt};
 use sqlx::SqlitePool;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use crate::agent_tools;
 use crate::agents;
@@ -113,15 +113,134 @@ fn step_defs(run_id: &str, session_id: &str) -> Vec<ProcessStep> {
         .collect()
 }
 
-/// 正在运行的会话注册表：支持按 session_id 取消（客户端断开 / 中断接口）。
+/// 单次运行的事件历史与订阅通知：客户端断开不再取消运行，刷新后可从历史起点重放并继续监听。
+struct HubState {
+    events: Vec<EngineEvent>,
+    finished: bool,
+    generation: u64,
+}
+
+struct EventHub {
+    state: Mutex<HubState>,
+    version: watch::Sender<u64>,
+}
+
+impl EventHub {
+    fn new() -> Arc<Self> {
+        let (version, _) = watch::channel(0u64);
+        Arc::new(Self {
+            state: Mutex::new(HubState {
+                events: Vec::new(),
+                finished: false,
+                generation: 0,
+            }),
+            version,
+        })
+    }
+
+    fn publish(&self, event: EngineEvent) {
+        let terminal = matches!(
+            event,
+            EngineEvent::SessionDone { .. } | EngineEvent::Error { .. }
+        );
+        let generation = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.finished {
+                return;
+            }
+            state.events.push(event);
+            if terminal {
+                state.finished = true;
+            }
+            state.generation = state.generation.wrapping_add(1);
+            state.generation
+        };
+        self.version.send_replace(generation);
+    }
+
+    /// 结束本次运行事件流（取消或异常退出且没有终止事件时使用）。
+    fn finish(&self) {
+        let generation = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.finished {
+                return;
+            }
+            state.finished = true;
+            state.generation = state.generation.wrapping_add(1);
+            state.generation
+        };
+        self.version.send_replace(generation);
+    }
+
+    fn snapshot(&self) -> (Vec<EngineEvent>, bool, watch::Receiver<u64>) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = self.version.subscribe();
+        (state.events.clone(), state.finished, rx)
+    }
+}
+
+/// 正在运行的会话注册表：支持按 session_id 取消（仅显式中断接口）与重连订阅。
 struct ActiveRun {
     run_id: String,
-    cancel: tokio::sync::watch::Sender<bool>,
+    cancel: watch::Sender<bool>,
+    hub: Arc<EventHub>,
 }
 
 fn active_runs() -> &'static Mutex<HashMap<String, ActiveRun>> {
     static ACTIVE: OnceLock<Mutex<HashMap<String, ActiveRun>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 返回指定会话当前活动运行的事件流与运行令牌（不存在则返回 None）。
+pub fn attach_session_events(
+    session_id: &str,
+) -> Option<(impl Stream<Item = EngineEvent> + Send + 'static, String)> {
+    let (hub, run_id) = {
+        let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+        let run = runs.get(session_id)?;
+        (run.hub.clone(), run.run_id.clone())
+    };
+    Some((subscribe_hub(hub), run_id))
+}
+
+fn subscribe_hub(hub: Arc<EventHub>) -> impl Stream<Item = EngineEvent> + Send + 'static {
+    stream! {
+        let (replay, finished, mut version) = hub.snapshot();
+        let mut cursor = replay.len();
+        for event in replay {
+            yield event;
+        }
+        if finished {
+            return;
+        }
+        loop {
+            if version.changed().await.is_err() {
+                break;
+            }
+            loop {
+                let batch = {
+                    let state = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if cursor < state.events.len() {
+                        Some(state.events[cursor..].to_vec())
+                    } else {
+                        None
+                    }
+                };
+                let Some(batch) = batch else { break; };
+                cursor += batch.len();
+                for event in batch {
+                    yield event;
+                }
+            }
+            let (done, len) = {
+                let state = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                (state.finished, state.events.len())
+            };
+            if done && cursor >= len {
+                break;
+            }
+        }
+    }
 }
 
 /// 请求取消指定会话当前正在进行的运行（若存在）；返回是否找到活动运行。
@@ -171,10 +290,10 @@ pub enum TextBackend {
     Llm { client: Arc<dyn Llm>, model: String },
 }
 
-/// 编排器的执行上下文：持有连接池、事件发送端、分块间隔与文本来源。
+/// 编排器的执行上下文：持有连接池、事件中心、分块间隔与文本来源。
 struct RunContext {
     pool: SqlitePool,
-    tx: mpsc::Sender<EngineEvent>,
+    hub: Arc<EventHub>,
     delay_ms: u64,
     session_id: String,
     prompt: String,
@@ -183,7 +302,9 @@ struct RunContext {
     backend: TextBackend,
     config: Config,
     runtime: Runtime,
-    cancel: tokio::sync::watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
+    /// 每条消息已记录的有序过程分段（thinking / message / tool），用于持久化。
+    segments: Mutex<HashMap<String, Vec<serde_json::Value>>>,
 }
 
 /// 提问卡片的最终结果（用于编排上下文与展示）。
@@ -198,7 +319,76 @@ struct QuestionOutcome {
 
 impl RunContext {
     async fn emit(&self, event: EngineEvent) {
-        let _ = self.tx.send(event).await;
+        self.hub.publish(event);
+    }
+
+    /// 追加一段思考 / 正文文本分段并持久化；同类型连续增量合并到最后一个分段。
+    async fn record_text_segment(&self, message_id: &str, kind: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let segments = {
+            let mut map = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+            let list = map.entry(message_id.to_string()).or_default();
+            let appended = list.last_mut().and_then(|last| {
+                if last.get("type").and_then(serde_json::Value::as_str) == Some(kind) {
+                    let current = last
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    last["content"] = serde_json::json!(format!("{current}{delta}"));
+                    Some(())
+                } else {
+                    None
+                }
+            });
+            if appended.is_none() {
+                let id = format!("{message_id}:{kind}:{}", list.len());
+                list.push(serde_json::json!({
+                    "id": id,
+                    "type": kind,
+                    "content": delta,
+                    "created_at": now_iso(),
+                }));
+            }
+            list.clone()
+        };
+        let _ = repo::save_message_segments(&self.pool, message_id, &serde_json::Value::Array(segments)).await;
+    }
+
+    /// 写入或更新工具调用分段（保持首次出现的位置，不移动到末尾）。
+    async fn record_tool_segment(&self, message_id: &str, tool: &serde_json::Value) {
+        let tool_id = tool.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let segments = {
+            let mut map = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+            let list = map.entry(message_id.to_string()).or_default();
+            let mut updated = false;
+            for seg in list.iter_mut() {
+                if seg.get("type").and_then(serde_json::Value::as_str) == Some("tool")
+                    && seg
+                        .get("tool")
+                        .and_then(|t| t.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(tool_id)
+                {
+                    seg["tool"] = tool.clone();
+                    updated = true;
+                    break;
+                }
+            }
+            if !updated {
+                let id = format!("{message_id}:tool:{tool_id}");
+                list.push(serde_json::json!({
+                    "id": id,
+                    "type": "tool",
+                    "tool": tool.clone(),
+                    "created_at": now_iso(),
+                }));
+            }
+            list.clone()
+        };
+        let _ = repo::save_message_segments(&self.pool, message_id, &serde_json::Value::Array(segments)).await;
     }
 
     fn is_cancelled(&self) -> bool {
@@ -282,6 +472,7 @@ impl RunContext {
             question,
             assignment,
             tools: None,
+            segments: None,
             parent_ref: parent_ref.map(str::to_string),
             created_at: now_iso(),
         };
@@ -515,6 +706,7 @@ impl RunContext {
                 &serde_json::Value::Array(calls.clone()),
             )
             .await;
+            self.record_tool_segment(message_id, &tool).await;
             self.emit(EngineEvent::ToolUpdate {
                 message_id: message_id.to_string(),
                 tool: tool.clone(),
@@ -531,6 +723,7 @@ impl RunContext {
                 &serde_json::Value::Array(calls.clone()),
             )
             .await;
+            self.record_tool_segment(message_id, &tool).await;
             self.emit(EngineEvent::ToolUpdate {
                 message_id: message_id.to_string(),
                 tool,
@@ -666,6 +859,7 @@ impl RunContext {
             }
             acc.push_str(&chunk);
             let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+            self.record_text_segment(&msg.id, "message", &chunk).await;
             self.emit(EngineEvent::MessageDelta {
                 message_id: msg.id.clone(),
                 delta: chunk,
@@ -775,6 +969,7 @@ impl RunContext {
                 }
                 acc.push_str(&chunk);
                 let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+                self.record_text_segment(&msg.id, "message", &chunk).await;
                 self.emit(EngineEvent::MessageDelta {
                     message_id: msg.id.clone(),
                     delta: chunk,
@@ -876,6 +1071,7 @@ impl RunContext {
                             if need_separator && !acc.is_empty() {
                                 acc.push_str("\n\n");
                                 let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+                                self.record_text_segment(&msg.id, "message", "\n\n").await;
                                 self.emit(EngineEvent::MessageDelta {
                                     message_id: msg.id.clone(),
                                     delta: "\n\n".to_string(),
@@ -891,6 +1087,7 @@ impl RunContext {
                                 acc.push_str(&chunk);
                                 let _ =
                                     repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+                                self.record_text_segment(&msg.id, "message", &chunk).await;
                                 self.emit(EngineEvent::MessageDelta {
                                     message_id: msg.id.clone(),
                                     delta: chunk,
@@ -902,6 +1099,18 @@ impl RunContext {
                                     tokio::time::sleep(Duration::from_millis(d)).await;
                                 }
                             }
+                            content_parts.push(part);
+                        }
+                        Part::Thinking { thinking, .. } => {
+                            if thinking.is_empty() {
+                                continue;
+                            }
+                            self.record_text_segment(&msg.id, "thinking", thinking).await;
+                            self.emit(EngineEvent::ThinkingDelta {
+                                message_id: msg.id.clone(),
+                                delta: thinking.clone(),
+                            })
+                            .await;
                             content_parts.push(part);
                         }
                         Part::FunctionCall {
@@ -960,6 +1169,7 @@ impl RunContext {
                     &serde_json::Value::Array(tools_list.clone()),
                 )
                 .await;
+                self.record_tool_segment(&msg.id, &tool).await;
                 self.emit(EngineEvent::ToolUpdate {
                     message_id: msg.id.clone(),
                     tool: tool.clone(),
@@ -995,6 +1205,7 @@ impl RunContext {
                     &serde_json::Value::Array(tools_list.clone()),
                 )
                 .await;
+                self.record_tool_segment(&msg.id, &tool).await;
                 self.emit(EngineEvent::ToolUpdate {
                     message_id: msg.id.clone(),
                     tool,
@@ -1047,6 +1258,7 @@ impl RunContext {
             let note = format!("\n\n> 工具调用已终止：{reason}。以上为已完成的工具调用结果。");
             acc.push_str(&note);
             let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+            self.record_text_segment(&msg.id, "message", &note).await;
             self.emit(EngineEvent::MessageDelta {
                 message_id: msg.id.clone(),
                 delta: note,
@@ -1346,18 +1558,16 @@ async fn execute_run(
     prompt: String,
     delay_ms: u64,
     backend: TextBackend,
-    tx: mpsc::Sender<EngineEvent>,
+    hub: Arc<EventHub>,
     config: Config,
     runtime: Runtime,
-    cancel: tokio::sync::watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<(), AppError> {
     repo::set_session_status(&pool, &session_id, "running").await?;
-    let _ = tx
-        .send(EngineEvent::SessionStatus {
-            session_id: session_id.clone(),
-            status: "running".into(),
-        })
-        .await;
+    hub.publish(EngineEvent::SessionStatus {
+        session_id: session_id.clone(),
+        status: "running".into(),
+    });
 
     // 会话标题只在首条用户消息时生成（此时用户消息尚未落库）。
     let has_prior_user = repo::list_messages(&pool, &session_id)
@@ -1368,7 +1578,7 @@ async fn execute_run(
     let run_id = new_id("run");
     let mut ctx = RunContext {
         pool: pool.clone(),
-        tx: tx.clone(),
+        hub,
         delay_ms,
         session_id: session_id.clone(),
         prompt: prompt.clone(),
@@ -1378,6 +1588,7 @@ async fn execute_run(
         config,
         runtime,
         cancel,
+        segments: Mutex::new(HashMap::new()),
     };
 
     // 持久化用户消息并广播
@@ -2019,10 +2230,11 @@ pub async fn recover_stale_running_sessions(pool: &SqlitePool) -> usize {
     ids.len()
 }
 
-/// 启动一次协作：后台任务写入 SQLite 并通过 channel 推送事件，返回原始 `EngineEvent` 流。
+/// 启动一次协作：后台任务写入 SQLite 并向事件中心发布，返回独立的 `EngineEvent` 流。
 ///
 /// - `llm = None`：内置演示编排；`llm = Some(client)`：真实模型（adk-rust OpenAI 兼容客户端）。
-/// - 客户端断开后，`tx.send` 失败会被忽略；已生成的内容仍会写入数据库，会话状态也会正常收尾。
+/// - HTTP/SSE 连接断开只结束当前订阅，不会取消后台运行；刷新页面后可通过
+///   `attach_session_events` 重放当前运行历史并继续监听，只有显式中断接口才取消运行。
 #[allow(clippy::too_many_arguments)]
 pub fn run_session_events(
     pool: SqlitePool,
@@ -2034,13 +2246,13 @@ pub fn run_session_events(
     config: Config,
     runtime: Runtime,
 ) -> impl Stream<Item = EngineEvent> + Send + 'static {
-    let (tx, mut rx) = mpsc::channel::<EngineEvent>(64);
     let backend = match llm {
         Some(client) => TextBackend::Llm { client, model },
         None => TextBackend::Mock,
     };
     let run_token = new_id("run");
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let hub = EventHub::new();
     {
         let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
         runs.insert(
@@ -2048,15 +2260,16 @@ pub fn run_session_events(
             ActiveRun {
                 run_id: run_token.clone(),
                 cancel: cancel_tx.clone(),
+                hub: hub.clone(),
             },
         );
     }
 
-    let worker_tx = tx.clone();
     let worker_session = session_id.clone();
     let worker_pool = pool.clone();
     let worker_token = run_token.clone();
     let worker_cancel = cancel_rx.clone();
+    let worker_hub = hub.clone();
     tokio::spawn(async move {
         let result = execute_run(
             pool,
@@ -2064,52 +2277,35 @@ pub fn run_session_events(
             prompt,
             delay_ms,
             backend,
-            worker_tx.clone(),
+            worker_hub.clone(),
             config,
             runtime,
             cancel_rx,
         )
         .await;
         if *worker_cancel.borrow() {
-            tracing::info!("会话 {worker_session} 的流式连接已断开/被中断，取消后台运行");
-            // 仅当没有新运行接替时才回收会话状态，避免覆盖紧接着发起的新运行。
+            tracing::info!("会话 {worker_session} 已被中断，取消后台运行");
             if is_active_run(&worker_session, &worker_token) {
                 recover_after_failure(&worker_pool, &worker_session).await;
             }
+            worker_hub.finish();
             unregister_active_run(&worker_session, &worker_token);
             return;
         }
-        unregister_active_run(&worker_session, &worker_token);
         if let Err(err) = result {
             tracing::error!("协作运行失败（会话 {worker_session}）：{err}");
             // 致命错误：先把会话状态从 running 回收，避免后续请求全部 409，再通知客户端终止。
             recover_after_failure(&worker_pool, &worker_session).await;
-            let _ = worker_tx
-                .send(EngineEvent::Error {
-                    message: err.to_string(),
-                    session_id: Some(worker_session.clone()),
-                })
-                .await;
+            worker_hub.publish(EngineEvent::Error {
+                message: err.to_string(),
+                session_id: Some(worker_session.clone()),
+            });
         }
+        worker_hub.finish();
+        unregister_active_run(&worker_session, &worker_token);
     });
 
-    stream! {
-        // 客户端断开（流被 drop）时通知后台 worker 取消运行。
-        let _guard = CancelOnDrop { sender: cancel_tx };
-        while let Some(event) = rx.recv().await {
-            yield event;
-        }
-    }
-}
-
-struct CancelOnDrop {
-    sender: tokio::sync::watch::Sender<bool>,
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        let _ = self.sender.send(true);
-    }
+    subscribe_hub(hub)
 }
 
 /// 启动一次协作并把内部事件转成旧版 `event:` + JSON 的 SSE 帧（`/api/sessions/{id}/stream`）。
