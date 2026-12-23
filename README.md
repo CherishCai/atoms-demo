@@ -1,6 +1,6 @@
 # Atoms 多智能体工作台
 
-输入一句需求，主控 Agent（Mike）把任务拆解并分派给调研 / 写作 / 编码 / 评审子 Agent，流式产出任务计划、设计文档与可运行代码（如 Python 需求生成 `.py`），在浏览器内直接看代码、调参数，并在容器沙箱里真实运行。支持接入任意 OpenAI 兼容大模型与原生 Tools 调用。
+输入一句需求，主控 Agent（Mike）把任务拆解并分派给调研 / 写作 / 编码 / 评审子 Agent，流式产出任务计划、设计文档与可运行代码（如 Python 需求生成 `.py`），在浏览器内直接看代码、调参数，并在容器沙箱里真实运行。支持接入任意 OpenAI 兼容大模型与原生 Tools 调用；前端构建产物可由后端直接托管，单服务即可同时提供页面与 API。
 
 ![多智能体协作会话](docs/assets/screenshots/01-collaboration.jpg)
 
@@ -90,11 +90,12 @@
 
 ```bash
 cd rust-backend
-cp .env.example .env      # 按需修改 HOST / PORT / 编排模式 / 沙箱配置
+cp .env.example .env      # 按需修改 HOST / PORT / FRONTEND_DIST / 编排模式 / 沙箱配置
 cargo run                 # 首次会拉取依赖并编译
 ```
 
 - 默认监听 `http://127.0.0.1:8080`；健康检查：`curl http://127.0.0.1:8080/api/health`（返回 `llm_mode: "mock" | "llm"`、`sandbox_runtime` 等）。
+- **直接托管前端**：前端执行 `pnpm run build` 后，若 `../app/frontend/dist/index.html` 存在，后端会自动托管前端构建产物：`GET /` 返回页面、前端路由回退 `index.html`、`/api/*` 保持 REST / SSE，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可指定其他目录（默认 `../app/frontend/dist`，从仓库根目录启动时也兼容 `app/frontend/dist`）；找不到 `index.html` 时 `GET /` 退回服务信息 JSON。
 - 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0006`）。
 - 生产构建：`cargo build --release && ./target/release/multiagent-backend`。
 - 完整环境变量见 `rust-backend/.env.example` 与 `rust-backend/README.md`。
@@ -118,75 +119,86 @@ pnpm install          # 首次安装依赖
 pnpm run dev          # 默认 http://localhost:3000
 ```
 
-- 默认无需后端：未配置端点时使用内置演示脚本与本地 mock AG-UI 事件流，数据保存在浏览器 `localStorage`。
+- **单服务模式（后端托管前端）**：`pnpm run build` 产出 `dist/`，启动后端后直接访问 `http://127.0.0.1:8080/`，不需要另行启动 Vite；后端会自动托管 `dist/` 并下发同源 AG-UI 端点。
+- **前后端分离开发**：`pnpm run dev` 默认走 Vite 开发服务器；未配置端点时使用内置演示脚本与本地 mock AG-UI 事件流，数据保存在浏览器 `localStorage`。
 - 其他脚本：`pnpm run build`（生产构建到 `dist/`）、`pnpm run preview`（本地预览）、`pnpm run lint`、`pnpm run typecheck`、`pnpm run test`、`pnpm run test:e2e`。
 - 前端端口相关环境变量：`VITE_PORT`（开发服务器端口，默认 `3000`，已监听 `0.0.0.0`）、`BACKEND_PORT`（Vite `/api` 代理目标端口，默认 `8000`）。
 
 ### 3. 连接前后端
 
-任选其一：
-
-1. **后端下发端点（推荐）**：在 `rust-backend/.env` 设置 `AGUI_ENDPOINT=http://127.0.0.1:8080/api/ag-ui`，启动前端后自动通过 `GET /api/config` 获取 AG-UI 端点并切换到远端模式。
-2. **页面连接设置**：启动前端后点击侧栏底部齿轮进入 `/settings`（「连接设置」），填写后端地址 `http://127.0.0.1:8080`（无需 `/api` 或 `/ag-ui` 后缀）→「测试连接」→「保存并应用」。地址写入浏览器本地并立即生效；「恢复默认」清除覆盖回到本地演示。
-3. **构建期端点**：在 `/api/config` 不可用时，可通过 `VITE_AGUI_ENDPOINT=http://127.0.0.1:8080/api/ag-ui` 指定。
+- **后端托管前端（单服务，推荐）**：先 `pnpm run build`，浏览器访问后端地址（如 `http://127.0.0.1:8080/`）。`AGUI_ENDPOINT` 留空时，`/api/config` 会按请求地址自动推导同源端点 `<origin>/api/ag-ui`（反向代理场景读取 `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto`）；显式配置 `AGUI_ENDPOINT` 时仍以配置为准。
+- **前后端分离开发**，任选其一：
+  1. **后端下发端点**：在 `rust-backend/.env` 设置 `AGUI_ENDPOINT=http://127.0.0.1:8080/api/ag-ui`，启动前端后自动通过 `GET /api/config` 获取 AG-UI 端点并切换到远端模式。
+  2. **页面连接设置**：启动前端后点击侧栏底部齿轮进入 `/settings`（「连接设置」），填写后端地址 `http://127.0.0.1:8080`（无需 `/api` 或 `/ag-ui` 后缀）→「测试连接」→「保存并应用」。地址写入浏览器本地并立即生效；「恢复默认」清除覆盖回到本地演示。
+  3. **构建期端点**：在 `/api/config` 不可用时，可通过 `VITE_AGUI_ENDPOINT=http://127.0.0.1:8080/api/ag-ui` 指定。
 
 前端连接设置优先级：**本地连接设置覆盖 > `/api/config` 下发的 `AGUI_ENDPOINT`（`/api/config` 不可用时回退 `VITE_AGUI_ENDPOINT`）> 本地 mock**。远端不可用时自动回退本地演示并提示「后端不可用，已回退本地演示」。
 
-### 4. 暴露 80 端口
+### 4. 暴露 80 端口与公网部署
 
-前端 Vite 默认 `3000`，后端默认 `8080`。如果希望直接通过 `http://<主机>/`（80 端口）访问：
+后端直接托管前端后，只需要暴露一个服务：把 80/443 全部转发到后端 `127.0.0.1:8080` 即可，无需再单独托管 `dist/`。
 
-**方式 A：Vite 开发服务器直接监听 80（本地 / 演示最快）**
+**方式 A：后端直出 + Caddy（推荐，单服务 + 自动 HTTPS）**
 
-1. 后端 `.env` 保持 `PORT=8080`，并把 `AGUI_ENDPOINT` 配成**浏览器访问前端时使用的地址** + `/api/ag-ui`，例如：
-   - 本机访问：`AGUI_ENDPOINT=http://localhost/api/ag-ui`
-   - 局域网访问：`AGUI_ENDPOINT=http://192.168.1.10/api/ag-ui`
-2. 启动前端（绑定 1024 以下端口需要 root 权限）：
+```bash
+cd app/frontend && pnpm run build
+cd ../rust-backend && cargo build --release
+# .env：HOST=127.0.0.1、PORT=8080，AGUI_ENDPOINT 留空即可（自动推导同源端点）
+./target/release/multiagent-backend
+```
+
+`/etc/caddy/Caddyfile`：
+
+```caddyfile
+atoms.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1   # SSE 流式输出立即刷出
+    }
+}
+```
+
+Caddy 自动申请 HTTPS 证书并转发原始 `Host` 与 `X-Forwarded-Proto`，前端会通过 `/api/config` 自动得到 `https://atoms.example.com/api/ag-ui`。
+
+**方式 B：后端直出 + nginx**
+
+后端 `.env` 同上（`AGUI_ENDPOINT` 留空）；nginx 把全部路径反代到后端，不再需要单独配置静态目录：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name atoms.example.com;
+
+    # ssl_certificate / ssl_certificate_key ...（如用 certbot 申请）
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;   # 保留原始路径（含 /api 与前端路由）
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;                # SSE 流式输出需要关闭缓冲
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+`sudo nginx -t && sudo nginx -s reload` 后访问 `https://atoms.example.com/`。
+
+**方式 C：没有 nginx / Caddy 时**
+
+- **Cloudflare Tunnel**：后端运行在 `127.0.0.1:8080`，用 `cloudflared` 命名隧道把公网域名指向 `http://127.0.0.1:8080`，TLS 由 Cloudflare 处理；`Host` 与 `X-Forwarded-Proto` 会传给后端，`AGUI_ENDPOINT` 同样留空即可。
+- **临时直连**：让后端直接监听 80（`.env` 设置 `HOST=0.0.0.0`、`PORT=80`，需要 root 权限，无 HTTPS），适合临时验证，不建议长期公网使用。
+
+**方式 D：Vite 开发服务器监听 80（仅本地 / 临时调试）**
 
 ```bash
 cd app/frontend
 sudo env PATH="$PATH" VITE_PORT=80 BACKEND_PORT=8080 pnpm dev
 ```
 
-3. 浏览器访问 `http://<主机>/`：Vite 监听 `0.0.0.0:80`，并把 `/api`（含 `/api/ag-ui` SSE）代理到 `127.0.0.1:8080`，同源访问无需额外 CORS 配置。
-   `AGUI_ENDPOINT` 必须与浏览器地址栏的主机一致，否则前端会请求到别的主机或端口。
+此时后端 `.env` 需显式设置 `AGUI_ENDPOINT=http://<浏览器访问地址>/api/ag-ui`（如 `http://localhost/api/ag-ui` 或 `http://192.168.1.10/api/ag-ui`），Vite 监听 `0.0.0.0:80` 并把 `/api` 代理到 `127.0.0.1:8080`。
 
-**方式 B：构建产物 + nginx 反向代理（推荐，稳定且无需 root 运行前端）**
-
-```bash
-cd app/frontend
-pnpm run build            # 产物输出到 app/frontend/dist
-```
-
-后端 `.env` 建议：`HOST=127.0.0.1`、`PORT=8080`、`AGUI_ENDPOINT=http://<浏览器访问地址>/api/ag-ui`（例如 `http://localhost/api/ag-ui`）。
-
-nginx 站点配置（80 端口，静态托管 `dist/` 并反代 `/api/` 到后端）：
-
-```nginx
-server {
-    listen 80;
-    server_name _;
-
-    root /path/to/atoms-demo/app/frontend/dist;
-    index index.html;
-
-    location /api/ {
-        proxy_pass http://127.0.0.1:8080;   # 末尾不加斜杠，保留 /api 前缀
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_buffering off;                # SSE 流式输出需要关闭缓冲
-        proxy_read_timeout 3600s;
-    }
-
-    location / {
-        try_files $uri $uri/ /index.html;   # SPA 路由回退
-    }
-}
-```
-
-`sudo nginx -t && sudo nginx -s reload` 后访问 `http://<主机>/`。
-
-> 说明：后端自身也可通过 `PORT=80` 直接监听 80（需要 root），但前端页面仍需单独端口或反代，通常不推荐。若要让其它机器直接访问后端 `8080`，将后端 `.env` 的 `HOST` 改为 `0.0.0.0` 并按需收紧 `CORS_ORIGIN`（默认 `*`）；当前无鉴权，公网暴露前请加访问控制。
+> 说明：要让其它机器直接访问后端 `8080`，将 `.env` 的 `HOST` 改为 `0.0.0.0` 并按需收紧 `CORS_ORIGIN`（默认 `*`）；当前无鉴权，公网暴露前请加访问控制。前端若部署在独立静态托管平台，构建时设置 `VITE_AGUI_ENDPOINT=https://<后端公网地址>/api/ag-ui`，并把该静态站点来源加入 `CORS_ORIGIN`。
 
 ## 测试与验证
 
@@ -208,7 +220,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 **当前验证状态（2026-12-23）**
 
-- 后端：`cargo test` **127 项全部通过**（87 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8）；真实容器分支（Podman + `rust:1-bookworm`）实机通过。
+- 后端：`cargo test` **130 项全部通过**（87 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8 + `static_frontend` 3）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）。
 - 前端：`lint` / `typecheck` / `build` 通过；Vitest 单元 + 集成 **22 个文件 260 项全部通过**；Playwright e2e **6/6** 通过（本地 mock 演示引擎）。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；交互式提问、多轮追问与真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）均已实测。
 

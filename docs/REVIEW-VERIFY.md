@@ -5,18 +5,19 @@
 
 ## 1. 结论
 
-- 后端已在 Rust 1.100.1 环境完成编译，`cargo test` 共 127 项全部通过（87 单元 + 6 组集成测试）。
+- 后端已在 Rust 1.100.1 环境完成编译，`cargo test` 共 130 项全部通过（87 单元 + 7 组集成测试）。
 - 真实模型对接已实跑：通过 OpenAI 兼容接口调用 `deepseek-v4.1-flash`，模型生成任务计划与 4 个交付文件（Python 需求生成 `.py`），无回退 `warning`，生成的脚本在 Podman 沙箱容器中运行成功。
 - 真实容器沙箱已实机通过：Podman + `rust:1-bookworm` 镜像内 `python3`（3.11.2）、`rustc`（1.100.1）、`cargo`（1.100.1）均可用，`.py` 产物按默认命令 `python3 '<path>'` 执行成功，删除会话可回收容器。
-- 前端类型检查通过，`tests/unit` + `tests/integration` 共 22 个文件 247 项全部通过。
+- 前端类型检查通过，`tests/unit` + `tests/integration` 共 22 个文件 260 项全部通过。
 
 ## 2. 验证矩阵
 
 | 检查项 | 命令 / 方式 | 结果 |
 | --- | --- | --- |
 | 后端构建 | `cd rust-backend && cargo build` | 通过（Rust 1.100.1） |
-| 后端单元测试 | `cargo test --lib` | 86 项通过 |
-| 后端集成测试 | `cargo test`（`agent_tools` / `agui_stream` / `interaction` / `llm_artifacts` / `rest_api` / `sandbox_api`） | 4 + 7 + 5 + 4 + 12 + 8 项全部通过 |
+| 后端单元测试 | `cargo test --lib` | 87 项通过 |
+| 后端集成测试 | `cargo test`（`agent_tools` / `agui_stream` / `interaction` / `llm_artifacts` / `rest_api` / `sandbox_api` / `static_frontend`） | 4 + 7 + 5 + 4 + 12 + 8 + 3 项全部通过 |
+| 后端直接托管前端 | `cd app/frontend && pnpm run build` 后访问后端 `/`、SPA 路由、静态资源、`/api` 与 `/api/config` | 通过：页面与静态资源正常、SPA 回退、未知 API JSON 404、同源 `AGUI_ENDPOINT` 自动推导 |
 | 真实容器沙箱 | `ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api run_python_artifact_in_real_container_when_enabled` | 通过（Podman + `rust:1-bookworm`，`.py` 运行、`python3` / `rustc` 检查、容器回收） |
 | 真实模型联调 | OpenAI 兼容接口 + `deepseek-v4.1-flash`，两轮 Python 需求 | 通过：生成 `todo_cli.py`、`scripts/sales_stats.py` 与 `docs/*.md`；脚本在容器内输出正确结果；标题 `source=llm`；无 `warning` / `error` |
 | 前端类型检查 | `pnpm run typecheck` | 通过 |

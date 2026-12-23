@@ -1,6 +1,7 @@
 # 接口文档 — multiagent-backend
 
 基础地址：`http://127.0.0.1:8080`，全部业务接口位于 `/api` 前缀下。
+前端执行 `pnpm run build` 后，后端会直接托管 `FRONTEND_DIST`（默认 `../app/frontend/dist`）下的页面与静态资源：`GET /` 返回 `index.html`，非 `/api` 的前端 SPA 路由未命中文件时回退 `index.html`，`/api/*` 仍为 REST / SSE 接口；找不到 `index.html` 时 `GET /` 返回服务信息 JSON。
 请求与响应均为 `application/json; charset=utf-8`；时间字段为 RFC 3339 字符串（UTC）。
 错误统一格式：
 
@@ -78,10 +79,10 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/` | 服务信息 |
+| GET | `/` | 后端托管前端时返回 `dist/index.html`（SPA 路由同样回退到页面）；未找到前端产物时返回服务信息 JSON（`service` / `version` / `api_base`） |
 | GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`） |
 | GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
-| GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`；`AGUI_ENDPOINT` 取自环境变量（默认空，前端据此使用本地 mock 数据源） |
+| GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`。`AGUI_ENDPOINT` 优先取环境变量显式配置；留空且后端托管前端时按请求 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`；留空且未托管前端时为 `""`（前端使用本地 mock 数据源） |
 
 ### 项目 Projects
 

@@ -98,6 +98,19 @@
 - `SANDBOX_ENABLED=false` 或未检测到可用运行时（`SANDBOX_RUNTIME=none`）时自动回退模拟运行 / 模拟终端，接口与事件行为一致。
 - 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）。
 
+### 后端直接托管前端（单服务）
+
+- 前端执行 `pnpm run build` 生成 `app/frontend/dist/`；后端启动时若 `FRONTEND_DIST`（默认 `../app/frontend/dist`，从仓库根目录启动时也兼容 `app/frontend/dist`）下存在 `index.html`，自动挂载静态托管：
+  - `GET /` 与静态资源由 `tower-http` 的 `ServeDir` 提供；
+  - 前端 SPA 路由（如 `/sessions/xxx`）未命中文件时回退 `index.html`；
+  - `/api/*` 路由保持 REST / SSE，未知 `/api/*` 仍返回统一 JSON 404，不会回退到页面；
+  - 找不到 `index.html` 时 `GET /` 退回服务信息 JSON，未知路径返回 JSON 404。
+- 托管前端且 `AGUI_ENDPOINT` 留空时，`GET /api/config` 按请求头自动推导同源 AG-UI 端点 `<origin>/api/ag-ui`：
+  - 主机取 `X-Forwarded-Host` 优先，其次 `Host`；
+  - 协议取 `X-Forwarded-Proto`（多值取第一个，仅接受 `http` / `https`，缺省 `http`）；
+  - 显式配置 `AGUI_ENDPOINT` 时始终优先；未托管前端且未配置时保持空串（本地 mock 默认）。
+- 公网部署只需把 80/443 全量转发到后端 `127.0.0.1:8080`（Caddy / nginx / Cloudflare Tunnel），无需单独托管静态目录；反代需透传 `Host` 与 `X-Forwarded-Proto`（nginx 另可设置 `X-Forwarded-Host`）。具体配置见 [README](../README.md) 的「暴露 80 端口与公网部署」。
+
 ## 8. 真实大模型与 Tools 细节
 
 ### 环境变量
@@ -139,7 +152,7 @@
 - **AG-UI 协议**：前后端统一以 AG-UI 1.0 事件交互（标准 `RUN_*` / `TEXT_MESSAGE_*` / `TOOL_CALL_*` / `STEP_*` 事件 + 业务 `CUSTOM` 事件）。本地 mock 与远端走同一条协议通路（`MockAgUiEncoder` → `AgUiDecoder` / 远端 SSE → `AgUiDecoder`）。
 - **端点配置**：
   - `POST {endpoint}/sessions/{id}/stream`，请求体为 `RunAgentInput`，响应 `text/event-stream`（`data: <单行 JSON>`）；`endpoint` 不含 `/sessions/{id}/stream` 后缀。
-  - 优先级：本地「连接设置」覆盖（`localStorage` 键 `atoms.connection.v1`）> `/api/config` 下发的 `AGUI_ENDPOINT`（`/api/config` 不可用时回退构建期 `VITE_AGUI_ENDPOINT`）> 本地 mock。
+  - 优先级：本地「连接设置」覆盖（`localStorage` 键 `atoms.connection.v1`）> `/api/config` 下发的 `AGUI_ENDPOINT`（后端托管前端且未显式配置时自动推导同源 `<origin>/api/ag-ui`；`/api/config` 不可用时回退构建期 `VITE_AGUI_ENDPOINT`）> 本地 mock。
 - **连接设置页**：侧栏齿轮进入 `/settings`（「连接设置」），查看当前数据模式 / AG-UI 端点 / 远端同步状态；填写后端地址（如 `http://127.0.0.1:8080`，无需 `/api` 或 `/ag-ui` 后缀）→「测试连接」调用 `GET {base}/api/health` 展示 `llm_mode` / `sandbox_runtime` →「保存并应用」立即按新地址重新拉取项目与会话；「恢复默认」清除覆盖回到本地演示。
 - **远端数据层（REST）**：`src/lib/remoteData.ts` 封装健康探测（按 base + 30 秒 TTL 缓存）与项目 / 会话 / 消息 / 任务 / 文件 / 步骤 / 运行记录的读写；字段 snake_case 直传（仅 `AgentRole.personName` 为 camelCase）。
   - 远端模式由 `AGUI_ENDPOINT` 自动开启；`VITE_REMOTE_DATA=1` 显式开启，`VITE_REMOTE_DATA=0` 强制关闭。
@@ -169,7 +182,7 @@ atoms-demo/
 ├── rust-backend/              # 后端（Rust edition 2024，adk-rust + axum + sqlx/SQLite）
 │   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、questions、agui、title、sandbox、agents、routes、error
 │   ├── migrations/            # 0001–0006 SQL 迁移
-│   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
+│   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 静态托管集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
 │   ├── docs/API.md            # 接口文档（REST、SSE、AG-UI 映射表、前端对接说明）
 │   ├── .env.example           # 环境变量示例
 │   └── README.md              # 后端部署与配置说明
@@ -195,7 +208,8 @@ pnpm exec playwright test tests/e2e
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.100.1） | 通过 |
-| 后端 `cargo test` | **127 项全部通过**：87 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8 |
+| 后端 `cargo test` | **130 项全部通过**：87 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8 + `static_frontend` 3 |
+| 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 通过：`.py` 运行、`python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |
 | 前端 Vitest（`tests/unit` + `tests/integration`） | **22 个文件 260 项全部通过** |
@@ -214,7 +228,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 ```
 
 - 单元测试内嵌于 `src/*.rs` 的 `#[cfg(test)]` 模块（配置、沙箱命令校验、标题规则、mock 文案、planner 解析 / 清洗、AG-UI 映射等）。
-- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`）。
+- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/static_frontend.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导）。
 
 ## 13. 已知限制
 

@@ -2,7 +2,7 @@
 
 > **一句话说明**：这是一个「Rust + React 的多智能体协作工作台」——输入一句需求，5 个角色（主控 Mike、调研、写作、编码 Alex、评审）分步骤协作产出代码、文件与报告，并在内置代码面板/运行终端里查看与运行结果。
 >
-> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（127 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm` 镜像。
+> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（130 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm` 镜像。
 
 ---
 
@@ -94,11 +94,13 @@ cargo run
 - 默认监听 `http://127.0.0.1:8080`。
 - 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0006）。
 - 健康检查：访问 `GET /api/health`，返回 `llm_mode`（mock / llm）、`llm_model`、`sandbox_runtime`、`sandbox_image`、`sandbox_enabled` 等。
+- 单服务模式（后端直接托管前端）：在 `app/frontend` 执行 `pnpm run build` 后重启后端，访问 `http://127.0.0.1:8080/` 即可看到前端页面；SPA 路由回退 `index.html`，`/api/*` 保持 API，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可覆盖构建产物目录（默认 `../app/frontend/dist`）。
 
 ### 2.2 让前端连上后端
 任选其一：
-1. 打开前端 `/settings`，在「后端地址」填入 `http://127.0.0.1:8080`，点 **测试连接** → **保存并应用**；
-2. 或启动前端前设置环境变量 `VITE_AGUI_ENDPOINT=http://127.0.0.1:8080`（可选 `VITE_API_BASE_URL`）。
+1. **单服务（推荐）**：执行 `cd app/frontend && pnpm run build` 后直接访问 `http://127.0.0.1:8080/`，后端托管 `dist/` 并在 `AGUI_ENDPOINT` 留空时自动下发同源 `<当前访问地址>/api/ag-ui`，无需额外配置；
+2. 前后端分离时打开前端 `/settings`，在「后端地址」填入 `http://127.0.0.1:8080`，点 **测试连接** → **保存并应用**；
+3. 或启动前端前设置环境变量 `VITE_AGUI_ENDPOINT=http://127.0.0.1:8080`（可选 `VITE_API_BASE_URL`）。
 
 > 后端不可用时前端会自动回退本地演示，并在顶部提示「后端不可用，已回退本地演示」。
 
@@ -152,7 +154,8 @@ cargo run
 | 检查项 | 状态 |
 | --- | --- |
 | `cargo build` / `cargo run` | Rust 1.100.1 环境编译通过并实机启动（监听 8080） |
-| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：87 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8 = 127 项** |
+| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：87 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8 + `static_frontend` 3 = 130 项** |
+| 后端直接托管前端（`pnpm run build` + `cargo run`） | 通过：`GET /` 与 SPA 路由返回前端页面、静态资源 MIME 正确、`/api` 正常、未知 `/api/*` 为 JSON 404、`/api/config` 自动推导同源 `AGUI_ENDPOINT` |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 实机通过：`.py` 产物运行、终端 `python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 通过：模型生成任务计划与 `.py` 产物、无回退 `warning`，并在 Podman 容器内运行成功 |
 | 交互式提问与多轮追问（真实模型） | 通过：首轮提问等待作答且选择反映到主控拆解；第二张卡片选择跳过修复复检轮（任务 4 个、无修复消息）；追问轮仅流式回复且任务 / 文件数量不变 |

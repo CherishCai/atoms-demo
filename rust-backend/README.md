@@ -74,7 +74,7 @@ rust-backend/
 
 ```bash
 cd rust-backend
-cp .env.example .env          # 按需修改 HOST / PORT / DATABASE_URL / 编排模式
+cp .env.example .env          # 按需修改 HOST / PORT / FRONTEND_DIST / 编排模式
 cargo run                     # 首次会拉取依赖并编译
 ```
 
@@ -83,6 +83,8 @@ cargo run                     # 首次会拉取依赖并编译
 - 服务地址：`http://127.0.0.1:8080`
 - 健康检查：`curl http://127.0.0.1:8080/api/health`（返回 `llm_mode: "mock" | "llm"`）
 - 数据库文件：`rust-backend/data/multiagent.db`（自动创建并执行迁移）
+- **直接托管前端**：先在 `app/frontend` 执行 `pnpm run build`，后端检测到 `FRONTEND_DIST`（默认 `../app/frontend/dist`）下存在 `index.html` 后，`GET /` 直接返回前端页面、SPA 路由回退 `index.html`、静态资源带 MIME 类型、`/api/*` 保持 REST/SSE，未知 `/api/*` 仍返回统一 JSON 404；找不到 `index.html` 时 `GET /` 退回服务信息 JSON。托管前端且 `AGUI_ENDPOINT` 留空时，`/api/config` 会按请求 `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`，公网反代无需额外配置。
+- 单服务部署：构建 `dist/` 后用 Caddy / nginx / Cloudflare Tunnel 把 80/443 全部转发到 `127.0.0.1:8080` 即可，详见根目录 `README.md` 的「暴露 80 端口与公网部署」。
 
 生产构建：
 
@@ -94,7 +96,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                                    # 86 单元 + 6 组集成测试（内存 SQLite、FakeLlm、模拟沙箱）
+cargo test                                    # 87 单元 + 7 组集成测试（内存 SQLite、FakeLlm、模拟沙箱）
 # 可选：真实容器分支（需要 podman/docker 与 SANDBOX_IMAGE，默认 rust:1-bookworm）
 ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
   run_python_artifact_in_real_container_when_enabled -- --nocapture
@@ -104,6 +106,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - `tests/interaction.rs`：交互式提问等待与回答（`POST /api/messages/{id}/answer`）、用户选择影响编排（初版方向 / 跳过修复复检轮），以及同一会话再次发送消息走上下文追问回复（不重跑提问 / 拆解 / 分派）。
 - `tests/llm_artifacts.rs`：注入实现 `Llm` trait 的 `FakeLlm`，覆盖「模型生成任务计划 → 生成 Python 产物 → 事件 / 落库 / 工具调用适配」、计划解析失败、文件生成失败两条回退路径，以及多轮追问的上下文注入。
 - `tests/sandbox_api.rs`：`.py` 默认命令与模拟运行；真实容器分支默认跳过，设置 `ATOMS_REAL_CONTAINER_TESTS=1` 后启用，断言 Podman/Docker 容器内 `.py` 运行成功及 `python3` / `rustc` 可用。
+- `tests/static_frontend.rs`：使用临时 `dist` 目录验证后端静态托管（根路径 / 静态资源 MIME / SPA 回退 / `/api` 正常与未知 API JSON 404）、`/api/config` 同源 AG-UI 端点推导（`Host` / `X-Forwarded-Host` / `X-Forwarded-Proto`）、显式 `AGUI_ENDPOINT` 优先与未托管前端时的 mock 默认。
 
 ## 配置项（.env）
 
@@ -126,7 +129,8 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `SANDBOX_MEMORY` | `512m` | 容器内存限制 |
 | `SANDBOX_CPUS` | `1` | 容器 CPU 限制 |
 | `SANDBOX_WORKDIR` | `data/sandboxes` | 会话产物挂载目录（每会话一个子目录，挂载到容器 `/workspace`） |
-| `AGUI_ENDPOINT` | 空 | `GET /api/config` 下发给前端的 AG-UI 端点（直连后端填 `http://127.0.0.1:8080/api/ag-ui`；通过 80 端口 Vite / nginx 代理 `/api` 时填 `http://<浏览器访问地址>/api/ag-ui`，如 `http://localhost/api/ag-ui`）；留空时前端使用本地 mock 数据源 |
+| `FRONTEND_DIST` | `../app/frontend/dist` | 前端构建产物目录（`pnpm run build` 的 `dist/`）；存在 `index.html` 时由后端直接托管页面与 SPA 路由（默认值从仓库根目录启动时也兼容 `app/frontend/dist`） |
+| `AGUI_ENDPOINT` | 空 | `GET /api/config` 下发给前端的 AG-UI 端点。留空且后端托管前端时，按请求 `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`，公网反代无需配置；未托管前端时留空表示前端使用本地 mock。显式设置（直连后端 `http://127.0.0.1:8080/api/ag-ui`，或 Vite / nginx 代理 `http://<访问地址>/api/ag-ui`）时始终优先 |
 | `RUST_LOG` | `multiagent_backend=info` | 日志级别 |
 
 ## 多智能体编排
@@ -319,7 +323,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 初版没有用户体系与鉴权：所有项目/会话属于单一工作空间；上生产前请按需增加鉴权与按用户隔离。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
-- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（127 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）已实测通过。
+- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（130 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）与后端直接托管前端构建产物均已实测通过。
 - 真实模型模式首轮固定生成 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），首轮生成阶段不调用工具；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
 - `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；沙箱运行时不可用时工具命令回退模拟执行。
 - 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。
