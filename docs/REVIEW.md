@@ -16,13 +16,14 @@
 
 1. **AG-UI 协议与回退语义**：阶段级模型失败发送非终止 `CUSTOM warning` 并回退演示文案；仅致命错误发送终止性 `error`（`AgUiMapper` 带终止守卫），并回收会话状态、任务 / 步骤、流式消息与流式文件状态。
 2. **真实模型任务计划与产物（`src/planner.rs`）**：主控模型按固定 4 个角色（调研 / 写作 / 编码 / 评审）输出 JSON 计划决定交付文件路径与语言（路径清洗去除 `..` 与非法字符）；各角色模型直接生成完整文件正文（代码文件剥离外层围栏）；工具调用的读写目标与检查命令随计划替换（`.py` → `python3 -m py_compile '<path>'`，`.js` → `node --check '<path>'`）。计划解析失败回退演示计划，文件生成失败写入对应语言注释的占位内容，均发送 `warning`。
-3. **容器沙箱（`src/sandbox.rs`）**：默认镜像 `rust:1-bookworm`（自带 Python 3.11、rustc、cargo）；默认运行命令覆盖 `.py`（`python3 '<path>'`）、`.js/.mjs/.cjs`（`node '<path>'`）、`.rs`（`rustc` 编译运行）、`.md`、`.json` 等；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）；产物挂载目录解析为宿主机绝对路径，兼容中文与空格文件名并剔除路径穿越；运行时不可用时自动回退模拟运行。
-4. **数据契约与前端远端层**：`remoteData.ts` 封装 REST 读写与健康探测，项目 / 会话创建沿用本地生成的 `id`；会话标题规则前后端同口径（≤10 词直接取首条消息，>10 词模型总结，≤9 词 / ≤24 字符，失败回退本地规则）；连接设置页支持覆盖后端地址并即时重连。
-5. **测试体系**：后端单元测试内嵌于 `src/*.rs`，集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`（FakeLlm 注入）与 `tests/sandbox_api.rs`（含 `ATOMS_REAL_CONTAINER_TESTS=1` 启用的真实容器分支）；前端有单元 / 集成（Vitest）与基于本地演示引擎的 Playwright e2e。
+3. **交互式提问与多轮追问**：首轮 `kind=question` 卡片等待 `POST /api/messages/{id}/answer`（最长 60 秒，超时 / 跳过按默认选项继续），用户选择影响规划方向与是否执行修复复检轮；同一会话再次发送消息走上下文追问回复，不重跑两轮编排。
+4. **容器沙箱（`src/sandbox.rs`）**：默认镜像 `rust:1-bookworm`（自带 Python 3.11、rustc、cargo）；默认运行命令覆盖 `.py`（`python3 '<path>'`）、`.js/.mjs/.cjs`（`node '<path>'`）、`.rs`（`rustc` 编译运行）、`.md`、`.json` 等；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）；产物挂载目录解析为宿主机绝对路径，兼容中文与空格文件名并剔除路径穿越；运行时不可用时自动回退模拟运行。
+5. **数据契约与前端远端层**：`remoteData.ts` 封装 REST 读写与健康探测，项目 / 会话创建沿用本地生成的 `id`；会话标题规则前后端同口径（≤10 词直接取首条消息，>10 词模型总结，≤9 词 / ≤24 字符，失败回退本地规则）；连接设置页支持覆盖后端地址并即时重连。
+6. **测试体系**：后端单元测试内嵌于 `src/*.rs`，集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`（FakeLlm 注入）与 `tests/sandbox_api.rs`（含 `ATOMS_REAL_CONTAINER_TESTS=1` 启用的真实容器分支）；前端有单元 / 集成（Vitest）与基于本地演示引擎的 Playwright e2e。
 
 ## 3. 当前边界与已知限制
 
-- 真实模型模式固定 4 个交付文件（每个角色 1 个），修复复检轮只产生对话与工具调用记录，不重写产物文件；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
+- 真实模型模式固定 4 个交付文件（每个角色 1 个），修复复检轮与多轮追问轮只产生对话与工具调用记录，不改写产物文件；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
 - 真实模型依赖外部 OpenAI 兼容服务（需自备 Key 与可达的 Base URL）；模型输出长度与质量受模型与提示词约束。
 - 前端自动化 Playwright e2e 仍基于本地 mock 演示引擎；真实后端 / 模型链路通过后端集成测试与接口级实测验证。
 - 沙箱为演示级隔离：单会话单容器、命令级白名单、无交互式 PTY；多人共享环境需改用命令模板白名单并加固运行时隔离。

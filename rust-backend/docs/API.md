@@ -119,6 +119,7 @@
 |------|------|------|
 | GET | `/api/sessions/{id}/messages` | 消息列表（按 seq 升序） |
 | POST | `/api/sessions/{id}/messages` | 新增消息 `{role, agent_id?, content, kind?, task_ref?, run_ref?, question?, assignment?, tools?, parent_ref?}` → 201 |
+| POST | `/api/messages/{id}/answer` | 回答等待中的提问卡片：请求体 `{option_id?}` / `{custom_text?}` / `{skip?:true}` / `{expired?:true}`（也接受 `optionId` / `customText`）→ 200 `{"ok":true}`；提问不存在或已处理（超时 / 重复提交）返回 `404`，空回答返回 `400` |
 | PATCH | `/api/messages/{id}` | 更新 `{content?, status?, kind?, question?, assignment?, tools?, parent_ref?}` |
 | DELETE | `/api/messages/{id}` | 删除消息 → 204 |
 
@@ -185,6 +186,8 @@
 |------|----------|----------|
 | 演示编排（默认） | `LLM_ENABLED=false`，或为 `true` 但缺少 `LLM_API_KEY` / 客户端构建失败 | `src/mock.rs` 按用户输入动态生成各阶段文案（不发起外部请求） |
 | 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions`；任务计划（4 个任务及交付文件路径，如按需求生成 `.py` / `.rs` 等）与各产物文件正文也由模型生成（`src/planner.rs`），计划解析失败回退演示计划、单个文件生成失败回退占位内容并发送 `warning` |
+
+交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；第一张提问的方向写入规划提示词，第二张追问选择 `opt_note` / `opt_ship` 时跳过修复复检轮。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话、已产出文件与任务上下文直接回复（不重跑提问 / 拆解 / 分派，不新增任务 / 文件 / 步骤）。
 
 真实模型模式的任务计划与产物（`src/planner.rs`）：主控模型输出 4 个任务及交付文件路径（JSON），`parse_plans` 按固定角色顺序归一化并对路径做去除 `..` / 非法字符清洗；各角色模型直接生成文件正文（`generate_deliverable_content`，代码文件剥离外层代码块围栏），工具调用目标与 `python3 -m py_compile '<path>'` / `node --check '<path>'` 等检查命令随计划替换。计划解析失败回退演示计划、文件生成失败写入对应语言注释的占位内容，均发送非终止 `warning`。
 
@@ -429,7 +432,7 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 说明：
 
 - **顺序规则**：一条文本消息只开启一次；`TOOL_CALL_START` 之前必先发 `TEXT_MESSAGE_END`；同一 `toolCallId` 先 `TOOL_CALL_START` → `TOOL_CALL_ARGS` → `TOOL_CALL_END` → `TOOL_CALL_RESULT`；`RUN_FINISHED` / `RUN_ERROR` 前必须关闭所有已开启的消息、工具调用与步骤。
-- **提问卡片**：后端编排不等待前端交互，按默认选项自动继续并下发 `question_update(status=answered)`；客户端可自行以 `question_update` 覆盖交互状态（前端 mock 数据源即如此）。
+- **提问卡片**：后端编排发布 `kind=question` 后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；超时或跳过按默认选项继续；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式立即按默认选项继续），随后下发 `question_update`（`status=answered / skipped / expired`）；客户端可自行以 `question_update` 覆盖交互状态（前端 mock 数据源即如此）。
 - **CUSTOM 扩展**：AG-UI 规范允许应用自定义事件（`CUSTOM {name, value}`），通用客户端可忽略；本项目前端适配层（`src/lib/agui.ts`）同时识别标准事件与这些 `CUSTOM` 事件。
 - 旧的 `POST /api/sessions/{id}/stream`（`event: <type>\ndata: <EngineEvent JSON>`）保留兼容，内部逻辑与 AG-UI 端点共用同一编排器。
 
@@ -458,6 +461,6 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 1. 前端 `src/lib/remoteData.ts` 已封装下表全部 REST 读写，远端模式下 `WorkspaceProvider` 启动即探测 `GET /api/health` 并拉取 `GET /api/projects`、`GET /api/sessions` 写入本地状态；
 2. `runAgUiSession` 在远端模式下发送 `POST {endpoint}/sessions/{id}/stream`，`AgUiDecoder` 把事件交给同一个 `applyEngineEvent`（含 `question_update`、`assignment_update`、`tool_update`）；
 3. 进入会话（或刷新）时通过 `GET /api/sessions/{id}/{messages,tasks,files,steps,runs}` 恢复完整历史（`?new=1` 待发起协作的新会话跳过，避免覆盖待发送的用户消息）；
-4. 后端演示编排的提问卡片会自动以默认选项继续（`question_update.status = "answered"`），前端收到后直接展示为已确认状态；队列消息由前端在本轮结束后逐条发起新的 run 请求。
+4. 首轮提问卡片会等待用户作答（前端提交到 `POST /api/messages/{id}/answer`，超时 / 跳过按默认选项继续），用户选择反映到后续规划与修复复检决策中；队列消息由前端在本轮结束后逐条发起新的 run 请求。会话已有用户消息时，新的流式请求进入多轮追问，由主控结合历史对话与已产出文件直接回复。
 5. 远端模式下新建项目 / 会话会带上本地生成的 `id` 调用 `POST /api/projects`、`POST /api/sessions`，后端沿用该 id，保证前后端记录一致；`user` 消息与 `running` 状态由流式端点统一落库，前端不重复 `POST /messages` 或提前 `PATCH status`（避免与流式端点的 `409` 校验冲突）。
 6. 远端不可用（探测失败、超时、非 2xx）时前端回退本地 mock / `localStorage`，显示「后端不可用，已回退本地演示」提示条与 toast，TTL 内不再重复请求远端；`VITE_REMOTE_DATA=0` 可强制关闭远端数据层，`VITE_REMOTE_DATA=1` 可在无 `AGUI_ENDPOINT` 时按 `API_BASE_URL` 显式开启。

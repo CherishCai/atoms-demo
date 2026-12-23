@@ -60,6 +60,7 @@ rust-backend/
     ├── mock.rs                    # 演示编排文案生成（根据用户输入动态生成）
     ├── orchestrator.rs            # 两轮协作：提问 → 拆解 → 分派（指派卡片）→ 执行（工具调用）→ 评审 → 追问 → 修复复检 → 汇总（SSE，演示/真实模型共用）
     ├── planner.rs                 # 真实模型：生成任务计划（JSON）与交付文件正文、路径清洗、代码块剥离、失败占位
+    ├── questions.rs               # 进行中提问卡片的应答注册表（oneshot 通道，按消息 id 唤醒等待方）
     ├── agui.rs                    # AG-UI 协议适配层：EngineEvent → ag_ui::Event 映射（AgUiMapper）与事件流转换
     ├── title.rs                   # 会话标题规则：≤10 词直接取首条消息，>10 词调用模型总结（失败回退本地规则），≤9 词 / ≤24 字符
     ├── sandbox.rs                 # 容器沙箱：podman / docker CLI 管理会话容器、流式执行、终端白名单校验、模拟回退
@@ -92,13 +93,14 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                                    # 86 单元 + 4 组集成测试（内存 SQLite、FakeLlm、模拟沙箱）
+cargo test                                    # 86 单元 + 5 组集成测试（内存 SQLite、FakeLlm、模拟沙箱）
 # 可选：真实容器分支（需要 podman/docker 与 SANDBOX_IMAGE，默认 rust:1-bookworm）
 ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
   run_python_artifact_in_real_container_when_enabled -- --nocapture
 ```
 
-- `tests/llm_artifacts.rs`：注入实现 `Llm` trait 的 `FakeLlm`，覆盖「模型生成任务计划 → 生成 Python 产物 → 事件 / 落库 / 工具调用适配」以及计划解析失败、文件生成失败两条回退路径。
+- `tests/interaction.rs`：交互式提问等待与回答（`POST /api/messages/{id}/answer`）、用户选择影响编排（初版方向 / 跳过修复复检轮），以及同一会话再次发送消息走上下文追问回复（不重跑提问 / 拆解 / 分派）。
+- `tests/llm_artifacts.rs`：注入实现 `Llm` trait 的 `FakeLlm`，覆盖「模型生成任务计划 → 生成 Python 产物 → 事件 / 落库 / 工具调用适配」、计划解析失败、文件生成失败两条回退路径，以及多轮追问的上下文注入。
 - `tests/sandbox_api.rs`：`.py` 默认命令与模拟运行；真实容器分支默认跳过，设置 `ATOMS_REAL_CONTAINER_TESTS=1` 后启用，断言 Podman/Docker 容器内 `.py` 运行成功及 `python3` / `rustc` 可用。
 
 ## 配置项（.env）
@@ -138,18 +140,24 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 1. `session_status`（running）
 2. `message_start`（用户消息）
-3. 提问卡片：`message_start`（`kind=question`，`question` 字段为 Clarification JSON）→ `message_end` → `question_update`（演示编排按默认选项自动继续，`status=answered`）
+3. 提问卡片：`message_start`（`kind=question`，`question` 字段为 Clarification JSON）→ `message_end` → 等待 `POST /api/messages/{id}/answer`（最长 60 秒；超时 / 跳过按默认选项继续；`DEMO_DELAY_MS=0` 全速模式立即按默认选项继续）→ `question_update`
 4. `message_start(activity)`（主控活动卡片，`run_ref` 关联本轮步骤）→ `step_update` × 5（过程步骤初始化）
 5. 主控拆解：`message_start` → 多个 `message_delta` → `message_end`；`task_update` × 4（pending）
 6. 分派：主控 `dispatch` 消息（`@调研 @写作 @编码 @评审` 提及）→ 3 张指派卡片 `message_start(kind=assignment)` + `message_end` + `assignment_update(pending→accepted)`；`step_update`
 7. 子 Agent 执行：任务 `in_progress` → 子 Agent 消息 `message_start`（`parent_ref` 指向对应指派卡片）→ 每个工具调用 `tool_update(running→done)` → 子 Agent 消息流 → 任务 `done` + `result` → `assignment_update(done)` → 文件流：`file_created(status=streaming)` → `editor_open` → `file_delta` × N → `file_update(status=done)`（调研 Agent 产出 `docs/调研报告.md`、写作 Agent 产出 `docs/协作方案说明.md`、编码 Agent 产出 `rust-backend/src/models.rs`）
 8. 评审：评审指派卡片（`kind=assignment`）→ 评审消息 `message_start`（`parent_ref`）→ `tool_update` × 3 → 评审消息流 → 评审报告文件流（`docs/评审报告.md`）
-9. 追问确认：第二张提问卡片 `message_start(kind=question)` → `message_end` → `question_update`（按默认选项「立即修复并复检」自动继续）
+9. 追问确认：第二张提问卡片 `message_start(kind=question)` → `message_end` → 等待回答 → `question_update`（选择 `opt_note` / `opt_ship` 时跳过修复复检轮；跳过 / 超时按默认「立即修复并复检」继续）
 10. 修复复检（第二轮）：任务「修复评审问题并复检」→ 编码指派卡片 → 修复消息（`parent_ref`）+ `tool_update`（`update_file`、`run_tests`）→ 评审复检指派卡片 → 复检消息（`parent_ref`）+ `tool_update`（`run_lint`）
 11. 汇总：主控 `summary` 消息流（提及两轮协作与修复复检）
 12. `session_done`
 
 所有事件对应的数据都会同步写入 SQLite；中途断开时已生成内容仍会保留。
+
+### 交互式提问与多轮追问
+
+- **提问卡片等待应答**：首轮编排发布 `kind=question` 卡片后按消息 id 在 `src/questions.rs` 注册 oneshot 通道并等待用户作答（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式跳过等待，直接按默认选项继续）。前端通过 `POST /api/messages/{id}/answer` 提交 `{option_id}` / `{custom_text}` / `{skip:true}` / `{expired:true}`，编排器广播 `question_update`（`status: answered / skipped / expired`）后继续。
+- **选择生效**：第一张提问选中的初版方向会写入规划提示词与主控拆解文案；第二张追问选择「只记录问题，暂不修复」（`opt_note`）或「先交付，下一轮再修」（`opt_ship`）时跳过修复复检轮（不创建第 5 个任务、不产生修复 / 复检消息）；跳过或超时按默认选项继续。
+- **多轮追问**：会话已有用户消息时，新的流式请求不再重跑提问 / 拆解 / 分派 / 产物生成，而是把历史对话、已产出文件摘要与内容片段、任务列表作为上下文交给主控直接回复；真实模型模式调用模型（失败回退演示文案并发 `warning`），演示模式返回确定性上下文回复。追问轮不新增任务 / 文件 / 步骤，也不改写已有产物文件。
 
 ### 会话标题生成
 
@@ -286,7 +294,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 初版没有用户体系与鉴权：所有项目/会话属于单一工作空间；上生产前请按需增加鉴权与按用户隔离。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
-- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（115 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行。
-- 真实模型模式的产物固定为 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），修复复检轮不重写产物文件；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
+- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（119 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行。
+- 真实模型模式的产物固定为 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），修复复检轮与多轮追问轮只产生对话记录、不改写产物文件；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
 - 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。
 - 沙箱是单会话单容器、命令级白名单的轻量实现：不提供交互式 PTY（终端是一次命令一次 SSE 流）、不做镜像预热与并发排队，生产使用前请按需加固（如 rootless 运行时、只读挂载、更严格的 seccomp 与配额）。

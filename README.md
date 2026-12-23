@@ -6,10 +6,11 @@
 
 - **多智能体对话流**：时间线展示用户消息、主控与子 Agent 回复、嵌套「子任务回复」、活动卡片（已处理步骤折叠）、消息复制 / 重新发送、中断后「继续任务」续跑。
 - **项目与会话管理**：项目列表 / 新建 / 切换、会话创建与历史记录、会话标题自动生成（首条消息 ≤10 词直接作标题，>10 词总结，≤24 字符 / ≤9 词）；项目页支持会话搜索、行内重命名（Enter 保存 / Esc 取消）与删除确认弹窗。
-- **提问卡片与消息队列**：主控在关键节点发出单选 / 自定义输入的追问卡片（倒计时自动继续、「全部跳过」），运行中输入的消息进入队列并在本轮结束后自动发送。
+- **提问卡片与消息队列**：主控在关键节点发出单选 / 自定义输入的追问卡片，远端后端会等待用户选择（最长 60 秒，倒计时结束按默认选项继续，也可「全部跳过」），用户选择通过 `POST /api/messages/{id}/answer` 回传并影响后续编排（如初版方向、是否立即修复复检）；运行中输入的消息进入队列并在本轮结束后自动发送。
+- **多轮追问**：同一会话再次发送消息时，主控结合历史对话与已产出文件直接回复，不重新执行提问 / 拆解 / 分派 / 产物生成流程。
 - **指派卡片与工具调用层级**：主控 → 子 Agent 的指派卡片（待接手 / 已接手 / 已完成），工具调用卡片（思考意图、动作、入参 / 结果展开）。
 - **代码面板**：深色代码查看器，含文件目录树（搜索、展开 / 收起）、行号、多语言语法高亮（Rust / TS / JS / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）、格式化、自动换行、复制 / 下载、Markdown 预览、流式写入自动滚动。
-- **运行与终端（容器沙箱）**：对产物执行构建 / 运行，底部停靠区切换「运行输出 / 终端」，支持全屏（Esc 退出）、清屏、命令历史（↑ / ↓）、命令与文件补全（Tab / 点击建议）；后端封装 podman / docker CLI，默认镜像 `rust:1-bookworm` 自带 Python 3 与 Rust 工具链，可直接运行 `.py` / `.rs` 产物，运行时不可用时自动回退模拟运行。
+- **运行与终端（容器沙箱）**：对产物执行构建 / 运行，底部停靠区切换「运行输出 / 终端」；运行面板提供「参数 / 完整命令」设置入口（在默认命令后追加参数，如 `data/sales.csv --top 10`，或直接填写整体命令覆盖），支持全屏（Esc 退出）、清屏、命令历史（↑ / ↓）、命令与文件补全（Tab / 点击建议）；后端封装 podman / docker CLI，默认镜像 `rust:1-bookworm` 自带 Python 3 与 Rust 工具链，可直接运行 `.py` / `.rs` 产物，运行时不可用时自动回退模拟运行。
 - **真实大模型与动态产物**：设置 `LLM_ENABLED=true` 后通过 adk-rust OpenAI 兼容客户端调用模型；主控模型输出 JSON 任务计划决定 4 个交付文件的路径与语言，各角色模型直接生成文件正文（如 Python 需求产出 `.py`），工具调用目标与默认运行命令随之适配；计划 / 文件 / 阶段失败均分级别回退并发送 `warning`。
 - **会话导出**：把消息、任务、产出文件、过程步骤与运行记录导出为 Markdown 或 JSON。
 - **AG-UI 协议数据流**：前后端统一以 AG-UI 1.0 事件交互（标准 `RUN_*` / `TEXT_MESSAGE_*` / `TOOL_CALL_*` / `STEP_*` 事件 + 业务 `CUSTOM` 事件）；前端默认使用本地 mock AG-UI 事件流，配置端点后直连 Rust 后端。
@@ -108,6 +109,7 @@ cargo run                 # 首次会拉取依赖并编译
 - **文件正文**：各角色模型按「任务标题 + 描述 + 文件路径 / 摘要 + 前序产出摘要」直接生成完整文件内容（代码文件自动剥离 Markdown 代码块围栏），例如 Python 需求生成 `scripts/sales_stats.py`、`todo_cli.py`，文档类角色生成 `docs/*.md`。
 - **联动适配**：工具调用的读 / 写目标同步替换为计划中的实际文件路径，编码检查命令按语言切换（`.py` → `python3 -m py_compile '<path>'`，`.js` → `node --check '<path>'`）。
 - **失败回退**：计划 JSON 解析失败回退演示计划并发 `warning`；单个文件生成失败写入对应语言注释的占位内容并发 `warning`；对话阶段失败回退演示文案并发 `warning`；只有致命错误才发送终止性的 `error` 并回收会话状态（流式文件归位为 `done`）。模型生成的长文件按内容长度自适应放大分块（4–48 字/块），避免逐字推送拖慢整轮。
+- **多轮追问**：同一会话再次发送消息时，主控把历史对话、已产出文件摘要与任务列表作为上下文交给模型直接回复，不再重跑两轮协作（演示模式返回上下文相关的确定性回复）；追问轮不新增任务 / 文件 / 步骤，也不改写已有产物文件。
 
 已用 OpenAI 兼容接口（`deepseek-v4.1-flash`）实测：Python 需求生成 `todo_cli.py` / `scripts/sales_stats.py` 与调研 / 方案 / 评审文档，`/api/health` 返回 `llm_mode: "llm"`，全程无回退 `warning`，生成的 Python 脚本在 Podman 沙箱容器中运行通过（见「测试说明与当前验证状态」）。
 
@@ -150,15 +152,16 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 **当前验证状态（2026-12-23 更新）**
 
-- 前端：`pnpm run typecheck` 通过；`pnpm exec vitest run tests/unit tests/integration` 22 个文件 247/247 通过（含沙箱客户端 `.py` / `.js` 默认命令用例）；`pnpm run lint`、`pnpm run build`、Playwright e2e 6/6 沿用此前验证记录。
-- 后端：Rust 1.100.1 环境 `cargo build` 通过；`cargo test` 全部通过：86 个单元测试 + `agui_stream` 7 + `llm_artifacts` 3 + `rest_api` 12 + `sandbox_api` 7（共 115 项）。真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`）实机通过：`.py` 产物运行成功，容器内 `python3 --version` / `rustc --version` / `cargo --version` 均正常，删除会话可回收容器。
-- 真实模型联调：以 OpenAI 兼容接口 `deepseek-v4.1-flash` 实测两轮 Python 需求（待办 CLI、CSV 销售统计），模型生成任务计划与 4 个交付文件、全程无回退 `warning`；生成的 `scripts/sales_stats.py` 在 Podman 容器内执行输出正确结果。
+- 前端：`pnpm run typecheck` 通过；`pnpm exec vitest run tests/unit tests/integration` 22 个文件 253/253 通过（含运行参数 / 完整命令组合、RunPanel 控件、沙箱客户端 `.py` / `.js` 默认命令、远端提问回答接口用例）；`pnpm run lint`、`pnpm run build`、Playwright e2e 6/6 沿用此前验证记录。
+- 后端：Rust 1.100.1 环境 `cargo build` 通过；`cargo test` 全部通过：86 个单元测试 + `agui_stream` 7 + `interaction` 3 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 7（共 119 项）。`interaction` 覆盖交互式提问等待 / 回答、用户选择生效与跳过修复轮；`llm_artifacts` 覆盖模型计划、Python 产物、失败回退与多轮追问上下文注入。真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`）实机通过：`.py` 产物运行成功，容器内 `python3 --version` / `rustc --version` / `cargo --version` 均正常，删除会话可回收容器。
+- 真实模型联调：以 OpenAI 兼容接口 `deepseek-v4.1-flash` 实测两轮 Python 需求（待办 CLI、CSV 销售统计），模型生成任务计划与 4 个交付文件、全程无回退 `warning`；生成的 `scripts/sales_stats.py` 在 Podman 容器内执行输出正确结果。另实测交互式提问（等待作答、选择写入规划方向、选择跳过修复复检轮）与多轮追问（仅主控流式回复，任务 / 文件不变）均通过。
 
 ## 已知限制
 
 - **真实模型模式的产物形态固定**：固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个）；第二轮的「修复复检」只产生对话与工具调用记录，不重写产物文件；各阶段与文件串行调用模型，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
 - **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；模型输出的长度与质量受模型本身与提示词约束，失败时按级别回退演示计划 / 占位内容 / 演示文案并发送 `warning`。
 - **自动化前端 e2e 仍走本地 mock**：真实后端 / 真实模型链路通过后端集成测试与接口级实测验证，尚未接入浏览器自动化 e2e。
+- **追问轮与修复轮不改写产物文件**：追问回复与修复复检均为对话输出，产物文件内容由规划 / 编码 / 写作阶段一次性生成。
 - **前端本地缓存与远端数据并存**：远端模式下项目 / 会话列表、会话历史在主进程启动与进入会话时从后端恢复，同时仍写入 `localStorage` 作为离线缓存；`user` 消息与运行态由 AG-UI 流式端点统一落库，前端不重复写入；后端不可用时整条链路回退本地 mock / `localStorage`。
 - **沙箱为演示级隔离**：单会话单容器、无交互式 PTY、命令级白名单，生产使用前需按需加固。
 - **演示阶段不做兼容性**：`edition = "2024"`、依赖均为最新稳定版，不承诺旧版本工具链兼容。

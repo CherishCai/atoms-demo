@@ -5,7 +5,7 @@
 
 ## 1. 结论
 
-- 后端已在 Rust 1.100.1 环境完成编译，`cargo test` 共 115 项全部通过（86 单元 + 4 组集成测试）。
+- 后端已在 Rust 1.100.1 环境完成编译，`cargo test` 共 119 项全部通过（86 单元 + 5 组集成测试）。
 - 真实模型对接已实跑：通过 OpenAI 兼容接口调用 `deepseek-v4.1-flash`，模型生成任务计划与 4 个交付文件（Python 需求生成 `.py`），无回退 `warning`，生成的脚本在 Podman 沙箱容器中运行成功。
 - 真实容器沙箱已实机通过：Podman + `rust:1-bookworm` 镜像内 `python3`（3.11.2）、`rustc`（1.100.1）、`cargo`（1.100.1）均可用，`.py` 产物按默认命令 `python3 '<path>'` 执行成功，删除会话可回收容器。
 - 前端类型检查通过，`tests/unit` + `tests/integration` 共 22 个文件 247 项全部通过。
@@ -16,16 +16,19 @@
 | --- | --- | --- |
 | 后端构建 | `cd rust-backend && cargo build` | 通过（Rust 1.100.1） |
 | 后端单元测试 | `cargo test --lib` | 86 项通过 |
-| 后端集成测试 | `cargo test`（`agui_stream` / `llm_artifacts` / `rest_api` / `sandbox_api`） | 7 + 3 + 12 + 7 项全部通过 |
+| 后端集成测试 | `cargo test`（`agui_stream` / `interaction` / `llm_artifacts` / `rest_api` / `sandbox_api`） | 7 + 3 + 4 + 12 + 7 项全部通过 |
 | 真实容器沙箱 | `ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api run_python_artifact_in_real_container_when_enabled` | 通过（Podman + `rust:1-bookworm`，`.py` 运行、`python3` / `rustc` 检查、容器回收） |
 | 真实模型联调 | OpenAI 兼容接口 + `deepseek-v4.1-flash`，两轮 Python 需求 | 通过：生成 `todo_cli.py`、`scripts/sales_stats.py` 与 `docs/*.md`；脚本在容器内输出正确结果；标题 `source=llm`；无 `warning` / `error` |
 | 前端类型检查 | `pnpm run typecheck` | 通过 |
-| 前端单元 + 集成 | `pnpm exec vitest run tests/unit tests/integration` | 22 个文件 247 项全部通过 |
+| 前端单元 + 集成 | `pnpm exec vitest run tests/unit tests/integration` | 22 个文件 253 项全部通过 |
 | 前端 lint / build / Playwright e2e | `pnpm run lint` / `build` / `test:e2e`（本地 mock 演示引擎） | 既有记录通过；本轮未改动前端业务代码，未重跑 |
 
 ## 3. 自动化覆盖明细
 
+- `tests/interaction.rs`：交互式提问等待 / 回答（选非默认选项、跳过修复复检轮）、回答接口校验错误，以及同一会话的多轮追问（不重跑提问 / 拆解 / 分派 / 产物生成，不新增任务 / 文件 / 步骤）。
+
 - `tests/llm_artifacts.rs`（FakeLlm 注入，内存 SQLite + 模拟沙箱）：
+  - 多轮追问携带历史对话、已产出文件与最新消息上下文；
   - 模型计划生成 Python 产物：断言文件路径与语言来自模型、正文与大小落库、事件含 `file_created` / `file_update`、任务标题来自计划、工具目标与 `python3 -m py_compile 'scripts/todo.py'` 同步替换、不残留 `models.rs` / `cargo check`、标题 `source=llm`；
   - 计划 JSON 非法：回退演示计划并发 `warning`；
   - 文件生成失败：写入 `#` 注释占位内容并发 `warning`。
@@ -34,11 +37,12 @@
   - 真实容器分支（默认跳过，`ATOMS_REAL_CONTAINER_TESTS=1` 启用）：真实执行 Python 产物并校验 `rustc` / `python3` 均可用。
 - `src/planner.rs` 单元测试：计划 JSON 解析与角色补全、路径清洗、代码块围栏剥离、占位内容注释语法。
 - `src/sandbox.rs` 单元测试：`.py` / `.js` 默认命令推导；`tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/sandbox_api.rs` 覆盖 REST、AG-UI 事件顺序与回退、清理、错误分支。
-- 前端 `tests/unit/sandboxClient.test.ts`：`defaultRunCommand` 覆盖 `.py` → `python3 '<path>'`、`.js/.mjs` → `node '<path>'` 与路径穿越清理。
+- 前端 `tests/unit/sandboxClient.test.ts`：`defaultRunCommand` 覆盖 `.py` → `python3 '<path>'`、`.js/.mjs` → `node '<path>'` 与路径穿越清理，`composeRunCommand` 覆盖追加参数与完整命令覆盖。
+- 前端 `tests/integration/sandboxPanels.test.tsx` / `sessionPage.test.tsx`：RunPanel 参数 / 完整命令控件切换、空命令校验、运行中禁用，以及「追加参数运行 / 完整命令覆盖运行」全流程。
 
 ## 4. 当前限制
 
-- 真实模型模式固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），修复复检轮不重写产物文件；模型调用串行执行，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
+- 真实模型模式固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），修复复检轮与多轮追问轮不改写产物文件；模型调用串行执行，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
 - 真实 LLM 依赖外部 OpenAI 兼容服务；失败时按级别回退演示计划 / 占位内容 / 演示文案并发送非终止 `warning`。
 - 前端自动化 e2e 仍覆盖本地演示引擎；真实后端链路通过后端集成测试与接口级实测验证，尚未接入浏览器自动化 e2e。
 - 沙箱为演示级隔离（单会话单容器、命令级白名单、无交互式 PTY）；运行时或镜像不可用时自动回退模拟运行。
