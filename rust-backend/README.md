@@ -126,7 +126,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `SANDBOX_MEMORY` | `512m` | 容器内存限制 |
 | `SANDBOX_CPUS` | `1` | 容器 CPU 限制 |
 | `SANDBOX_WORKDIR` | `data/sandboxes` | 会话产物挂载目录（每会话一个子目录，挂载到容器 `/workspace`） |
-| `AGUI_ENDPOINT` | 空 | `GET /api/config` 下发给前端的 AG-UI 端点（如 `http://127.0.0.1:8080/api/ag-ui`）；留空时前端使用本地 mock 数据源 |
+| `AGUI_ENDPOINT` | 空 | `GET /api/config` 下发给前端的 AG-UI 端点（直连后端填 `http://127.0.0.1:8080/api/ag-ui`；通过 80 端口 Vite / nginx 代理 `/api` 时填 `http://<浏览器访问地址>/api/ag-ui`，如 `http://localhost/api/ag-ui`）；留空时前端使用本地 mock 数据源 |
 | `RUST_LOG` | `multiagent_backend=info` | 日志级别 |
 
 ## 多智能体编排
