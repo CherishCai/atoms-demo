@@ -320,6 +320,48 @@ async fn terminal_streams_output_and_done_frame() {
 }
 
 #[tokio::test]
+async fn terminal_accepts_quoted_regex_pipes_and_env_prefix() {
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+
+    // 回归：引号 / 转义内的 `|` 是 grep 模式参数，不是管道分隔符。
+    let command = r#"grep -rn "run_demo.sh\|rust_core\|py_client" /workspace --include=*.py --include=*.md --include=*.toml --include=*.rs"#;
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": command }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let done = frames
+        .iter()
+        .find(|f| f.data["name"] == "terminal_done")
+        .expect("terminal_done frame");
+    assert_eq!(done.data["value"]["exitCode"], 0);
+    assert_eq!(done.data["value"]["command"], command);
+
+    // 环境变量前缀 + 重定向 + 管道组合：每段首词仍是白名单命令。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": "TODO_FILE=/tmp/todo.json python3 scripts/todo.py list 2>&1 | head -n 5" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    assert!(frames
+        .iter()
+        .any(|f| f.data["name"] == "terminal_done" && f.data["value"]["exitCode"] == 0));
+}
+
+#[tokio::test]
 async fn terminal_rejects_invalid_commands_and_unknown_session() {
     let t = new_app().await;
     let sid = setup_session(&t.app).await;

@@ -35,15 +35,126 @@ impl Runtime {
 
 /// 终端命令白名单（首词）与危险模式黑名单。
 ///
-/// 说明：白名单只做「首词」级过滤（组合命令按 `;` `|` `&` 拆分后逐段校验），并叠加黑名单与容器隔离
+/// 说明：白名单只做「首词」级过滤（组合命令按 shell 语义拆分后逐段校验，见 `shell_commands`），并叠加黑名单与容器隔离
 /// （`--network none`、`--pids-limit`、`--memory`、`--cpus`）形成多层防护；`sh`/`bash` 这类 shell 解释器
 /// 可执行任意子命令，因此不在白名单内。单用户演示期该防护足够；若面向多人共享环境，应改为命令模板白名单。
 const ALLOWED: &[&str] = &[
-    "ls", "cat", "pwd", "echo", "whoami", "id", "uname", "head", "tail", "wc", "grep", "find",
-    "env", "date", "tree", "file", "stat", "df", "du", "free", "ps", "which", "rustc", "cargo",
-    "node", "npm", "pnpm", "python", "python3", "go", "sqlite3", "git",
+    "ls", "cat", "pwd", "echo", "whoami", "id", "uname", "head", "tail", "wc", "grep", "sed",
+    "find", "env", "date", "tree", "file", "stat", "df", "du", "free", "ps", "which", "rustc",
+    "cargo", "node", "npm", "pnpm", "python", "python3", "go", "sqlite3", "git",
 ];
 const FORBIDDEN: &[&str] = &["rm -rf /", ":(){", "mkfs", "dd if=", "shutdown", "reboot", "sudo "];
+
+/// 按 shell 语义拆分组合命令：`;`、`&&`、`||`、`|`、`&`（后台）与换行作为分隔符；
+/// 引号（`'...'` / `"..."`）与反斜杠转义内的分隔符视为普通参数，重定向 `2>&1` / `&>` 不拆分。
+fn shell_commands(cmd: &str) -> Vec<Vec<String>> {
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut word_started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    let mut prev_char: Option<char> = None;
+
+    fn flush_word(words: &mut Vec<String>, word: &mut String, word_started: &mut bool) {
+        if *word_started {
+            words.push(std::mem::take(word));
+            *word_started = false;
+        }
+    }
+    fn flush_command(commands: &mut Vec<Vec<String>>, words: &mut Vec<String>) {
+        if !words.is_empty() {
+            commands.push(std::mem::take(words));
+        }
+    }
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    word.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                } else {
+                    word.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' => {
+                    quote = Some('\'');
+                    word_started = true;
+                }
+                '"' => {
+                    quote = Some('"');
+                    word_started = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                        word_started = true;
+                    }
+                }
+                ' ' | '\t' | '\r' => flush_word(&mut words, &mut word, &mut word_started),
+                '\n' | ';' => {
+                    flush_word(&mut words, &mut word, &mut word_started);
+                    flush_command(&mut commands, &mut words);
+                }
+                '|' => {
+                    if chars.peek() == Some(&'|') {
+                        chars.next();
+                    }
+                    flush_word(&mut words, &mut word, &mut word_started);
+                    flush_command(&mut commands, &mut words);
+                }
+                '&' => {
+                    let next = chars.peek().copied();
+                    if next == Some('&') {
+                        chars.next();
+                        flush_word(&mut words, &mut word, &mut word_started);
+                        flush_command(&mut commands, &mut words);
+                    } else if next == Some('>') || prev_char == Some('>') {
+                        // 重定向（`2>&1`、`&>file`）不是命令分隔符。
+                        word.push('&');
+                        word_started = true;
+                    } else {
+                        flush_word(&mut words, &mut word, &mut word_started);
+                        flush_command(&mut commands, &mut words);
+                    }
+                }
+                other => {
+                    word.push(other);
+                    word_started = true;
+                }
+            },
+        }
+        prev_char = Some(ch);
+    }
+    flush_word(&mut words, &mut word, &mut word_started);
+    flush_command(&mut commands, &mut words);
+    commands
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _value)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
 /// 校验终端命令：白名单 + 黑名单 + 长度限制。
 pub fn validate_terminal_command(raw: &str) -> Result<String, String> {
@@ -58,13 +169,20 @@ pub fn validate_terminal_command(raw: &str) -> Result<String, String> {
     if FORBIDDEN.iter().any(|f| lower.contains(*f)) {
         return Err("该命令被沙箱安全策略禁止".into());
     }
-    // 组合命令按 `;` `&&` `||` `|` 拆分后逐个校验首词。
-    for part in cmd.split([';', '|', '&']).filter(|p| !p.trim().is_empty()) {
-        let head = part.trim().split_whitespace().next().unwrap_or("");
+    // 组合命令按 shell 语义拆分（引号 / 转义内的 ; | & 属于参数），逐个校验简单命令的首词（跳过 VAR=value 前缀）。
+    let mut checked = 0usize;
+    for words in shell_commands(cmd) {
+        let Some(head) = words.iter().find(|w| !is_env_assignment(w)) else {
+            continue;
+        };
         let base = head.rsplit('/').next().unwrap_or(head);
         if !ALLOWED.contains(&base) {
             return Err(format!("命令 `{base}` 不在白名单内（允许：ls/cat/rustc/cargo/node 等）"));
         }
+        checked += 1;
+    }
+    if checked == 0 {
+        return Err("命令不能为空".into());
     }
     Ok(cmd.to_string())
 }
@@ -461,6 +579,33 @@ mod tests {
             validate_terminal_command("/usr/bin/env node -v").unwrap(),
             "/usr/bin/env node -v"
         );
+    }
+
+    #[test]
+    fn validate_handles_quotes_escapes_redirections_and_env_prefix() {
+        // 引号 / 转义里的 `|`、`;`、`&` 是参数而非命令分隔符。
+        for raw in [
+            r#"grep -rn "run_demo.sh\|rust_core\|py_client" /workspace --include=*.py --include=*.md"#,
+            "grep -E 'foo|bar' notes.md",
+            r"grep foo\|bar notes.md",
+            r#"grep "a;b&c" notes.md"#,
+            "python3 app.py 2>&1 | head -n 5",
+            r#"ls "a & b""#,
+            "TODO_FILE=/tmp/todo.json python3 scripts/todo.py list",
+            "sed -n '1,20p' docs/research.md",
+            "sed -i 's/foo/bar/g' scripts/example.py",
+            r#"python3 -c "import os; [os.remove('/workspace/scripts/'+f) for f in ('_patch.py','_check.py','_del.py','_rm.py','_tool.py','_cleanup.py') if os.path.exists('/workspace/scripts/'+f)]; print(sorted(os.listdir('/workspace/scripts')))""#,
+        ] {
+            assert_eq!(validate_terminal_command(raw).unwrap(), raw, "raw={raw}");
+        }
+        // 真实分隔符后的非法命令仍然拒绝。
+        let err = validate_terminal_command("ls | curl http://example.com").unwrap_err();
+        assert!(err.contains("`curl`"), "unexpected error: {err}");
+        let err = validate_terminal_command("echo ok; sh -c id").unwrap_err();
+        assert!(err.contains("`sh`"), "unexpected error: {err}");
+        let err = validate_terminal_command("ls && sudo id").unwrap_err();
+        assert!(err.contains("该命令被沙箱安全策略禁止"), "unexpected error: {err}");
+        assert!(validate_terminal_command(" ; ").is_err());
     }
 
     #[test]
