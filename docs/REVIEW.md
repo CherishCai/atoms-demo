@@ -10,7 +10,7 @@
 | 文档与实现一致性 | 一致 | 路由路径、AG-UI 事件名、字段命名（snake_case，仅 `AgentRole.personName` 为 camelCase）、迁移 0001–0006 与 `models.rs` 逐项对应；默认沙箱镜像、默认运行命令、真实模型能力、前端静态托管（`FRONTEND_DIST` / 同源端点推导）均已同步到文档 |
 | 前后端契约完整性 | 完整 | REST / SSE 端点、AG-UI SSE、运行 / 终端 SSE、沙箱客户端与回退逻辑均有对应实现；`tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/sandbox_api.rs`、`tests/static_frontend.rs` 覆盖 |
 | 架构合理性与可维护性 | 良好 | `lib.rs` 暴露 `build_app` 便于集成测试，并在托管前端时挂载 `ServeDir`（SPA 回退、API 兜底优先）；`remoteData.ts` 单一数据访问层；`workspace.tsx` 统一归约；`agui.ts` 编解码对称；模型计划与产物生成集中在 `planner.rs` |
-| 真实链路可用性 | 可用 | `cargo test` 130 项全过；Podman + `rust:1-bookworm` 真实容器运行 `.py` 成功；OpenAI 兼容 `deepseek-v4.1-flash` 端到端生成计划与产物并运行；`pnpm run build` 后单服务托管页面与 API 实测通过 |
+| 真实链路可用性 | 可用 | `cargo test` 134 项全过；Podman + `rust:1-bookworm` 真实容器运行 `.py` 成功；OpenAI 兼容 `deepseek-v4.1-flash` 端到端生成计划与产物并运行；`pnpm run build` 后单服务托管页面与 API 实测通过；前端需求会话选 Node 镜像与沙箱网络开关逻辑已测试 |
 
 ## 2. 关键链路现状
 
@@ -19,7 +19,7 @@
 3. **真实模型工具调用**：修复复检轮与多轮追问轮通过 OpenAI function calling 提供 `list_files` / `read_file` / `write_file` / `run_command`（`src/agent_tools.rs`）；工具调用以真实 `tool_update` 卡片展示，写文件同步代码面板，命令在会话沙箱执行（白名单限制、容器不可用回退模拟），结果以 `FunctionResponse` 回传模型（最多 256 轮模型调用 / 256 次工具调用；达到上限发送 `warning`，前端以「工具调用已终止」toast 展示原因并在回复内追加引用说明，随后正常 `message_end` / `session_done`；前端对缺失终止事件的远端流补发 `error` 收尾）。
 4. **中断与状态回收**：`POST /api/sessions/{id}/interrupt` 取消后台运行并立即回收会话状态；客户端断开 SSE 流时响应流 `Drop` 取消 worker；服务启动时 `recover_stale_running_sessions` 回收上次进程残留的 `running` 会话，避免「会话正在运行」卡死。
 5. **交互式提问与多轮追问**：首轮 `kind=question` 卡片等待 `POST /api/messages/{id}/answer`（最长 60 秒，超时 / 跳过按默认选项继续），用户选择影响规划方向与是否执行修复复检轮；同一会话再次发送消息走上下文追问回复，不重跑两轮编排。
-6. **容器沙箱（`src/sandbox.rs`）**：默认镜像 `rust:1-bookworm`（自带 Python 3.11、rustc、cargo）；默认运行命令覆盖 `.py`（`python3 '<path>'`）、`.js/.mjs/.cjs`（`node '<path>'`）、`.rs`（`rustc` 编译运行）、`.md`、`.json` 等；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）；产物挂载目录解析为宿主机绝对路径，兼容中文与空格文件名并剔除路径穿越；运行时不可用时自动回退模拟运行。
+6. **容器沙箱（`src/sandbox.rs`）**：默认镜像 `rust:1-bookworm`（自带 Python 3.11、rustc、cargo）；按会话首条用户消息识别前端需求（与演示编排共用前端关键词），前端会话改用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），其余使用默认镜像；容器带 `atoms.image` 与 `atoms.network` 标签，镜像或网络模式不一致时自动重建，Node 镜像不可用时回退默认镜像；默认 `--network none` 禁网，`SANDBOX_NETWORK_ENABLED=true` 可选使用运行时默认网络（`/api/health` 返回 `sandbox_network_enabled`）；默认运行命令覆盖 `.py`（`python3 '<path>'`）、`.js/.mjs/.cjs`（`node '<path>'`）、`.rs`（`rustc` 编译运行）、`.md`、`.json` 等；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）；产物挂载目录解析为宿主机绝对路径，兼容中文与空格文件名并剔除路径穿越；运行时不可用时自动回退模拟运行。
 7. **数据契约与前端远端层**：`remoteData.ts` 封装 REST 读写与健康探测，项目 / 会话创建沿用本地生成的 `id`；会话标题规则前后端同口径（≤10 词直接取首条消息，>10 词模型总结，≤9 词 / ≤24 字符，失败回退本地规则）；连接设置页支持覆盖后端地址并即时重连。
 8. **后端直接托管前端（`src/lib.rs` / `src/config.rs` / `src/routes/mod.rs`）**：`FRONTEND_DIST`（默认 `../app/frontend/dist`）存在 `index.html` 时，`build_app` 通过 `ServeDir` 托管静态资源并回退 `index.html`（SPA 路由）；`/api` 路由与未知 `/api/*`、`/api`、`/api/` 的 JSON 404 兜底不受影响；找不到产物时 `GET /` 仍返回服务信息 JSON。`AGUI_ENDPOINT` 显式配置优先；留空且托管前端时，`/api/config` 按 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`。
 9. **测试体系**：后端单元测试内嵌于 `src/*.rs`，集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`（FakeLlm 注入）、`tests/sandbox_api.rs`（含 `ATOMS_REAL_CONTAINER_TESTS=1` 启用的真实容器分支）、`tests/interaction.rs`、`tests/agent_tools.rs` 与 `tests/static_frontend.rs`（临时 `dist` 目录验证静态托管与端点推导）；前端有单元 / 集成（Vitest，22 文件 260 项）与基于本地演示引擎的 Playwright e2e（6/6）。

@@ -94,9 +94,11 @@
 
 - 后端用 `tokio::process::Command` 封装 **podman** 或 **docker** CLI，为每个会话创建隔离容器，把会话产物目录（宿主机绝对路径）挂载到容器内 `/workspace`。
 - 默认镜像 `rust:1-bookworm`：官方 Rust 镜像，自带 Python 3.11 与 rustc / cargo，可直接运行 `.py` / `.rs` 产物。
-- 容器以 `sleep infinity` 保活，`--network none` 无网络，应用内存 / CPU 限制；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）。
+- **前端会话镜像选择**：按会话首条用户消息判断需求方向（与演示编排共用 `sandbox::is_frontend_prompt`，关键词含 `前端 / react / vue / angular / svelte / 页面 / 界面 / 组件 / 网页 / 小程序 / node / nodejs / javascript / typescript / html / css / vite / next.js / nuxt`）；命中前端时使用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`，可直接运行 `.js` 产物），其余使用 `SANDBOX_IMAGE`；Node 镜像不存在或启动失败时自动回退默认镜像。
+- **容器与镜像一致性**：容器带 `atoms.image=<镜像>` 与 `atoms.network=<none|default>` 标签；若已有运行中的同名容器镜像或网络模式与当前配置不一致，自动删除并重建（产物挂载在宿主机目录，不丢失）。模拟沙箱模式不创建容器，镜像选择与网络模式逻辑仍可测试。
+- 容器以 `sleep infinity` 保活，默认 `--network none` 无网络并应用内存 / CPU / 进程限制（`SANDBOX_NETWORK_ENABLED=true` 时使用运行时默认网络，可发起出站请求；不发布入站端口）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）。
 - `SANDBOX_ENABLED=false` 或未检测到可用运行时（`SANDBOX_RUNTIME=none`）时自动回退模拟运行 / 模拟终端，接口与事件行为一致。
-- 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）。
+- 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`（默认镜像，默认 `rust:1-bookworm`）、`SANDBOX_IMAGE_NODE`（前端会话镜像，默认 `node:24-bookworm`）、`SANDBOX_NETWORK_ENABLED`（默认 `false` 即 `--network none`；`true` 使用运行时默认网络，切换后已有容器下次运行自动重建）、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）。
 
 ### 后端直接托管前端（单服务）
 
@@ -208,7 +210,9 @@ pnpm exec playwright test tests/e2e
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.100.1） | 通过 |
-| 后端 `cargo test` | **130 项全部通过**：87 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8 + `static_frontend` 3 |
+| 后端 `cargo test` | **134 项全部通过**：90 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3 |
+| 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
+| 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
 | 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 通过：`.py` 运行、`python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |

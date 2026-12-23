@@ -96,7 +96,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                                    # 87 单元 + 7 组集成测试（内存 SQLite、FakeLlm、模拟沙箱）
+cargo test                                    # 90 单元 + 7 组集成测试（内存 SQLite、FakeLlm、模拟沙箱）
 # 可选：真实容器分支（需要 podman/docker 与 SANDBOX_IMAGE，默认 rust:1-bookworm）
 ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
   run_python_artifact_in_real_container_when_enabled -- --nocapture
@@ -105,7 +105,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - `tests/agent_tools.rs`：脚本化 FunctionCall 驱动 `list_files` / `read_file` / `write_file` / `run_command`，断言工具声明、执行结果、`tool_update` 卡片、文件落库 / 事件、`FunctionResponse` 回传、错误结果（白名单拒绝、文件不存在、路径穿越清洗）以及达到工具轮数 / 调用次数上限时的 `warning` + 正常终止。
 - `tests/interaction.rs`：交互式提问等待与回答（`POST /api/messages/{id}/answer`）、用户选择影响编排（初版方向 / 跳过修复复检轮），以及同一会话再次发送消息走上下文追问回复（不重跑提问 / 拆解 / 分派）。
 - `tests/llm_artifacts.rs`：注入实现 `Llm` trait 的 `FakeLlm`，覆盖「模型生成任务计划 → 生成 Python 产物 → 事件 / 落库 / 工具调用适配」、计划解析失败、文件生成失败两条回退路径，以及多轮追问的上下文注入。
-- `tests/sandbox_api.rs`：`.py` 默认命令与模拟运行；真实容器分支默认跳过，设置 `ATOMS_REAL_CONTAINER_TESTS=1` 后启用，断言 Podman/Docker 容器内 `.py` 运行成功及 `python3` / `rustc` 可用。
+- `tests/sandbox_api.rs`：`.py` 默认命令与模拟运行；前端需求会话按首条用户消息选择 `SANDBOX_IMAGE_NODE`（其余与无消息会话使用默认镜像）；真实容器分支默认跳过，设置 `ATOMS_REAL_CONTAINER_TESTS=1` 后启用，断言 Podman/Docker 容器内 `.py` 运行成功及 `python3` / `rustc` 可用。
 - `tests/static_frontend.rs`：使用临时 `dist` 目录验证后端静态托管（根路径 / 静态资源 MIME / SPA 回退 / `/api` 正常与未知 API JSON 404）、`/api/config` 同源 AG-UI 端点推导（`Host` / `X-Forwarded-Host` / `X-Forwarded-Proto`）、显式 `AGUI_ENDPOINT` 优先与未托管前端时的 mock 默认。
 
 ## 配置项（.env）
@@ -124,7 +124,9 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `LLM_PROVIDER_NAME` | `openai-compatible` | 供应商显示名（日志/错误信息） |
 | `SANDBOX_ENABLED` | `true` | 是否启用容器沙箱；`false` 时运行 / 终端直接走模拟模式 |
 | `SANDBOX_RUNTIME` | `auto` | `auto`（优先 podman，回退 docker）/ `podman` / `docker` / `none` |
-| `SANDBOX_IMAGE` | `rust:1-bookworm` | 沙箱镜像（默认官方 Rust 镜像，已自带 `python3` 与 `rustc`/`cargo`，需提前拉取，如 `podman pull rust:1-bookworm`；可改为任意含所需工具链的镜像） |
+| `SANDBOX_IMAGE` | `rust:1-bookworm` | 默认沙箱镜像（官方 Rust 镜像，已自带 `python3` 与 `rustc`/`cargo`，需提前拉取，如 `podman pull rust:1-bookworm`；可改为任意含所需工具链的镜像） |
+| `SANDBOX_IMAGE_NODE` | `node:24-bookworm` | 前端需求会话使用的 Node 镜像（按会话首条用户消息关键词识别前端需求，需提前拉取，如 `podman pull node:24-bookworm`）；镜像不可用或启动失败时自动回退 `SANDBOX_IMAGE` |
+| `SANDBOX_NETWORK_ENABLED` | `false` | 是否允许沙箱容器访问网络：`false` 以 `--network none` 启动；`true` 使用容器运行时默认网络（可出站请求，不发布入站端口）；网络模式记入 `atoms.network` 标签，切换后已有容器下次运行自动重建 |
 | `SANDBOX_TIMEOUT_MS` | `20000` | 单条命令超时（毫秒），超时终止并返回退出码 124 |
 | `SANDBOX_MEMORY` | `512m` | 容器内存限制 |
 | `SANDBOX_CPUS` | `1` | 容器 CPU 限制 |
@@ -281,7 +283,8 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 **前置要求（可选）**
 
 - 安装 [podman](https://podman.io/) 或 [docker](https://docs.docker.com/get-docker/)；
-- 拉取沙箱镜像：`podman pull rust:1-bookworm` 或 `docker pull rust:1-bookworm`（默认官方 Rust 镜像，自带 `python3`（3.11）与 `rustc`/`cargo`，可直接运行模型生成的 `.py` 与 `.rs` 产物；也可通过 `SANDBOX_IMAGE` 改用其他镜像）；
+- 拉取沙箱镜像：`podman pull rust:1-bookworm node:24-bookworm` 或 `docker pull` 对应镜像（默认的官方 Rust 镜像自带 `python3`（3.11）与 `rustc`/`cargo`，可直接运行模型生成的 `.py` 与 `.rs` 产物；前端需求会话使用 `SANDBOX_IMAGE_NODE` 的 Node 镜像运行 `.js` 产物，未拉取或启动失败时自动回退默认镜像；也可通过 `SANDBOX_IMAGE` / `SANDBOX_IMAGE_NODE` 改用其他镜像）；
+- 镜像选择：会话首条用户消息命中前端关键词（如 `前端 / react / vue / 页面 / 界面 / 组件 / node / javascript / typescript / html / css / vite` 等）时使用 `SANDBOX_IMAGE_NODE`，其余使用 `SANDBOX_IMAGE`；容器带 `atoms.image=<镜像>` 标签，已有运行中容器与当前镜像不一致时自动重建（产物挂载宿主机目录，不丢失）；
 - `SANDBOX_RUNTIME=auto`（默认）优先 podman、回退 docker；两者都检测不到、镜像缺失或容器启动失败时**不报错中断**，而是自动回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧完全一致。`SANDBOX_ENABLED=false` 或 `SANDBOX_RUNTIME=none` 则强制模拟。
 
 **adk-rust 能力核实**
@@ -291,9 +294,9 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 **隔离与限制**
 
-- 容器以 `--network none`、`--memory`、`--cpus`、`--pids-limit 256`、`sleep infinity` 启动，容器名带 `atoms.sandbox=1` 标签；
+- 容器以 `--memory`、`--cpus`、`--pids-limit 256`、`sleep infinity` 启动，容器名带 `atoms.sandbox=1`、`atoms.image`、`atoms.network` 标签；默认 `--network none` 禁网，`SANDBOX_NETWORK_ENABLED=true` 时不加 `--network none`（使用运行时默认网络，可出站请求、不发布入站端口）；
 - 单条命令超时 `SANDBOX_TIMEOUT_MS`（默认 20 s），超时强制终止并返回退出码 `124`；
-- 终端命令白名单校验（按 shell 语义拆分：`;` / `&&` / `||` / `|` / `&`（后台）与换行分段，引号与反斜杠转义内的分隔符视为参数，`2>&1` / `&>` 等重定向不拆分，支持 `VAR=value` 命令前缀；每段跳过环境变量前缀后校验首词；`sh`/`bash` 等 shell 解释器不在白名单内；`rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等直接拒绝并返回 400）；白名单为「首词过滤 + 黑名单 + 容器隔离（`--network none`/`--pids-limit`/资源限制）」的多层防护，单用户演示期可接受，多人共享环境建议改为命令模板白名单；
+- 终端命令白名单校验（按 shell 语义拆分：`;` / `&&` / `||` / `|` / `&`（后台）与换行分段，引号与反斜杠转义内的分隔符视为参数，`2>&1` / `&>` 等重定向不拆分，支持 `VAR=value` 命令前缀；每段跳过环境变量前缀后校验首词；`sh`/`bash` 等 shell 解释器不在白名单内；`rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等直接拒绝并返回 400）；白名单为「首词过滤 + 黑名单 + 容器隔离（默认 `--network none`，可选默认网络 / `--pids-limit` / 资源限制）」的多层防护，单用户演示期可接受，多人共享环境建议改为命令模板白名单；
 - 删除会话 / 项目时回收对应容器并级联清理 `run_records`。
 
 **接口与事件**
@@ -323,7 +326,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 初版没有用户体系与鉴权：所有项目/会话属于单一工作空间；上生产前请按需增加鉴权与按用户隔离。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
-- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（130 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）与后端直接托管前端构建产物均已实测通过。
+- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（134 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）与后端直接托管前端构建产物已实机验证；前端会话 Node 镜像选择与沙箱网络开关逻辑已由单元与集成测试覆盖。
 - 真实模型模式首轮固定生成 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），首轮生成阶段不调用工具；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
 - `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；沙箱运行时不可用时工具命令回退模拟执行。
 - 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。

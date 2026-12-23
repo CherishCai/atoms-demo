@@ -59,7 +59,7 @@
 
 - **代码面板**：目录树搜索、行号、多语言语法高亮（Rust / TS / JS / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）、格式化、自动换行、复制 / 下载、Markdown 源码 / 预览切换、流式写入自动滚动。
 - **运行参数 / 完整命令**：运行面板顶部可切换「参数」模式（在默认命令后追加参数）或「完整命令」模式（整体覆盖默认命令），需要传参的脚本（如 `python3 'scripts/sales_stats.py' data/sales.csv --top 10`）可直接运行。
-- **容器沙箱**：后端封装 podman / docker CLI 创建单会话容器，产物挂载 `/workspace`（无网络与资源限制），默认镜像 `rust:1-bookworm` 自带 Python 3.11 与 rustc / cargo；运行时或镜像不可用时自动回退模拟运行。
+- **容器沙箱**：后端封装 podman / docker CLI 创建单会话容器，产物挂载 `/workspace`，默认 `--network none` 无网络并施加内存 / CPU / 进程限制（设置 `SANDBOX_NETWORK_ENABLED=true` 可开放运行时默认网络的出站请求）；默认镜像 `rust:1-bookworm` 自带 Python 3.11 与 rustc / cargo；识别为前端需求的会话（首条用户消息命中前端关键词，如 React / Vue / 页面 / 界面 / Node 等）自动改用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），其余使用默认镜像；Node 镜像不可用时回退默认镜像，运行时或镜像均不可用时回退模拟运行。
 - **终端**：全屏（Esc 退出）、清屏、命令历史（↑ / ↓）、命令与文件补全（Tab / 点击建议）；命令白名单按 shell 语义解析引号、转义、管道与重定向。
 
 ![运行参数与沙箱运行](docs/assets/screenshots/02-run-args-sandbox.jpg)
@@ -84,7 +84,7 @@
 
 - **Rust 1.95+**（`edition = "2024"`，`adk-rust 3.0.0` 要求 `rust-version = "1.95"`）；SQLite 由 `sqlx` 捆绑编译，无需单独安装。
 - **Node.js 20+** 与 **pnpm**。
-- 可选：**podman** 或 **docker**，并提前拉取镜像 `rust:1-bookworm`（真实容器运行与终端需要）。
+- 可选：**podman** 或 **docker**，并提前拉取镜像 `rust:1-bookworm` 与 `node:24-bookworm`（真实容器运行与终端需要；前端需求会话使用后者，未拉取时回退默认镜像）。
 
 ### 1. 启动后端
 
@@ -109,7 +109,7 @@ LLM_BASE_URL=https://api.openai.com/v1   # 不带 /chat/completions 后缀
 LLM_MODEL=gpt-4o-mini
 ```
 
-**启用容器沙箱**：安装 podman / docker 并拉取镜像（`podman pull rust:1-bookworm`），`.env` 保持 `SANDBOX_ENABLED=true`、`SANDBOX_RUNTIME=auto` 即可；`SANDBOX_ENABLED=false` 或运行时不可用时自动回退模拟运行。
+**启用容器沙箱**：安装 podman / docker 并拉取镜像（`podman pull rust:1-bookworm node:24-bookworm`，或 `docker pull` 对应镜像），`.env` 保持 `SANDBOX_ENABLED=true`、`SANDBOX_RUNTIME=auto` 即可；前端需求会话使用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），其余使用 `SANDBOX_IMAGE`（默认 `rust:1-bookworm`）；沙箱默认 `--network none` 禁止网络，需要联网（如 `npm install` / 访问外部 API）时在 `.env` 设置 `SANDBOX_NETWORK_ENABLED=true`（使用运行时默认网络，仍不发布入站端口）；`SANDBOX_ENABLED=false` 或运行时不可用时自动回退模拟运行。
 
 ### 2. 启动前端
 
@@ -220,7 +220,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 **当前验证状态（2026-12-23）**
 
-- 后端：`cargo test` **130 项全部通过**（87 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8 + `static_frontend` 3）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）。
+- 后端：`cargo test` **134 项全部通过**（90 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖。
 - 前端：`lint` / `typecheck` / `build` 通过；Vitest 单元 + 集成 **22 个文件 260 项全部通过**；Playwright e2e **6/6** 通过（本地 mock 演示引擎）。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；交互式提问、多轮追问与真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）均已实测。
 

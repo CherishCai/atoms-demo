@@ -80,7 +80,7 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/` | 后端托管前端时返回 `dist/index.html`（SPA 路由同样回退到页面）；未找到前端产物时返回服务信息 JSON（`service` / `version` / `api_base`） |
-| GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`） |
+| GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true,"sandbox_network_enabled":false}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`） |
 | GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
 | GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`。`AGUI_ENDPOINT` 优先取环境变量显式配置；留空且后端托管前端时按请求 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`；留空且未托管前端时为 `""`（前端使用本地 mock 数据源） |
 
@@ -160,10 +160,10 @@
 
 - **目标文件**：`file_id` 省略时取会话下第一个 `language=rust` 的产物，否则取最后一个产物；会话没有产物返回 `400`，`file_id` 不存在返回 `404`。
 - **默认命令**：`command` 省略时按文件类型推导，命令使用产物在容器 `/workspace` 下的完整相对路径（与写入路径一致，例如 `docs/调研报告.md`、`scripts/sales_stats.py`）——`.py` → `python3 '<path>'`；`.js` / `.mjs` / `.cjs` → `node '<path>'`；`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`。命令超过 400 字符返回 `400`。
-- **默认镜像与执行方式**：`SANDBOX_IMAGE` 默认 `rust:1-bookworm`（官方 Rust 镜像，自带 `python3`、`rustc`、`cargo`）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH。
-- **容器隔离**：每个会话一个容器（`atoms-sbx-<session_id 字母数字>`），把会话全部文本产物按原始相对路径（保留中文与空格文件名，剔除 `..` 等路径穿越）写入宿主机目录（`SANDBOX_WORKDIR/<session_id>`）并挂载到容器 `/workspace`，以 `--network none`、`--memory`、`--cpus`、`--pids-limit 256` 运行 `sleep infinity`；容器不存在或已停止时自动创建/重建。
+- **默认镜像与执行方式**：`SANDBOX_IMAGE` 默认 `rust:1-bookworm`（官方 Rust 镜像，自带 `python3`、`rustc`、`cargo`）；会话首条用户消息命中前端关键词（`前端 / react / vue / 页面 / 界面 / 组件 / node / javascript / typescript / html / css` 等）时改选 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），Node 镜像不可用时回退默认镜像；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH。
+- **容器隔离**：每个会话一个容器（`atoms-sbx-<session_id 字母数字>`），把会话全部文本产物按原始相对路径（保留中文与空格文件名，剔除 `..` 等路径穿越）写入宿主机目录（`SANDBOX_WORKDIR/<session_id>`）并挂载到容器 `/workspace`，以 `--memory`、`--cpus`、`--pids-limit 256` 运行 `sleep infinity`；默认加 `--network none` 禁网，`SANDBOX_NETWORK_ENABLED=true` 时改用运行时默认网络（可出站请求、不发布入站端口）；容器带 `atoms.image` / `atoms.network` 标签，镜像或网络模式变化时自动重建，不存在或已停止时自动创建。
 - **运行时回退**：`SANDBOX_RUNTIME=auto` 优先 `podman`、回退 `docker`；都不可用或容器启动失败（例如镜像未拉取）时不报错中断，而是回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧保持一致。
-- **终端校验**：命令不能为空、最多 400 字符；按 shell 语义解析组合命令（`;` / `&&` / `||` / `|` / `&` 后台 / 换行分段，引号与反斜杠转义内的分隔符属于参数，`2>&1` / `&>` 重定向不拆分，支持 `VAR=value` 前缀），每段首词需在允许列表内（`ls/cat/pwd/echo/whoami/id/uname/head/tail/wc/grep/sed/find/env/date/tree/file/stat/df/du/free/ps/which/rustc/cargo/node/npm/pnpm/python/python3/go/sqlite3/git`，**不含 `sh`/`bash` 等 shell 解释器**）；包含 `rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式直接返回 `400 {"error":{"code":"bad_request","message":"..."}}`。白名单是「首词级过滤 + 危险模式黑名单 + 容器隔离（`--network none`/`--pids-limit`/`--memory`/`--cpus`）」的多层防护，单用户演示期可接受；面向多人共享环境时应改为命令模板白名单。
+- **终端校验**：命令不能为空、最多 400 字符；按 shell 语义解析组合命令（`;` / `&&` / `||` / `|` / `&` 后台 / 换行分段，引号与反斜杠转义内的分隔符属于参数，`2>&1` / `&>` 重定向不拆分，支持 `VAR=value` 前缀），每段首词需在允许列表内（`ls/cat/pwd/echo/whoami/id/uname/head/tail/wc/grep/sed/find/env/date/tree/file/stat/df/du/free/ps/which/rustc/cargo/node/npm/pnpm/python/python3/go/sqlite3/git`，**不含 `sh`/`bash` 等 shell 解释器**）；包含 `rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式直接返回 `400 {"error":{"code":"bad_request","message":"..."}}`。白名单是「首词级过滤 + 危险模式黑名单 + 容器隔离（默认 `--network none`，可选 `SANDBOX_NETWORK_ENABLED=true` 使用默认网络；`--pids-limit`/`--memory`/`--cpus`）」的多层防护，单用户演示期可接受；面向多人共享环境时应改为命令模板白名单。
 - **超时**：单条命令超过 `SANDBOX_TIMEOUT_MS`（默认 20000 ms）会被终止（`kill` 后再 `wait` 回收子进程），输出追加超时说明，退出码 `124`。
 - **SSE 帧格式**：与 AG-UI 端点一致，单行 `data: {"type":"CUSTOM","name":"<事件名>","value":{...}}\n\n`（不带 `event:` 行），前端可直接用 `AgUiDecoder` 解码；每 15 秒 keep-alive。
 - **落库**：每次运行写入 `run_records`（迁移 `0006_run_records.sql`），开始时 `status=running`，结束后更新为 `success`/`failed`、完整输出、退出码与 `finished_at`；删除会话/项目时级联清理并回收容器。
