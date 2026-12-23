@@ -160,8 +160,11 @@ export default function SessionPage() {
   const answerRef = useRef<{ question: Clarification; resolve: (a: QuestionAnswer) => void } | null>(
     null,
   );
-  /** True while a demo run is executing (including while it waits for a question answer). */
-  const [runActive, setRunActive] = useState(false);
+  /** Session that currently owns this page's active local run or reattach listener. */
+  const [activeRunSessionId, setActiveRunSessionId] = useState<string | null>(null);
+  const clearActiveRunSession = useCallback((targetSessionId: string) => {
+    setActiveRunSessionId((cur) => (cur === targetSessionId ? null : cur));
+  }, []);
 
   const session = state.sessions.find((s) => s.id === sessionId);
   const project = state.projects.find((p) => p.id === session?.project_id);
@@ -216,7 +219,7 @@ export default function SessionPage() {
   }, [state.steps, sessionId]);
 
   const latestRunKey = steps.length ? runKeyOfStep(steps[0]) : null;
-  const running = session?.status === 'running' || runActive;
+  const running = session?.status === 'running' || activeRunSessionId === sessionId;
   /** 上一轮被停止仍有未完成步骤；若之后已有完成的主控回复（后续追问轮），旧步骤不再算作当前中断。 */
   const unfinishedSteps = hasUnfinishedSteps(steps, messages, running);
   const waitingQuestion = messages.find(
@@ -262,7 +265,7 @@ export default function SessionPage() {
     ) => {
       const signal = { cancelled: false };
       signalRef.current = signal;
-      setRunActive(true);
+      setActiveRunSessionId(sessionId);
       void waitForRemoteWrites()
         .then(() => {
           if (signal.cancelled) return;
@@ -289,7 +292,7 @@ export default function SessionPage() {
         .finally(() => {
           if (signalRef.current === signal) {
             signalRef.current = null;
-            setRunActive(false);
+            clearActiveRunSession(sessionId);
           }
           if (answerRef.current) {
             // 兜底：运行结束时若仍有未回答的提问，先以跳过释放等待方，避免 Promise 永不 settle。
@@ -298,7 +301,7 @@ export default function SessionPage() {
           }
         });
     },
-    [sessionId, applyEngineEvent, handleBackendFallback, waitForRemoteWrites],
+    [sessionId, applyEngineEvent, handleBackendFallback, waitForRemoteWrites, clearActiveRunSession],
   );
 
   const startRun = useCallback(
@@ -353,8 +356,9 @@ export default function SessionPage() {
         terminalSignalRef.current.cancelled = true;
         terminalSignalRef.current = null;
       }
+      clearActiveRunSession(sessionId);
     };
-  }, [sessionId, interruptSession]);
+  }, [sessionId, interruptSession, clearActiveRunSession]);
 
   // Esc leaves terminal fullscreen without closing the dock.
   useEffect(() => {
@@ -393,7 +397,7 @@ export default function SessionPage() {
     reattachTokenRef.current = token;
     const signal = { cancelled: false };
     signalRef.current = signal;
-    setRunActive(true);
+    setActiveRunSessionId(sessionId);
     let disposed = false;
     let retryCancel: (() => void) | null = null;
     const owns = () => reattachTokenRef.current === token;
@@ -467,7 +471,7 @@ export default function SessionPage() {
     })().finally(() => {
       if (signalRef.current === signal) {
         signalRef.current = null;
-        setRunActive(false);
+        clearActiveRunSession(sessionId);
       }
       if (owns()) reattachTokenRef.current = 0;
     });
@@ -478,7 +482,7 @@ export default function SessionPage() {
       retryCancel?.();
       if (signalRef.current === signal) {
         signalRef.current = null;
-        setRunActive(false);
+        clearActiveRunSession(sessionId);
       }
       if (owns()) reattachTokenRef.current = 0;
     };
@@ -490,6 +494,7 @@ export default function SessionPage() {
     applyEngineEvent,
     refreshSession,
     interruptSession,
+    clearActiveRunSession,
   ]);
 
   const sendPrompt = useCallback(
@@ -611,7 +616,7 @@ export default function SessionPage() {
       // 远端模式同时通知后端取消运行并立即重置会话状态，用户可马上发送新消息。
       void interruptSessionRemote(sessionId).catch(() => {});
     }
-    setRunActive(false);
+    clearActiveRunSession(sessionId);
     interruptSession(sessionId);
   };
 

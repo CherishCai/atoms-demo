@@ -1,10 +1,12 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import SessionPage from '@/pages/SessionPage';
 import HomePage from '@/pages/HomePage';
 import { WorkspaceProvider } from '@/lib/workspace';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
+import { createSeedState } from '@/lib/seed';
+import { saveState } from '@/lib/store';
 
 function renderSession(path = '/sessions/ses_demo') {
   return render(
@@ -286,5 +288,49 @@ describe('SessionPage integration', () => {
       fetchSpy.mockRestore();
       vi.unstubAllEnvs();
     }
+  });
+
+  it('does not show the running badge on another session after starting a run', async () => {
+    const state = createSeedState();
+    const otherSession = {
+      ...state.sessions[0],
+      id: 'ses_done_other',
+      title: '另一个已完成会话',
+      status: 'done' as const,
+      updated_at: '2026-01-01T00:00:00.000Z',
+    };
+    saveState({ ...state, sessions: [...state.sessions, otherSession] });
+
+    function SessionSwitcher() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/sessions/ses_done_other')}>
+          切换会话
+        </button>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/sessions/ses_demo']}>
+        <WorkspaceProvider>
+          <ComingSoonProvider>
+            <SessionSwitcher />
+            <Routes>
+              <Route path="/sessions/:sessionId" element={<SessionPage />} />
+            </Routes>
+          </ComingSoonProvider>
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    const composer = document.querySelector('#composer-compact') as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: '帮我做一个数据看板' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送需求' }));
+    await waitFor(() => expect(screen.getAllByText('协作中').length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getByRole('button', { name: '切换会话' }));
+    expect(await screen.findByRole('heading', { name: '另一个已完成会话' })).toBeInTheDocument();
+    expect(screen.queryByText('协作中')).not.toBeInTheDocument();
+    expect(screen.getAllByText('已完成').length).toBeGreaterThan(0);
   });
 });
