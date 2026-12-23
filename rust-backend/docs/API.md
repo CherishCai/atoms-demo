@@ -395,7 +395,7 @@ curl -s -X DELETE http://127.0.0.1:8080/api/projects/prj_xxx -i   # 204，级联
 - `threadId` 可缺省（默认取路径中的会话 id），`runId` 可缺省（服务端生成）；
 - 提示词取自最后一条 `role=user` 消息的文本（`content` 为字符串或文本 parts），也可用 `forwardedProps.prompt`；
 - 会话 `status=running` 时 `POST` 返回 `409 conflict`；HTTP/SSE 连接断开不会取消后台运行；
-- 重连：`GET /api/ag-ui/sessions/{id}/stream`（`Accept: text/event-stream`）先重放当前活动运行已产生的全部事件，再继续推送后续事件直到 `RUN_FINISHED` / `RUN_ERROR`；没有活动运行时返回 `204`；
+- 重连：`GET /api/ag-ui/sessions/{id}/stream`（`Accept: text/event-stream`）先重放当前活动运行已产生的全部事件，再下发 `CUSTOM replay_complete` 标记，随后继续推送实时事件直到 `RUN_FINISHED` / `RUN_ERROR`；没有活动运行时返回 `204`；
 - 响应头 `Content-Type: text/event-stream`，SSE 帧形如 `data: {"type":"RUN_STARTED",...}\n\n`，空闲时每 15 秒发送 `: keep-alive` 注释帧；
 - 事件类型与 SSE 编码使用 `ag-ui` crate（`ag_ui::Event`、`ag_ui::axum::SseResponse`）；编排器（演示 / 真实模型两种模式）仍走原有 `EngineEvent` 流程，由 `src/agui.rs` 的 `AgUiMapper` 映射为标准事件。
 
@@ -435,6 +435,7 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 | 用户消息 / `kind=normal\|summary\|dispatch` 文本消息 | `TEXT_MESSAGE_START`（`messageId`,`role`,`name`,`metadata`）→ `TEXT_MESSAGE_CONTENT` × N → `TEXT_MESSAGE_END` | `message`：`{message}`（完整对象，含 `agent_id`/`kind`/`task_ref`/`run_ref`/`parent_ref`） | 流式消息收到首段正文时开启；非流式消息立即 START→CONTENT→END |
 | 提问卡片（`kind=question`）/ 指派卡片（`kind=assignment`）/ 活动卡片（`kind=activity`） | 不发文本流 | `message`：`{message}`（含 `question` / `assignment` 字段） | 卡片类消息无正文，直接由 CUSTOM 下发 |
 | `thinking_delta` | — | `thinking_delta`：`{messageId, delta}` | 模型思考过程增量（`Part::Thinking`），与 `message_delta` / `tool_update` 按发生顺序交错下发，不计入消息正文 |
+| `replay_complete`（仅重连流） | — | `replay_complete`：`{}` | 重连流中历史事件重放结束，其后为实时事件；前端据此结束重放的静默模式 |
 | `question_update` | — | `question_update`：`{messageId, question}`（完整 Clarification） | 状态：waiting / answered / skipped / expired |
 | `assignment_update` | — | `assignment_update`：`{messageId, assignment}`（完整 Assignment） | 状态：pending → accepted → done |
 | `tool_update`（running） | `TOOL_CALL_START`（`toolCallId`,`toolCallName`,`parentMessageId`）→ `TOOL_CALL_ARGS`（`delta`=入参 JSON） | `tool_update`：`{messageId, tool}`（完整 ToolCall） | 工具调用前先关闭已打开的文本消息（AG-UI 顺序要求）；`parentMessageId` 为所属 Agent 消息 id |

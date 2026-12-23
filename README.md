@@ -227,8 +227,8 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 
 **当前验证状态（2026-12-24）**
 
-- 后端：`cargo test` **154 项全部通过**（103 单元 + `agent_tools` 5 + `agui_stream` 7 + `interaction` 6 + `llm_artifacts` 4 + `preview_api` 5 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；共享 npm 缓存挂载后新会话首次预览从首次下载约 64 秒降至命中缓存约 6 秒；真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖。
-- 前端：`lint` / `typecheck` / `build` 通过；Vitest 单元 + 集成 **23 个文件 277 项全部通过**；Playwright 默认 mock 用例 **6/6** 通过（真实后端用例在默认套件中跳过）；真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`）**3/3** 通过：固定 2048 单组件、完整多文件 Vite 项目，以及按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」经 `deepseek-v4.1-flash` 首轮生成 `src/App.tsx`（选择「先交付，下一轮再修」，约 2.9 分钟）并在 Node 沙箱构建、iframe 内方向键合并 / 计分 / 重新开始均验证通过。
+- 后端：`cargo test` **156 项全部通过**（103 单元 + `agent_tools` 5 + `agui_stream` 7 + `interaction` 6 + `llm_artifacts` 6 + `preview_api` 5 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；共享 npm 缓存挂载后新会话首次预览从首次下载约 64 秒降至命中缓存约 6 秒；真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖。
+- 前端：`lint` / `typecheck` / `build` 通过；Vitest 单元 + 集成 **23 个文件 280 项全部通过**；Playwright 默认 mock 用例 **6/6** 通过（真实后端用例在默认套件中跳过）；真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`）**3/3** 通过：固定 2048 单组件、完整多文件 Vite 项目，以及按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」经 `deepseek-v4.1-flash` 首轮生成 `src/App.tsx`（选择「先交付，下一轮再修」，约 2.9 分钟）并在 Node 沙箱构建、iframe 内方向键合并 / 计分 / 重新开始均验证通过。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；交互式提问、多轮追问与真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）均已实测。
 
 更详细的测试覆盖与验收步骤见 [docs/FEATURES.md](docs/FEATURES.md) 与 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。

@@ -40,7 +40,7 @@
 
 ## 5. 中断、状态回收与终止保障
 
-- **中断入口**：只有前端「中断」会触发后端取消（远端模式调用 `POST /api/sessions/{id}/interrupt`）；刷新页面、离开会话页或断开 SSE 连接只结束当前订阅，后台 `agent_loop` 轮次继续运行，重新进入 / 刷新后通过 `GET /api/ag-ui/sessions/{id}/stream` 重放当前运行历史并继续监听，直到本轮结束。
+- **中断入口**：只有前端「中断」会触发后端取消（远端模式调用 `POST /api/sessions/{id}/interrupt`）；刷新页面、离开会话页或断开 SSE 连接只结束当前订阅，后台 `agent_loop` 轮次继续运行，重新进入 / 刷新后通过 `GET /api/ag-ui/sessions/{id}/stream` 重放当前运行历史（`replay_complete` 之前的重放事件静默应用，不重复弹 toast / 打开编辑器）并继续监听；流提前结束或连接异常时自动退避重试重连，直到本轮结束或后端返回无活动运行。
 - **取消传播**：全局 active run 注册表按会话记录 `(run_id, watch::Sender<bool>, EventHub)`；取消信号贯穿流式分块、暂停等待、提问等待（`select` 超时 60 秒 / 取消）、模型生成调用、工具循环与阶段切换；被中断的旧运行不会继续写文件、推进状态或覆盖新运行（运行令牌校验 `is_active_run`）。EventHub 保留本轮事件历史并通知订阅者：POST 连接断开不影响后台 worker，GET 重连先重放历史再续听实时事件，运行结束 / 中断后自动关闭。
 - **状态回收**：取消或致命错误后，`recover_after_failure` 将：
   - 会话状态恢复 `idle`；
