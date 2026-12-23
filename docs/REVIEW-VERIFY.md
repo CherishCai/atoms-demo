@@ -20,7 +20,7 @@
 | 真实容器沙箱 | `ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api run_python_artifact_in_real_container_when_enabled` | 通过（Podman + `rust:1-bookworm`，`.py` 运行、`python3` / `rustc` 检查、容器回收） |
 | 真实模型联调 | OpenAI 兼容接口 + `deepseek-v4.1-flash`，两轮 Python 需求 | 通过：生成 `todo_cli.py`、`scripts/sales_stats.py` 与 `docs/*.md`；脚本在容器内输出正确结果；标题 `source=llm`；无 `warning` / `error` |
 | 前端类型检查 | `pnpm run typecheck` | 通过 |
-| 前端单元 + 集成 | `pnpm exec vitest run tests/unit tests/integration` | 22 个文件 255 项全部通过 |
+| 前端单元 + 集成 | `pnpm exec vitest run tests/unit tests/integration` | 22 个文件 260 项全部通过 |
 | 前端 lint / build / Playwright e2e | `pnpm run lint` / `build` / `test:e2e`（本地 mock 演示引擎） | 既有记录通过；本轮未改动前端业务代码，未重跑 |
 
 ## 3. 自动化覆盖明细

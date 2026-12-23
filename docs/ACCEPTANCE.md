@@ -145,7 +145,7 @@ cargo run
 | `pnpm run lint` | 通过 |
 | `pnpm run typecheck` | 通过 |
 | `pnpm run build` | 通过 |
-| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **22 个文件 255/255 通过** |
+| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **22 个文件 260/260 通过** |
 | 端到端测试（`pnpm run test:e2e`，Playwright，6 条用例） | 通过（第七轮修复后实跑 6/6；首次需 `pnpm exec playwright install chromium`） |
 
 ### 后端（已编译并实跑）
