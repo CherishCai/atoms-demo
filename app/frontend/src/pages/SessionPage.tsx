@@ -151,8 +151,10 @@ export default function SessionPage() {
   const terminalSignalRef = useRef<{ cancelled: boolean } | null>(null);
 
   const signalRef = useRef<{ cancelled: boolean } | null>(null);
-  const initialRefreshRef = useRef<Promise<void> | null>(null);
-  const reattachRef = useRef(false);
+  const initialRefreshRef = useRef<Promise<boolean> | null>(null);
+  const reattachTokenRef = useRef(0);
+  const reattachNextTokenRef = useRef(0);
+  const pendingLocalRunRef = useRef(false);
   const messagesRef = useRef(state.messages);
   messagesRef.current = state.messages;
   const answerRef = useRef<{ question: Clarification; resolve: (a: QuestionAnswer) => void } | null>(
@@ -382,65 +384,103 @@ export default function SessionPage() {
   // Remote refresh / revisit: reattach to the still-running backend loop instead of interrupting it.
   useEffect(() => {
     if (!session || session.status !== 'running' || session.id !== sessionId) return;
-    if (signalRef.current || reattachRef.current) return;
+    if (signalRef.current || reattachTokenRef.current !== 0 || pendingLocalRunRef.current) return;
     if (aguiSource() !== 'remote') return;
     const isNew = new URLSearchParams(location.search).get('new') === '1';
     if (isNew) return;
 
-    reattachRef.current = true;
+    const token = (reattachNextTokenRef.current += 1);
+    reattachTokenRef.current = token;
     const signal = { cancelled: false };
     signalRef.current = signal;
     setRunActive(true);
     let disposed = false;
-    const existingMessages = messagesRef.current.filter((m) => m.session_id === sessionId).length;
+    let retryCancel: (() => void) | null = null;
+    const owns = () => reattachTokenRef.current === token;
+    const active = () => !disposed && !signal.cancelled && owns();
+    const waitRetry = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          retryCancel = null;
+          resolve();
+        }, ms);
+        retryCancel = () => {
+          window.clearTimeout(timer);
+          retryCancel = null;
+          resolve();
+        };
+      });
 
-    void (initialRefreshRef.current ?? Promise.resolve())
-      .catch(() => undefined)
-      .then(async () => {
-        if (disposed || signal.cancelled) return;
+    void (async () => {
+      await (initialRefreshRef.current ?? Promise.resolve()).catch(() => undefined);
+      let attempt = 0;
+      let warned = false;
+      while (active()) {
+        let replaying = true;
+        const existingMessages = messagesRef.current.filter((m) => m.session_id === sessionId).length;
         try {
           const result = await attachAgUiSession({
             sessionId,
             existingMessageCount: existingMessages,
-            emit: applyEngineEvent,
+            emit: (event) => {
+              if (event.type === 'replay_complete') {
+                replaying = false;
+                return;
+              }
+              applyEngineEvent(event, { silent: replaying });
+            },
             signal,
           });
-          if (disposed || signal.cancelled) return;
-          if (result !== 'finished') {
-            // 后端已无活动运行或流提前结束：重新拉取快照并在本地收尾（不向后端发中断）。
-            await refreshSession(sessionId);
-            if (disposed || signal.cancelled) return;
-            interruptSession(sessionId);
+          if (!active()) return;
+          if (result === 'finished') return;
+          if (result === 'inactive') {
+            const refreshed = await refreshSession(sessionId);
+            if (!active()) return;
+            if (refreshed) {
+              interruptSession(sessionId);
+              return;
+            }
+          } else if (!warned) {
+            warned = true;
+            toast('输出连接中断，正在重连…');
           }
         } catch (err) {
-          if (disposed || signal.cancelled) return;
+          if (!active()) return;
           if (err instanceof RemoteHttpError && err.status === 404) {
-            await refreshSession(sessionId);
-            if (disposed || signal.cancelled) return;
-            interruptSession(sessionId);
-            return;
+            const refreshed = await refreshSession(sessionId);
+            if (!active()) return;
+            if (refreshed) {
+              interruptSession(sessionId);
+              return;
+            }
+          } else if (!warned) {
+            warned = true;
+            toast('输出连接中断，正在重连…', {
+              description: err instanceof Error ? err.message : String(err),
+            });
           }
-          toast('重新连接输出失败', {
-            description: err instanceof Error ? err.message : String(err),
-          });
         }
-      })
-      .finally(() => {
-        if (signalRef.current === signal) {
-          signalRef.current = null;
-          setRunActive(false);
-        }
-        reattachRef.current = false;
-      });
-
-    return () => {
-      disposed = true;
-      signal.cancelled = true;
+        attempt += 1;
+        const delay = Math.min(400 * 2 ** Math.min(attempt - 1, 4), 4000);
+        await waitRetry(delay);
+      }
+    })().finally(() => {
       if (signalRef.current === signal) {
         signalRef.current = null;
         setRunActive(false);
       }
-      reattachRef.current = false;
+      if (owns()) reattachTokenRef.current = 0;
+    });
+
+    return () => {
+      disposed = true;
+      signal.cancelled = true;
+      retryCancel?.();
+      if (signalRef.current === signal) {
+        signalRef.current = null;
+        setRunActive(false);
+      }
+      if (owns()) reattachTokenRef.current = 0;
     };
   }, [
     session?.id,
@@ -459,13 +499,18 @@ export default function SessionPage() {
       const firstUserMessage = !state.messages.some(
         (m) => m.session_id === sessionId && m.role === 'user',
       );
+      pendingLocalRunRef.current = true;
       addUserMessage(sessionId, clean);
       // Wait for the user message to land in the store before measuring offsets.
       window.setTimeout(() => {
         const existingMessages =
           state.messages.filter((m) => m.session_id === sessionId).length + 1;
         const existingTasks = state.tasks.filter((t) => t.session_id === sessionId).length;
-        launchRun(clean, existingMessages, existingTasks, undefined, firstUserMessage);
+        try {
+          launchRun(clean, existingMessages, existingTasks, undefined, firstUserMessage);
+        } finally {
+          pendingLocalRunRef.current = false;
+        }
       }, 0);
     },
     [sessionId, session, state.messages, state.tasks, addUserMessage, launchRun],

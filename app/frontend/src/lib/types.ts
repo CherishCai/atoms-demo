@@ -251,6 +251,7 @@ export type EngineEvent =
   | { type: 'message_start'; message: Message }
   | { type: 'message_delta'; message_id: string; delta: string }
   | { type: 'thinking_delta'; message_id: string; delta: string }
+  | { type: 'replay_complete' }
   | { type: 'message_end'; message_id: string; kind?: Message['kind'] }
   | { type: 'question_update'; message_id: string; question: Clarification }
   | { type: 'assignment_update'; message_id: string; assignment: Assignment }

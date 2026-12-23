@@ -85,6 +85,13 @@ describe('AgUiDecoder core events', () => {
     ]);
   });
 
+  it('maps replay_complete CUSTOM marker to a replay_complete event', () => {
+    const d = decoder();
+    expect(
+      d.push({ type: 'CUSTOM', name: AGUI_CUSTOM.replayComplete, value: {} }),
+    ).toEqual([{ type: 'replay_complete' }]);
+  });
+
   it('ignores unknown events and custom payloads', () => {
     const d = decoder();
     expect(d.push({ type: 'CUSTOM', name: 'nope', value: {} })).toEqual([]);

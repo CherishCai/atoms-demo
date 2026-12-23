@@ -596,7 +596,7 @@ interface WorkspaceContextValue {
   /** Adds a message to the session queue while a run is active. */
   enqueueMessage: (sessionId: string, content: string) => QueuedMessage;
   removeQueued: (id: string) => void;
-  applyEngineEvent: (event: EngineEvent) => void;
+  applyEngineEvent: (event: EngineEvent, options?: { silent?: boolean }) => void;
   /** Opens a file artifact in the code panel (adds a tab and focuses it). */
   openFile: (sessionId: string, fileId: string) => void;
   closeEditor: () => void;
@@ -609,8 +609,8 @@ interface WorkspaceContextValue {
   /** 记录一次后端回退：显示提示条并弹出 toast。 */
   notifyRemoteFallback: (reason: string) => void;
   dismissRemoteFallback: () => void;
-  /** 远端模式：拉取指定会话的消息 / 任务 / 文件 / 步骤 / 运行记录并写入本地状态。 */
-  refreshSession: (sessionId: string) => Promise<void>;
+  /** 远端模式：拉取指定会话的消息 / 任务 / 文件 / 步骤 / 运行记录并写入本地状态；成功返回 true。 */
+  refreshSession: (sessionId: string) => Promise<boolean>;
   /** 远端模式：从后端重新拉取项目与会话列表，并刷新当前会话详情。 */
   refreshRemoteWorkspace: () => Promise<void>;
   /** 远端模式初始水合是否进行中（用于页面显示加载占位，避免闪现空状态）。 */
@@ -684,15 +684,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshSession = useCallback(
-    async (sessionId: string) => {
-      if (!isRemoteDataEnabled() || !remoteOperational()) return;
+    async (sessionId: string): Promise<boolean> => {
+      if (!isRemoteDataEnabled() || !remoteOperational()) return false;
       try {
         await loadSessionIntoStore(sessionId);
+        return true;
       } catch (err) {
-        if (isRemoteNotFound(err)) return;
+        if (isRemoteNotFound(err)) return false;
         const reason = remoteErrorMessage(err);
         markBackendDegraded(reason);
         notifyRemoteFallback(reason);
+        return false;
       }
     },
     [loadSessionIntoStore, notifyRemoteFallback],
@@ -708,11 +710,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     try {
       const [projects, sessions] = await Promise.all([listProjectsRemote(), listSessionsRemote()]);
-      const candidate = stateRef.current.active_session_id;
       dispatch({ type: 'hydrate_remote', projects, sessions });
-      if (candidate && sessions.some((s) => s.id === candidate)) {
-        await loadSessionIntoStore(candidate);
-      }
     } catch (err) {
       const reason = remoteErrorMessage(err);
       markBackendDegraded(reason);
@@ -902,7 +900,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'set_active_session', id });
   }, []);
 
-  const applyEngineEvent = useCallback((event: EngineEvent) => {
+  const applyEngineEvent = useCallback((event: EngineEvent, options?: { silent?: boolean }) => {
+    if (options?.silent) {
+      // 重放历史事件只恢复数据，不重复触发通知、编辑器弹窗或会话排序副作用。
+      if (event.type === 'warning' || event.type === 'editor_open' || event.type === 'session_title') {
+        return;
+      }
+    }
     if (event.type === 'warning') {
       // 非终止告警：工具循环触达上限会明确提示终止原因，其余阶段回退告警沿用原提示；不改会话状态。
       const terminated = event.message.includes('工具调用已终止');

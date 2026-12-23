@@ -248,6 +248,29 @@ describe('workspace applyEngineEvent', () => {
     expect(msg.segments?.[3].content).toBe('后续');
   });
 
+  it('skips toast, editor and title side effects for silent replay events', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const before = result.current.state.sessions.find((s) => s.id === 'ses_demo')!;
+    act(() => {
+      result.current.applyEngineEvent(
+        { type: 'editor_open', session_id: 'ses_demo', file_id: 'fil_demo_research' },
+        { silent: true },
+      );
+      result.current.applyEngineEvent(
+        { type: 'warning', message: '工具调用已终止：达到上限' },
+        { silent: true },
+      );
+      result.current.applyEngineEvent(
+        { type: 'session_title', session_id: 'ses_demo', title: '重放标题', source: 'llm' },
+        { silent: true },
+      );
+    });
+    expect(result.current.state.editor).toBeNull();
+    const after = result.current.state.sessions.find((s) => s.id === 'ses_demo')!;
+    expect(after.title).toBe(before.title);
+    expect(after.updated_at).toBe(before.updated_at);
+  });
+
   it('updates question and assignment cards', () => {
     const { result } = renderHook(() => useWorkspace(), { wrapper });
     act(() => {

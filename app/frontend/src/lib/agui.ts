@@ -45,6 +45,7 @@ export const AGUI_CUSTOM = {
   assignmentUpdate: 'assignment_update',
   toolUpdate: 'tool_update',
   thinkingDelta: 'thinking_delta',
+  replayComplete: 'replay_complete',
   taskUpdate: 'task_update',
   fileCreated: 'file_created',
   fileDelta: 'file_delta',
@@ -271,6 +272,10 @@ export class AgUiDecoder {
         if (typeof v.messageId === 'string' && typeof v.delta === 'string') {
           out.push({ type: 'thinking_delta', message_id: v.messageId, delta: v.delta });
         }
+        break;
+      }
+      case AGUI_CUSTOM.replayComplete: {
+        out.push({ type: 'replay_complete' });
         break;
       }
       case AGUI_CUSTOM.taskUpdate: {
