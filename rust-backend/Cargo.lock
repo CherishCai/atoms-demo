@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "adk-agent"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19fbe3fc17cbeadc3b244220d626d8a4b96c69e17275af17afcbd0dba65b8657"
+checksum = "8926400b6e2ae0436aaae58e4707fd61e62cb9a6f24e175b719431d57fcb21b0"
 dependencies = [
  "adk-core",
  "adk-telemetry",
@@ -26,9 +26,9 @@ dependencies = [
 
 [[package]]
 name = "adk-core"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a0e6f02fa2402231c31edbd492fa72b124948d2e1030751cf19f2ce79ada932"
+checksum = "11e27cb1fcac5c51ce3bc3d12d758bced394187bdcfbcf41ff4af8f495de90ea"
 dependencies = [
  "async-trait",
  "chrono",
@@ -45,9 +45,9 @@ dependencies = [
 
 [[package]]
 name = "adk-devtools"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c7813a7047a6b9c2866e380b60ca58532ffacf12b96bebc6a155eb764dc1927"
+checksum = "0bf5f9d16ebee4ca98f61f2fca5e4f63bca1837c06a61779b570a12b079b582d"
 dependencies = [
  "adk-core",
  "adk-sandbox",
@@ -66,9 +66,9 @@ dependencies = [
 
 [[package]]
 name = "adk-gemini"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "752956546400ab8921a43d35a6c240b4de41c54983ba7825a248e7742aebdd70"
+checksum = "4efc3ae8dd5b1b01a564019bf0ca9f0f4d1690cdc7b0bf3c27d8e9823c168fc7"
 dependencies = [
  "adk-core",
  "async-stream",
@@ -90,9 +90,9 @@ dependencies = [
 
 [[package]]
 name = "adk-managed"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fc3eb439f37fcbd20b4fa585f0d313bf8cd25610f23bb4fd2f0def89c579cb4"
+checksum = "2ed9f663a8282abbc00204c0aa254eb6750b31b2779334ab04bb6625e129a7c7"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -119,9 +119,9 @@ dependencies = [
 
 [[package]]
 name = "adk-model"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5465436843690159c42dbd357d3decb3f4aab24d629e8bde1680d17c5a195946"
+checksum = "261276563537bdeba920141b06a67f0d149bc619b2b9d7c3b94813ed49235e84"
 dependencies = [
  "adk-core",
  "adk-gemini",
@@ -145,9 +145,9 @@ dependencies = [
 
 [[package]]
 name = "adk-runner"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b568e961dabf8e837f2d21febd22f3291085c4b7f867f9436408f6f3bbb8986"
+checksum = "83c3588cebf49b648a2130518252a5a5c8bab70763570ffd9cfed5fbd1b0e6ef"
 dependencies = [
  "adk-core",
  "adk-session",
@@ -166,9 +166,9 @@ dependencies = [
 
 [[package]]
 name = "adk-rust"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5c9d590e42ee50040bfe977e014c98e0bff24f2024f8064d96f25155c93d59b"
+checksum = "40d021f46b34233e937e4a4c9c7177f66a2c67185e9aa402abc64c50366146d7"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -187,9 +187,9 @@ dependencies = [
 
 [[package]]
 name = "adk-rust-macros"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98119d9c3aa02110c411ea9297b9329859f23c9b793f3816ae03740f5443057f"
+checksum = "82c1ab5193b87cbf18ef300359d593d4df51b57cd0bb41b93ce2b510ce72dcc6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -198,9 +198,9 @@ dependencies = [
 
 [[package]]
 name = "adk-sandbox"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c626c85958b901b47b3e7cc35a46dd4b88db036b7b2aca7e348f0141a56627b"
+checksum = "427c57c00cfc6a6d03345852b2a7bce14976ee7058498c11951fb8abab4bf154"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -217,9 +217,9 @@ dependencies = [
 
 [[package]]
 name = "adk-session"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b09d103f1f59056ad36d03fcaefcdaa402d7fa54f529de86ef74e1d692263c6"
+checksum = "8082545711ce3076b2a3f1ada15de3d67d317272114a67e207077dcdbf88831e"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -232,9 +232,9 @@ dependencies = [
 
 [[package]]
 name = "adk-telemetry"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc1f38228791a710cc2d39c0bdd1688512cc194a9042d468006d4902a69a242f"
+checksum = "6aaa9af091ae29fb5d9abfa4c6576c2c14ad7c24305f0efadec2c9087bd88d8a"
 dependencies = [
  "thiserror",
  "tracing",
@@ -243,9 +243,9 @@ dependencies = [
 
 [[package]]
 name = "adk-tool"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b0def1d8290d82ce9a2c6ec6f7f752bafa07de8dfb2869504f2a771012ea1d7"
+checksum = "1257ae644c64ce1ae2d20e8ef081fa5aa8a072d8493b1da4501c8359b81bcc05"
 dependencies = [
  "adk-core",
  "adk-rust-macros",
@@ -2991,18 +2991,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3395,12 +3395,14 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "walkdir"
-version = "2.5.1"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
 dependencies = [
+ "cc",
+ "libc",
  "same-file",
- "winapi-util",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
