@@ -5,7 +5,7 @@
 
 ## 1. 结论
 
-- 后端已在 Rust 1.100.1 环境完成编译，`cargo test` 共 119 项全部通过（86 单元 + 5 组集成测试）。
+- 后端已在 Rust 1.100.1 环境完成编译，`cargo test` 共 121 项全部通过（86 单元 + 6 组集成测试）。
 - 真实模型对接已实跑：通过 OpenAI 兼容接口调用 `deepseek-v4.1-flash`，模型生成任务计划与 4 个交付文件（Python 需求生成 `.py`），无回退 `warning`，生成的脚本在 Podman 沙箱容器中运行成功。
 - 真实容器沙箱已实机通过：Podman + `rust:1-bookworm` 镜像内 `python3`（3.11.2）、`rustc`（1.100.1）、`cargo`（1.100.1）均可用，`.py` 产物按默认命令 `python3 '<path>'` 执行成功，删除会话可回收容器。
 - 前端类型检查通过，`tests/unit` + `tests/integration` 共 22 个文件 247 项全部通过。
@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 后端构建 | `cd rust-backend && cargo build` | 通过（Rust 1.100.1） |
 | 后端单元测试 | `cargo test --lib` | 86 项通过 |
-| 后端集成测试 | `cargo test`（`agui_stream` / `interaction` / `llm_artifacts` / `rest_api` / `sandbox_api`） | 7 + 3 + 4 + 12 + 7 项全部通过 |
+| 后端集成测试 | `cargo test`（`agent_tools` / `agui_stream` / `interaction` / `llm_artifacts` / `rest_api` / `sandbox_api`） | 2 + 7 + 3 + 4 + 12 + 7 项全部通过 |
 | 真实容器沙箱 | `ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api run_python_artifact_in_real_container_when_enabled` | 通过（Podman + `rust:1-bookworm`，`.py` 运行、`python3` / `rustc` 检查、容器回收） |
 | 真实模型联调 | OpenAI 兼容接口 + `deepseek-v4.1-flash`，两轮 Python 需求 | 通过：生成 `todo_cli.py`、`scripts/sales_stats.py` 与 `docs/*.md`；脚本在容器内输出正确结果；标题 `source=llm`；无 `warning` / `error` |
 | 前端类型检查 | `pnpm run typecheck` | 通过 |
@@ -24,6 +24,8 @@
 | 前端 lint / build / Playwright e2e | `pnpm run lint` / `build` / `test:e2e`（本地 mock 演示引擎） | 既有记录通过；本轮未改动前端业务代码，未重跑 |
 
 ## 3. 自动化覆盖明细
+
+- `tests/agent_tools.rs`：脚本化 FunctionCall 驱动 4 个工具，校验工具声明、`tool_update` 卡片、文件落库与事件、`FunctionResponse` 回传及错误（命令拒绝 / 文件不存在 / 路径穿越清洗）。
 
 - `tests/interaction.rs`：交互式提问等待 / 回答（选非默认选项、跳过修复复检轮）、回答接口校验错误，以及同一会话的多轮追问（不重跑提问 / 拆解 / 分派 / 产物生成，不新增任务 / 文件 / 步骤）。
 
@@ -42,7 +44,7 @@
 
 ## 4. 当前限制
 
-- 真实模型模式固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），修复复检轮与多轮追问轮不改写产物文件；模型调用串行执行，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
+- 真实模型模式首轮固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），首轮生成阶段不调用工具；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；模型调用串行执行，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
 - 真实 LLM 依赖外部 OpenAI 兼容服务；失败时按级别回退演示计划 / 占位内容 / 演示文案并发送非终止 `warning`。
 - 前端自动化 e2e 仍覆盖本地演示引擎；真实后端链路通过后端集成测试与接口级实测验证，尚未接入浏览器自动化 e2e。
 - 沙箱为演示级隔离（单会话单容器、命令级白名单、无交互式 PTY）；运行时或镜像不可用时自动回退模拟运行。

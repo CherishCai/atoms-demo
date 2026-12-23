@@ -189,6 +189,8 @@
 
 交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；第一张提问的方向写入规划提示词，第二张追问选择 `opt_note` / `opt_ship` 时跳过修复复检轮。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话、已产出文件与任务上下文直接回复（不重跑提问 / 拆解 / 分派，不新增任务 / 文件 / 步骤）。
 
+真实模型工具调用（`src/agent_tools.rs`）：修复复检轮与多轮追问轮通过 OpenAI 兼容 function calling 声明 `list_files` / `read_file` / `write_file` / `run_command` 四个工具，最多 8 轮；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码；结果以 `FunctionResponse` 回传模型继续推理。首轮调研 / 写作 / 编码 / 评审阶段不调用工具。
+
 真实模型模式的任务计划与产物（`src/planner.rs`）：主控模型输出 4 个任务及交付文件路径（JSON），`parse_plans` 按固定角色顺序归一化并对路径做去除 `..` / 非法字符清洗；各角色模型直接生成文件正文（`generate_deliverable_content`，代码文件剥离外层代码块围栏），工具调用目标与 `python3 -m py_compile '<path>'` / `node --check '<path>'` 等检查命令随计划替换。计划解析失败回退演示计划、文件生成失败写入对应语言注释的占位内容，均发送非终止 `warning`。
 
 两种模式的编排流程、事件与落库一致。真实模型模式下某个阶段调用失败时，会发送**非终止**的 `warning` 事件（`CUSTOM name="warning"`）并在该阶段回退为演示文案，整轮协作继续完成；只有致命错误才发送终止性的 `error` 事件（`RUN_ERROR`），并先把会话状态从 `running` 回收为 `idle`、进行中的任务/步骤回落为 `pending`、流式消息标记为 `error`、流式文件归位为 `done`。`warning` 由前端以非阻塞 toast 轻提示展示，不改变会话状态。请求示例：
