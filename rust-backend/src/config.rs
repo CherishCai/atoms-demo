@@ -42,6 +42,8 @@ pub struct Config {
     pub sandbox_cpus: String,
     /// 宿主机沙箱工作目录（按会话分子目录挂载到容器 /workspace）。
     pub sandbox_workdir: String,
+    /// 共享 npm 缓存目录（挂载到所有沙箱容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，跨会话复用依赖缓存）。
+    pub sandbox_npm_cache_dir: String,
     /// `/api/config` 下发给前端的 AG-UI 端点；托管前端且留空时按请求 Host 自动推导同源端点。
     pub agui_endpoint: String,
     /// 前端构建产物目录（`pnpm run build` 的 `dist/`）；目录下存在 `index.html` 时由后端直接托管。
@@ -113,6 +115,10 @@ impl Config {
             sandbox_memory: env_or("SANDBOX_MEMORY", "512m"),
             sandbox_cpus: env_or("SANDBOX_CPUS", "1"),
             sandbox_workdir: env_or("SANDBOX_WORKDIR", "data/sandboxes"),
+            // 显式留空可禁用共享缓存；未设置时使用默认目录。
+            sandbox_npm_cache_dir: lookup("SANDBOX_NPM_CACHE_DIR")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|| "data/npm-cache".to_string()),
             agui_endpoint: env_or("AGUI_ENDPOINT", ""),
             frontend_dist: env_or("FRONTEND_DIST", DEFAULT_FRONTEND_DIST),
         }
@@ -154,6 +160,7 @@ mod tests {
         assert_eq!(cfg.sandbox_memory, "512m");
         assert_eq!(cfg.sandbox_cpus, "1");
         assert_eq!(cfg.sandbox_workdir, "data/sandboxes");
+        assert_eq!(cfg.sandbox_npm_cache_dir, "data/npm-cache");
         assert_eq!(cfg.agui_endpoint, "");
         assert_eq!(cfg.frontend_dist, "../app/frontend/dist");
     }
@@ -196,6 +203,7 @@ mod tests {
             ("SANDBOX_MEMORY", "256m"),
             ("SANDBOX_CPUS", "2"),
             ("SANDBOX_WORKDIR", "/tmp/sandboxes"),
+            ("SANDBOX_NPM_CACHE_DIR", "/tmp/atoms-npm-cache"),
             ("AGUI_ENDPOINT", "http://127.0.0.1:8080/api/ag-ui/"),
             ("FRONTEND_DIST", "/srv/atoms/dist"),
         ]);
@@ -218,6 +226,7 @@ mod tests {
         assert_eq!(cfg.sandbox_memory, "256m");
         assert_eq!(cfg.sandbox_cpus, "2");
         assert_eq!(cfg.sandbox_workdir, "/tmp/sandboxes");
+        assert_eq!(cfg.sandbox_npm_cache_dir, "/tmp/atoms-npm-cache");
         assert_eq!(cfg.agui_endpoint, "http://127.0.0.1:8080/api/ag-ui/");
         assert_eq!(cfg.frontend_dist, "/srv/atoms/dist");
     }

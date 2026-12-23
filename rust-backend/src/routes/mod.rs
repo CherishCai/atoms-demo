@@ -18,6 +18,7 @@ use crate::models::{
     TerminalRequest, TitleRequest, UpdateMessage, UpdateProject, UpdateSession, UpdateTask,
 };
 use crate::orchestrator;
+use crate::preview::{self, PreviewStatus};
 use crate::questions::{self, Answer, AnswerKind};
 use crate::repo;
 use crate::sandbox;
@@ -73,6 +74,13 @@ pub fn api_router() -> Router<AppState> {
         .route("/sessions/{id}/run", post(run_session_artifact))
         // Interactive terminal (SSE streaming; POST a command and read output frames)
         .route("/sessions/{id}/terminal", post(terminal_command))
+        // Static preview (route A): build / status / cleanup + same-origin static hosting
+        .route(
+            "/sessions/{id}/preview",
+            get(get_preview).post(start_preview).delete(delete_preview),
+        )
+        .route("/sessions/{id}/preview/", get(preview_index))
+        .route("/sessions/{id}/preview/{*path}", get(preview_file))
 }
 
 // ===================== SSE 流式协作 =====================
@@ -305,6 +313,10 @@ async fn delete_project(
     repo::delete_project(&st.pool, &id).await?;
     for session in sessions {
         sandbox::remove_container(st.runtime, &session.id).await;
+        sandbox::remove_session_workdir(&st.config, &session.id);
+        if let Ok(mut previews) = st.previews.lock() {
+            previews.remove(&session.id);
+        }
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -359,8 +371,12 @@ async fn delete_session(
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
     repo::delete_session(&st.pool, &id).await?;
-    // run_records 随会话 ON DELETE CASCADE 清理，这里回收对应的会话容器。
+    // run_records 随会话 ON DELETE CASCADE 清理，这里回收对应的会话容器、宿主机沙箱 / 预览目录与内存态。
     sandbox::remove_container(st.runtime, &id).await;
+    sandbox::remove_session_workdir(&st.config, &id);
+    if let Ok(mut previews) = st.previews.lock() {
+        previews.remove(&id);
+    }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -769,4 +785,206 @@ async fn terminal_command(
         ));
     };
     Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response())
+}
+
+// ===================== 静态预览（路线 A） =====================
+
+/// `GET /api/sessions/{id}/preview`：读取预览状态（内存态优先，重启后回退磁盘元数据）。
+async fn get_preview(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PreviewStatus>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    let cached = st.previews.lock().ok().and_then(|map| map.get(&id).cloned());
+    Ok(Json(match cached {
+        Some(status) => status,
+        None => preview::status_from_disk(&st.config, &id),
+    }))
+}
+
+/// 构建期间若请求被取消 / 提前返回，自动清理 `building` 状态，避免会话永久返回 409。
+struct PreviewBuildGuard {
+    previews: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, PreviewStatus>>>,
+    session_id: String,
+    armed: bool,
+}
+
+impl Drop for PreviewBuildGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut map) = self.previews.lock() {
+            if map
+                .get(&self.session_id)
+                .map(|status| status.status == "building")
+                .unwrap_or(false)
+            {
+                map.remove(&self.session_id);
+            }
+        }
+    }
+}
+
+/// `POST /api/sessions/{id}/preview`：构建预览并同步返回最终状态（失败时 `status=failed` 且带日志）。
+///
+/// React 场景会以启用默认网络的容器执行 `npm install && npm run build`；
+/// 静态 HTML 场景直接复制文件到宿主机预览目录，不依赖容器。
+async fn start_preview(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PreviewStatus>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    {
+        let map = st
+            .previews
+            .lock()
+            .map_err(|_| AppError::internal("preview state poisoned"))?;
+        if map.get(&id).map(|p| p.status == "building").unwrap_or(false) {
+            return Err(AppError::Conflict("preview is already building".into()));
+        }
+    }
+    if let Ok(mut map) = st.previews.lock() {
+        map.insert(id.clone(), PreviewStatus::building(&id, st.runtime));
+    }
+    let mut guard = PreviewBuildGuard {
+        previews: st.previews.clone(),
+        session_id: id.clone(),
+        armed: true,
+    };
+    let files = repo::list_files(&st.pool, &id).await?;
+    let mounted: Vec<(String, String)> = files
+        .iter()
+        .map(|f| (f.path.clone(), f.content.clone()))
+        .collect();
+    let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
+    let status = preview::build_preview(&st.config, st.runtime, &id, &mounted, &image).await;
+    if let Ok(mut map) = st.previews.lock() {
+        map.insert(id.clone(), status.clone());
+    }
+    guard.armed = false;
+    Ok(Json(status))
+}
+
+/// `DELETE /api/sessions/{id}/preview`：清理预览产物与状态（不删除会话文件与容器）。
+async fn delete_preview(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    {
+        let map = st
+            .previews
+            .lock()
+            .map_err(|_| AppError::internal("preview state poisoned"))?;
+        if map.get(&id).map(|p| p.status == "building").unwrap_or(false) {
+            return Err(AppError::Conflict("preview is still building".into()));
+        }
+    }
+    let root = preview::preview_root(&st.config, &id);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    if let Ok(mut map) = st.previews.lock() {
+        map.remove(&id);
+    }
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/sessions/{id}/preview/`：iframe 入口（等价于请求空路径）。
+async fn preview_index(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    preview_response(&st, &id, "").await
+}
+
+/// `GET /api/sessions/{id}/preview/{*path}`：托管构建后的静态资源（SPA 回退、路径穿越防护）。
+async fn preview_file(
+    State(st): State<AppState>,
+    Path((id, path)): Path<(String, String)>,
+) -> Response {
+    preview_response(&st, &id, &path).await
+}
+
+async fn preview_response(st: &AppState, id: &str, requested: &str) -> Response {
+    if repo::get_session(&st.pool, id).await.is_err() {
+        return plain_text(axum::http::StatusCode::NOT_FOUND, "session not found");
+    }
+    let Some(asset) = preview::asset_for(&st.config, id) else {
+        return plain_text(axum::http::StatusCode::NOT_FOUND, "preview not built");
+    };
+    let rel = requested.trim_start_matches('/');
+    if rel.is_empty() {
+        if asset.entry == "index.html" {
+            return serve_preview_file(&asset.root, &asset.root.join("index.html")).await;
+        }
+        let location = format!(
+            "/api/sessions/{id}/preview/{}",
+            preview::encode_path_for_url(&asset.entry)
+        );
+        return (
+            axum::http::StatusCode::FOUND,
+            [(axum::http::header::LOCATION, location)],
+        )
+            .into_response();
+    }
+    if rel.split('/').any(|segment| segment == ".." || segment == ".") || rel.contains('\\') {
+        return plain_text(axum::http::StatusCode::BAD_REQUEST, "invalid preview path");
+    }
+    let Some(target) = preview::resolve_relative_path(&asset.root, rel) else {
+        return plain_text(axum::http::StatusCode::NOT_FOUND, "not found");
+    };
+    if target.is_file() {
+        return serve_preview_file(&asset.root, &target).await;
+    }
+    if target.is_dir() {
+        let index = target.join("index.html");
+        if index.is_file() {
+            return serve_preview_file(&asset.root, &index).await;
+        }
+    }
+    // SPA 回退：无扩展名的前端路由回退到入口 HTML；静态资源缺失返回 404。
+    let last = rel.rsplit('/').next().unwrap_or(rel);
+    if !last.contains('.') {
+        let entry = preview::resolve_relative_path(&asset.root, &asset.entry)
+            .unwrap_or_else(|| asset.root.join("index.html"));
+        if entry.is_file() {
+            return serve_preview_file(&asset.root, &entry).await;
+        }
+    }
+    plain_text(axum::http::StatusCode::NOT_FOUND, "not found")
+}
+
+async fn serve_preview_file(root: &std::path::Path, target: &std::path::Path) -> Response {
+    let (Ok(root_canon), Ok(target_canon)) = (
+        tokio::fs::canonicalize(root).await,
+        tokio::fs::canonicalize(target).await,
+    ) else {
+        return plain_text(axum::http::StatusCode::NOT_FOUND, "not found");
+    };
+    if !target_canon.starts_with(&root_canon) {
+        return plain_text(axum::http::StatusCode::BAD_REQUEST, "invalid preview path");
+    }
+    match tokio::fs::read(&target_canon).await {
+        Ok(bytes) => {
+            let mime = preview::mime_for(&target_canon.to_string_lossy());
+            let mut response = ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response();
+            let headers = response.headers_mut();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            headers.insert(
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Err(_) => plain_text(axum::http::StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+fn plain_text(status: axum::http::StatusCode, message: &'static str) -> Response {
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        message,
+    )
+        .into_response()
 }

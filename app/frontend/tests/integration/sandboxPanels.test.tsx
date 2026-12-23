@@ -1,8 +1,9 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RunPanel } from '@/components/panel/RunPanel';
 import { TerminalPanel } from '@/components/panel/TerminalPanel';
 import { SandboxDock } from '@/components/panel/SandboxDock';
+import { PreviewPanel } from '@/components/panel/PreviewPanel';
 import type { RunRecord, TerminalLine } from '@/lib/types';
 
 const ts = '2026-01-01T00:00:00.000Z';
@@ -367,5 +368,144 @@ describe('SandboxDock', () => {
   it('hides the fullscreen button when no handler is provided', () => {
     render(<SandboxDock {...baseProps} />);
     expect(screen.queryByRole('button', { name: '全屏显示' })).not.toBeInTheDocument();
+  });
+
+  it('renders the preview tab and switches to it', () => {
+    const onTabChange = vi.fn();
+    render(
+      <SandboxDock
+        {...baseProps}
+        tab="preview"
+        sessionId="ses_1"
+        onTabChange={onTabChange}
+      />,
+    );
+    expect(screen.getByTestId('preview-panel')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /预览/ })).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(screen.getByRole('tab', { name: /运行输出/ }));
+    expect(onTabChange).toHaveBeenCalledWith('run');
+  });
+});
+
+describe('PreviewPanel', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('auto-loads the mock preview iframe and exposes toolbar actions', async () => {
+    const onClose = vi.fn();
+    render(<PreviewPanel sessionId="ses_1" onClose={onClose} />);
+    const iframe = await screen.findByTestId('preview-frame');
+    expect(screen.getByTestId('preview-status')).toHaveTextContent('预览就绪');
+    expect(iframe).toHaveAttribute('title', '应用预览');
+    expect(iframe.getAttribute('srcdoc')).toContain('React 应用预览');
+    expect(screen.getByRole('button', { name: '刷新预览' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '新窗口打开预览' })).toBeDisabled();
+    expect(screen.getByText('构建日志')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭预览面板' }));
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('polls while the backend reports a build in progress', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            session_id: 'ses_1',
+            status: 'building',
+            kind: '',
+            entry: null,
+            log: '',
+            error: null,
+            runtime: 'podman',
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            session_id: 'ses_1',
+            status: 'ready',
+            kind: 'react',
+            entry: 'index.html',
+            log: 'vite build ok',
+            error: null,
+            runtime: 'podman',
+          }),
+          { status: 200 },
+        ),
+      );
+
+    render(<PreviewPanel sessionId="ses_1" onClose={vi.fn()} />);
+    expect(await screen.findByTestId('preview-status')).toHaveTextContent('构建中');
+    const iframe = await screen.findByTestId('preview-frame', undefined, { timeout: 5_000 });
+    expect(screen.getByTestId('preview-status')).toHaveTextContent('预览就绪');
+    expect(iframe).toHaveAttribute(
+      'src',
+      'http://127.0.0.1:8080/api/sessions/ses_1/preview/',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a build failure with retry and can stop a ready preview', async () => {
+    const endpoint = 'http://127.0.0.1:8080/api/ag-ui';
+    vi.stubEnv('VITE_AGUI_ENDPOINT', endpoint);
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            session_id: 'ses_1',
+            status: 'failed',
+            kind: '',
+            entry: null,
+            log: 'npm ERR! network',
+            error: '预览构建失败（退出码 1）',
+            runtime: 'podman',
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            session_id: 'ses_1',
+            status: 'ready',
+            kind: 'react',
+            entry: 'index.html',
+            log: 'vite build ok',
+            error: null,
+            runtime: 'podman',
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    render(<PreviewPanel sessionId="ses_1" onClose={vi.fn()} />);
+    expect(await screen.findByText('预览构建失败（退出码 1）')).toBeInTheDocument();
+    expect(screen.getByText(/npm ERR! network/)).toBeInTheDocument();
+    expect(screen.getByTestId('preview-status')).toHaveTextContent('构建失败');
+
+    fireEvent.click(screen.getByRole('button', { name: '重试构建' }));
+    const iframe = await screen.findByTestId('preview-frame');
+    expect(screen.getByTestId('preview-status')).toHaveTextContent('预览就绪');
+    expect(iframe).toHaveAttribute(
+      'src',
+      'http://127.0.0.1:8080/api/sessions/ses_1/preview/',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '停止预览' }));
+    await waitFor(() => expect(screen.getByText('尚未构建预览')).toBeInTheDocument());
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/api/sessions/ses_1/preview',
+      expect.objectContaining({ method: 'DELETE' }),
+    );
+    vi.unstubAllEnvs();
   });
 });

@@ -1,16 +1,19 @@
-import { Maximize2, Minimize2, Play, SquareTerminal, X } from 'lucide-react';
+import { Eye, Maximize2, Minimize2, Play, SquareTerminal, X } from 'lucide-react';
 import type { RunRecord, TerminalLine } from '@/lib/types';
 import { sandboxLabel } from '@/lib/sandboxClient';
 import { cn } from '@/lib/utils';
+import { PreviewPanel } from './PreviewPanel';
 import { RunPanel, type RunCommandControls } from './RunPanel';
 import { TerminalPanel } from './TerminalPanel';
 
-export type DockTab = 'run' | 'terminal';
+export type DockTab = 'run' | 'terminal' | 'preview';
 
 interface SandboxDockProps {
   tab: DockTab;
   onTabChange: (tab: DockTab) => void;
   onClose: () => void;
+  /** Current session id (used by the preview tab). */
+  sessionId?: string;
   runs: RunRecord[];
   /** File name of the artifact that was last run (from `file_id`). */
   fileNameForRun: (run: RunRecord | null) => string | undefined;
@@ -40,6 +43,7 @@ export function SandboxDock({
   tab,
   onTabChange,
   onClose,
+  sessionId,
   runs,
   fileNameForRun,
   runBusy,
@@ -106,6 +110,22 @@ export function SandboxDock({
             <SquareTerminal className="h-3.5 w-3.5" aria-hidden />
             终端
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'preview'}
+            onClick={() => onTabChange('preview')}
+            className={cn(
+              'relative inline-flex items-center gap-1.5 px-3 text-[12.5px] font-medium transition-colors',
+              tab === 'preview' ? 'bg-[#1e1e1e] text-[#f3f3f3]' : 'text-[#9d9d9d] hover:text-white',
+            )}
+          >
+            {tab === 'preview' && (
+              <span aria-hidden className="absolute inset-x-0 top-0 h-[2px] bg-[#3b82f6]" />
+            )}
+            <Eye className="h-3.5 w-3.5" aria-hidden />
+            预览
+          </button>
         </div>
         <div className="ml-auto flex items-stretch">
           {onToggleFullscreen && (
@@ -145,7 +165,7 @@ export function SandboxDock({
             onClose={onClose}
             controls={runControls}
           />
-        ) : (
+        ) : tab === 'terminal' ? (
           <TerminalPanel
             lines={terminalLines}
             runtimeLabel={runtimeLabel}
@@ -156,6 +176,8 @@ export function SandboxDock({
             onClose={onClose}
             fullscreen={fullscreen}
           />
+        ) : (
+          <PreviewPanel sessionId={sessionId ?? ''} onClose={onClose} />
         )}
       </div>
     </section>

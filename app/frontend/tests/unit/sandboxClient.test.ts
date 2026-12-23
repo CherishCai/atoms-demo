@@ -1,5 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { composeRunCommand, defaultRunCommand, runArtifact, runTerminalCommand, sandboxLabel } from '@/lib/sandboxClient';
+import {
+  composeRunCommand,
+  defaultRunCommand,
+  fetchPreview,
+  mockPreviewHtml,
+  previewFrameUrl,
+  runArtifact,
+  runTerminalCommand,
+  sandboxLabel,
+  startPreview,
+  stopPreview,
+} from '@/lib/sandboxClient';
 import type { EngineEvent, FileArtifact, RunRecord } from '@/lib/types';
 
 const ts = '2026-01-01T00:00:00.000Z';
@@ -491,5 +502,76 @@ describe('remote backend unavailable fallback', () => {
 
     expect(onFallback).not.toHaveBeenCalled();
     expect(events.some((e) => e.type === 'terminal_done' && e.exit_code === 0)).toBe(true);
+  });
+});
+
+describe('preview client', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('returns a local demo preview when no backend endpoint is configured', async () => {
+    const fetched = await fetchPreview('ses_demo');
+    expect(fetched).toMatchObject({ session_id: 'ses_demo', status: 'ready', kind: 'mock' });
+    const started = await startPreview('ses_demo');
+    expect(started.status).toBe('ready');
+    await expect(stopPreview('ses_demo')).resolves.toBeUndefined();
+    expect(mockPreviewHtml()).toContain('React 应用预览');
+    expect(previewFrameUrl('ses_demo')).toBe('/api/sessions/ses_demo/preview/');
+  });
+
+  it('builds, reads and stops previews against the remote backend', async () => {
+    const endpoint = 'http://127.0.0.1:8080/api/ag-ui';
+    vi.stubEnv('VITE_AGUI_ENDPOINT', endpoint);
+    const payload = {
+      session_id: 'ses_demo',
+      status: 'ready',
+      kind: 'react',
+      entry: 'index.html',
+      log: 'vite build ok',
+      error: null,
+      runtime: 'podman',
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(JSON.stringify(payload), { status: 200 }));
+
+    const built = await startPreview('ses_demo');
+    expect(built).toMatchObject({ status: 'ready', kind: 'react', entry: 'index.html' });
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/api/sessions/ses_demo/preview',
+      expect.objectContaining({ method: 'POST' }),
+    );
+
+    const current = await fetchPreview('ses_demo');
+    expect(current.status).toBe('ready');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'http://127.0.0.1:8080/api/sessions/ses_demo/preview',
+      expect.objectContaining({ method: 'GET' }),
+    );
+
+    await stopPreview('ses_demo');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'http://127.0.0.1:8080/api/sessions/ses_demo/preview',
+      expect.objectContaining({ method: 'DELETE' }),
+    );
+    expect(previewFrameUrl('ses_demo')).toBe('http://127.0.0.1:8080/api/sessions/ses_demo/preview/');
+  });
+
+  it('surfaces the backend error message when preview start is rejected', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: { code: 'conflict', message: 'preview is already building' } }), {
+        status: 409,
+      }),
+    );
+    await expect(startPreview('ses_demo')).rejects.toThrow('preview is already building');
+  });
+
+  it('accepts 204 from the stop endpoint', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+    await expect(stopPreview('ses_demo')).resolves.toBeUndefined();
   });
 });

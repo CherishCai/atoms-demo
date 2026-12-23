@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ChevronDown,
   Download,
+  Eye,
   FileJson,
   FileText,
   FolderKanban,
@@ -859,6 +860,29 @@ export default function SessionPage() {
                 <button
                   type="button"
                   onClick={() => {
+                    if (dockTab === 'preview') {
+                      setDockTab(null);
+                      setDockFullscreen(false);
+                    } else {
+                      setMobilePanel(null);
+                      setDockTab('preview');
+                    }
+                  }}
+                  className={cn(
+                    'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12.5px] font-medium transition-colors',
+                    dockTab === 'preview'
+                      ? 'border-ink bg-ink text-white'
+                      : 'border-line bg-surface text-ink-muted hover:text-ink',
+                  )}
+                  aria-label="打开预览"
+                  aria-pressed={dockTab === 'preview'}
+                >
+                  <Eye className="h-3.5 w-3.5" aria-hidden />
+                  <span className="hidden sm:inline">预览</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     if (dockTab === 'terminal') {
                       setDockTab(null);
                     } else {
@@ -1014,6 +1038,7 @@ export default function SessionPage() {
                   setDockFullscreen(false);
                   setDockTab(null);
                 }}
+                sessionId={sessionId}
                 runs={runs}
                 fileNameForRun={(run) => files.find((f) => f.id === run?.file_id)?.name}
                 runBusy={runBusy}

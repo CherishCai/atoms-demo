@@ -319,17 +319,38 @@ fn container_name(session_id: &str) -> String {
     format!("atoms-sbx-{}", session_id.replace(|c: char| !c.is_ascii_alphanumeric(), ""))
 }
 
-fn host_workdir(config: &Config, session_id: &str) -> String {
-    let base = std::path::Path::new(config.sandbox_workdir.trim_end_matches('/'));
+fn absolute_host_path(raw: &str) -> std::path::PathBuf {
+    let base = std::path::Path::new(raw.trim().trim_end_matches('/'));
     // 挂载源必须是宿主机绝对路径，否则 podman/docker 会把相对路径当作命名卷。
-    let abs = if base.is_absolute() {
+    if base.is_absolute() {
         base.to_path_buf()
     } else {
         std::env::current_dir()
             .map(|dir| dir.join(base))
             .unwrap_or_else(|_| base.to_path_buf())
-    };
-    abs.join(session_id).to_string_lossy().into_owned()
+    }
+}
+
+pub fn host_workdir(config: &Config, session_id: &str) -> String {
+    absolute_host_path(&config.sandbox_workdir)
+        .join(session_id)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// 共享 npm 缓存目录的宿主机绝对路径（`SANDBOX_NPM_CACHE_DIR` 留空时禁用共享缓存）。
+pub fn host_npm_cache_dir(config: &Config) -> Option<String> {
+    let raw = config.sandbox_npm_cache_dir.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(absolute_host_path(raw).to_string_lossy().into_owned())
+    }
+}
+
+/// 会话预览工作目录（宿主机侧，位于容器挂载目录内，容器内对应 `/workspace/.preview`）。
+pub fn preview_root_dir(config: &Config, session_id: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(host_workdir(config, session_id)).join(".preview")
 }
 
 /// 网络模式标签值：默认 `none`（`--network none`），开启 `SANDBOX_NETWORK_ENABLED` 后为 `default`（运行时默认网络）。
@@ -360,6 +381,36 @@ pub async fn ensure_container(
     files: &[(String, String)],
     image: &str,
 ) -> Result<Option<String>, String> {
+    ensure_container_with_network(
+        config,
+        runtime,
+        session_id,
+        files,
+        image,
+        config.sandbox_network_enabled,
+    )
+    .await
+}
+
+/// 预览构建专用：无论全局网络开关如何，都以默认网络创建/复用容器，供 `npm install` 拉取依赖。
+pub async fn ensure_preview_container(
+    config: &Config,
+    runtime: Runtime,
+    session_id: &str,
+    files: &[(String, String)],
+    image: &str,
+) -> Result<Option<String>, String> {
+    ensure_container_with_network(config, runtime, session_id, files, image, true).await
+}
+
+async fn ensure_container_with_network(
+    config: &Config,
+    runtime: Runtime,
+    session_id: &str,
+    files: &[(String, String)],
+    image: &str,
+    network_enabled: bool,
+) -> Result<Option<String>, String> {
     if runtime == Runtime::Simulated {
         return Ok(None);
     }
@@ -375,7 +426,16 @@ pub async fn ensure_container(
     } else {
         image
     };
-    match ensure_container_with_image(config, runtime, session_id, files, effective_image).await {
+    match ensure_container_with_image(
+        config,
+        runtime,
+        session_id,
+        files,
+        effective_image,
+        network_enabled,
+    )
+    .await
+    {
         Ok(container) => Ok(container),
         Err(err) if effective_image != config.sandbox_image.as_str() => {
             tracing::warn!(
@@ -388,6 +448,7 @@ pub async fn ensure_container(
                 session_id,
                 files,
                 config.sandbox_image.as_str(),
+                network_enabled,
             )
             .await
         }
@@ -410,6 +471,7 @@ async fn ensure_container_with_image(
     session_id: &str,
     files: &[(String, String)],
     image: &str,
+    network_enabled: bool,
 ) -> Result<Option<String>, String> {
     if runtime == Runtime::Simulated {
         return Ok(None);
@@ -427,8 +489,13 @@ async fn ensure_container_with_image(
         }
         let _ = std::fs::write(&target, content);
     }
-    // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式是否与当前配置一致。
-    let network_mode = network_mode_label(config);
+    // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存是否与当前配置一致。
+    let network_mode = if network_enabled { "default" } else { network_mode_label(config) };
+    let npm_cache_dir = host_npm_cache_dir(config);
+    if let Some(dir) = npm_cache_dir.as_deref() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建共享 npm 缓存目录失败: {e}"))?;
+    }
+    let cache_label_value = npm_cache_dir.as_deref().unwrap_or("");
     let running = Command::new(bin)
         .args(["inspect", "-f", "{{.State.Running}}", name.as_str()])
         .output()
@@ -440,20 +507,30 @@ async fn ensure_container_with_image(
     if running {
         let current_image = container_label(bin, &name, "atoms.image").await;
         let current_network = container_label(bin, &name, "atoms.network").await;
-        if current_image == image && current_network == network_mode {
+        let current_cache = container_label(bin, &name, "atoms.npm_cache").await;
+        if current_image == image
+            && current_network == network_mode
+            && current_cache == cache_label_value
+        {
             return Ok(Some(name));
         }
         tracing::info!(
-            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?}，期望 {image} / {network_mode}），重建容器",
+            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?} / npm 缓存 {:?}，期望 {image} / {network_mode} / {:?}），重建容器",
             current_image,
-            current_network
+            current_network,
+            current_cache,
+            cache_label_value
         );
     }
     // 清理已停止或配置不一致的同名容器后重新创建。
     let _ = Command::new(bin).args(["rm", "-f", name.as_str()]).output().await;
     let mount = format!("{host_dir}:/workspace");
+    let cache_mount = npm_cache_dir
+        .as_deref()
+        .map(|dir| format!("{dir}:/npm-cache"));
     let image_label = format!("atoms.image={image}");
     let network_label = format!("atoms.network={network_mode}");
+    let cache_label = format!("atoms.npm_cache={cache_label_value}");
     let mut args: Vec<&str> = vec![
         "run",
         "-d",
@@ -470,7 +547,10 @@ async fn ensure_container_with_image(
         "--pids-limit",
         "256",
     ];
-    if !config.sandbox_network_enabled {
+    if let Some(cache_mount) = cache_mount.as_deref() {
+        args.extend(["-v", cache_mount, "--env", "NPM_CONFIG_CACHE=/npm-cache"]);
+    }
+    if network_mode == "none" {
         args.extend(["--network", "none"]);
     }
     args.extend([
@@ -480,6 +560,8 @@ async fn ensure_container_with_image(
         image_label.as_str(),
         "--label",
         network_label.as_str(),
+        "--label",
+        cache_label.as_str(),
         image,
         "sleep",
         "infinity",
@@ -677,6 +759,19 @@ pub async fn remove_container(runtime: Runtime, session_id: &str) {
     }
     let name = container_name(session_id);
     let _ = Command::new(runtime.as_str()).args(["rm", "-f", name.as_str()]).output().await;
+}
+
+/// 清理会话在宿主机上的沙箱与预览目录（含 `.preview` 与 node_modules）；非法会话 id 直接跳过。
+pub fn remove_session_workdir(config: &Config, session_id: &str) {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || session_id.contains('/')
+        || session_id.contains('\\')
+    {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(host_workdir(config, session_id));
 }
 
 #[cfg(test)]
@@ -909,6 +1004,20 @@ mod tests {
             network_mode_label(&config_from(&[("SANDBOX_NETWORK_ENABLED", "false")])),
             "none"
         );
+    }
+
+    #[test]
+    fn host_npm_cache_dir_is_shared_absolute_and_optional() {
+        let explicit = config_from(&[("SANDBOX_NPM_CACHE_DIR", "/tmp/atoms-shared-npm-cache/")]);
+        assert_eq!(
+            host_npm_cache_dir(&explicit).as_deref(),
+            Some("/tmp/atoms-shared-npm-cache")
+        );
+        let disabled = config_from(&[("SANDBOX_NPM_CACHE_DIR", "   ")]);
+        assert_eq!(host_npm_cache_dir(&disabled), None);
+        let default = host_npm_cache_dir(&config_from(&[])).expect("default cache dir");
+        assert!(std::path::Path::new(&default).is_absolute());
+        assert!(default.ends_with("data/npm-cache"));
     }
 
     #[tokio::test]

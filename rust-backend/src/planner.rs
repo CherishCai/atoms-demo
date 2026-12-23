@@ -221,6 +221,39 @@ async fn collect_text(client: &Arc<dyn Llm>, request: LlmRequest) -> Result<Stri
     Ok(acc)
 }
 
+/// 纯前端（尤其 React）需求：确保 coder 交付单文件 React 组件（`src/App.tsx`），避免误用 `.rs` / `.py` 路径导致无法直接预览。
+pub fn ensure_frontend_deliverable(plans: &mut [TaskPlan], prompt: &str) {
+    if !crate::sandbox::is_frontend_prompt(prompt) {
+        return;
+    }
+    let lower = prompt.to_lowercase();
+    let mixed_backend = ["rust", "后端", "axum", "服务端", "sqlite", "数据库", "前后端", "接口"]
+        .iter()
+        .any(|keyword| lower.contains(keyword));
+    if mixed_backend {
+        return;
+    }
+    let wants_react = lower.contains("react");
+    let allowed: &[&str] = if wants_react {
+        &[".tsx", ".jsx", ".ts", ".js"]
+    } else {
+        &[".tsx", ".jsx", ".ts", ".js", ".html", ".vue", ".svelte"]
+    };
+    for plan in plans.iter_mut() {
+        if plan.agent != "coder" {
+            continue;
+        }
+        if let Some(deliverable) = plan.deliverable.as_mut() {
+            let path = deliverable.path.to_lowercase();
+            if !allowed.iter().any(|ext| path.ends_with(ext)) {
+                let fallback_path = if wants_react { "src/App.tsx" } else { "src/App.jsx" };
+                deliverable.path = fallback_path.to_string();
+                deliverable.name = file_name_from_path(fallback_path);
+            }
+        }
+    }
+}
+
 /// 调用模型生成任务计划（4 个任务 + 各自的交付文件路径）。
 pub async fn plan_with_llm(
     client: &Arc<dyn Llm>,
@@ -236,6 +269,7 @@ writer（写作）、coder（编码）、reviewer（评审）各负责一个，�
 - writer：方案 / 说明文档（Markdown）；\n\
 - coder：与用户需求技术栈匹配的可运行源码文件（如用户要 Python 就选 .py，要 Rust 就选 .rs，要前端页面就选 .tsx/.js 等），路径与扩展名必须体现真实语言；\n\
 - reviewer：评审报告（Markdown）。\n\
+若用户要求 React / 前端页面 / 小游戏，coder 必须交付单文件 React 组件（路径用 `src/App.tsx`，不要用 .rs / .py / .html），组件需自包含且可直接用 Vite 构建预览。\n\
 文件路径必须是相对路径（例如 docs/research.md、app/main.py）。\n\
 只输出一个 JSON 对象，不要解释，不要 Markdown 代码块，格式为：\n\
 {\"tasks\":[{\"agent\":\"research\",\"title\":\"...\",\"description\":\"...\",\"deliverable\":{\"path\":\"...\",\"summary\":\"...\"}}, ...]}";
@@ -258,7 +292,26 @@ writer（写作）、coder（编码）、reviewer（评审）各负责一个，�
     if raw.trim().is_empty() {
         return Err("模型返回了空计划".to_string());
     }
-    parse_plans(&raw, fallback)
+    let mut plans = parse_plans(&raw, fallback)?;
+    ensure_frontend_deliverable(&mut plans, prompt);
+    Ok(plans)
+}
+
+/// 是否应对该源码文件施加「自包含 React 组件」生成约束：
+/// 仅 React 需求或 `.tsx/.jsx` 交付文件生效，避免把普通 HTML + JS 计算器 / Node 脚本误写成 React 组件。
+fn ui_react_hint(prompt: &str, path: &str) -> bool {
+    let lower_prompt = prompt.to_lowercase();
+    let lower_path = path.to_lowercase();
+    let wants_react = lower_prompt.contains("react");
+    let is_jsx_file = lower_path.ends_with(".tsx") || lower_path.ends_with(".jsx");
+    let ui_file = [".tsx", ".jsx", ".ts", ".js"]
+        .iter()
+        .any(|ext| lower_path.ends_with(ext));
+    let ui_prompt = wants_react
+        || ["页面", "前端", "界面", "网页", "组件"]
+            .iter()
+            .any(|keyword| lower_prompt.contains(keyword));
+    ui_prompt && ui_file && (wants_react || is_jsx_file)
 }
 
 /// 调用模型生成某个交付文件的完整内容。
@@ -276,6 +329,8 @@ pub async fn generate_deliverable_content(
     let is_markdown = matches!(language.as_str(), "markdown" | "text");
     let format_hint = if is_markdown {
         "直接输出该 Markdown 文档的完整正文。"
+    } else if ui_react_hint(prompt, &deliverable.path) {
+        "只输出单个自包含 React 组件文件源码（默认导出 App 组件），可运行、完整，不要用 Markdown 代码块围栏包裹，不要额外解释。样式写在组件内（内联样式或 <style>），除 react 外不要引入第三方包，也不要 import 不存在的本地模块；需要键盘交互时在 useEffect 中监听 window 并清理。源码控制在 260 行以内。"
     } else {
         "只输出文件源码正文，可运行、完整，不要用 Markdown 代码块围栏包裹，不要额外解释。"
     };
@@ -398,6 +453,41 @@ mod tests {
         // 未提供的角色沿用回退计划。
         assert_eq!(plans[0].title, "调研背景与约束");
         assert_eq!(plans[0].deliverable.as_ref().unwrap().path, "docs/调研报告.md");
+    }
+
+    #[test]
+    fn frontend_deliverable_path_is_normalized_for_react_prompts() {
+        let mut plans = fallback();
+        ensure_frontend_deliverable(&mut plans, "请使用 React 生成一个可直接运行的 2048 小游戏");
+        let coder = plans[2].deliverable.as_ref().unwrap();
+        assert_eq!(coder.path, "src/App.tsx");
+        assert_eq!(coder.name, "App.tsx");
+
+        // 混合 Rust + React 需求保持模型给出的原始路径。
+        let mut mixed = fallback();
+        ensure_frontend_deliverable(&mut mixed, "帮我做一个 Rust + React 的多智能体协作工作台");
+        assert_eq!(
+            mixed[2].deliverable.as_ref().unwrap().path,
+            "rust-backend/src/models.rs"
+        );
+
+        // 已是 React 组件路径保持不变；HTML 路径在 React 需求下改为组件路径。
+        let mut jsx = fallback();
+        jsx[2].deliverable.as_mut().unwrap().path = "web/App.jsx".into();
+        ensure_frontend_deliverable(&mut jsx, "React 2048");
+        assert_eq!(jsx[2].deliverable.as_ref().unwrap().path, "web/App.jsx");
+        let mut html = fallback();
+        html[2].deliverable.as_mut().unwrap().path = "src/index.html".into();
+        ensure_frontend_deliverable(&mut html, "使用 React 做页面");
+        assert_eq!(html[2].deliverable.as_ref().unwrap().path, "src/App.tsx");
+    }
+
+    #[test]
+    fn react_hint_only_applies_to_react_or_jsx_deliverables() {
+        assert!(ui_react_hint("请使用 React 生成 2048 小游戏", "src/App.tsx"));
+        assert!(ui_react_hint("做一个前端页面", "src/App.jsx"));
+        assert!(!ui_react_hint("写一个 HTML + JS 计算器", "scripts/calc.js"));
+        assert!(!ui_react_hint("写一个 Node 脚本", "scripts/cli.js"));
     }
 
     #[test]
