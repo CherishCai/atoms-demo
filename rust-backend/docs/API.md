@@ -79,7 +79,7 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/` | 服务信息 |
-| GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:latest","sandbox_enabled":true}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`） |
+| GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`） |
 | GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
 | GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`；`AGUI_ENDPOINT` 取自环境变量（默认空，前端据此使用本地 mock 数据源） |
 
@@ -156,7 +156,8 @@
 | POST | `/api/sessions/{id}/terminal` | 在会话容器内执行一条终端命令：请求体 `{"command"}`，响应 `text/event-stream`，帧为 `terminal_output` × N → `terminal_done` |
 
 - **目标文件**：`file_id` 省略时取会话下第一个 `language=rust` 的产物，否则取最后一个产物；会话没有产物返回 `400`，`file_id` 不存在返回 `404`。
-- **默认命令**：`command` 省略时按文件类型推导，命令使用产物在容器 `/workspace` 下的完整相对路径（与写入路径一致，例如 `docs/调研报告.md`）——`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`。命令超过 400 字符返回 `400`。
+- **默认命令**：`command` 省略时按文件类型推导，命令使用产物在容器 `/workspace` 下的完整相对路径（与写入路径一致，例如 `docs/调研报告.md`、`scripts/sales_stats.py`）——`.py` → `python3 '<path>'`；`.js` / `.mjs` / `.cjs` → `node '<path>'`；`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`。命令超过 400 字符返回 `400`。
+- **默认镜像与执行方式**：`SANDBOX_IMAGE` 默认 `rust:1-bookworm`（官方 Rust 镜像，自带 `python3`、`rustc`、`cargo`）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH。
 - **容器隔离**：每个会话一个容器（`atoms-sbx-<session_id 字母数字>`），把会话全部文本产物按原始相对路径（保留中文与空格文件名，剔除 `..` 等路径穿越）写入宿主机目录（`SANDBOX_WORKDIR/<session_id>`）并挂载到容器 `/workspace`，以 `--network none`、`--memory`、`--cpus`、`--pids-limit 256` 运行 `sleep infinity`；容器不存在或已停止时自动创建/重建。
 - **运行时回退**：`SANDBOX_RUNTIME=auto` 优先 `podman`、回退 `docker`；都不可用或容器启动失败（例如镜像未拉取）时不报错中断，而是回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧保持一致。
 - **终端校验**：命令不能为空、最多 400 字符；首词需在允许列表内（`ls/cat/pwd/echo/whoami/id/uname/head/tail/wc/grep/find/env/date/tree/file/stat/df/du/free/ps/which/rustc/cargo/node/npm/pnpm/python/python3/go/sqlite3/git`，**不含 `sh`/`bash` 等 shell 解释器**），`; | &` 拆分的每一段首词都校验；包含 `rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式直接返回 `400 {"error":{"code":"bad_request","message":"..."}}`。白名单是「首词级过滤 + 危险模式黑名单 + 容器隔离（`--network none`/`--pids-limit`/`--memory`/`--cpus`）」的多层防护，单用户演示期可接受；面向多人共享环境时应改为命令模板白名单。
@@ -183,7 +184,9 @@
 | 模式 | 触发条件 | 文本来源 |
 |------|----------|----------|
 | 演示编排（默认） | `LLM_ENABLED=false`，或为 `true` 但缺少 `LLM_API_KEY` / 客户端构建失败 | `src/mock.rs` 按用户输入动态生成各阶段文案（不发起外部请求） |
-| 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions` |
+| 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions`；任务计划（4 个任务及交付文件路径，如按需求生成 `.py` / `.rs` 等）与各产物文件正文也由模型生成（`src/planner.rs`），计划解析失败回退演示计划、单个文件生成失败回退占位内容并发送 `warning` |
+
+真实模型模式的任务计划与产物（`src/planner.rs`）：主控模型输出 4 个任务及交付文件路径（JSON），`parse_plans` 按固定角色顺序归一化并对路径做去除 `..` / 非法字符清洗；各角色模型直接生成文件正文（`generate_deliverable_content`，代码文件剥离外层代码块围栏），工具调用目标与 `python3 -m py_compile '<path>'` / `node --check '<path>'` 等检查命令随计划替换。计划解析失败回退演示计划、文件生成失败写入对应语言注释的占位内容，均发送非终止 `warning`。
 
 两种模式的编排流程、事件与落库一致。真实模型模式下某个阶段调用失败时，会发送**非终止**的 `warning` 事件（`CUSTOM name="warning"`）并在该阶段回退为演示文案，整轮协作继续完成；只有致命错误才发送终止性的 `error` 事件（`RUN_ERROR`），并先把会话状态从 `running` 回收为 `idle`、进行中的任务/步骤回落为 `pending`、流式消息标记为 `error`、流式文件归位为 `done`。`warning` 由前端以非阻塞 toast 轻提示展示，不改变会话状态。请求示例：
 
@@ -222,9 +225,9 @@ LLM_ENABLED=true LLM_API_KEY=sk-xxx LLM_BASE_URL=https://api.openai.com/v1 LLM_M
 | `error` | `{"type":"error","message":"...","session_id":"ses_x"}`（仅致命错误，终止事件，之后不再发任何事件；`session_id` 可选，用于前端只收尾出错会话，缺省时按全局收尾） |
 | `warning` | `{"type":"warning","message":"模型调用失败，已回退到演示文案：..."}`（非终止，阶段级失败时下发，运行继续；前端以 toast 轻提示展示） |
 
-事件顺序（两轮协作）：`session_status` → `message_start(user)` → `session_title`（仅首条用户消息）→ 提问卡片 `message_start(kind=question)` → `message_end` → `question_update` → `message_start(activity 卡片)` → `step_update × 5` → 主控拆解消息与 `task_update(pending) × 4` → 分派消息（`kind=dispatch`，含 `@调研 @写作 @编码 @评审`）→ 3 张指派卡片 `message_start(kind=assignment)` + `assignment_update(pending→accepted)` → 子 Agent 消息（`parent_ref` 指向指派卡片）/ `tool_update(running→done)` / 任务状态 / `assignment_update(done)` / 文件流（`file_created(status=streaming)` → `editor_open` → `file_delta` × N → `file_update(status=done)`；调研 Agent 产出 `docs/调研报告.md`、写作 Agent 产出 `docs/协作方案说明.md`、编码 Agent 产出 `rust-backend/src/models.rs`）→ 评审指派卡片与评审消息（`parent_ref` + `tool_update`）→ 评审报告文件流（`docs/评审报告.md`）→ 第二张追问卡片 `message_start(kind=question)` + `question_update`（默认选项「立即修复并复检」）→ 修复轮（任务「修复评审问题并复检」、编码指派卡片、修复消息 `parent_ref` + `tool_update`）→ 复检轮（评审指派卡片、复检消息 `parent_ref` + `tool_update`）→ 汇总消息 → `session_done`。`message_start(activity)` 的 `message.run_ref` 与同轮 `step_update.step.id` 前缀 `stp_<run_ref>_` 一致，提问卡片与指派卡片消息同样带 `run_ref`。
+事件顺序（两轮协作）：`session_status` → `message_start(user)` → `session_title`（仅首条用户消息）→ 提问卡片 `message_start(kind=question)` → `message_end` → `question_update` → `message_start(activity 卡片)` → `step_update × 5` → 主控拆解消息与 `task_update(pending) × 4` → 分派消息（`kind=dispatch`，含 `@调研 @写作 @编码 @评审`）→ 3 张指派卡片 `message_start(kind=assignment)` + `assignment_update(pending→accepted)` → 子 Agent 消息（`parent_ref` 指向指派卡片）/ `tool_update(running→done)` / 任务状态 / `assignment_update(done)` / 文件流（`file_created(status=streaming)` → `editor_open` → `file_delta` × N → `file_update(status=done)`；文件路径由任务计划决定——演示模式为默认 4 个文件 `docs/调研报告.md` / `docs/协作方案说明.md` / `rust-backend/src/models.rs` / `docs/评审报告.md`，真实模型模式为模型生成的 4 个交付文件，例如 Python 需求生成 `scripts/sales_stats.py` 与 3 个 Markdown 文档）→ 评审指派卡片与评审消息（`parent_ref` + `tool_update`）→ 评审报告文件流 → 第二张追问卡片 `message_start(kind=question)` + `question_update`（默认选项「立即修复并复检」）→ 修复轮（任务「修复评审问题并复检」、编码指派卡片、修复消息 `parent_ref` + `tool_update`）→ 复检轮（评审指派卡片、复检消息 `parent_ref` + `tool_update`）→ 汇总消息 → `session_done`。`message_start(activity)` 的 `message.run_ref` 与同轮 `step_update.step.id` 前缀 `stp_<run_ref>_` 一致，提问卡片与指派卡片消息同样带 `run_ref`。
 
-演示模式下的分块节奏：文本按 2–6 字的不等分块输出，分块间隔在 `DEMO_DELAY_MS` 基础上按 50%–130% 浮动，阶段之间穿插 `DEMO_DELAY_MS × 8~20` 的停顿；真实模型模式把模型返回的增量再切成小块按同样节奏推送。
+演示模式下的分块节奏：文本按 2–6 字的不等分块输出，分块间隔在 `DEMO_DELAY_MS` 基础上按 50%–130% 浮动，阶段之间穿插 `DEMO_DELAY_MS × 8~20` 的停顿；真实模型模式把模型返回的增量再切成小块按同样节奏推送；真实模型生成的产物文件按内容长度自适应放大分块（4–48 字/块）。
 
 ## 3. curl 示例
 

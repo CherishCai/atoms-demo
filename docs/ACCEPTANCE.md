@@ -2,7 +2,7 @@
 
 > **一句话说明**：这是一个「Rust + React 的多智能体协作工作台」——输入一句需求，5 个角色（主控 Mike、调研、写作、编码 Alex、评审）分步骤协作产出代码、文件与报告，并在内置代码面板/运行终端里查看与运行结果。
 >
-> **当前状态**：**前端演示路径可交付验收**（本地演示模式 + 浏览器本地存储，开箱即用）；Rust 后端的代码、单测与集成测试已写完，但**在当前构建环境尚未编译运行**，本地对接后端前需在有 Rust 1.95+ 的机器上先 `cargo check` / `cargo test`。
+> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（115 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm` 镜像。
 
 ---
 
@@ -99,22 +99,29 @@ cargo run
 
 > 后端不可用时前端会自动回退本地演示，并在顶部提示「后端不可用，已回退本地演示」。
 
-### 2.3 开启真实 LLM
-在 `rust-backend/.env` 中设置：
+### 2.3 开启真实 LLM（模型生成计划与产物）
+在 `rust-backend/.env` 中设置（也可由启动环境注入，`.env` 不落盘密钥）：
 - `LLM_ENABLED=true`
 - `LLM_API_KEY=...`
-- `LLM_BASE_URL`（默认 `https://api.openai.com/v1`）
-- `LLM_MODEL`（默认 `gpt-4o-mini`）
-- `LLM_PROVIDER_NAME`（可选，展示用）
+- `LLM_BASE_URL`（OpenAI 兼容地址，不带 `/chat/completions`；默认 `https://api.openai.com/v1`，不同供应商兼容路径以实际为准）
+- `LLM_MODEL`（默认 `gpt-4o-mini`；如 `deepseek-v4.1-flash`）
+- `LLM_PROVIDER_NAME`（可选，日志 / 错误展示用）
 
-> 未配置或单个阶段调用失败时会自动回退演示编排（发送非终止的 `warning`，整轮仍可完成）；仅致命错误才终止会话并回收状态。`/api/health` 的 `llm_mode` 可确认当前是否真实模式。
+启用后不仅对话文案来自模型，**任务计划与 4 个交付文件**也由模型生成：主控模型输出 JSON 计划决定文件路径与语言（如 Python 需求生成 `scripts/sales_stats.py`），各角色模型直接产出文件正文；工具调用目标与默认运行命令随之适配（`.py` 检查命令为 `python3 -m py_compile '<path>'`）。
+
+> 失败回退：计划 JSON 解析失败回退演示计划、单个文件生成失败写入对应语言注释的占位内容、阶段调用失败回退演示文案，以上均发送非终止 `warning`（前端 toast 轻提示，整轮仍可完成）；仅致命错误才终止会话并回收状态。`/api/health` 的 `llm_mode` 可确认当前是否真实模式。
+>
+> 实测示例：`LLM_MODEL=deepseek-v4.1-flash` 对「用 Python 写 CSV 销售统计脚本」生成 `docs/research.md`、`docs/usage.md`、`scripts/sales_stats.py`、`docs/review.md`，脚本在沙箱中输出各类别汇总与总计。
 
 ### 2.4 真实容器沙箱（可选）
 在 `rust-backend/.env` 中设置：
 - `SANDBOX_ENABLED=true`
 - `SANDBOX_RUNTIME=podman` 或 `docker`（`auto` / `none` 亦可，默认 `auto`）
-- `SANDBOX_IMAGE=rust:latest`（默认值，需先 `podman pull rust:latest` 或 `docker pull rust:latest`）
+- `SANDBOX_IMAGE=rust:1-bookworm`（默认值，需先 `podman pull rust:1-bookworm` 或 `docker pull rust:1-bookworm`；该官方 Rust 镜像同时自带 Python 3.11 与 rustc / cargo，可直接运行 `.py` / `.rs` 产物）
 - `SANDBOX_TIMEOUT_MS`（默认 20000）、`SANDBOX_MEMORY`（默认 512m）、`SANDBOX_CPUS`（默认 1）
+
+- 默认运行命令：`.py` → `python3 '<path>'`，`.js/.mjs/.cjs` → `node '<path>'`，`.rs` → 编译运行，`.md` / `.json` 等按类型推导；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH。
+- 真实容器集成测试（默认跳过）：`ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api run_python_artifact_in_real_container_when_enabled`（需 PATH 中有 podman / docker，镜像默认取 `rust:1-bookworm`，可用 `SANDBOX_IMAGE` 覆盖）。
 
 > 容器运行时不可用时会自动回退「模拟运行」，界面显示「模拟运行（未检测到 podman / docker）」。
 
@@ -134,15 +141,17 @@ cargo run
 | 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **22 个文件 247/247 通过**（第七轮修复后实跑） |
 | 端到端测试（`pnpm run test:e2e`，Playwright，6 条用例） | 通过（第七轮修复后实跑 6/6；首次需 `pnpm exec playwright install chromium`） |
 
-### 后端（已写，未编译）
+### 后端（已编译并实跑）
 | 检查项 | 状态 |
 | --- | --- |
-| 单元测试 + 集成测试（`cargo test`，内存 SQLite，不依赖 Docker / 网络） | **已编写，未编译运行**——当前环境无 Rust 工具链 |
-| 代码静态核对 | 已逐文件核对（外部 crate 的签名与属性语法仍需真实编译确认） |
-| 真实容器分支（podman / docker） | **未实机运行** |
+| `cargo build` / `cargo run` | Rust 1.100.1 环境编译通过并实机启动（监听 8080） |
+| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：86 单元 + `agui_stream` 7 + `llm_artifacts` 3 + `rest_api` 12 + `sandbox_api` 7 = 115 项** |
+| 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 实机通过：`.py` 产物运行、终端 `python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
+| 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 通过：模型生成任务计划与 `.py` 产物、无回退 `warning`，并在 Podman 容器内运行成功 |
 
 ### 其他说明
-- 远端模式的前端集成测试与 e2e 基于内存 mock 验证，未连真实后端做浏览器端到端联调。
+- 前端 e2e 目前仍基于本地 mock 演示引擎；真实后端 / 模型链路通过后端集成测试与接口级实测验证，尚未接入浏览器自动化 e2e。
+- 真实模型模式固定 4 个交付文件（每角色 1 个），修复复检轮不重写产物文件；模型调用串行执行，整轮耗时约 2–3 分钟（视模型速度）。
 - 复核结论详见 `docs/REVIEW-VERIFY.md`。
 
 ---
@@ -150,17 +159,18 @@ cargo run
 ## 4. 已知限制与后续方向
 
 **已知限制**
-1. **Rust 后端未编译**：需在 Rust 1.95+ 环境 `cargo check && cargo test` 后才能确认远端链路可运行，这是当前唯一阻塞项。
-2. **容器沙箱未实机**：真实 podman/docker 分支代码已写，但未在实机运行验证；不可用时自动回退模拟运行。
-3. **远端数据层与本地存储并存**：连上后端后仍保留浏览器本地存储，切换连接来源时以远端数据水合为准。
-4. **未做真实后端浏览器端到端测试**：远端联调用的是内存 mock。
-5. **终端命令白名单为演示级防护**：已移除 `sh`/`bash`，仍保留 `node` / `python` 等运行时，依赖容器隔离（无网络、进程与内存限制）；面向多人环境建议改为命令模板白名单。
-6. **博客 SEO 预渲染页面**为平台模板预留，不参与本应用主流程。
-7. **阶段级真实模型失败**发送非终止 `warning`，前端以 toast 轻提示展示（约 6 秒、不持久化到会话记录），不改变会话状态。
+1. **真实模型模式产物形态固定**：固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个）；修复复检轮只产生对话与工具调用记录，不重写产物文件；串行模型调用耗时取决于模型速度并消耗 API 额度。
+2. **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；调用失败时按级别回退并发送非终止 `warning`。
+3. **沙箱依赖本机容器运行时与镜像**：默认 `rust:1-bookworm` 需提前拉取；运行时或镜像不可用时自动回退模拟运行。
+4. **远端数据层与本地存储并存**：连上后端后仍保留浏览器本地存储，切换连接来源时以远端数据水合为准。
+5. **未做真实后端浏览器端到端自动化测试**：前端 e2e 仍走本地 mock；真实链路已通过后端集成测试与接口级实测验证。
+6. **终端命令白名单为演示级防护**：已移除 `sh`/`bash`，仍保留 `node` / `python3` / `rustc` 等运行时，依赖容器隔离（无网络、进程与内存限制）；面向多人环境建议改为命令模板白名单。
+7. **博客 SEO 预渲染页面**为平台模板预留，不参与本应用主流程。
+8. **阶段级真实模型失败**发送非终止 `warning`，前端以 toast 轻提示展示（约 6 秒、不持久化到会话记录），不改变会话状态。
 
 **后续方向**
-- 在有 Rust 环境后跑通 `cargo check` / `cargo test` 并修正可能的编译差异；随后以真实后端复跑前端 e2e。
-- 实机验证 podman/docker 沙箱（中文路径、长路径、超时回收）。
+- 前端 e2e 接入真实后端（`FakeLlm` 或受控模型环境），覆盖「发需求 → 生成 `.py` → 运行成功」的浏览器端全链路。
+- 真实模型支持每个 Agent 多文件产物，并在修复复检轮自动回写产物文件。
 - 阶段级回退提示可在会话记录中留痕（当前仅 toast 轻提示、不持久化）。
 - 为演示期的临时方案补齐兼容性（当前 demo 期暂不考虑历史数据兼容）。
 
@@ -174,5 +184,4 @@ cargo run
 | `app/frontend/DESIGN.md` | 前端设计：状态模型、交互契约、远端数据层与回退策略 |
 | `rust-backend/README.md` | 后端结构、环境变量、沙箱与真实 LLM 配置 |
 | `rust-backend/docs/API.md` | REST 与 AG-UI 事件协议说明 |
-| `docs/REVIEW.md` | 评审问题清单（P0/P1/P2） |
-| `docs/REVIEW-VERIFY.md` | 本次评审复核报告（逐条状态 + 新发现问题） |
+| `docs/REVIEW.md` / `docs/REVIEW-VERIFY.md` | 架构评审与实现验证复核报告（当前状态） |

@@ -59,6 +59,7 @@ rust-backend/
     ├── repo.rs                    # SQL 读写（sqlx 运行时查询）
     ├── mock.rs                    # 演示编排文案生成（根据用户输入动态生成）
     ├── orchestrator.rs            # 两轮协作：提问 → 拆解 → 分派（指派卡片）→ 执行（工具调用）→ 评审 → 追问 → 修复复检 → 汇总（SSE，演示/真实模型共用）
+    ├── planner.rs                 # 真实模型：生成任务计划（JSON）与交付文件正文、路径清洗、代码块剥离、失败占位
     ├── agui.rs                    # AG-UI 协议适配层：EngineEvent → ag_ui::Event 映射（AgUiMapper）与事件流转换
     ├── title.rs                   # 会话标题规则：≤10 词直接取首条消息，>10 词调用模型总结（失败回退本地规则），≤9 词 / ≤24 字符
     ├── sandbox.rs                 # 容器沙箱：podman / docker CLI 管理会话容器、流式执行、终端白名单校验、模拟回退
@@ -88,6 +89,18 @@ cargo build --release
 ./target/release/multiagent-backend
 ```
 
+## 测试
+
+```bash
+cargo test                                    # 86 单元 + 4 组集成测试（内存 SQLite、FakeLlm、模拟沙箱）
+# 可选：真实容器分支（需要 podman/docker 与 SANDBOX_IMAGE，默认 rust:1-bookworm）
+ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
+  run_python_artifact_in_real_container_when_enabled -- --nocapture
+```
+
+- `tests/llm_artifacts.rs`：注入实现 `Llm` trait 的 `FakeLlm`，覆盖「模型生成任务计划 → 生成 Python 产物 → 事件 / 落库 / 工具调用适配」以及计划解析失败、文件生成失败两条回退路径。
+- `tests/sandbox_api.rs`：`.py` 默认命令与模拟运行；真实容器分支默认跳过，设置 `ATOMS_REAL_CONTAINER_TESTS=1` 后启用，断言 Podman/Docker 容器内 `.py` 运行成功及 `python3` / `rustc` 可用。
+
 ## 配置项（.env）
 
 | 变量 | 默认值 | 说明 |
@@ -104,7 +117,7 @@ cargo build --release
 | `LLM_PROVIDER_NAME` | `openai-compatible` | 供应商显示名（日志/错误信息） |
 | `SANDBOX_ENABLED` | `true` | 是否启用容器沙箱；`false` 时运行 / 终端直接走模拟模式 |
 | `SANDBOX_RUNTIME` | `auto` | `auto`（优先 podman，回退 docker）/ `podman` / `docker` / `none` |
-| `SANDBOX_IMAGE` | `rust:latest` | 沙箱镜像（需提前拉取，如 `podman pull rust:latest`） |
+| `SANDBOX_IMAGE` | `rust:1-bookworm` | 沙箱镜像（默认官方 Rust 镜像，已自带 `python3` 与 `rustc`/`cargo`，需提前拉取，如 `podman pull rust:1-bookworm`；可改为任意含所需工具链的镜像） |
 | `SANDBOX_TIMEOUT_MS` | `20000` | 单条命令超时（毫秒），超时终止并返回退出码 124 |
 | `SANDBOX_MEMORY` | `512m` | 容器内存限制 |
 | `SANDBOX_CPUS` | `1` | 容器 CPU 限制 |
@@ -117,9 +130,9 @@ cargo build --release
 两种模式的编排流程、SSE 事件与数据库写入完全一致，区别只在于「每个阶段的文本从哪里来」：
 
 - **演示模式**（默认）：`src/mock.rs` 依据用户输入动态生成任务计划、调研结论、文档内容、代码契约、评审意见与汇总（关键词识别前端/后端/文档/数据类需求，并嵌入需求原文摘录），文案不写死；
-- **真实模型模式**：`src/orchestrator.rs` 把每个阶段的系统提示词（`src/agents.rs` 中的 5 个角色）+ 用户需求 + 前序产出摘要发给 adk-rust 客户端，按模型流式增量推送；单个阶段失败会发送非终止的 `warning` 事件（前端以 toast 轻提示展示）并回退到该阶段的演示文案，保证整轮协作仍能完成（只有致命错误才发送终止性的 `error`，并回收会话状态为 `idle`、进行中任务/步骤回落 `pending`、流式消息标记 `error`、流式文件归位 `done`）。
+- **真实模型模式**：`src/orchestrator.rs` 把每个阶段的系统提示词（`src/agents.rs` 中的 5 个角色）+ 用户需求 + 前序产出摘要发给 adk-rust 客户端，按模型流式增量推送；任务计划与 4 个交付文件（调研报告 / 方案文档 / 编码产物 / 评审报告）也由模型生成（`src/planner.rs`：主控模型输出 JSON 计划决定文件路径与语言，各角色模型直接产出文件正文），计划解析失败或单个文件生成失败时分别回退演示计划 / 占位内容并发送 `warning`；单个阶段失败会发送非终止的 `warning` 事件（前端以 toast 轻提示展示）并回退到该阶段的演示文案，保证整轮协作仍能完成（只有致命错误才发送终止性的 `error`，并回收会话状态为 `idle`、进行中任务/步骤回落 `pending`、流式消息标记 `error`、流式文件归位 `done`）。
 
-流式输出按大小不等的分块（2–6 字）推送，分块间隔在 `DEMO_DELAY_MS` 基础上上下浮动，阶段之间带短暂停顿，更接近真实协作节奏。
+流式输出按大小不等的分块（2–6 字）推送，分块间隔在 `DEMO_DELAY_MS` 基础上上下浮动，阶段之间带短暂停顿，更接近真实协作节奏；真实模型生成的产物文件通常较长，`stream_file` 按内容长度自适应放大分块（4–48 字/块），避免逐字推送拖慢整轮。
 
 一次协作的 SSE 事件顺序（两轮协作）：
 
@@ -186,6 +199,15 @@ LLM_PROVIDER_NAME=openai-compatible
 若 `LLM_ENABLED=true` 但缺少 `LLM_API_KEY` 或客户端构建失败，会自动回退到演示编排并打印警告。
 `GET /api/health` 的 `llm_mode` 可确认当前实际生效的模式（`mock` / `llm`）。
 
+### 任务计划与产物（`src/planner.rs`）
+
+真实模型模式下，模型不仅输出对话文案，还生成任务计划与交付文件：
+
+- **计划**：主控模型按固定 4 个角色（`research` / `writer` / `coder` / `reviewer`）返回 JSON `{"tasks":[{agent,title,description,deliverable:{path,summary}}]}`；`parse_plans` 按角色归一化、缺失字段沿用演示默认值，`sanitize_rel_path` 去除 `..` 与非法字符。解析失败回退 `mock::plan_from_prompt` 并发 `warning`。
+- **文件正文**：每个交付文件由对应角色模型按「任务标题 / 描述 / 路径 / 摘要 + 前序产出摘要」生成（提示词约束 Markdown ≤120 行、源码 ≤200 行完整可运行），`clean_file_content` 剥离外层代码块围栏；失败时写入对应语言注释的占位内容并发送 `warning`。
+- **联动**：`stream_file` 按路径扩展名推断语言（`python` / `rust` / `typescript` / `markdown` 等）；`adapt_tool_specs` 把工具调用中的读写目标替换为计划里的实际路径，检查命令按语言切换（`.py` → `python3 -m py_compile '<path>'`，`.js` → `node --check '<path>'`）。
+- **实测**：`deepseek-v4.1-flash` 对接下，Python 需求生成 `todo_cli.py`、`scripts/sales_stats.py` 与 `docs/*.md` 并在 Podman 容器内运行通过。
+
 已验证的 API 用法（来自 adk-rust 3.0.0 源码）：`OpenAICompatibleConfig::new(api_key, model)` 为 builder 风格，提供 `.with_provider_name` / `.with_base_url` / `.with_organization` 等；`OpenAICompatible::new(config) -> Result<Self, AdkError>`；`Llm::generate_content(&self, LlmRequest, stream: bool) -> Result<LlmResponseStream>`；请求体为 `LlmRequest::new(model, Vec<Content>)`，消息内容用 `Content::new("system" | "user").with_text(...)` 构造；流式响应为 `LlmResponse { content: Option<Content>, partial, turn_complete, .. }`，文本通过 `Part::text()` 读取。
 
 ## AG-UI 协议对接
@@ -222,7 +244,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 **前置要求（可选）**
 
 - 安装 [podman](https://podman.io/) 或 [docker](https://docs.docker.com/get-docker/)；
-- 拉取沙箱镜像：`podman pull rust:latest` 或 `docker pull rust:latest`（或改为任意本地已有镜像，通过 `SANDBOX_IMAGE` 配置）；
+- 拉取沙箱镜像：`podman pull rust:1-bookworm` 或 `docker pull rust:1-bookworm`（默认官方 Rust 镜像，自带 `python3`（3.11）与 `rustc`/`cargo`，可直接运行模型生成的 `.py` 与 `.rs` 产物；也可通过 `SANDBOX_IMAGE` 改用其他镜像）；
 - `SANDBOX_RUNTIME=auto`（默认）优先 podman、回退 docker；两者都检测不到、镜像缺失或容器启动失败时**不报错中断**，而是自动回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧完全一致。`SANDBOX_ENABLED=false` 或 `SANDBOX_RUNTIME=none` 则强制模拟。
 
 **adk-rust 能力核实**
@@ -246,7 +268,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 | POST | `/api/sessions/{id}/terminal` | 请求体 `{"command"}`；SSE：`terminal_output` × N → `terminal_done` |
 
 - 三类接口的 SSE 帧均为 AG-UI `CUSTOM`（`data: {"type":"CUSTOM","name":"...","value":{...}}`，不加 `event:` 行），前端 `AgUiDecoder` 可直接解码；
-- 默认命令按文件类型推导（使用容器 `/workspace` 下的完整相对路径，与写入路径一致）：`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`；产物按原始相对路径写入（保留中文与空格文件名，剔除 `..` 路径穿越）；
+- 默认命令按文件类型推导（使用容器 `/workspace` 下的完整相对路径，与写入路径一致）：`.py` → `python3 '<path>'`；`.js` / `.mjs` / `.cjs` → `node '<path>'`；`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`；产物按原始相对路径写入（保留中文与空格文件名，剔除 `..` 路径穿越）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `rust:1-bookworm` 的 `/usr/local/cargo/bin`）；
 - 每次运行落库 `run_records`（命令、状态、输出、退出码、容器 id、时间），`/api/health` 额外返回 `sandbox_runtime` / `sandbox_image` / `sandbox_enabled`。
 
 ## 数据表
@@ -264,6 +286,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 初版没有用户体系与鉴权：所有项目/会话属于单一工作空间；上生产前请按需增加鉴权与按用户隔离。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
-- 当前交付环境的构建容器未安装 Rust 工具链，本次改动为静态核对，未执行 `cargo build`；请在具备 Rust 1.95+ 的机器上运行 `cargo check` / `cargo run` 验证。
-- 交付环境未安装 podman / docker，容器路径（`ensure_container` / `exec_stream` 的真实分支）未实机运行；无容器运行时后端与前端 Preview 均走「模拟运行」，事件与接口行为一致。
+- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（115 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行。
+- 真实模型模式的产物固定为 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），修复复检轮不重写产物文件；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
+- 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。
 - 沙箱是单会话单容器、命令级白名单的轻量实现：不提供交互式 PTY（终端是一次命令一次 SSE 流）、不做镜像预热与并发排队，生产使用前请按需加固（如 rootless 运行时、只读挂载、更严格的 seccomp 与配额）。
