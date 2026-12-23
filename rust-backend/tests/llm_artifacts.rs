@@ -25,11 +25,20 @@ enum FakeMode {
 
 struct FakeLlm {
     mode: FakeMode,
+    /// 记录每次请求的 user 文本，供多轮追问断言上下文是否注入。
+    captured: std::sync::Mutex<Vec<String>>,
 }
 
 impl FakeLlm {
     fn new(mode: FakeMode) -> Self {
-        Self { mode }
+        Self {
+            mode,
+            captured: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn captured_user_prompts(&self) -> Vec<String> {
+        self.captured.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -101,6 +110,17 @@ impl Llm for FakeLlm {
             .map(join_text)
             .collect::<Vec<_>>()
             .join("\n");
+        let user_text = req
+            .contents
+            .iter()
+            .filter(|c| c.role == "user")
+            .map(join_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(user_text);
 
         let text = if system.contains("会话标题生成器") {
             "Python 待办管理器".to_string()
@@ -136,17 +156,25 @@ impl Llm for FakeLlm {
     }
 }
 
-async fn new_llm_app(mode: FakeMode) -> TestApp {
+async fn new_llm_app_tracked(mode: FakeMode) -> (TestApp, Arc<FakeLlm>) {
     let pool = test_pool().await;
     let mut config = test_config();
     config.llm_enabled = true;
     config.llm_model = "fake-model".to_string();
-    let llm: Arc<dyn Llm> = Arc::new(FakeLlm::new(mode));
+    let fake = Arc::new(FakeLlm::new(mode));
+    let llm: Arc<dyn Llm> = fake.clone();
     let state = AppState::new(pool.clone(), config, Some(llm), Runtime::Simulated);
-    TestApp {
-        app: build_app(state),
-        pool,
-    }
+    (
+        TestApp {
+            app: build_app(state),
+            pool,
+        },
+        fake,
+    )
+}
+
+async fn new_llm_app(mode: FakeMode) -> TestApp {
+    new_llm_app_tracked(mode).await.0
 }
 
 async fn setup_session(app: &axum::Router) -> String {
@@ -364,4 +392,63 @@ async fn file_generation_failure_falls_back_to_placeholder_with_warning() {
         "python placeholder should use # comment: {content}"
     );
     assert!(content.contains("fake file generation failure"));
+}
+
+#[tokio::test]
+async fn follow_up_turn_uses_history_and_artifacts_in_llm_mode() {
+    let (t, fake) = new_llm_app_tracked(FakeMode::Normal).await;
+    let sid = setup_session(&t.app).await;
+
+    // 首轮：生成计划与 Python 产物。
+    let first_frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    assert_eq!(
+        event_names(&first_frames).last().map(String::as_str),
+        Some("session_done")
+    );
+
+    // 第二轮：同一会话的后续追问，不应重跑提问 / 拆解 / 分派 / 产物生成。
+    let follow_up = "todo.py 里怎么处理重复任务？";
+    let frames = run_prompt(&t.app, &sid, follow_up).await;
+    let names = event_names(&frames);
+    assert_eq!(names.first().map(String::as_str), Some("session_status"));
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    for forbidden in [
+        "session_title",
+        "question_update",
+        "task_update",
+        "file_created",
+        "assignment_update",
+        "step_update",
+    ] {
+        assert!(
+            !contains(&names, forbidden),
+            "follow-up turn must not emit `{forbidden}`: {names:?}"
+        );
+    }
+
+    // 追问轮的模型请求携带了历史对话、已产出文件（含 Python 脚本）与最新消息。
+    let prompts = fake.captured_user_prompts();
+    let follow_up_prompt = prompts
+        .iter()
+        .find(|p| p.contains("【用户最新消息】") && p.contains(follow_up))
+        .expect("follow-up prompt captured");
+    assert!(follow_up_prompt.contains("【历史对话】"), "{follow_up_prompt}");
+    assert!(follow_up_prompt.contains("【已产出文件】"), "{follow_up_prompt}");
+    assert!(follow_up_prompt.contains("scripts/todo.py"), "{follow_up_prompt}");
+    assert!(follow_up_prompt.contains("docs/research.md"), "{follow_up_prompt}");
+
+    // 任务 / 文件保持不变，新增一条主控回复消息。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 5);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 4);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let list = messages.as_array().unwrap();
+    let last_agent = list
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "agent" && m["agent_id"] == "lead")
+        .expect("follow-up reply message");
+    assert_eq!(last_agent["content"], "（FakeLLM）阶段输出完成。");
 }

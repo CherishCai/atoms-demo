@@ -21,6 +21,7 @@ use crate::error::AppError;
 use crate::mock;
 use crate::models::{EngineEvent, FileArtifact, Message, ProcessStep, Task, UpdateTask};
 use crate::planner;
+use crate::questions::{self, Answer, AnswerKind};
 use crate::repo::{self, byte_len, new_id, now_iso};
 
 /// 将内部事件转为 SSE 帧：`event: <type>` + JSON data。
@@ -124,6 +125,16 @@ struct RunContext {
     steps: Vec<ProcessStep>,
     tasks: Vec<Task>,
     backend: TextBackend,
+}
+
+/// 提问卡片的最终结果（用于编排上下文与展示）。
+#[derive(Debug, Clone)]
+struct QuestionOutcome {
+    /// answered | skipped | expired
+    status: String,
+    option_id: Option<String>,
+    /// 选项标签 / 自定义内容 / 默认选项标签
+    label: String,
 }
 
 impl RunContext {
@@ -451,14 +462,15 @@ impl RunContext {
         }
     }
 
-    /// 发布一张提问卡片并立即按指定选项自动继续（后端编排不等待前端交互）。
-    async fn ask_question_auto(
+    /// 发布一张提问卡片并等待用户作答（最长等待 60 秒，超时按默认选项继续）。
+    /// `delay_ms == 0` 的全速演示 / 测试模式不等待交互，立即按默认选项继续。
+    async fn ask_question_wait(
         &self,
         question: serde_json::Value,
-        option_id: &str,
+        default_option_id: &str,
         intro: &str,
         run_ref: &str,
-    ) -> Result<Message, AppError> {
+    ) -> Result<(Message, QuestionOutcome), AppError> {
         let msg = self
             .start_message_full(
                 "agent",
@@ -474,17 +486,95 @@ impl RunContext {
             )
             .await?;
         self.end_message(&msg, "question").await;
-        self.pause(20).await;
-        let mut answered = question;
-        answered["status"] = serde_json::json!("answered");
-        answered["selected_option_id"] = serde_json::json!(option_id);
-        let _ = repo::save_message_question(&self.pool, &msg.id, &answered).await;
+        let outcome = self.wait_for_question_answer(&msg, &question, default_option_id).await;
+        Ok((msg, outcome))
+    }
+
+    async fn wait_for_question_answer(
+        &self,
+        msg: &Message,
+        question: &serde_json::Value,
+        default_option_id: &str,
+    ) -> QuestionOutcome {
+        let label_for = |option_id: &str| -> Option<String> {
+            question
+                .get("options")
+                .and_then(|o| o.as_array())
+                .and_then(|options| {
+                    options.iter().find(|opt| {
+                        opt.get("id").and_then(|v| v.as_str()) == Some(option_id)
+                    })
+                })
+                .and_then(|opt| opt.get("label").and_then(|v| v.as_str()))
+                .map(str::to_string)
+        };
+        let default_label = label_for(default_option_id)
+            .unwrap_or_else(|| mock::DEFAULT_OPTION_LABEL.to_string());
+
+        let mut updated = question.clone();
+        let outcome = if self.delay_ms == 0 {
+            // 全速演示 / 测试模式：保持原有行为，立即按默认选项继续。
+            updated["status"] = serde_json::json!("answered");
+            updated["selected_option_id"] = serde_json::json!(default_option_id);
+            QuestionOutcome {
+                status: "answered".to_string(),
+                option_id: Some(default_option_id.to_string()),
+                label: default_label,
+            }
+        } else {
+            let rx = questions::register(&msg.id);
+            let answer = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+                Ok(Ok(answer)) => answer,
+                _ => Answer {
+                    kind: AnswerKind::Expired,
+                },
+            };
+            questions::cancel(&msg.id);
+            match answer.kind {
+                AnswerKind::Option(option_id) => {
+                    let label = label_for(&option_id).unwrap_or_else(|| option_id.clone());
+                    updated["status"] = serde_json::json!("answered");
+                    updated["selected_option_id"] = serde_json::json!(option_id);
+                    QuestionOutcome {
+                        status: "answered".to_string(),
+                        option_id: Some(option_id),
+                        label,
+                    }
+                }
+                AnswerKind::Custom(text) => {
+                    updated["status"] = serde_json::json!("answered");
+                    updated["custom_text"] = serde_json::json!(text);
+                    QuestionOutcome {
+                        status: "answered".to_string(),
+                        option_id: None,
+                        label: text,
+                    }
+                }
+                AnswerKind::Skip => {
+                    updated["status"] = serde_json::json!("skipped");
+                    QuestionOutcome {
+                        status: "skipped".to_string(),
+                        option_id: None,
+                        label: default_label,
+                    }
+                }
+                AnswerKind::Expired => {
+                    updated["status"] = serde_json::json!("expired");
+                    QuestionOutcome {
+                        status: "expired".to_string(),
+                        option_id: None,
+                        label: default_label,
+                    }
+                }
+            }
+        };
+        let _ = repo::save_message_question(&self.pool, &msg.id, &updated).await;
         self.emit(EngineEvent::QuestionUpdate {
             message_id: msg.id.clone(),
-            question: answered,
+            question: updated,
         })
         .await;
-        Ok(msg)
+        outcome
     }
 
     /// 逐块广播已有文本，同时保存进度；结束后落库完整内容与状态。
@@ -540,6 +630,20 @@ impl RunContext {
                 stage_label(stage)
             )
         };
+        self.stream_llm_request(client, model, msg, system, &user_prompt, kind)
+            .await
+    }
+
+    /// 把一条系统提示词 + 用户提示词发给模型，流式推送增量并落库。
+    async fn stream_llm_request(
+        &self,
+        client: &Arc<dyn Llm>,
+        model: &str,
+        msg: &Message,
+        system: &str,
+        user_prompt: &str,
+        kind: Option<&str>,
+    ) -> Result<String, String> {
         let request = LlmRequest::new(
             model.to_string(),
             vec![
@@ -604,6 +708,45 @@ impl RunContext {
         })
         .await;
         Ok(acc)
+    }
+
+    /// 多轮追问：结合历史对话与已产出文件，由主控直接回答（不重跑提问 / 拆解 / 分派流程）。
+    async fn stream_follow_up(&self, msg: &Message, history: &str) -> String {
+        match &self.backend {
+            TextBackend::Llm { client, model } => {
+                let system = format!(
+                    "{}\n\n这是同一会话中的后续追问。请结合历史对话与已产出文件直接回答用户，不要重新执行提问确认、任务拆解、指派或固定的两轮协作流程；如果用户要求修改代码或文档，请给出明确的修改方案或完整改动内容。",
+                    agents::instruction_for("lead")
+                );
+                match self
+                    .stream_llm_request(client, model, msg, &system, history, Some("normal"))
+                    .await
+                {
+                    Ok(text) => text,
+                    Err(err) => {
+                        tracing::warn!("真实模型处理追问失败，回退演示文案：{err}");
+                        let _ = self
+                            .emit(EngineEvent::Warning {
+                                message: format!("模型处理追问失败，已回退演示文案：{err}"),
+                            })
+                            .await;
+                        let fallback = self.mock_follow_up_text();
+                        self.stream_text(msg, &fallback, Some("normal")).await
+                    }
+                }
+            }
+            TextBackend::Mock => {
+                let fallback = self.mock_follow_up_text();
+                self.stream_text(msg, &fallback, Some("normal")).await
+            }
+        }
+    }
+
+    fn mock_follow_up_text(&self) -> String {
+        format!(
+            "已收到你的后续消息：「{}」。我会沿用上一轮协作的上下文继续与你讨论，不会重新执行整套拆解与分派流程；你可以继续追问细节，或指出需要调整的方案与文件。",
+            mock::truncate_chars(&self.prompt, 120)
+        )
     }
 
     /// 生成并流式输出一个阶段的文本，返回最终完整内容（用于任务结果与汇总）。
@@ -732,6 +875,104 @@ fn adapt_tool_specs(specs: &mut [mock::ToolSpec], plans: &[mock::TaskPlan]) {
     }
 }
 
+fn clip_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut clipped: String = text.chars().take(max_chars).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+/// 构造多轮追问的历史上下文：历史对话 + 已产出文件摘要与内容片段 + 任务列表 + 最新用户消息。
+async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let messages = repo::list_messages(&ctx.pool, &ctx.session_id).await.unwrap_or_default();
+    let mut dialog: Vec<String> = Vec::new();
+    for m in messages.iter().filter(|m| m.id != current_user_msg_id) {
+        if m.content.trim().is_empty() {
+            continue;
+        }
+        match m.role.as_str() {
+            "user" => dialog.push(format!("用户：{}", clip_text(&m.content, 300))),
+            "agent"
+                if matches!(
+                    m.kind.as_deref(),
+                    None | Some("normal") | Some("summary") | Some("dispatch")
+                ) =>
+            {
+                let name = m.agent_id.as_deref().map(agent_label).unwrap_or("Agent");
+                dialog.push(format!("{name}：{}", clip_text(&m.content, 400)));
+            }
+            _ => {}
+        }
+    }
+    if dialog.len() > 12 {
+        dialog = dialog.split_off(dialog.len() - 12);
+    }
+    if !dialog.is_empty() {
+        sections.push(format!("【历史对话】\n{}", dialog.join("\n")));
+    }
+
+    let files = repo::list_files(&ctx.pool, &ctx.session_id).await.unwrap_or_default();
+    if !files.is_empty() {
+        let mut lines = vec!["【已产出文件】".to_string()];
+        for f in files.iter().take(6) {
+            lines.push(format!(
+                "- {}（{}）：{}",
+                f.path,
+                f.summary,
+                clip_text(&f.content, 900)
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    let tasks = repo::list_tasks(&ctx.pool, &ctx.session_id).await.unwrap_or_default();
+    if !tasks.is_empty() {
+        let lines: Vec<String> = tasks
+            .iter()
+            .map(|t| format!("- {}（{}，{}）", t.title, t.assignee_agent_id, t.status))
+            .collect();
+        sections.push(format!("【任务】\n{}", lines.join("\n")));
+    }
+
+    let mut history = sections.join("\n\n");
+    if history.chars().count() > 6000 {
+        history = clip_text(&history, 6000);
+    }
+    format!("{history}\n\n【用户最新消息】\n{}", ctx.prompt)
+}
+
+/// 后续追问轮：保存用户消息后直接由主控结合上下文回复，不重跑提问 / 拆解 / 分派流程。
+async fn finish_follow_up_run(
+    ctx: &mut RunContext,
+    run_id: &str,
+    user_msg_id: &str,
+) -> Result<(), AppError> {
+    let history = build_follow_up_history(ctx, user_msg_id).await;
+    let reply = ctx
+        .start_message(
+            "agent",
+            Some("lead"),
+            Some("normal"),
+            None,
+            Some(run_id),
+            None,
+            "",
+            "streaming",
+        )
+        .await?;
+    ctx.stream_follow_up(&reply, &history).await;
+    repo::set_session_status(&ctx.pool, &ctx.session_id, "done").await?;
+    ctx.emit(EngineEvent::SessionDone {
+        session_id: ctx.session_id.clone(),
+    })
+    .await;
+    Ok(())
+}
+
 /// 核心编排逻辑：提问卡片 → 主控拆解 → 分派子 Agent → 子 Agent 执行 → 评审 → 汇总回复。
 async fn execute_run(
     pool: SqlitePool,
@@ -768,7 +1009,7 @@ async fn execute_run(
     };
 
     // 持久化用户消息并广播
-    let _user_msg = ctx
+    let user_msg = ctx
         .start_message("user", None, None, None, None, None, &prompt, "done")
         .await?;
 
@@ -794,33 +1035,30 @@ async fn execute_run(
         .await;
     }
 
-    // 主控发布提问卡片（kind=question）：与前端 Clarification 结构一致。
-    // 后端演示编排不等待前端交互，短暂停顿后按默认选项自动继续并广播 question_update。
+    // 多轮追问：会话已有用户消息时，不再重跑提问 / 拆解 / 分派流程，由主控结合上下文直接回复。
+    if has_prior_user {
+        finish_follow_up_run(&mut ctx, &run_id, &user_msg.id).await?;
+        return Ok(());
+    }
+
+    // 主控发布提问卡片（kind=question）并等待用户选择；60 秒倒计时结束或全速模式按默认选项继续。
     let auto_continue_at = (chrono::Utc::now() + chrono::Duration::seconds(60))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let mut question = mock::build_question(&prompt, &auto_continue_at);
-    let q_msg = ctx
-        .start_message(
-            "agent",
-            Some("lead"),
-            Some("question"),
-            None,
-            Some(&run_id),
-            Some(question.clone()),
+    let question = mock::build_question(&prompt, &auto_continue_at);
+    let (_q_msg, decision) = ctx
+        .ask_question_wait(
+            question,
+            mock::DEFAULT_OPTION_ID,
             "我已收到你的需求。在生成草案前，还有一个关键点需要与你确认，确认后我会立即开始拆解任务。",
-            "done",
+            &run_id,
         )
         .await?;
-    ctx.pause(20).await;
-    question["status"] = serde_json::json!("answered");
-    question["selected_option_id"] = serde_json::json!(mock::DEFAULT_OPTION_ID);
-    let _ = repo::save_message_question(&pool, &q_msg.id, &question).await;
-    ctx.emit(EngineEvent::QuestionUpdate {
-        message_id: q_msg.id.clone(),
-        question: question.clone(),
-    })
-    .await;
-    let confirmed = mock::DEFAULT_OPTION_LABEL.to_string();
+    let confirmed = decision.label.clone();
+    let confirmed_prefix = if decision.status == "answered" {
+        format!("已确认：{confirmed}")
+    } else {
+        format!("按默认方向继续：{confirmed}")
+    };
 
     // 主控发布「已处理 N 个步骤」活动卡片（空内容，前端按 run_ref 关联过程步骤）
     let activity = ctx
@@ -838,7 +1076,7 @@ async fn execute_run(
     let plans = match &ctx.backend {
         TextBackend::Llm { client, model } => {
             let fallback = mock::plan_from_prompt(&prompt);
-            match planner::plan_with_llm(client, model, &prompt, fallback).await {
+            match planner::plan_with_llm(client, model, &prompt, &confirmed, fallback).await {
                 Ok(plans) => {
                     tracing::info!(
                         "任务计划已由模型生成：{}",
@@ -879,6 +1117,7 @@ async fn execute_run(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let plan_brief = format!("用户确认的初版方向：{confirmed_prefix}\n{plan_brief}");
 
     // ---------- 1. 主控拆解 ----------
     ctx.set_step(0, "in_progress").await?;
@@ -886,7 +1125,7 @@ async fn execute_run(
         .start_message("agent", Some("lead"), Some("normal"), None, None, None, "", "streaming")
         .await?;
     let intro_head = format!(
-        "收到需求（已确认：{confirmed}）。我先将「{topic}」拆解为 {} 个任务，再分派给对应的子 Agent：\n",
+        "收到需求（{confirmed_prefix}）。我先将「{topic}」拆解为 {} 个任务，再分派给对应的子 Agent：\n",
         plans.len()
     );
     let lead_intro = format!(
@@ -1052,15 +1291,24 @@ async fn execute_run(
     // ---------- 4.1 追问确认：是否立即安排修复 ----------
     let auto_continue_at = (chrono::Utc::now() + chrono::Duration::seconds(60))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    ctx.ask_question_auto(
-        mock::build_follow_up_question(&auto_continue_at),
-        mock::DEFAULT_FIX_OPTION_ID,
-        "评审已完成。在收尾前，还有一个点需要与你确认：评审发现 2 个待改进项，确认后我会安排编码 Agent 修复并请评审复检。",
-        &run_id,
-    )
-    .await?;
+    let (_fix_q_msg, fix_decision) = ctx
+        .ask_question_wait(
+            mock::build_follow_up_question(&auto_continue_at),
+            mock::DEFAULT_FIX_OPTION_ID,
+            "评审已完成。在收尾前，还有一个点需要与你确认：评审发现 2 个待改进项，确认后我会安排编码 Agent 修复并请评审复检。",
+            &run_id,
+        )
+        .await?;
+    // 用户明确选择「只记录问题」或「先交付」时跳过修复复检；其余情况（含跳过 / 超时）按默认继续修复。
+    let skip_fix = matches!(
+        fix_decision.option_id.as_deref(),
+        Some("opt_note") | Some("opt_ship")
+    );
+    let mut fix_result = String::new();
+    let mut recheck_result = String::new();
 
-    // ---------- 4.2 修复 + 复检（按默认选项「立即修复并复检」继续）----------
+    // ---------- 4.2 修复 + 复检（用户选择暂不修复时跳过）----------
+    if !skip_fix {
     let fix_task_seq = repo::next_task_seq(&pool, &session_id).await?;
     let now_fix = now_iso();
     let fix_task = Task {
@@ -1106,7 +1354,7 @@ async fn execute_run(
         .await?;
     ctx.pause(10).await;
     ctx.run_tools(&fix_msg.id, "fix", &plans).await;
-    let fix_result = ctx
+    fix_result = ctx
         .stream_stage(&fix_msg, "coder", "fix", Some("normal"), &review_context)
         .await;
     ctx.update_task(fix_idx, "done", Some(fix_result.clone())).await?;
@@ -1132,11 +1380,14 @@ async fn execute_run(
         .await?;
     ctx.pause(8).await;
     ctx.run_tools(&recheck_msg.id, "recheck", &plans).await;
-    let recheck_result = ctx
+    recheck_result = ctx
         .stream_stage(&recheck_msg, "reviewer", "recheck", Some("normal"), &fix_result)
         .await;
     ctx.close_assignment(&recheck_assign).await;
     ctx.close_assignment(&review_assign).await;
+    } else {
+        ctx.close_assignment(&review_assign).await;
+    }
     ctx.set_step(3, "done").await?;
     ctx.pause(8).await;
 
@@ -1151,29 +1402,48 @@ async fn execute_run(
         .collect();
     match &ctx.backend {
         TextBackend::Mock => {
-            let mut summary = String::from(
-                "本次协作已完成，共经过两轮协作（拆解 → 指派 → 执行 → 评审 → 确认 → 修复复检 → 汇总），汇总如下：\n\n",
+            let flow = if skip_fix {
+                "拆解 → 指派 → 执行 → 评审 → 确认 → 汇总"
+            } else {
+                "拆解 → 指派 → 执行 → 评审 → 确认 → 修复复检 → 汇总"
+            };
+            let mut summary = format!(
+                "本次协作已完成，共经过两轮协作（{flow}），汇总如下：\n\n"
             );
             summary.push_str(&format!("1. 调研：{}\n", exec_results[0]));
             summary.push_str(&format!("2. 写作：{}\n", exec_results[1]));
             summary.push_str(&format!("3. 编码：{}\n", exec_results[2]));
             summary.push_str(&format!("4. 评审：{}\n", review_result));
-            summary.push_str(&format!("5. 修复复检：{}\n\n", recheck_result));
+            if skip_fix {
+                summary.push_str("5. 修复复检：已按你的选择跳过。\n\n");
+            } else {
+                summary.push_str(&format!("5. 修复复检：{}\n\n", recheck_result));
+            }
             if !file_list.is_empty() {
                 summary.push_str(&format!("产出文件：{}。\n", file_list.join("、")));
             }
-            summary.push_str("你可以在任务 / 文件面板查看详情，也可以继续追问，我会开启新一轮协作。");
+            summary.push_str("你可以在任务 / 文件面板查看详情，也可以继续追问，我会结合当前上下文继续回复。");
             ctx.stream_text(&summary_msg, &summary, Some("summary")).await;
         }
         TextBackend::Llm { .. } => {
+            let fix_text = if skip_fix {
+                "已按用户选择跳过".to_string()
+            } else {
+                mock::truncate_chars(&fix_result, 120)
+            };
+            let recheck_text = if skip_fix {
+                "已按用户选择跳过".to_string()
+            } else {
+                mock::truncate_chars(&recheck_result, 120)
+            };
             let context = format!(
                 "调研：{}\n写作：{}\n编码：{}\n评审：{}\n修复：{}\n复检：{}\n产出文件：{}",
                 mock::truncate_chars(&exec_results[0], 120),
                 mock::truncate_chars(&exec_results[1], 120),
                 mock::truncate_chars(&exec_results[2], 120),
                 mock::truncate_chars(&review_result, 120),
-                mock::truncate_chars(&fix_result, 120),
-                mock::truncate_chars(&recheck_result, 120),
+                fix_text,
+                recheck_text,
                 file_list.join("、")
             );
             ctx.stream_stage(&summary_msg, "lead", "summary", Some("summary"), &context)

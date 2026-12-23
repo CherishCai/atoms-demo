@@ -13,6 +13,7 @@ pub mod mock;
 pub mod models;
 pub mod orchestrator;
 pub mod planner;
+pub mod questions;
 pub mod repo;
 pub mod routes;
 pub mod sandbox;

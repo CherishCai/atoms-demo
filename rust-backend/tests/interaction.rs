@@ -1,0 +1,288 @@
+//! 交互式提问与多轮追问集成测试（演示编排，`demo_delay_ms > 0` 时等待用户作答）。
+//!
+//! 覆盖：
+//! - 提问卡片等待用户作答（POST /api/messages/{id}/answer），用户选择反映到后续编排；
+//! - 第二张追问选择「只记录问题」时跳过修复复检轮；
+//! - 同一会话再次发送消息走「后续追问」流程，不重跑提问 / 拆解 / 分派 / 产物生成。
+
+mod common;
+
+use std::time::Duration;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use multiagent_backend::build_app;
+use multiagent_backend::repo;
+use multiagent_backend::sandbox::Runtime;
+use multiagent_backend::state::AppState;
+use serde_json::{json, Value};
+
+async fn new_delay_app(delay_ms: u64) -> TestApp {
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.demo_delay_ms = delay_ms;
+    let state = AppState::new(pool.clone(), config, None, Runtime::Simulated);
+    TestApp {
+        app: build_app(state),
+        pool,
+    }
+}
+
+async fn setup_session(app: &axum::Router) -> String {
+    let (status, _, body) = send(
+        app,
+        req_json(Method::POST, "/api/projects", &json!({ "name": "交互测试项目" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = str_field(&parse_json(&body), "id");
+    let (status, _, body) = send(
+        app,
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": pid, "title": "交互测试" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    str_field(&parse_json(&body), "id")
+}
+
+async fn wait_waiting_question(pool: &sqlx::SqlitePool, sid: &str, exclude: Option<&str>) -> String {
+    for _ in 0..300 {
+        if let Ok(messages) = repo::list_messages(pool, sid).await {
+            if let Some(msg) = messages.iter().rev().find(|m| {
+                m.kind.as_deref() == Some("question")
+                    && m.question
+                        .as_ref()
+                        .and_then(|q| q.get("status"))
+                        .and_then(Value::as_str)
+                        == Some("waiting")
+                    && exclude.map(|ex| ex != m.id).unwrap_or(true)
+            }) {
+                return msg.id.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for a waiting question in session {sid}");
+}
+
+async fn answer(app: &axum::Router, message_id: &str, body: Value) -> StatusCode {
+    let (status, _, _) = send(
+        app,
+        req_json(
+            Method::POST,
+            &format!("/api/messages/{message_id}/answer"),
+            &body,
+        ),
+    )
+    .await;
+    status
+}
+
+#[tokio::test]
+async fn interactive_questions_wait_for_user_choice_and_skip_fix_round() {
+    let t = new_delay_app(1).await;
+    let sid = setup_session(&t.app).await;
+
+    // 并发发起流式协作，后端应停在第一张提问卡片等待用户作答。
+    let app_for_stream = t.app.clone();
+    let sid_for_stream = sid.clone();
+    let handle = tokio::spawn(async move {
+        send(
+            &app_for_stream,
+            req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid_for_stream}/stream"),
+                &json!({ "prompt": "帮我做一个数据分析看板" }),
+            ),
+        )
+        .await
+    });
+
+    let q1 = wait_waiting_question(&t.pool, &sid, None).await;
+    assert!(!handle.is_finished(), "run must wait for the user's answer");
+    assert_eq!(
+        answer(&t.app, &q1, json!({ "option_id": "opt_prototype" })).await,
+        StatusCode::OK
+    );
+    // 重复提交同一提问 → 已不在等待中，返回 404。
+    assert_eq!(
+        answer(&t.app, &q1, json!({ "option_id": "opt_prototype" })).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // 第二张追问卡片（评审后是否修复）：选择「只记录问题，暂不修复」。
+    let q2 = wait_waiting_question(&t.pool, &sid, Some(&q1)).await;
+    assert!(!handle.is_finished(), "run must wait for the second answer");
+    assert_eq!(
+        answer(&t.app, &q2, json!({ "option_id": "opt_note" })).await,
+        StatusCode::OK
+    );
+
+    let (status, headers, body) = handle.await.expect("stream task join");
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream")
+    );
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let names: Vec<String> = frames
+        .iter()
+        .map(|f| f.event.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+
+    // 两次 question_update 分别带上用户选择的状态与选项。
+    let updates: Vec<&SseFrame> = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("question_update"))
+        .collect();
+    assert_eq!(updates.len(), 2);
+    let u1 = updates.iter().find(|f| f.data["message_id"] == q1).expect("q1 update");
+    assert_eq!(u1.data["question"]["status"], "answered");
+    assert_eq!(u1.data["question"]["selected_option_id"], "opt_prototype");
+    let u2 = updates.iter().find(|f| f.data["message_id"] == q2).expect("q2 update");
+    assert_eq!(u2.data["question"]["status"], "answered");
+    assert_eq!(u2.data["question"]["selected_option_id"], "opt_note");
+
+    // 主控拆解文案体现用户选择的方向。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages_text = String::from_utf8_lossy(&body).to_string();
+    assert!(
+        messages_text.contains("收到需求（已确认：前端原型 + 后端代码）"),
+        "lead intro should reflect user choice"
+    );
+    // 选择暂不修复：不新增第 5 个修复任务，汇总里说明已跳过。
+    assert!(!messages_text.contains("修复评审问题并复检"));
+    assert!(messages_text.contains("修复复检：已按你的选择跳过"));
+    assert!(messages_text.contains("结合当前上下文继续回复"));
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    let tasks = parse_json(&body);
+    assert_eq!(tasks.as_array().unwrap().len(), 4);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 4);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/steps"))).await;
+    let steps = parse_json(&body);
+    assert_eq!(steps.as_array().unwrap().len(), 5);
+    assert!(steps
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["status"] == "done"));
+}
+
+#[tokio::test]
+async fn answer_question_validation_errors() {
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+
+    // 不存在的提问 → 404
+    assert_eq!(
+        answer(&t.app, "msg_missing", json!({ "option_id": "opt_runnable" })).await,
+        StatusCode::NOT_FOUND
+    );
+    // 空回答 → 400
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            &json!({ "role": "agent", "content": "问题" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let message_id = str_field(&parse_json(&body), "id");
+    assert_eq!(answer(&t.app, &message_id, json!({})).await, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn follow_up_turn_replies_without_rerunning_pipeline() {
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+
+    // 首轮：完整协作流程（demo_delay_ms = 0 全速自动继续）。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "帮我做一个多智能体协作工作台" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let first_frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    assert_eq!(
+        first_frames.last().and_then(|f| f.event.as_deref()),
+        Some("session_done")
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages_after_first = parse_json(&body).as_array().unwrap().len();
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    let title_after_first = str_field(&parse_json(&body), "title");
+
+    // 后续追问：同一会话再发一条消息。
+    let follow_up = "能详细说说评审里的主要风险吗？";
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": follow_up }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let names: Vec<String> = frames
+        .iter()
+        .map(|f| f.event.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(names.first().map(String::as_str), Some("session_status"));
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    for forbidden in [
+        "session_title",
+        "question_update",
+        "task_update",
+        "file_created",
+        "assignment_update",
+        "step_update",
+    ] {
+        assert!(
+            !contains(&names, forbidden),
+            "follow-up turn must not emit `{forbidden}`: {names:?}"
+        );
+    }
+
+    // 新增用户消息 + 一条主控回复，不新增任务 / 文件 / 步骤，标题不变。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let list = messages.as_array().unwrap();
+    assert_eq!(list.len(), messages_after_first + 2);
+    let reply = list.last().expect("follow-up reply message");
+    assert_eq!(reply["role"], "agent");
+    assert_eq!(reply["agent_id"], "lead");
+    assert_eq!(reply["kind"], "normal");
+    let reply_text = reply["content"].as_str().unwrap();
+    assert!(reply_text.contains("已收到你的后续消息"), "{reply_text}");
+    assert!(reply_text.contains(follow_up), "{reply_text}");
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 5);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 4);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/steps"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 5);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    let session = parse_json(&body);
+    assert_eq!(session["title"], title_after_first);
+    assert_eq!(session["status"], "done");
+}

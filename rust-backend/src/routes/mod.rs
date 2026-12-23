@@ -18,6 +18,7 @@ use crate::models::{
     TerminalRequest, TitleRequest, UpdateMessage, UpdateProject, UpdateSession, UpdateTask,
 };
 use crate::orchestrator;
+use crate::questions::{self, Answer, AnswerKind};
 use crate::repo;
 use crate::sandbox;
 use crate::state::AppState;
@@ -54,6 +55,8 @@ pub fn api_router() -> Router<AppState> {
             get(list_messages).post(create_message),
         )
         .route("/messages/{id}", patch(update_message).delete(delete_message))
+        // 回答提问卡片（等待中的 kind=question 消息）
+        .route("/messages/{id}/answer", post(answer_question))
         // Tasks
         .route("/sessions/{id}/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", patch(update_task).delete(delete_task))
@@ -187,6 +190,57 @@ async fn agui_stream_session(
     );
     let agui_stream = agui::map_stream(events, thread_id, run_id);
     Ok(response.keep_alive(Duration::from_secs(15)).stream(agui_stream))
+}
+
+// ===================== 提问卡片应答 =====================
+
+#[derive(Debug, Deserialize)]
+struct AnswerQuestionRequest {
+    #[serde(default, alias = "optionId")]
+    option_id: Option<String>,
+    #[serde(default, alias = "customText")]
+    custom_text: Option<String>,
+    #[serde(default)]
+    skip: Option<bool>,
+    #[serde(default)]
+    expired: Option<bool>,
+}
+
+/// `POST /api/messages/{id}/answer`：回答等待中的提问卡片，唤醒对应的流式协作请求。
+async fn answer_question(
+    Path(id): Path<String>,
+    Json(body): Json<AnswerQuestionRequest>,
+) -> Result<Json<Value>, AppError> {
+    let kind = if body.expired == Some(true) {
+        AnswerKind::Expired
+    } else if body.skip == Some(true) {
+        AnswerKind::Skip
+    } else if let Some(text) = body
+        .custom_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        AnswerKind::Custom(text.to_string())
+    } else if let Some(option_id) = body
+        .option_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        AnswerKind::Option(option_id.to_string())
+    } else {
+        return Err(AppError::BadRequest(
+            "answer must include option_id, custom_text, skip or expired".into(),
+        ));
+    };
+    if questions::answer(&id, Answer { kind }) {
+        Ok(Json(json!({ "ok": true })))
+    } else {
+        Err(AppError::NotFound(format!(
+            "question {id} is not waiting for an answer"
+        )))
+    }
 }
 
 // ===================== Agents =====================

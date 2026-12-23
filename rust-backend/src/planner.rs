@@ -226,6 +226,7 @@ pub async fn plan_with_llm(
     client: &Arc<dyn Llm>,
     model: &str,
     prompt: &str,
+    direction: &str,
     fallback: Vec<TaskPlan>,
 ) -> Result<Vec<TaskPlan>, String> {
     let system = "你是多智能体协作工作台的主控调度 Agent。请根据用户需求规划 4 个任务，分别由 research（调研）、\
@@ -238,7 +239,14 @@ writer（写作）、coder（编码）、reviewer（评审）各负责一个，�
 文件路径必须是相对路径（例如 docs/research.md、app/main.py）。\n\
 只输出一个 JSON 对象，不要解释，不要 Markdown 代码块，格式为：\n\
 {\"tasks\":[{\"agent\":\"research\",\"title\":\"...\",\"description\":\"...\",\"deliverable\":{\"path\":\"...\",\"summary\":\"...\"}}, ...]}";
-    let user = format!("用户需求：{prompt}\n\n请输出这 4 个任务的任务计划 JSON。");
+    let user = if direction.trim().is_empty() {
+        format!("用户需求：{prompt}\n\n请输出这 4 个任务的任务计划 JSON。")
+    } else {
+        format!(
+            "用户需求：{prompt}\n\n用户已确认的初版方向：{}\n请围绕该方向输出这 4 个任务的任务计划 JSON。",
+            direction.trim()
+        )
+    };
     let request = LlmRequest::new(
         model.to_string(),
         vec![
