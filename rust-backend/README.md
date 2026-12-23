@@ -188,7 +188,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 ### 中断、客户端断开与启动恢复
 
 - `POST /api/sessions/{id}/interrupt`：取消该会话当前运行（`orchestrator::request_cancel` 通过 session → watch 通道通知后台 worker），并立即调用 `recover_after_failure` 回收会话状态（`idle`、streaming 文件归位 `done`、任务 / 步骤回落 `pending`、streaming 消息标记 `error`、等待中的提问置为 `skipped`），用户可马上发送新消息；旧 worker 检测到取消后在 streaming / 工具循环 / 等待提问 / 停顿处尽快退出，且若已有新运行接替则不再覆盖其状态。
-- 客户端断开 SSE 流（刷新 / 关闭页面 / 停止）时，响应流的 `Drop` 守卫会把取消标志置位；没有新运行接替时 worker 自动执行 `recover_after_failure`，避免会话停留在 `running` 导致后续请求 409。
+- 客户端断开 SSE 流（刷新 / 关闭页面）只结束当前订阅，不会取消后台运行；`GET /api/ag-ui/sessions/{id}/stream` 可重放该轮历史事件并继续监听，只有 `POST /api/sessions/{id}/interrupt` 才会取消并执行 `recover_after_failure`。
 - 服务启动时 `recover_stale_running_sessions` 会把数据库中上次进程残留的 `running` 会话全部回收为 `idle`（含清理流式中间态）。
 
 ### 会话标题生成

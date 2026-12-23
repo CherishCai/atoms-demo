@@ -394,7 +394,8 @@ curl -s -X DELETE http://127.0.0.1:8080/api/projects/prj_xxx -i   # 204，级联
 
 - `threadId` 可缺省（默认取路径中的会话 id），`runId` 可缺省（服务端生成）；
 - 提示词取自最后一条 `role=user` 消息的文本（`content` 为字符串或文本 parts），也可用 `forwardedProps.prompt`；
-- 会话 `status=running` 时返回 `409 conflict`；
+- 会话 `status=running` 时 `POST` 返回 `409 conflict`；HTTP/SSE 连接断开不会取消后台运行；
+- 重连：`GET /api/ag-ui/sessions/{id}/stream`（`Accept: text/event-stream`）先重放当前活动运行已产生的全部事件，再继续推送后续事件直到 `RUN_FINISHED` / `RUN_ERROR`；没有活动运行时返回 `204`；
 - 响应头 `Content-Type: text/event-stream`，SSE 帧形如 `data: {"type":"RUN_STARTED",...}\n\n`，空闲时每 15 秒发送 `: keep-alive` 注释帧；
 - 事件类型与 SSE 编码使用 `ag-ui` crate（`ag_ui::Event`、`ag_ui::axum::SseResponse`）；编排器（演示 / 真实模型两种模式）仍走原有 `EngineEvent` 流程，由 `src/agui.rs` 的 `AgUiMapper` 映射为标准事件。
 
@@ -433,6 +434,7 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 | `warning` | — | `warning`：`{message}` | 非终止事件，阶段级模型调用失败回退演示文案时下发，运行继续完成 |
 | 用户消息 / `kind=normal\|summary\|dispatch` 文本消息 | `TEXT_MESSAGE_START`（`messageId`,`role`,`name`,`metadata`）→ `TEXT_MESSAGE_CONTENT` × N → `TEXT_MESSAGE_END` | `message`：`{message}`（完整对象，含 `agent_id`/`kind`/`task_ref`/`run_ref`/`parent_ref`） | 流式消息收到首段正文时开启；非流式消息立即 START→CONTENT→END |
 | 提问卡片（`kind=question`）/ 指派卡片（`kind=assignment`）/ 活动卡片（`kind=activity`） | 不发文本流 | `message`：`{message}`（含 `question` / `assignment` 字段） | 卡片类消息无正文，直接由 CUSTOM 下发 |
+| `thinking_delta` | — | `thinking_delta`：`{messageId, delta}` | 模型思考过程增量（`Part::Thinking`），与 `message_delta` / `tool_update` 按发生顺序交错下发，不计入消息正文 |
 | `question_update` | — | `question_update`：`{messageId, question}`（完整 Clarification） | 状态：waiting / answered / skipped / expired |
 | `assignment_update` | — | `assignment_update`：`{messageId, assignment}`（完整 Assignment） | 状态：pending → accepted → done |
 | `tool_update`（running） | `TOOL_CALL_START`（`toolCallId`,`toolCallName`,`parentMessageId`）→ `TOOL_CALL_ARGS`（`delta`=入参 JSON） | `tool_update`：`{messageId, tool}`（完整 ToolCall） | 工具调用前先关闭已打开的文本消息（AG-UI 顺序要求）；`parentMessageId` 为所属 Agent 消息 id |
@@ -456,7 +458,7 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 
 - **顺序规则**：一条文本消息只开启一次；`TOOL_CALL_START` 之前必先发 `TEXT_MESSAGE_END`；同一 `toolCallId` 先 `TOOL_CALL_START` → `TOOL_CALL_ARGS` → `TOOL_CALL_END` → `TOOL_CALL_RESULT`；`RUN_FINISHED` / `RUN_ERROR` 前必须关闭所有已开启的消息、工具调用与步骤。
 - **提问卡片**：后端编排发布 `kind=question` 后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；超时或跳过按默认选项继续；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式立即按默认选项继续），随后下发 `question_update`（`status=answered / skipped / expired`）；客户端可自行以 `question_update` 覆盖交互状态（前端 mock 数据源即如此）。
-- **CUSTOM 扩展**：AG-UI 规范允许应用自定义事件（`CUSTOM {name, value}`），通用客户端可忽略；本项目前端适配层（`src/lib/agui.ts`）同时识别标准事件与这些 `CUSTOM` 事件。
+- **CUSTOM 扩展**：AG-UI 规范允许应用自定义事件（`CUSTOM {name, value}`），通用客户端可忽略；本项目前端适配层（`src/lib/agui.ts`）同时识别标准事件与这些 `CUSTOM` 事件。`Message.segments` 持久化有序的 `thinking` / `message` / `tool` 分段，供前端刷新后保持输出顺序。
 - 旧的 `POST /api/sessions/{id}/stream`（`event: <type>\ndata: <EngineEvent JSON>`）保留兼容，内部逻辑与 AG-UI 端点共用同一编排器。
 
 ### 关于 `adk-rust` 与 `ag-ui`
