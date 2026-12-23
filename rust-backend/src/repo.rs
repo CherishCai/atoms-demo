@@ -375,6 +375,7 @@ pub async fn update_message(
     input: UpdateMessage,
 ) -> Result<Message, AppError> {
     let current = get_message(pool, id).await?;
+    let content_changed = input.content.is_some();
     let content = input.content.unwrap_or(current.content);
     let status = input.status.unwrap_or(current.status);
     if !matches!(status.as_str(), "streaming" | "done" | "error") {
@@ -397,6 +398,7 @@ pub async fn update_message(
     };
     let segments = match input.segments {
         Some(s) => Some(s),
+        None if content_changed => None,
         None => current.segments,
     };
     let parent_ref = input.parent_ref.or(current.parent_ref);

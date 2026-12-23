@@ -21,6 +21,8 @@ enum FakeMode {
     Normal,
     InvalidPlan,
     FileError,
+    StageThinking,
+    PartialError,
 }
 
 struct FakeLlm {
@@ -122,6 +124,22 @@ impl Llm for FakeLlm {
             .unwrap_or_else(|e| e.into_inner())
             .push(user_text);
 
+        let is_stage = !system.contains("会话标题生成器")
+            && !system.contains("只输出一个 JSON 对象")
+            && !system.contains("你当前负责产出文件");
+        if self.mode == FakeMode::PartialError && is_stage {
+            let partial = LlmResponse {
+                content: Some(Content::new("model").with_text("已生成部分阶段内容")),
+                partial: false,
+                turn_complete: false,
+                ..Default::default()
+            };
+            let err = adk_rust::AdkError::model("fake mid-stream failure");
+            let stream: adk_rust::LlmResponseStream =
+                Box::pin(futures_util::stream::iter(vec![Ok(partial), Err(err)]));
+            return Ok(stream);
+        }
+
         let text = if system.contains("会话标题生成器") {
             "Python 待办管理器".to_string()
         } else if system.contains("只输出一个 JSON 对象") {
@@ -145,8 +163,19 @@ impl Llm for FakeLlm {
             "（FakeLLM）阶段输出完成。".to_string()
         };
 
+        let mut parts = Vec::new();
+        if self.mode == FakeMode::StageThinking && text.starts_with("（FakeLLM）阶段输出完成。") {
+            parts.push(adk_rust::Part::Thinking {
+                thinking: "先梳理阶段目标再作答".to_string(),
+                signature: None,
+            });
+        }
+        parts.push(adk_rust::Part::Text { text });
         let response = LlmResponse {
-            content: Some(Content::new("model").with_text(text)),
+            content: Some(Content {
+                role: "model".to_string(),
+                parts,
+            }),
             partial: false,
             turn_complete: true,
             ..Default::default()
@@ -451,4 +480,69 @@ async fn follow_up_turn_uses_history_and_artifacts_in_llm_mode() {
         .find(|m| m["role"] == "agent" && m["agent_id"] == "lead")
         .expect("follow-up reply message");
     assert_eq!(last_agent["content"], "（FakeLLM）阶段输出完成。");
+}
+
+
+#[tokio::test]
+async fn stage_model_thinking_emits_thinking_delta_and_persists_segments() {
+    let t = new_llm_app(FakeMode::StageThinking).await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert!(contains(&names, "thinking_delta"), "expected thinking_delta: {names:?}");
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    let thinking: String = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("thinking_delta"))
+        .filter_map(|f| f.data["delta"].as_str())
+        .collect();
+    assert!(thinking.contains("先梳理阶段目标再作答"));
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let has_ordered_segments = messages.as_array().unwrap().iter().any(|m| {
+        m["segments"]
+            .as_array()
+            .map(|segs| {
+                let thinking_idx = segs.iter().position(|s| s["type"] == "thinking");
+                let message_idx = segs.iter().position(|s| s["type"] == "message");
+                matches!((thinking_idx, message_idx), (Some(t), Some(msg)) if t < msg)
+            })
+            .unwrap_or(false)
+    });
+    assert!(has_ordered_segments, "expected thinking before message segments persisted");
+    assert!(
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["agent_id"].is_string())
+            .all(|m| !m["content"].as_str().unwrap_or("").contains("先梳理阶段目标再作答")),
+        "thinking must not pollute message content"
+    );
+}
+
+
+#[tokio::test]
+async fn interruption_suffix_is_emitted_and_persisted_for_replay() {
+    let t = new_llm_app(FakeMode::PartialError).await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let suffix = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("message_delta"))
+        .filter_map(|f| f.data["delta"].as_str())
+        .collect::<String>();
+    assert!(
+        suffix.contains("（模型输出中断，已保留已生成内容）"),
+        "interruption suffix must be emitted as a delta: {suffix}"
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let has_suffix = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["content"].as_str().unwrap_or("").contains("（模型输出中断，已保留已生成内容）"));
+    assert!(has_suffix, "interruption suffix must be persisted in message content");
 }

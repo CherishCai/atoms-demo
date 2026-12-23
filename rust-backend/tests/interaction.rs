@@ -450,7 +450,11 @@ async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
     let custom = agui_custom_names(&frames);
     assert!(contains(&custom, "message"), "history must be replayed: {custom:?}");
     assert!(contains(&custom, "question_update"), "history must include updates: {custom:?}");
+    assert!(contains(&custom, "replay_complete"), "replay boundary marker missing: {custom:?}");
     assert!(contains(&custom, "session_done"));
+    let marker_idx = custom.iter().position(|c| c == "replay_complete").unwrap();
+    let done_idx = custom.iter().position(|c| c == "session_done").unwrap();
+    assert!(marker_idx < done_idx, "replay marker must precede live events");
 
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
     assert_eq!(parse_json(&body)["status"], "done");

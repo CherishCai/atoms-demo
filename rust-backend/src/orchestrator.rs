@@ -14,7 +14,7 @@ use adk_rust::prelude::{Content, Llm, LlmRequest, Part};
 use adk_rust::FunctionResponseData;
 use async_stream::stream;
 use axum::response::sse::Event;
-use futures_util::{Stream, StreamExt};
+use futures_util::{FutureExt, Stream, StreamExt};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
@@ -200,15 +200,21 @@ pub fn attach_session_events(
         let run = runs.get(session_id)?;
         (run.hub.clone(), run.run_id.clone())
     };
-    Some((subscribe_hub(hub), run_id))
+    Some((subscribe_hub(hub, true), run_id))
 }
 
-fn subscribe_hub(hub: Arc<EventHub>) -> impl Stream<Item = EngineEvent> + Send + 'static {
+fn subscribe_hub(
+    hub: Arc<EventHub>,
+    replay_marker: bool,
+) -> impl Stream<Item = EngineEvent> + Send + 'static {
     stream! {
         let (replay, finished, mut version) = hub.snapshot();
         let mut cursor = replay.len();
         for event in replay {
             yield event;
+        }
+        if replay_marker {
+            yield EngineEvent::ReplayComplete;
         }
         if finished {
             return;
@@ -355,6 +361,18 @@ impl RunContext {
             list.clone()
         };
         let _ = repo::save_message_segments(&self.pool, message_id, &serde_json::Value::Array(segments)).await;
+    }
+
+    /// 追加中断提示等模型文本到消息正文，并同步写入事件流与分段（保证重放可还原）。
+    async fn append_message_note(&self, msg_id: &str, acc: &mut String, note: &str) {
+        acc.push_str(note);
+        let _ = repo::save_message_progress(&self.pool, msg_id, acc).await;
+        self.record_text_segment(msg_id, "message", note).await;
+        self.emit(EngineEvent::MessageDelta {
+            message_id: msg_id.to_string(),
+            delta: note.to_string(),
+        })
+        .await;
     }
 
     /// 写入或更新工具调用分段（保持首次出现的位置，不移动到末尾）。
@@ -946,39 +964,52 @@ impl RunContext {
                     if acc.is_empty() {
                         return Err(err.to_string());
                     }
-                    acc.push_str("\n\n（模型输出中断，已保留已生成内容）");
+                    self.append_message_note(&msg.id, &mut acc, "\n\n（模型输出中断，已保留已生成内容）")
+                        .await;
                     break;
                 }
             };
-            let delta: String = match response.content {
-                Some(content) => content
-                    .parts
-                    .iter()
-                    .filter_map(|p| p.text())
-                    .collect::<Vec<_>>()
-                    .join(""),
-                None => String::new(),
-            };
-            if delta.is_empty() {
+            let Some(content) = response.content else {
                 continue;
-            }
-            // 模型分片通常较长，这里再切成小块推送，保持与演示模式一致的流式观感。
-            for chunk in split_chunks(&delta, 4) {
-                if self.is_cancelled() {
-                    return Err("cancelled".to_string());
-                }
-                acc.push_str(&chunk);
-                let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
-                self.record_text_segment(&msg.id, "message", &chunk).await;
-                self.emit(EngineEvent::MessageDelta {
-                    message_id: msg.id.clone(),
-                    delta: chunk,
-                })
-                .await;
-                let d = chunk_delay(self.delay_ms, chunk_step);
-                chunk_step += 1;
-                if d > 0 {
-                    tokio::time::sleep(Duration::from_millis(d)).await;
+            };
+            for part in content.parts {
+                match &part {
+                    Part::Thinking { thinking, .. } => {
+                        if thinking.is_empty() {
+                            continue;
+                        }
+                        self.record_text_segment(&msg.id, "thinking", thinking).await;
+                        self.emit(EngineEvent::ThinkingDelta {
+                            message_id: msg.id.clone(),
+                            delta: thinking.clone(),
+                        })
+                        .await;
+                    }
+                    Part::Text { text } => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        // 模型分片通常较长，这里再切成小块推送，保持与演示模式一致的流式观感。
+                        for chunk in split_chunks(text, 4) {
+                            if self.is_cancelled() {
+                                return Err("cancelled".to_string());
+                            }
+                            acc.push_str(&chunk);
+                            let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+                            self.record_text_segment(&msg.id, "message", &chunk).await;
+                            self.emit(EngineEvent::MessageDelta {
+                                message_id: msg.id.clone(),
+                                delta: chunk,
+                            })
+                            .await;
+                            let d = chunk_delay(self.delay_ms, chunk_step);
+                            chunk_step += 1;
+                            if d > 0 {
+                                tokio::time::sleep(Duration::from_millis(d)).await;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1038,7 +1069,8 @@ impl RunContext {
                     if acc.trim().is_empty() && tools_list.is_empty() {
                         return Err(err);
                     }
-                    acc.push_str("\n\n（模型调用中断，已保留已生成内容）");
+                    self.append_message_note(&msg.id, &mut acc, "\n\n（模型调用中断，已保留已生成内容）")
+                        .await;
                     break;
                 }
             };
@@ -1055,7 +1087,8 @@ impl RunContext {
                         if acc.trim().is_empty() && tools_list.is_empty() && pending_text.is_empty() {
                             return Err(err.to_string());
                         }
-                        acc.push_str("\n\n（模型输出中断，已保留已生成内容）");
+                        self.append_message_note(&msg.id, &mut acc, "\n\n（模型输出中断，已保留已生成内容）")
+                            .await;
                         break;
                     }
                 };
@@ -2271,7 +2304,7 @@ pub fn run_session_events(
     let worker_cancel = cancel_rx.clone();
     let worker_hub = hub.clone();
     tokio::spawn(async move {
-        let result = execute_run(
+        let outcome = std::panic::AssertUnwindSafe(execute_run(
             pool,
             session_id,
             prompt,
@@ -2281,8 +2314,25 @@ pub fn run_session_events(
             config,
             runtime,
             cancel_rx,
-        )
+        ))
+        .catch_unwind()
         .await;
+        let result = match outcome {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!("协作运行异常终止（会话 {worker_session}）");
+                if is_active_run(&worker_session, &worker_token) {
+                    recover_after_failure(&worker_pool, &worker_session).await;
+                }
+                worker_hub.publish(EngineEvent::Error {
+                    message: "协作运行异常终止".to_string(),
+                    session_id: Some(worker_session.clone()),
+                });
+                worker_hub.finish();
+                unregister_active_run(&worker_session, &worker_token);
+                return;
+            }
+        };
         if *worker_cancel.borrow() {
             tracing::info!("会话 {worker_session} 已被中断，取消后台运行");
             if is_active_run(&worker_session, &worker_token) {
@@ -2305,7 +2355,7 @@ pub fn run_session_events(
         unregister_active_run(&worker_session, &worker_token);
     });
 
-    subscribe_hub(hub)
+    subscribe_hub(hub, false)
 }
 
 /// 启动一次协作并把内部事件转成旧版 `event:` + JSON 的 SSE 帧（`/api/sessions/{id}/stream`）。

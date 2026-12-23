@@ -32,6 +32,8 @@ pub const CUSTOM_ASSIGNMENT_UPDATE: &str = "assignment_update";
 pub const CUSTOM_TOOL_UPDATE: &str = "tool_update";
 /// 模型思考过程增量（与正文、工具卡片按发生顺序交错下发）。
 pub const CUSTOM_THINKING_DELTA: &str = "thinking_delta";
+/// 重连流中的历史事件重放结束标记。
+pub const CUSTOM_REPLAY_COMPLETE: &str = "replay_complete";
 /// 任务新增或状态更新。
 pub const CUSTOM_TASK_UPDATE: &str = "task_update";
 /// 产出文件。`file` 携带完整 FileArtifact（`status=streaming` 时内容为空，后续由 `file_delta` 追加）。
@@ -209,6 +211,9 @@ impl AgUiMapper {
                 CUSTOM_THINKING_DELTA,
                 json!({ "messageId": message_id, "delta": delta }),
             )),
+            EngineEvent::ReplayComplete => {
+                out.push(Event::custom(CUSTOM_REPLAY_COMPLETE, json!({})))
+            }
             EngineEvent::MessageEnd { message_id, .. } => {
                 // 空内容的流式消息也要成对出现 START / END。
                 let need_open = self

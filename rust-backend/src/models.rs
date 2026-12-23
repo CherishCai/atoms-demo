@@ -142,6 +142,8 @@ pub enum EngineEvent {
     MessageDelta { message_id: String, delta: String },
     /// 模型思考过程增量（思考、正文与工具卡片按事件顺序渲染）。
     ThinkingDelta { message_id: String, delta: String },
+    /// 重连流中的历史事件重放结束标记（其后为实时事件）。
+    ReplayComplete,
     MessageEnd { message_id: String, kind: Option<String> },
     /// 提问卡片状态更新（已回答 / 跳过 / 自动继续），`question` 为更新后的完整 Clarification 对象。
     QuestionUpdate { message_id: String, question: serde_json::Value },
@@ -188,6 +190,7 @@ impl EngineEvent {
             EngineEvent::MessageStart { .. } => "message_start",
             EngineEvent::MessageDelta { .. } => "message_delta",
             EngineEvent::ThinkingDelta { .. } => "thinking_delta",
+            EngineEvent::ReplayComplete => "replay_complete",
             EngineEvent::MessageEnd { .. } => "message_end",
             EngineEvent::QuestionUpdate { .. } => "question_update",
             EngineEvent::AssignmentUpdate { .. } => "assignment_update",
