@@ -34,6 +34,8 @@ pub fn test_config() -> Config {
     config.sandbox_enabled = false;
     config.sandbox_runtime = "simulated".to_string();
     config.sandbox_timeout_ms = 2_000;
+    // 默认关闭前端静态托管，避免测试依赖本地是否执行过前端构建；静态托管由 static_frontend.rs 单独覆盖。
+    config.frontend_dist = String::new();
     config
 }
 

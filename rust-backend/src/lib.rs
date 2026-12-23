@@ -22,10 +22,11 @@ pub mod state;
 pub mod title;
 
 use axum::http::{HeaderValue, StatusCode};
-use axum::routing::get;
+use axum::routing::{any, get};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::state::AppState;
@@ -62,13 +63,26 @@ pub fn build_cors(origin: &str) -> CorsLayer {
     }
 }
 
-/// 组装完整的 axum 应用：`/` + `/api` 路由、404 兜底、CORS 与请求追踪。
+/// 组装完整的 axum 应用：`/api` 路由、前端静态托管（存在 `FRONTEND_DIST/index.html` 时）、
+/// 未匹配路由 JSON 404、CORS 与请求追踪。
+///
+/// 托管前端时，非 `/api` 的未知路径回退到 `index.html`（SPA 路由）；`/api` 下的未知路径仍返回 JSON 404。
 pub fn build_app(state: AppState) -> Router {
     let cors_origin = state.config.cors_origin.clone();
-    Router::new()
-        .route("/", get(root))
-        .nest("/api", routes::api_router())
-        .fallback(not_found)
+    let frontend_dist = state.config.frontend_dist_dir();
+    let api_router = routes::api_router().fallback(not_found);
+    // `/api/` 也纳入 API 兜底，避免被 SPA 回退成 index.html。
+    let router = Router::new()
+        .route("/api/", any(not_found))
+        .nest("/api", api_router);
+    let router = match frontend_dist {
+        Some(dir) => {
+            let index = dir.join("index.html");
+            router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+        }
+        None => router.route("/", get(root)).fallback(not_found),
+    };
+    router
         .layer(build_cors(&cors_origin))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

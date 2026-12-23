@@ -1,4 +1,8 @@
 use std::env;
+use std::path::PathBuf;
+
+/// 前端构建产物默认目录（在 `rust-backend/` 下启动时相对当前目录）。
+pub const DEFAULT_FRONTEND_DIST: &str = "../app/frontend/dist";
 
 /// 运行时配置，全部来自环境变量（见 `.env.example`）。
 #[derive(Debug, Clone)]
@@ -34,8 +38,26 @@ pub struct Config {
     pub sandbox_cpus: String,
     /// 宿主机沙箱工作目录（按会话分子目录挂载到容器 /workspace）。
     pub sandbox_workdir: String,
-    /// `/api/config` 下发给前端的 AG-UI 端点（默认空：前端使用本地 mock 数据源）。
+    /// `/api/config` 下发给前端的 AG-UI 端点；托管前端且留空时按请求 Host 自动推导同源端点。
     pub agui_endpoint: String,
+    /// 前端构建产物目录（`pnpm run build` 的 `dist/`）；目录下存在 `index.html` 时由后端直接托管。
+    pub frontend_dist: String,
+}
+
+impl Config {
+    /// 解析可用的前端构建产物目录：存在 `index.html` 时返回路径（托管静态文件），否则返回 `None`。
+    pub fn frontend_dist_dir(&self) -> Option<PathBuf> {
+        let raw = self.frontend_dist.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut candidates = vec![PathBuf::from(raw)];
+        // 默认值按 `rust-backend/` 工作目录书写；也兼容从仓库根目录启动。
+        if raw == DEFAULT_FRONTEND_DIST {
+            candidates.push(PathBuf::from("app/frontend/dist"));
+        }
+        candidates.into_iter().find(|dir| dir.join("index.html").is_file())
+    }
 }
 
 fn lookup_or(lookup: &impl Fn(&str) -> Option<String>, key: &str, default: &str) -> String {
@@ -84,6 +106,7 @@ impl Config {
             sandbox_cpus: env_or("SANDBOX_CPUS", "1"),
             sandbox_workdir: env_or("SANDBOX_WORKDIR", "data/sandboxes"),
             agui_endpoint: env_or("AGUI_ENDPOINT", ""),
+            frontend_dist: env_or("FRONTEND_DIST", DEFAULT_FRONTEND_DIST),
         }
     }
 }
@@ -122,6 +145,7 @@ mod tests {
         assert_eq!(cfg.sandbox_cpus, "1");
         assert_eq!(cfg.sandbox_workdir, "data/sandboxes");
         assert_eq!(cfg.agui_endpoint, "");
+        assert_eq!(cfg.frontend_dist, "../app/frontend/dist");
     }
 
     #[test]
@@ -161,6 +185,7 @@ mod tests {
             ("SANDBOX_CPUS", "2"),
             ("SANDBOX_WORKDIR", "/tmp/sandboxes"),
             ("AGUI_ENDPOINT", "http://127.0.0.1:8080/api/ag-ui/"),
+            ("FRONTEND_DIST", "/srv/atoms/dist"),
         ]);
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 9090);
@@ -180,6 +205,7 @@ mod tests {
         assert_eq!(cfg.sandbox_cpus, "2");
         assert_eq!(cfg.sandbox_workdir, "/tmp/sandboxes");
         assert_eq!(cfg.agui_endpoint, "http://127.0.0.1:8080/api/ag-ui/");
+        assert_eq!(cfg.frontend_dist, "/srv/atoms/dist");
     }
 
     #[test]

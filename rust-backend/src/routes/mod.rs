@@ -531,20 +531,55 @@ async fn delete_step(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+/// 从请求头推导浏览器访问来源（`scheme://host`），供后端托管前端时生成同源端点。
+fn request_origin(headers: &axum::http::HeaderMap) -> Option<String> {
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(axum::http::header::HOST))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| matches!(*value, "http" | "https"))
+        .unwrap_or("http");
+    Some(format!("{proto}://{host}"))
+}
+
 /// `GET /api/config`：前端运行时配置（与 `app/frontend/src/lib/config.ts` 对齐）。
 ///
-/// `AGUI_ENDPOINT` 默认留空：前端据此继续使用「本地 mock AG-UI 事件流」，保证无后端时 Preview 完整可用；
-/// 需要直连本后端时，在 `.env` 设置 `AGUI_ENDPOINT=http://127.0.0.1:8080/api/ag-ui`（或构建时设置 `VITE_AGUI_ENDPOINT`）。
-async fn runtime_config(State(st): State<AppState>) -> Json<Value> {
+/// `AGUI_ENDPOINT` 优先级：
+/// 1. 环境变量 `AGUI_ENDPOINT` 显式配置（如 `http://127.0.0.1:8080/api/ag-ui`）；
+/// 2. 后端托管前端产物且未显式配置时，按请求 Host / X-Forwarded-Proto 自动推导同源端点
+///    （`<origin>/api/ag-ui`，公网反代场景可直接使用）；
+/// 3. 否则留空，前端继续使用「本地 mock AG-UI 事件流」。
+async fn runtime_config(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Json<Value> {
     let host = if st.config.host.trim().is_empty() || st.config.host == "0.0.0.0" {
         "127.0.0.1"
     } else {
         st.config.host.as_str()
     };
     let api_base = format!("http://{}:{}", host, st.config.port);
+    let explicit = st.config.agui_endpoint.trim().trim_end_matches('/');
+    let agui_endpoint = if !explicit.is_empty() {
+        explicit.to_string()
+    } else if st.config.frontend_dist_dir().is_some() {
+        request_origin(&headers)
+            .map(|origin| format!("{origin}/api/ag-ui"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     Json(json!({
         "API_BASE_URL": api_base,
-        "AGUI_ENDPOINT": st.config.agui_endpoint.trim().trim_end_matches('/'),
+        "AGUI_ENDPOINT": agui_endpoint,
     }))
 }
 

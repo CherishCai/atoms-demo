@@ -92,6 +92,14 @@ async fn main() {
         }
     }
 
+    match config.frontend_dist_dir() {
+        Some(dir) => tracing::info!("前端静态托管已启用：{}", dir.display()),
+        None => tracing::info!(
+            "未找到前端构建产物（FRONTEND_DIST={}，可先在 app/frontend 执行 pnpm run build），GET / 将返回服务信息 JSON",
+            config.frontend_dist
+        ),
+    }
+
     let state = AppState::new(pool, config.clone(), llm, sandbox_runtime);
     let app = build_app(state);
 
