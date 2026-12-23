@@ -32,6 +32,12 @@ async fn main() {
         }
     };
 
+    // 启动时回收上次进程残留的 running 会话（运行中被重启 / 崩溃导致无法收尾）。
+    let recovered = multiagent_backend::orchestrator::recover_stale_running_sessions(&pool).await;
+    if recovered > 0 {
+        tracing::warn!("启动时回收了 {recovered} 个残留的 running 会话");
+    }
+
     // 编排模式切换：默认内置演示编排（不调用外部服务）；LLM_ENABLED=true 且提供 LLM_API_KEY 时，
     // 用 adk-rust 的 OpenAI 兼容客户端调用 LLM_BASE_URL 上的 /chat/completions（LLM_MODEL 指定模型）。
     let llm = if config.llm_enabled {

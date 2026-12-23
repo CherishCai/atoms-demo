@@ -12,6 +12,7 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use common::*;
 use multiagent_backend::build_app;
+use multiagent_backend::orchestrator;
 use multiagent_backend::repo;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
@@ -285,4 +286,80 @@ async fn follow_up_turn_replies_without_rerunning_pipeline() {
     let session = parse_json(&body);
     assert_eq!(session["title"], title_after_first);
     assert_eq!(session["status"], "done");
+}
+
+#[tokio::test]
+async fn interrupt_endpoint_cancels_waiting_run_and_resets_session() {
+    let t = new_delay_app(1).await;
+    let sid = setup_session(&t.app).await;
+
+    let app_for_stream = t.app.clone();
+    let sid_for_stream = sid.clone();
+    let handle = tokio::spawn(async move {
+        send(
+            &app_for_stream,
+            req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid_for_stream}/stream"),
+                &json!({ "prompt": "帮我做一个数据分析看板" }),
+            ),
+        )
+        .await
+    });
+    let _q = wait_waiting_question(&t.pool, &sid, None).await;
+    assert!(!handle.is_finished());
+
+    // 中断接口：立即回收状态并唤醒等待中的编排，流迅速结束而不是等 60 秒倒计时。
+    let (status, _, _) = send(
+        &t.app,
+        req_json(Method::POST, &format!("/api/sessions/{sid}/interrupt"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("stream should terminate promptly after interrupt")
+        .expect("stream task join");
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(parse_json(&body)["status"], "idle");
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let waiting = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["kind"] == "question")
+        .filter_map(|m| m["question"]["status"].as_str())
+        .filter(|s| *s == "waiting")
+        .count();
+    assert_eq!(waiting, 0, "waiting question should be settled after interrupt");
+
+    // 不存在的会话 → 404。
+    let (status, _, _) = send(
+        &t.app,
+        req_json(Method::POST, "/api/sessions/ses_missing/interrupt", &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn startup_recovery_resets_sessions_left_running() {
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+    let (status, _, _) = send(
+        &t.app,
+        req_json(Method::PATCH, &format!("/api/sessions/{sid}"), &json!({ "status": "running" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let recovered = orchestrator::recover_stale_running_sessions(&t.pool).await;
+    assert_eq!(recovered, 1);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(parse_json(&body)["status"], "idle");
+    // 没有残留时不重复回收。
+    assert_eq!(orchestrator::recover_stale_running_sessions(&t.pool).await, 0);
 }

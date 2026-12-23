@@ -13,8 +13,10 @@ use crate::planner;
 use crate::repo;
 use crate::sandbox::{self, Runtime};
 
-/// 单次对话中模型可发起的工具调用轮数上限。
-pub const MAX_TOOL_ROUNDS: usize = 8;
+/// 单次对话中模型可发起的工具调用轮数上限（每轮一次模型回复）。
+pub const MAX_TOOL_ROUNDS: usize = 256;
+/// 单次对话中实际执行的工具调用总次数上限（超出部分不执行并直接终止工具循环）。
+pub const MAX_TOOL_CALLS: usize = 256;
 
 /// 单个文件允许写入的最大字符数。
 const MAX_FILE_CHARS: usize = 500_000;
@@ -66,7 +68,7 @@ pub fn declarations() -> ToolDeclarations {
         "run_command".to_string(),
         json!({
             "name": "run_command",
-            "description": "在会话沙箱容器（/workspace，无网络）中执行一条命令并返回输出与退出码；命令受终端白名单限制（ls / cat / python3 / rustc / cargo / node 等，不支持 sh / bash）。",
+            "description": "在会话沙箱容器（/workspace，无网络）中执行一条命令并返回输出与退出码；命令受终端白名单限制（ls / cat / grep / sed / python3 / rustc / cargo / node 等，不支持 sh / bash）。",
             "parameters": {
                 "type": "object",
                 "properties": {

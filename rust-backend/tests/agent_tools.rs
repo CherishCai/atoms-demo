@@ -61,13 +61,13 @@ fn text_response(text: &str) -> LlmResponse {
     }
 }
 
-fn tool_call_response(calls: Vec<(&str, &str, Value)>) -> LlmResponse {
+fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmResponse {
     let parts = calls
         .into_iter()
         .map(|(id, name, args)| adk_rust::Part::FunctionCall {
             name: name.to_string(),
             args,
-            id: Some(id.to_string()),
+            id: Some(id.into()),
             thought_signature: None,
         })
         .collect();
@@ -364,4 +364,79 @@ async fn tool_errors_are_reported_to_the_model_without_aborting_the_loop() {
         .filter_map(|f| f["path"].as_str())
         .collect();
     assert_eq!(paths, vec!["etc/evil.py"]);
+}
+
+#[tokio::test]
+async fn tool_loop_stops_with_warning_and_completion_after_tool_call_limit() {
+    let (t, llm) = new_scripted_app(Box::new(|_req| {
+        // 每轮都请求工具，模拟模型不主动收尾；后端必须在达到上限后明确终止。
+        vec![tool_call_response(vec![("call_list", "list_files", json!({}))])]
+    }))
+    .await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+    let frames = stream_follow_up(&t.app, &sid, "一直查文件").await;
+
+    // 每轮 1 次工具调用：达到 256 次调用上限后不再发起下一次模型调用。
+    assert_eq!(llm.calls(), 256, "model should not be called after the tool call cap is reached");
+    let names: Vec<String> = frames
+        .iter()
+        .map(|f| f.event.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(contains(&names, "message_end"), "message_end must be emitted: {names:?}");
+    let warning = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("warning"))
+        .expect("limit reached warning");
+    let warning_msg = warning.data["message"].as_str().unwrap_or("");
+    assert!(warning_msg.contains("工具调用已终止"), "{warning_msg}");
+    assert!(warning_msg.contains("工具调用次数上限（256 次）"), "{warning_msg}");
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let reply = messages.as_array().unwrap().last().unwrap().clone();
+    let content = reply["content"].as_str().unwrap();
+    assert!(content.contains("工具调用已终止"), "{content}");
+    assert!(content.contains("工具调用次数上限（256 次）"), "{content}");
+    assert_eq!(reply["status"], "done");
+    assert_eq!(reply["tools"].as_array().unwrap().len(), 256);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(parse_json(&body)["status"], "done");
+}
+
+#[tokio::test]
+async fn tool_loop_caps_total_calls_and_terminates_with_warning() {
+    let (t, llm) = new_scripted_app(Box::new(|_req| {
+        let calls: Vec<(String, &str, Value)> = (0..300)
+            .map(|i| (format!("call_{i}"), "list_files", json!({})))
+            .collect();
+        vec![tool_call_response(calls)]
+    }))
+    .await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+    let frames = stream_follow_up(&t.app, &sid, "批量查文件").await;
+
+    // 只执行上限内的 256 次调用；达到上限后立即结束循环，不再继续请求模型。
+    assert_eq!(llm.calls(), 1);
+    let names: Vec<String> = frames
+        .iter()
+        .map(|f| f.event.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(contains(&names, "message_end"));
+    let warning = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("warning"))
+        .expect("limit reached warning");
+    let warning_msg = warning.data["message"].as_str().unwrap_or("");
+    assert!(warning_msg.contains("工具调用已终止"), "{warning_msg}");
+    assert!(warning_msg.contains("工具调用次数上限（256 次）"), "{warning_msg}");
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let reply = messages.as_array().unwrap().last().unwrap().clone();
+    let content = reply["content"].as_str().unwrap();
+    assert!(content.contains("工具调用已终止"), "{content}");
+    assert!(content.contains("工具调用次数上限（256 次）"), "{content}");
+    assert_eq!(reply["status"], "done");
+    assert_eq!(reply["tools"].as_array().unwrap().len(), 256);
 }

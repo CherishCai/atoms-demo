@@ -5,8 +5,9 @@
 //! - `LLM_ENABLED=true`：每个阶段通过 `adk_rust::prelude::Llm::generate_content` 流式调用模型，
 //!   收到的增量再按小块节奏推给 SSE，失败时自动回退到演示文案。
 
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use adk_rust::prelude::{Content, Llm, LlmRequest, Part};
@@ -112,6 +113,57 @@ fn step_defs(run_id: &str, session_id: &str) -> Vec<ProcessStep> {
         .collect()
 }
 
+/// 正在运行的会话注册表：支持按 session_id 取消（客户端断开 / 中断接口）。
+struct ActiveRun {
+    run_id: String,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+fn active_runs() -> &'static Mutex<HashMap<String, ActiveRun>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<String, ActiveRun>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 请求取消指定会话当前正在进行的运行（若存在）；返回是否找到活动运行。
+pub fn request_cancel(session_id: &str) -> bool {
+    let sender = {
+        let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+        runs.get(session_id).map(|run| run.cancel.clone())
+    };
+    match sender {
+        Some(tx) => {
+            let _ = tx.send(true);
+            true
+        }
+        None => false,
+    }
+}
+
+fn unregister_active_run(session_id: &str, run_id: &str) {
+    let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+    if runs
+        .get(session_id)
+        .map(|run| run.run_id == run_id)
+        .unwrap_or(false)
+    {
+        runs.remove(session_id);
+    }
+}
+
+fn is_active_run(session_id: &str, run_id: &str) -> bool {
+    let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+    runs.get(session_id)
+        .map(|run| run.run_id == run_id)
+        .unwrap_or(false)
+}
+
+async fn wait_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
+}
+
 /// 文本来源：内置演示文案，或 adk-rust OpenAI 兼容客户端。
 #[derive(Clone)]
 pub enum TextBackend {
@@ -131,6 +183,7 @@ struct RunContext {
     backend: TextBackend,
     config: Config,
     runtime: Runtime,
+    cancel: tokio::sync::watch::Receiver<bool>,
 }
 
 /// 提问卡片的最终结果（用于编排上下文与展示）。
@@ -148,9 +201,19 @@ impl RunContext {
         let _ = self.tx.send(event).await;
     }
 
+    fn is_cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
     async fn pause(&self, multiplier: u64) {
-        if self.delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(self.delay_ms * multiplier.min(30))).await;
+        if self.delay_ms == 0 || self.is_cancelled() {
+            return;
+        }
+        let duration = Duration::from_millis(self.delay_ms * multiplier.min(30));
+        let mut cancel = self.cancel.clone();
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => {}
+            _ = wait_cancel(&mut cancel) => {}
         }
     }
 
@@ -529,11 +592,13 @@ impl RunContext {
             }
         } else {
             let rx = questions::register(&msg.id);
-            let answer = match tokio::time::timeout(Duration::from_secs(60), rx).await {
-                Ok(Ok(answer)) => answer,
-                _ => Answer {
-                    kind: AnswerKind::Expired,
+            let mut cancel = self.cancel.clone();
+            let answer = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(60), rx) => match res {
+                    Ok(Ok(answer)) => answer,
+                    _ => Answer { kind: AnswerKind::Expired },
                 },
+                _ = wait_cancel(&mut cancel) => Answer { kind: AnswerKind::Skip },
             };
             questions::cancel(&msg.id);
             match answer.kind {
@@ -587,6 +652,9 @@ impl RunContext {
     async fn stream_text(&self, msg: &Message, text: &str, kind: Option<&str>) -> String {
         let mut acc = String::new();
         for (i, chunk) in split_chunks(text, 4).into_iter().enumerate() {
+            if self.is_cancelled() {
+                return acc;
+            }
             acc.push_str(&chunk);
             let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
             self.emit(EngineEvent::MessageDelta {
@@ -665,6 +733,9 @@ impl RunContext {
         let mut acc = String::new();
         let mut chunk_step = 0usize;
         while let Some(item) = stream.next().await {
+            if self.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
             let response = match item {
                 Ok(r) => r,
                 Err(err) => {
@@ -689,6 +760,9 @@ impl RunContext {
             }
             // 模型分片通常较长，这里再切成小块推送，保持与演示模式一致的流式观感。
             for chunk in split_chunks(&delta, 4) {
+                if self.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
                 acc.push_str(&chunk);
                 let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
                 self.emit(EngineEvent::MessageDelta {
@@ -740,8 +814,12 @@ impl RunContext {
         let mut chunk_step = 0usize;
         let mut finished = false;
         let mut need_separator = false;
+        let mut hit_tool_limit = false;
 
         for _round in 0..agent_tools::MAX_TOOL_ROUNDS {
+            if self.is_cancelled() {
+                return Ok(acc);
+            }
             let mut request = LlmRequest::new(model.to_string(), contents.clone());
             request.tools = agent_tools::declarations();
             let mut stream = match client.generate_content(request, true).await {
@@ -758,6 +836,9 @@ impl RunContext {
             let mut calls: Vec<(String, String, serde_json::Value, Option<String>)> = Vec::new();
             let mut pending_text = String::new();
             while let Some(item) = stream.next().await {
+                if self.is_cancelled() {
+                    return Ok(acc);
+                }
                 let response = match item {
                     Ok(response) => response,
                     Err(err) => {
@@ -789,6 +870,9 @@ impl RunContext {
                             }
                             pending_text.push_str(text);
                             for chunk in split_chunks(text, 4) {
+                                if self.is_cancelled() {
+                                    return Ok(acc);
+                                }
                                 acc.push_str(&chunk);
                                 let _ =
                                     repo::save_message_progress(&self.pool, &msg.id, &acc).await;
@@ -833,6 +917,14 @@ impl RunContext {
                 parts: content_parts,
             });
             for (call_id, name, args, _) in calls {
+                if self.is_cancelled() {
+                    return Ok(acc);
+                }
+                if tool_rounds >= agent_tools::MAX_TOOL_CALLS {
+                    // 超出总次数上限：不再执行，直接结束工具循环并给出明确终止提示。
+                    hit_tool_limit = true;
+                    break;
+                }
                 tool_rounds += 1;
                 let action = agent_tools::action_label(&name);
                 let target = agent_tools::target_for(&name, &args);
@@ -870,6 +962,9 @@ impl RunContext {
                     &args,
                 )
                 .await;
+                if self.is_cancelled() {
+                    return Ok(acc);
+                }
                 for event in result.events {
                     self.emit(event).await;
                 }
@@ -902,10 +997,46 @@ impl RunContext {
                     }],
                 });
             }
+            if tool_rounds >= agent_tools::MAX_TOOL_CALLS {
+                hit_tool_limit = true;
+            }
+            if hit_tool_limit {
+                break;
+            }
             need_separator = true;
         }
-        if !finished && acc.trim().is_empty() && tool_rounds > 0 {
-            acc.push_str("（已完成工具调用）");
+        if self.is_cancelled() {
+            return Ok(acc);
+        }
+        if !finished {
+            let reason = if hit_tool_limit {
+                format!(
+                    "已达到工具调用次数上限（{} 次），已停止继续调用工具",
+                    agent_tools::MAX_TOOL_CALLS
+                )
+            } else {
+                format!(
+                    "已达到最大工具调用轮数（{} 轮），已停止继续调用工具",
+                    agent_tools::MAX_TOOL_ROUNDS
+                )
+            };
+            tracing::warn!("{reason}");
+            let _ = self
+                .emit(EngineEvent::Warning {
+                    message: format!("工具调用已终止：{reason}，已输出当前结果"),
+                })
+                .await;
+            if !acc.trim().is_empty() && !acc.ends_with('\n') {
+                acc.push('\n');
+            }
+            let note = format!("\n\n> 工具调用已终止：{reason}。以上为已完成的工具调用结果。");
+            acc.push_str(&note);
+            let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+            self.emit(EngineEvent::MessageDelta {
+                message_id: msg.id.clone(),
+                delta: note,
+            })
+            .await;
         }
         if acc.trim().is_empty() {
             return Err("模型返回了空内容".to_string());
@@ -934,6 +1065,9 @@ impl RunContext {
                 {
                     Ok(text) => text,
                     Err(err) => {
+                        if self.is_cancelled() {
+                            return String::new();
+                        }
                         tracing::warn!("真实模型处理追问失败，回退演示文案：{err}");
                         let _ = self
                             .emit(EngineEvent::Warning {
@@ -975,6 +1109,9 @@ impl RunContext {
             {
                 Ok(text) => return text,
                 Err(err) => {
+                    if self.is_cancelled() {
+                        return String::new();
+                    }
                     tracing::warn!("真实模型调用失败（阶段 {stage}），回退到演示文案：{err}");
                     // 阶段级失败不是致命错误：发出非终止的 warning，并继续输出演示文案完成本轮。
                     let _ = self
@@ -1175,6 +1312,9 @@ async fn finish_follow_up_run(
         )
         .await?;
     ctx.stream_follow_up(&reply, &history).await;
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     repo::set_session_status(&ctx.pool, &ctx.session_id, "done").await?;
     ctx.emit(EngineEvent::SessionDone {
         session_id: ctx.session_id.clone(),
@@ -1194,6 +1334,7 @@ async fn execute_run(
     tx: mpsc::Sender<EngineEvent>,
     config: Config,
     runtime: Runtime,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), AppError> {
     repo::set_session_status(&pool, &session_id, "running").await?;
     let _ = tx
@@ -1221,6 +1362,7 @@ async fn execute_run(
         backend,
         config,
         runtime,
+        cancel,
     };
 
     // 持久化用户消息并广播
@@ -1274,6 +1416,9 @@ async fn execute_run(
     } else {
         format!("按默认方向继续：{confirmed}")
     };
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
 
     // 主控发布「已处理 N 个步骤」活动卡片（空内容，前端按 run_ref 关联过程步骤）
     let activity = ctx
@@ -1401,6 +1546,9 @@ async fn execute_run(
     ctx.set_step(2, "in_progress").await?;
     let mut exec_results: Vec<String> = Vec::new();
     for i in 0..exec_count {
+        if ctx.is_cancelled() {
+            return Ok(());
+        }
         ctx.update_task(i, "in_progress", None).await?;
         let task_id = ctx.tasks[i].id.clone();
         let plan = &plans[i];
@@ -1438,6 +1586,9 @@ async fn execute_run(
         ctx.pause(10).await;
         ctx.run_tools(&msg.id, stage, &plans).await;
         let result = ctx.stream_stage(&msg, role_id, stage, Some("normal"), &task_context).await;
+        if ctx.is_cancelled() {
+            return Ok(());
+        }
         ctx.update_task(i, "done", Some(result.clone())).await?;
         if let Some(assign) = &assigns[i] {
             ctx.close_assignment(assign).await;
@@ -1491,6 +1642,9 @@ async fn execute_run(
     let review_result = ctx
         .stream_stage(&review_msg, "reviewer", "review", Some("normal"), &review_context)
         .await;
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     ctx.update_task(review_idx, "done", Some(review_result.clone()))
         .await?;
     if let Some(d) = &plans[review_idx].deliverable {
@@ -1503,6 +1657,9 @@ async fn execute_run(
         ctx.stream_file(&review_task_id, "reviewer", &deliverable).await?;
     }
 
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     // ---------- 4.1 追问确认：是否立即安排修复 ----------
     let auto_continue_at = (chrono::Utc::now() + chrono::Duration::seconds(60))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1515,6 +1672,9 @@ async fn execute_run(
         )
         .await?;
     // 用户明确选择「只记录问题」或「先交付」时跳过修复复检；其余情况（含跳过 / 超时）按默认继续修复。
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     let skip_fix = matches!(
         fix_decision.option_id.as_deref(),
         Some("opt_note") | Some("opt_ship")
@@ -1597,6 +1757,9 @@ async fn execute_run(
             {
                 Ok(text) => fix_result = text,
                 Err(err) => {
+                    if ctx.is_cancelled() {
+                        fix_result = String::new();
+                    } else {
                     tracing::warn!("真实模型修复阶段失败，回退演示文案：{err}");
                     let _ = ctx
                         .emit(EngineEvent::Warning {
@@ -1605,6 +1768,7 @@ async fn execute_run(
                         .await;
                     let fallback = mock::stage_text("coder", "fix", &ctx.prompt, &review_context);
                     fix_result = ctx.stream_text(&fix_msg, &fallback, Some("normal")).await;
+                    }
                 }
             }
         }
@@ -1619,6 +1783,9 @@ async fn execute_run(
     ctx.close_assignment(&fix_assign).await;
     ctx.pause(6).await;
 
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     let recheck_assign = ctx
         .open_assignment("reviewer", "复检修复结果", "确认 2 个待改进项均已关闭。", None, &run_id)
         .await?;
@@ -1649,6 +1816,9 @@ async fn execute_run(
     ctx.set_step(3, "done").await?;
     ctx.pause(8).await;
 
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     // ---------- 5. 汇总回复 ----------
     ctx.set_step(4, "in_progress").await?;
     let summary_msg = ctx
@@ -1707,6 +1877,9 @@ async fn execute_run(
             ctx.stream_stage(&summary_msg, "lead", "summary", Some("summary"), &context)
                 .await;
         }
+    }
+    if ctx.is_cancelled() {
+        return Ok(());
     }
     ctx.set_step(4, "done").await?;
 
@@ -1772,22 +1945,51 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
     }
     match repo::list_messages(pool, session_id).await {
         Ok(messages) => {
-            for message in messages.into_iter().filter(|m| m.status == "streaming") {
-                if let Err(err) = repo::finish_message(
-                    pool,
-                    &message.id,
-                    &message.content,
-                    "error",
-                    message.kind.as_deref(),
-                )
-                .await
-                {
-                    tracing::warn!("消息状态回收失败（{}）：{err}", message.id);
+            for message in messages {
+                if message.status == "streaming" {
+                    if let Err(err) = repo::finish_message(
+                        pool,
+                        &message.id,
+                        &message.content,
+                        "error",
+                        message.kind.as_deref(),
+                    )
+                    .await
+                    {
+                        tracing::warn!("消息状态回收失败（{}）：{err}", message.id);
+                    }
+                }
+                if message.kind.as_deref() == Some("question") {
+                    if let Some(mut question) = message.question.clone() {
+                        if question.get("status").and_then(serde_json::Value::as_str) == Some("waiting") {
+                            question["status"] = serde_json::json!("skipped");
+                            let _ = repo::save_message_question(pool, &message.id, &question).await;
+                        }
+                    }
                 }
             }
         }
         Err(err) => tracing::warn!("读取消息失败（{session_id}）：{err}"),
     }
+}
+
+/// 服务启动时回收上次进程残留的 running 会话（运行中被重启 / 崩溃导致无法收尾）。
+pub async fn recover_stale_running_sessions(pool: &SqlitePool) -> usize {
+    let ids = match sqlx::query_scalar::<_, String>("SELECT id FROM sessions WHERE status = 'running'")
+        .fetch_all(pool)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::warn!("查询残留 running 会话失败：{err}");
+            return 0;
+        }
+    };
+    for id in &ids {
+        tracing::warn!("检测到上次运行残留的 running 会话，回收为 idle：{id}");
+        recover_after_failure(pool, id).await;
+    }
+    ids.len()
 }
 
 /// 启动一次协作：后台任务写入 SQLite 并通过 channel 推送事件，返回原始 `EngineEvent` 流。
@@ -1810,12 +2012,26 @@ pub fn run_session_events(
         Some(client) => TextBackend::Llm { client, model },
         None => TextBackend::Mock,
     };
+    let run_token = new_id("run");
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+        runs.insert(
+            session_id.clone(),
+            ActiveRun {
+                run_id: run_token.clone(),
+                cancel: cancel_tx.clone(),
+            },
+        );
+    }
 
     let worker_tx = tx.clone();
     let worker_session = session_id.clone();
     let worker_pool = pool.clone();
+    let worker_token = run_token.clone();
+    let worker_cancel = cancel_rx.clone();
     tokio::spawn(async move {
-        if let Err(err) = execute_run(
+        let result = execute_run(
             pool,
             session_id,
             prompt,
@@ -1824,9 +2040,20 @@ pub fn run_session_events(
             worker_tx.clone(),
             config,
             runtime,
+            cancel_rx,
         )
-        .await
-        {
+        .await;
+        if *worker_cancel.borrow() {
+            tracing::info!("会话 {worker_session} 的流式连接已断开/被中断，取消后台运行");
+            // 仅当没有新运行接替时才回收会话状态，避免覆盖紧接着发起的新运行。
+            if is_active_run(&worker_session, &worker_token) {
+                recover_after_failure(&worker_pool, &worker_session).await;
+            }
+            unregister_active_run(&worker_session, &worker_token);
+            return;
+        }
+        unregister_active_run(&worker_session, &worker_token);
+        if let Err(err) = result {
             tracing::error!("协作运行失败（会话 {worker_session}）：{err}");
             // 致命错误：先把会话状态从 running 回收，避免后续请求全部 409，再通知客户端终止。
             recover_after_failure(&worker_pool, &worker_session).await;
@@ -1840,9 +2067,21 @@ pub fn run_session_events(
     });
 
     stream! {
+        // 客户端断开（流被 drop）时通知后台 worker 取消运行。
+        let _guard = CancelOnDrop { sender: cancel_tx };
         while let Some(event) = rx.recv().await {
             yield event;
         }
+    }
+}
+
+struct CancelOnDrop {
+    sender: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let _ = self.sender.send(true);
     }
 }
 

@@ -45,6 +45,8 @@ pub fn api_router() -> Router<AppState> {
         )
         // 会话标题生成（首条用户消息：≤10 词直接取消息，>10 词调用模型总结，失败回退本地规则）
         .route("/sessions/{id}/title", post(generate_session_title))
+        // 中断正在进行的运行并立即回收会话状态（允许随后立即发送新消息）
+        .route("/sessions/{id}/interrupt", post(interrupt_session))
         // Streaming run (SSE): POST with JSON body, or GET with ?prompt=
         .route("/sessions/{id}/stream", post(stream_session).get(stream_session_get))
         // AG-UI 协议端点（SSE）：请求体为 RunAgentInput，响应为标准 AG-UI 1.0 事件流
@@ -194,6 +196,18 @@ async fn agui_stream_session(
     );
     let agui_stream = agui::map_stream(events, thread_id, run_id);
     Ok(response.keep_alive(Duration::from_secs(15)).stream(agui_stream))
+}
+
+/// `POST /api/sessions/{id}/interrupt`：取消正在运行的协作并立即回收会话状态（idle / 清理流式中间态）。
+async fn interrupt_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    let signalled = orchestrator::request_cancel(&id);
+    orchestrator::recover_after_failure(&st.pool, &id).await;
+    tracing::info!("会话 {id} 已请求中断（active_run={signalled}）");
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 // ===================== 提问卡片应答 =====================
