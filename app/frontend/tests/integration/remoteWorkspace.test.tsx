@@ -362,3 +362,75 @@ describe('SessionPage remote hydration', () => {
     expect(screen.queryByTestId('backend-fallback-notice')).not.toBeInTheDocument();
   });
 });
+
+describe('SessionPage remote reconnect on refresh', () => {
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('reattaches to a running session instead of interrupting and applies replayed events', async () => {
+    const runningSession: Session = { ...session, status: 'running' };
+    const calls: Array<{ method: string; path: string }> = [];
+    const sse = [
+      'data: {"type":"CUSTOM","name":"session_status","value":{"sessionId":"ses_remote","status":"running"}}\n\n',
+      'data: {"type":"CUSTOM","name":"message","value":{"message":{"id":"msg_live","session_id":"ses_remote","seq":2,"role":"agent","agent_id":"lead","content":"","status":"streaming","kind":"normal","created_at":"2026-01-01T00:00:00.000Z"}}}\n\n',
+      'data: {"type":"CUSTOM","name":"thinking_delta","value":{"messageId":"msg_live","delta":"重新连接后继续思考"}}\n\n',
+      'data: {"type":"CUSTOM","name":"tool_update","value":{"messageId":"msg_live","tool":{"id":"tool_live","name":"read_file","action":"读取文件","target":"a.md","input":"{}","status":"running","started_at":"2026-01-01T00:00:00.000Z"}}}\n\n',
+      'data: {"type":"CUSTOM","name":"tool_update","value":{"messageId":"msg_live","tool":{"id":"tool_live","name":"read_file","action":"读取文件","target":"a.md","input":"{}","output":"ok","status":"done","started_at":"2026-01-01T00:00:00.000Z"}}}\n\n',
+      'data: {"type":"TEXT_MESSAGE_START","messageId":"msg_live","role":"assistant"}\n\n',
+      'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"msg_live","delta":"重连后的回复"}\n\n',
+      'data: {"type":"TEXT_MESSAGE_END","messageId":"msg_live"}\n\n',
+      'data: {"type":"CUSTOM","name":"session_done","value":{"sessionId":"ses_remote"}}\n\n',
+      'data: {"type":"RUN_FINISHED","threadId":"ses_remote","runId":"run_live"}\n\n',
+    ].join('');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      calls.push({ method, path });
+      if (path === '/api/health') return json({ status: 'ok' });
+      if (path === '/api/projects') return json([project]);
+      if (path === '/api/sessions') return json([runningSession]);
+      if (path === '/api/sessions/ses_remote/messages') return json([message]);
+      if (path === '/api/sessions/ses_remote/tasks') return json([]);
+      if (path === '/api/sessions/ses_remote/files') return json([]);
+      if (path === '/api/sessions/ses_remote/steps') return json([]);
+      if (path === '/api/sessions/ses_remote/runs') return json([]);
+      if (path === '/api/ag-ui/sessions/ses_remote/stream' && method === 'GET') {
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return json({ error: { code: 'not_found', message: `unhandled ${method} ${path}` } }, 404);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/sessions/${runningSession.id}`]}>
+        <WorkspaceProvider>
+          <ComingSoonProvider>
+            <Routes>
+              <Route path="/sessions/:sessionId" element={<SessionPage />} />
+            </Routes>
+          </ComingSoonProvider>
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('重连后的回复')).toBeInTheDocument();
+    expect(screen.getByText('重新连接后继续思考')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('协作中')).not.toBeInTheDocument());
+
+    // Give the old 400ms "settle stuck running" timer time to fire if it still existed.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(calls.some((c) => c.method === 'GET' && c.path === '/api/ag-ui/sessions/ses_remote/stream')).toBe(true);
+    expect(calls.some((c) => c.path.endsWith('/interrupt'))).toBe(false);
+  });
+});

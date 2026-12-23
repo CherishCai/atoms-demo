@@ -36,7 +36,7 @@ import { AGENT_MAP, agentDisplayName } from '@/lib/agents';
 import { formatTime } from '@/lib/format';
 import { runKeyOfStep, type DemoResumeState } from '@/lib/demoEngine';
 import { hasUnfinishedSteps } from '@/lib/sessionSteps';
-import { aguiSource, runAgUiSession } from '@/lib/aguiClient';
+import { RemoteHttpError, aguiSource, attachAgUiSession, runAgUiSession } from '@/lib/aguiClient';
 import {
   composeRunCommand,
   defaultRunCommand,
@@ -151,6 +151,10 @@ export default function SessionPage() {
   const terminalSignalRef = useRef<{ cancelled: boolean } | null>(null);
 
   const signalRef = useRef<{ cancelled: boolean } | null>(null);
+  const initialRefreshRef = useRef<Promise<void> | null>(null);
+  const reattachRef = useRef(false);
+  const messagesRef = useRef(state.messages);
+  messagesRef.current = state.messages;
   const answerRef = useRef<{ question: Clarification; resolve: (a: QuestionAnswer) => void } | null>(
     null,
   );
@@ -232,9 +236,11 @@ export default function SessionPage() {
   useEffect(() => {
     const isNew = new URLSearchParams(location.search).get('new') === '1';
     if (isNew) return;
-    void refreshSession(sessionId);
+    const pending = refreshSession(sessionId);
+    initialRefreshRef.current = pending;
+    void pending;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, session?.id]);
+  }, [sessionId]);
 
   /** Remote backend unreachable: show a persistent notice and a toast, then keep the demo running. */
   const handleBackendFallback = useCallback(
@@ -322,7 +328,8 @@ export default function SessionPage() {
     navigate(`/sessions/${sessionId}`, { replace: true });
   }, [location.search, session, messages, sessionId, navigate, startRun]);
 
-  // Navigating away aborts the streaming loop and settles the persisted state.
+  // Navigating away only detaches this page's listener; remote runs keep going in the background
+  // and can be reattached on return / refresh. Local mock runs still settle their persisted state.
   useEffect(() => {
     return () => {
       if (answerRef.current) {
@@ -332,10 +339,9 @@ export default function SessionPage() {
       if (signalRef.current) {
         signalRef.current.cancelled = true;
         signalRef.current = null;
-        if (aguiSource() === 'remote') {
-          void interruptSessionRemote(sessionId).catch(() => {});
+        if (aguiSource() === 'mock') {
+          interruptSession(sessionId);
         }
-        interruptSession(sessionId);
       }
       if (runSignalRef.current) {
         runSignalRef.current.cancelled = true;
@@ -361,8 +367,9 @@ export default function SessionPage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [dockFullscreen]);
 
-  // Settle a session that got stuck in "running" without an active loop (e.g. restored data).
+  // Settle a local mock session that got stuck in "running" without an active loop (e.g. restored data).
   useEffect(() => {
+    if (aguiSource() === 'remote') return;
     if (!session || session.status !== 'running' || signalRef.current) return;
     const isNew = new URLSearchParams(location.search).get('new') === '1';
     if (isNew) return;
@@ -371,6 +378,79 @@ export default function SessionPage() {
     }, 400);
     return () => window.clearTimeout(t);
   }, [session, sessionId, location.search, interruptSession]);
+
+  // Remote refresh / revisit: reattach to the still-running backend loop instead of interrupting it.
+  useEffect(() => {
+    if (!session || session.status !== 'running' || session.id !== sessionId) return;
+    if (signalRef.current || reattachRef.current) return;
+    if (aguiSource() !== 'remote') return;
+    const isNew = new URLSearchParams(location.search).get('new') === '1';
+    if (isNew) return;
+
+    reattachRef.current = true;
+    const signal = { cancelled: false };
+    signalRef.current = signal;
+    setRunActive(true);
+    let disposed = false;
+    const existingMessages = messagesRef.current.filter((m) => m.session_id === sessionId).length;
+
+    void (initialRefreshRef.current ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        if (disposed || signal.cancelled) return;
+        try {
+          const result = await attachAgUiSession({
+            sessionId,
+            existingMessageCount: existingMessages,
+            emit: applyEngineEvent,
+            signal,
+          });
+          if (disposed || signal.cancelled) return;
+          if (result !== 'finished') {
+            // 后端已无活动运行或流提前结束：重新拉取快照并在本地收尾（不向后端发中断）。
+            await refreshSession(sessionId);
+            if (disposed || signal.cancelled) return;
+            interruptSession(sessionId);
+          }
+        } catch (err) {
+          if (disposed || signal.cancelled) return;
+          if (err instanceof RemoteHttpError && err.status === 404) {
+            await refreshSession(sessionId);
+            if (disposed || signal.cancelled) return;
+            interruptSession(sessionId);
+            return;
+          }
+          toast('重新连接输出失败', {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })
+      .finally(() => {
+        if (signalRef.current === signal) {
+          signalRef.current = null;
+          setRunActive(false);
+        }
+        reattachRef.current = false;
+      });
+
+    return () => {
+      disposed = true;
+      signal.cancelled = true;
+      if (signalRef.current === signal) {
+        signalRef.current = null;
+        setRunActive(false);
+      }
+      reattachRef.current = false;
+    };
+  }, [
+    session?.id,
+    session?.status,
+    sessionId,
+    location.search,
+    applyEngineEvent,
+    refreshSession,
+    interruptSession,
+  ]);
 
   const sendPrompt = useCallback(
     (raw: string) => {

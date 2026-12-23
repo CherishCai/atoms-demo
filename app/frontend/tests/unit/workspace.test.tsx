@@ -193,6 +193,61 @@ describe('workspace applyEngineEvent', () => {
     expect(result.current.state.steps.find((s) => s.id === 'stp_run_x_decompose')?.status).toBe('in_progress');
   });
 
+  it('keeps thinking, message and tool segments in chronological order', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'message_start',
+        message: {
+          id: 'msg_ordered',
+          session_id: 'ses_demo',
+          seq: 99,
+          role: 'agent',
+          agent_id: 'lead',
+          content: '',
+          status: 'streaming',
+          kind: 'normal',
+          created_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({ type: 'thinking_delta', message_id: 'msg_ordered', delta: '先想' });
+      result.current.applyEngineEvent({ type: 'thinking_delta', message_id: 'msg_ordered', delta: '一步' });
+      result.current.applyEngineEvent({ type: 'message_delta', message_id: 'msg_ordered', delta: '第一段' });
+      result.current.applyEngineEvent({
+        type: 'tool_update',
+        message_id: 'msg_ordered',
+        tool: {
+          id: 'tool_ordered',
+          name: 'read_file',
+          action: '读取文件',
+          target: 'a.md',
+          status: 'running',
+          started_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'tool_update',
+        message_id: 'msg_ordered',
+        tool: {
+          id: 'tool_ordered',
+          name: 'read_file',
+          action: '读取文件',
+          target: 'a.md',
+          status: 'done',
+          output: 'ok',
+          started_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({ type: 'message_delta', message_id: 'msg_ordered', delta: '后续' });
+    });
+    const msg = result.current.state.messages.find((m) => m.id === 'msg_ordered')!;
+    expect(msg.segments?.map((s) => s.type)).toEqual(['thinking', 'message', 'tool', 'message']);
+    expect(msg.segments?.[0].content).toBe('先想一步');
+    expect(msg.segments?.[1].content).toBe('第一段');
+    expect(msg.segments?.[2].tool?.status).toBe('done');
+    expect(msg.segments?.[3].content).toBe('后续');
+  });
+
   it('updates question and assignment cards', () => {
     const { result } = renderHook(() => useWorkspace(), { wrapper });
     act(() => {

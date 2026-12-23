@@ -26,6 +26,7 @@ import type {
   WorkspaceState,
 } from './types';
 import { loadState, saveState } from './store';
+import { appendTextSegment, resolveMessageSegments, upsertToolSegment } from './messageSegments';
 import { byteLength, nowIso, uid } from './format';
 import { provisionalTitle } from './sessionTitle';
 import { toast } from '@/components/ui/sonner';
@@ -398,7 +399,35 @@ function applyEngineEvent(state: WorkspaceState, event: EngineEvent): WorkspaceS
       return {
         ...state,
         messages: state.messages.map((m) =>
-          m.id === event.message_id ? { ...m, content: m.content + event.delta } : m,
+          m.id === event.message_id
+            ? {
+                ...m,
+                content: m.content + event.delta,
+                segments: appendTextSegment(
+                  resolveMessageSegments(m),
+                  'message',
+                  event.delta,
+                  m.id,
+                ),
+              }
+            : m,
+        ),
+      };
+    case 'thinking_delta':
+      return {
+        ...state,
+        messages: state.messages.map((m) =>
+          m.id === event.message_id
+            ? {
+                ...m,
+                segments: appendTextSegment(
+                  resolveMessageSegments(m),
+                  'thinking',
+                  event.delta,
+                  m.id,
+                ),
+              }
+            : m,
         ),
       };
     case 'message_end':
@@ -432,7 +461,11 @@ function applyEngineEvent(state: WorkspaceState, event: EngineEvent): WorkspaceS
           const tools = m.tools ?? [];
           const idx = tools.findIndex((t) => t.id === event.tool.id);
           const next = idx === -1 ? [...tools, event.tool] : tools.map((t) => (t.id === event.tool.id ? event.tool : t));
-          return { ...m, tools: next };
+          return {
+            ...m,
+            tools: next,
+            segments: upsertToolSegment(resolveMessageSegments(m), event.tool, m.id),
+          };
         }),
       };
     case 'step_update':
@@ -711,11 +744,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           listSessionsRemote(),
         ]);
         if (cancelled) return;
-        const candidate = stateRef.current.active_session_id;
+        // Session detail is loaded by SessionPage (and then reattached if still running);
+        // avoid a second in-flight snapshot that could overwrite replayed live events.
         dispatch({ type: 'hydrate_remote', projects, sessions });
-        if (candidate && sessions.some((s) => s.id === candidate)) {
-          await loadSessionIntoStore(candidate);
-        }
       } catch (err) {
         if (cancelled) return;
         const reason = remoteErrorMessage(err);

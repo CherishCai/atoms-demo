@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ClarificationCard } from '@/components/chat/ClarificationCard';
 import { AssignmentCard } from '@/components/chat/AssignmentCard';
 import { ToolCallList } from '@/components/chat/ToolCallList';
-import type { Clarification, ToolCall } from '@/lib/types';
+import { MessageBubble } from '@/components/chat/MessageBubble';
+import type { Clarification, Message, ToolCall } from '@/lib/types';
 
 const ts = '2026-01-01T00:00:00.000Z';
 
@@ -206,5 +207,142 @@ describe('ToolCallList', () => {
     expect(onOpenTool).toHaveBeenCalledWith('msg_1', expect.objectContaining({ id: 'tool_1' }));
     fireEvent.click(screen.getByRole('button', { name: /在代码面板查看/ }));
     expect(onOpenTool).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+describe('MessageBubble ordered output', () => {
+  const tool = (overrides: Partial<ToolCall> = {}): ToolCall => ({
+    id: 'tool_ordered',
+    name: 'read_file',
+    action: '读取文件',
+    target: 'a.md',
+    note: '读取前说明',
+    input: '{"path":"a.md"}',
+    output: 'ok',
+    status: 'done',
+    started_at: ts,
+    ...overrides,
+  });
+
+  const message: Message = {
+    id: 'msg_ordered',
+    session_id: 'ses_demo',
+    seq: 1,
+    role: 'agent',
+    agent_id: 'lead',
+    content: '第一段后续',
+    status: 'done',
+    kind: 'normal',
+    created_at: ts,
+    segments: [
+      { id: 'seg_1', type: 'thinking', content: '先分析需求，再读取文件，确认现有约束与交付范围，最后整理成结构化的结论与后续步骤。' },
+      { id: 'seg_2', type: 'message', content: '第一段' },
+      { id: 'seg_3', type: 'tool', tool: tool() },
+      { id: 'seg_4', type: 'message', content: '后续' },
+    ],
+  };
+
+  it('renders thinking, message and tool cards in segment order with collapsible thinking', () => {
+    render(<MessageBubble message={message} />);
+    const thinking = screen.getByTestId('thinking-block');
+    const first = screen.getByText('第一段');
+    const toolCard = screen.getByTestId('tool-call-list');
+    const second = screen.getByText('后续');
+
+    expect(thinking.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(first.compareDocumentPosition(toolCard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(toolCard.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const toggle = screen.getByRole('button', { name: /思考过程/ });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('thinking-content')).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('thinking-content')).toHaveTextContent(
+      '先分析需求，再读取文件，确认现有约束与交付范围，最后整理成结构化的结论与后续步骤。',
+    );
+  });
+
+  it('collapses process segments beyond the first 3 tools and keeps the final reply visible', () => {
+    const manyTools: Message = {
+      ...message,
+      content: '最终回复',
+      segments: [
+        { id: 't0', type: 'thinking', content: '先思考' },
+        { id: 's1', type: 'tool', tool: tool({ id: 'tool_1', target: 'a.md' }) },
+        { id: 's2', type: 'tool', tool: tool({ id: 'tool_2', target: 'b.md' }) },
+        { id: 's3', type: 'tool', tool: tool({ id: 'tool_3', target: 'c.md' }) },
+        { id: 's4', type: 'tool', tool: tool({ id: 'tool_4', target: 'd.md' }) },
+        { id: 's5', type: 'tool', tool: tool({ id: 'tool_5', target: 'e.md' }) },
+        { id: 's6', type: 'message', content: '最终回复' },
+      ],
+    };
+    render(<MessageBubble message={manyTools} />);
+    expect(screen.getByText('最终回复')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '查看 读取文件 a.md 详情' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '查看 读取文件 c.md 详情' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看 读取文件 d.md 详情' })).not.toBeInTheDocument();
+
+    const toggle = screen.getByTestId('process-toggle');
+    expect(toggle).toHaveTextContent('显示 2 个更多');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const toolD = screen.getByRole('button', { name: '查看 读取文件 d.md 详情' });
+    const toolE = screen.getByRole('button', { name: '查看 读取文件 e.md 详情' });
+    expect(toolD).toBeInTheDocument();
+    expect(toolE).toBeInTheDocument();
+    expect(toggle).toHaveTextContent('收起');
+    expect(toolE.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(toggle.compareDocumentPosition(screen.getByText('最终回复')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(screen.queryByRole('button', { name: '查看 读取文件 e.md 详情' })).not.toBeInTheDocument();
+  });
+
+  it('pins the active trailing thinking process and shows it even when collapsed', () => {
+    const activeThinking: Message = {
+      ...message,
+      content: '',
+      status: 'streaming',
+      segments: [
+        { id: 'p1', type: 'tool', tool: tool({ id: 'tool_1', target: 'a.md' }) },
+        { id: 'p2', type: 'tool', tool: tool({ id: 'tool_2', target: 'b.md' }) },
+        { id: 'p3', type: 'tool', tool: tool({ id: 'tool_3', target: 'c.md' }) },
+        { id: 'p4', type: 'tool', tool: tool({ id: 'tool_4', target: 'd.md' }) },
+        { id: 'p5', type: 'tool', tool: tool({ id: 'tool_5', target: 'e.md' }) },
+        { id: 'p6', type: 'thinking', content: '正在分析下一步操作' },
+      ],
+    };
+    render(<MessageBubble message={activeThinking} />);
+    expect(screen.getByText('思考中')).toBeInTheDocument();
+    const thinking = screen.getByTestId('thinking-block');
+    expect(thinking).toHaveAttribute('data-active', 'true');
+    expect(screen.getByText('正在分析下一步操作')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看 读取文件 e.md 详情' })).not.toBeInTheDocument();
+
+    const toggle = screen.getByTestId('process-toggle');
+    expect(toggle).toHaveTextContent('显示 2 个更多');
+    expect(thinking.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.getByRole('button', { name: '查看 读取文件 e.md 详情' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '查看 读取文件 e.md 详情' }).compareDocumentPosition(thinking) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('falls back to tools-then-message order for legacy messages without segments', () => {
+    const legacy: Message = {
+      ...message,
+      segments: undefined,
+      tools: [tool()],
+      content: '最终回复',
+    };
+    render(<MessageBubble message={legacy} />);
+    const toolCard = screen.getByTestId('tool-call-list');
+    const reply = screen.getByText('最终回复');
+    expect(toolCard.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });

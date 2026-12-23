@@ -67,6 +67,17 @@ export interface ToolCall {
 
 export type AssignmentStatus = 'pending' | 'accepted' | 'done';
 
+/** One chronological block inside an agent output (thinking → message → tool → …). */
+export interface MessageSegment {
+  id: string;
+  type: 'thinking' | 'message' | 'tool';
+  /** Text for `thinking` / `message` segments. */
+  content?: string;
+  /** Tool call for `tool` segments. */
+  tool?: ToolCall;
+  created_at?: string;
+}
+
 /** Lead → sub-agent handoff displayed as a dispatch card (`kind=assignment`). */
 export interface Assignment {
   from: AgentId;
@@ -95,6 +106,8 @@ export interface Message {
   assignment?: Assignment;
   /** Nested tool invocations of this agent message, in execution order. */
   tools?: ToolCall[];
+  /** Ordered thinking / message / tool segments preserving chronological output. */
+  segments?: MessageSegment[];
   /** Parent message id: nested messages are indented under their parent in the timeline. */
   parent_ref?: string;
   created_at: string;
@@ -237,6 +250,7 @@ export type EngineEvent =
   | { type: 'session_title'; session_id: string; title: string; source: SessionTitleSource }
   | { type: 'message_start'; message: Message }
   | { type: 'message_delta'; message_id: string; delta: string }
+  | { type: 'thinking_delta'; message_id: string; delta: string }
   | { type: 'message_end'; message_id: string; kind?: Message['kind'] }
   | { type: 'question_update'; message_id: string; question: Clarification }
   | { type: 'assignment_update'; message_id: string; assignment: Assignment }

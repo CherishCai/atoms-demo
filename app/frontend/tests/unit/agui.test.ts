@@ -333,6 +333,28 @@ describe('MockAgUiEncoder', () => {
     expect(done[2]).toMatchObject({ toolCallId: 'tool_1', content: 'ok' });
   });
 
+  it('round-trips thinking deltas as CUSTOM events between message and tool events', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    enc.push({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    enc.push({ type: 'message_start', message: message({ id: 'm1', status: 'streaming' }) });
+    enc.push({ type: 'thinking_delta', message_id: 'm1', delta: '先思考' });
+    enc.push({ type: 'tool_update', message_id: 'm1', tool: tool() });
+    enc.push({ type: 'message_delta', message_id: 'm1', delta: '正文' });
+    const aguiEvents = enc.push({ type: 'thinking_delta', message_id: 'm1', delta: '再思考' });
+    expect(aguiEvents).toEqual([
+      {
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.thinkingDelta,
+        value: { messageId: 'm1', delta: '再思考' },
+      },
+    ]);
+    const d = decoder(true);
+    expect(
+      d.push({ type: 'CUSTOM', name: AGUI_CUSTOM.thinkingDelta, value: { messageId: 'm1', delta: '先思考' } }),
+    ).toEqual([{ type: 'thinking_delta', message_id: 'm1', delta: '先思考' }]);
+    expect(d.push({ type: 'CUSTOM', name: AGUI_CUSTOM.thinkingDelta, value: { delta: 'x' } })).toEqual([]);
+  });
+
   it('maps step updates to STEP_STARTED / STEP_FINISHED and error to RUN_ERROR', () => {
     const enc = new MockAgUiEncoder('ses_1', 'run_1');
     enc.push({ type: 'session_status', session_id: 'ses_1', status: 'running' });

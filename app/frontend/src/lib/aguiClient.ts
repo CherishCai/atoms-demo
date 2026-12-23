@@ -139,6 +139,62 @@ async function runMockAgUi(opts: AgUiRunOptions): Promise<void> {
   });
 }
 
+export interface AgUiAttachOptions {
+  sessionId: string;
+  existingMessageCount: number;
+  emit: (event: EngineEvent) => void;
+  signal: { cancelled: boolean };
+}
+
+export type AgUiAttachResult = 'finished' | 'ended' | 'inactive';
+
+/**
+ * 重新连接进行中的远端运行（页面刷新 / 断线恢复）：
+ * GET `{endpoint}/sessions/{sessionId}/stream` 会重放当前运行历史并继续推送后续事件。
+ * - `finished`：收到 session_done / error 后正常结束；
+ * - `ended`：流提前结束（例如被中断）且未收到终止事件；
+ * - `inactive`：后端当前没有活动运行（HTTP 204）。
+ */
+export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAttachResult> {
+  const endpoint = getAgUiEndpoint();
+  if (!endpoint) return 'inactive';
+  const controller = new AbortController();
+  const watcher = window.setInterval(() => {
+    if (opts.signal.cancelled) controller.abort();
+  }, 60);
+  const decoder = new AgUiDecoder({
+    sessionId: opts.sessionId,
+    nextSeq: opts.existingMessageCount,
+    skipUserEcho: true,
+  });
+  const url = `${endpoint}/sessions/${encodeURIComponent(opts.sessionId)}/stream`;
+  let terminal = false;
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      signal: controller.signal,
+    });
+    if (response.status === 204) return 'inactive';
+    if (!response.ok) {
+      throw new RemoteHttpError(response.status, `AG-UI 重连失败（HTTP ${response.status}）`);
+    }
+    if (!response.body) {
+      throw new Error('当前浏览器不支持流式响应');
+    }
+    for await (const event of parseSse(response.body)) {
+      if (opts.signal.cancelled) break;
+      for (const mapped of decoder.push(event)) {
+        if (mapped.type === 'session_done' || mapped.type === 'error') terminal = true;
+        opts.emit(mapped);
+      }
+    }
+    return terminal ? 'finished' : 'ended';
+  } finally {
+    window.clearInterval(watcher);
+  }
+}
+
 async function runRemoteAgUi(opts: AgUiRunOptions, endpoint: string): Promise<void> {
   const controller = new AbortController();
   const watcher = window.setInterval(() => {

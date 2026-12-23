@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   CircleAlert,
   Copy,
   Loader2,
@@ -8,8 +10,9 @@ import {
   Sparkles,
 } from 'lucide-react';
 import Markdown from 'markdown-to-jsx';
-import type { Message, ProcessStep, QuestionAnswer, ToolCall } from '@/lib/types';
+import type { Message, MessageSegment, ProcessStep, QuestionAnswer, ToolCall } from '@/lib/types';
 import { AGENT_MAP, agentDisplayName } from '@/lib/agents';
+import { resolveMessageSegments } from '@/lib/messageSegments';
 import { copyText, formatTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { ActivityCard } from './ActivityCard';
@@ -88,6 +91,179 @@ function WaitingState({ label = '正在思考' }: { label?: string }) {
   );
 }
 
+/** Collapsible thinking block; auto-collapses once the model moves on to a message or tool. */
+function ThinkingBlock({ content, active }: { content: string; active: boolean }) {
+  const [open, setOpen] = useState(active);
+  const prevActiveRef = useRef(active);
+  useEffect(() => {
+    if (prevActiveRef.current && !active) setOpen(false);
+    prevActiveRef.current = active;
+  }, [active]);
+  const preview = content.trim().replace(/\s+/g, ' ').slice(0, 56);
+  return (
+    <div className="mt-2 first:mt-0" data-testid="thinking-block" data-active={active || undefined}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="inline-flex max-w-full items-center gap-1 rounded-md px-1 py-0.5 text-[12px] font-medium text-ink-muted transition-colors hover:bg-secondary hover:text-ink"
+      >
+        {active ? (
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-run" aria-hidden />
+        ) : open ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        )}
+        <span>{active ? '正在思考' : '思考过程'}</span>
+        {!open && preview && (
+          <span className="truncate text-[11.5px] text-ink-muted/80">
+            {preview}
+            {content.trim().length > preview.length ? '…' : ''}
+          </span>
+        )}
+      </button>
+      {open && (
+        <div
+          data-testid="thinking-content"
+          className="mt-1.5 whitespace-pre-wrap break-words rounded-[10px] border border-line bg-canvas px-3 py-2 text-[12.5px] leading-[1.7] text-ink-muted"
+        >
+          {content}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MarkdownContent({ content }: { content: string }) {
+  return (
+    <Markdown
+      options={{
+        forceBlock: true,
+        overrides: {
+          p: { component: 'p', props: { className: 'whitespace-pre-wrap break-words [&:not(:first-child)]:mt-2' } },
+          ol: { component: 'ol', props: { className: 'my-2 list-decimal space-y-1 pl-5' } },
+          ul: { component: 'ul', props: { className: 'my-2 list-disc space-y-1 pl-5' } },
+          li: { component: 'li', props: { className: 'leading-[1.7]' } },
+          strong: { component: 'strong', props: { className: 'font-semibold text-ink' } },
+          code: { component: 'code', props: { className: 'rounded bg-secondary px-1 py-0.5 font-mono-num text-[12.5px]' } },
+          a: { component: 'a', props: { className: 'text-brand underline underline-offset-2' } },
+        },
+      }}
+    >
+      {content}
+    </Markdown>
+  );
+}
+
+/** Renders thinking / message / tool segments in chronological order. */
+function MessageOutput({
+  message,
+  segments,
+  streaming,
+  tools,
+  hideWaiting,
+  onOpenTool,
+}: {
+  message: Message;
+  segments: MessageSegment[];
+  streaming: boolean;
+  tools: ToolCall[];
+  hideWaiting?: boolean;
+  onOpenTool?: (messageId: string, tool: ToolCall) => void;
+}) {
+  const [showAllProcess, setShowAllProcess] = useState(false);
+  const lastSegment = segments[segments.length - 1];
+  const hasFinalSegment =
+    !!lastSegment && lastSegment.type === 'message' && !!lastSegment.content;
+  /** The trailing in-progress thinking / tool segment stays visible outside the collapsed process. */
+  const activePinned =
+    !hasFinalSegment &&
+    lastSegment &&
+    ((streaming && lastSegment.type !== 'message') ||
+      (lastSegment.type === 'tool' && lastSegment.tool?.status === 'running'))
+      ? lastSegment
+      : null;
+  const processSegments =
+    hasFinalSegment || activePinned ? segments.slice(0, -1) : segments;
+  const finalSegment = hasFinalSegment ? lastSegment : null;
+  const toolCount = processSegments.filter((s) => s.type === 'tool').length;
+  let visibleProcessCount = processSegments.length;
+  if (toolCount > 3) {
+    let seen = 0;
+    for (let i = 0; i < processSegments.length; i += 1) {
+      if (processSegments[i].type === 'tool') {
+        seen += 1;
+        if (seen === 3) {
+          visibleProcessCount = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  const visibleProcess = processSegments.slice(0, visibleProcessCount);
+  const hiddenProcess = processSegments.slice(visibleProcessCount);
+  const runningTool = tools.some((t) => t.status === 'running');
+  const hasVisibleSegment = segments.some(
+    (s) => (s.type !== 'tool' && !!s.content?.trim()) || (s.type === 'tool' && !!s.tool),
+  );
+  const renderSegment = (segment: MessageSegment) => {
+    if (segment.type === 'thinking') {
+      return (
+        <ThinkingBlock
+          key={segment.id}
+          content={segment.content ?? ''}
+          active={streaming && segment === lastSegment}
+        />
+      );
+    }
+    if (segment.type === 'tool') {
+      if (!segment.tool) return null;
+      return (
+        <ToolCallList
+          key={segment.id}
+          tools={[segment.tool]}
+          messageId={message.id}
+          onOpenTool={onOpenTool}
+        />
+      );
+    }
+    if (!segment.content) return null;
+    return (
+      <div key={segment.id} className="mt-2 first:mt-0">
+        <MarkdownContent content={segment.content} />
+        {streaming && segment === lastSegment && <span className="stream-caret" aria-hidden />}
+      </div>
+    );
+  };
+  return (
+    <div className="prose-chat break-words">
+      {visibleProcess.map(renderSegment)}
+      {showAllProcess && hiddenProcess.map(renderSegment)}
+      {activePinned && renderSegment(activePinned)}
+      {hiddenProcess.length > 0 && (
+        <button
+          type="button"
+          data-testid="process-toggle"
+          onClick={() => setShowAllProcess((v) => !v)}
+          aria-expanded={showAllProcess}
+          className="mt-1.5 flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] font-medium text-ink-muted transition-colors hover:bg-secondary hover:text-ink"
+        >
+          {showAllProcess ? '收起' : `显示 ${hiddenProcess.length} 个更多`}
+          <ChevronDown
+            className={cn('h-3.5 w-3.5 transition-transform', showAllProcess && 'rotate-180')}
+            aria-hidden
+          />
+        </button>
+      )}
+      {finalSegment && renderSegment(finalSegment)}
+      {streaming && !hasVisibleSegment && !hideWaiting && (
+        <WaitingState label={runningTool ? '调用工具中，等待返回' : '正在思考'} />
+      )}
+    </div>
+  );
+}
+
 /** Renders one timeline entry: user request, agent reply, activity card, question, assignment, or summary. */
 export function MessageBubble({
   message,
@@ -108,6 +284,7 @@ export function MessageBubble({
   const isQuestion = message.kind === 'question';
   const isAssignment = message.kind === 'assignment';
   const tools = message.tools ?? [];
+  const segments = resolveMessageSegments(message);
   const { copied, copy } = useCopyState();
 
   if (isUser) {
@@ -230,7 +407,11 @@ export function MessageBubble({
           {streaming && (
             <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-run">
               <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-              {tools.some((t) => t.status === 'running') ? '调用工具中' : '输出中'}
+              {segments[segments.length - 1]?.type === 'thinking'
+                ? '思考中'
+                : tools.some((t) => t.status === 'running')
+                  ? '调用工具中'
+                  : '输出中'}
             </span>
           )}
           {message.status === 'error' && (
@@ -252,40 +433,36 @@ export function MessageBubble({
             <AssignmentCard assignment={message.assignment} onOpenTask={onOpenTask} />
           ) : (
             <>
-              <div className="prose-chat break-words">
-                {isDispatch ? (
-                  message.content ? (
-                    <p className="whitespace-pre-wrap break-words">{renderWithMentions(message.content)}</p>
-                  ) : (
-                    <WaitingState />
+              {isDispatch ? (
+                segments.some((s) => s.type === 'message' && s.content) ? (
+                  segments.map((segment) =>
+                    segment.type === 'message' && segment.content ? (
+                      <p key={segment.id} className="whitespace-pre-wrap break-words">
+                        {renderWithMentions(segment.content)}
+                      </p>
+                    ) : segment.type === 'tool' && segment.tool ? (
+                      <ToolCallList
+                        key={segment.id}
+                        tools={[segment.tool]}
+                        messageId={message.id}
+                        onOpenTool={onOpenTool}
+                      />
+                    ) : null,
                   )
-                ) : message.content ? (
-                  <Markdown
-                    options={{
-                      forceBlock: true,
-                      overrides: {
-                        p: { component: 'p', props: { className: 'whitespace-pre-wrap break-words [&:not(:first-child)]:mt-2' } },
-                        ol: { component: 'ol', props: { className: 'my-2 list-decimal space-y-1 pl-5' } },
-                        ul: { component: 'ul', props: { className: 'my-2 list-disc space-y-1 pl-5' } },
-                        li: { component: 'li', props: { className: 'leading-[1.7]' } },
-                        strong: { component: 'strong', props: { className: 'font-semibold text-ink' } },
-                        code: { component: 'code', props: { className: 'rounded bg-secondary px-1 py-0.5 font-mono-num text-[12.5px]' } },
-                        a: { component: 'a', props: { className: 'text-brand underline underline-offset-2' } },
-                      },
-                    }}
-                  >
-                    {message.content}
-                  </Markdown>
-                ) : isQuestion ? null : (
-                  <WaitingState
-                    label={tools.some((t) => t.status === 'running') ? '调用工具中，等待返回' : '正在思考'}
-                  />
-                )}
-                {streaming && message.content && <span className="stream-caret" aria-hidden />}
-              </div>
-
-              {tools.length > 0 && (
-                <ToolCallList tools={tools} messageId={message.id} onOpenTool={onOpenTool} />
+                ) : streaming ? (
+                  <div className="prose-chat break-words">
+                    <WaitingState />
+                  </div>
+                ) : null
+              ) : (
+                <MessageOutput
+                  message={message}
+                  segments={segments}
+                  streaming={streaming}
+                  tools={tools}
+                  hideWaiting={isQuestion}
+                  onOpenTool={onOpenTool}
+                />
               )}
 
               {isQuestion && message.question && (

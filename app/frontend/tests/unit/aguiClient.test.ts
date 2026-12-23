@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { aguiSource, parseSse, runAgUiSession } from '@/lib/aguiClient';
+import { aguiSource, attachAgUiSession, parseSse, runAgUiSession } from '@/lib/aguiClient';
 import type { AgUiEvent } from '@/lib/agui';
 import type { EngineEvent } from '@/lib/types';
 
@@ -320,5 +320,69 @@ describe('runAgUiSession (remote backend unavailable)', () => {
     expect(onRemoteRejected).toHaveBeenCalledWith(404, '远端无此会话，已按本地演示处理');
     // 本地演示接管：收到 running 状态并继续产出事件。
     expect(events.some((e) => e.type === 'session_status' && e.status === 'running')).toBe(true);
+  });
+});
+
+
+describe('attachAgUiSession (reconnect)', () => {
+  const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('replays and continues the active run over GET', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        [
+          'data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n',
+          'data: {"type":"CUSTOM","name":"thinking_delta","value":{"messageId":"m1","delta":"思考"}}\n\n',
+          'data: {"type":"CUSTOM","name":"session_done","value":{"sessionId":"ses_1"}}\n\n',
+          'data: {"type":"RUN_FINISHED","threadId":"ses_1","runId":"r1"}\n\n',
+        ].join(''),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    const events: EngineEvent[] = [];
+    const result = await attachAgUiSession({
+      sessionId: 'ses_1',
+      existingMessageCount: 3,
+      emit: (e) => events.push(e),
+      signal: { cancelled: false },
+    });
+    expect(result).toBe('finished');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0];
+    expect(url).toBe(`${ENDPOINT}/sessions/ses_1/stream`);
+    expect(init?.method).toBe('GET');
+    expect(events.map((e) => e.type)).toEqual(['session_status', 'thinking_delta', 'session_done']);
+  });
+
+  it('reports inactive on 204 and ended when the stream closes without a terminal event', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const inactive = await attachAgUiSession({
+      sessionId: 'ses_1',
+      existingMessageCount: 0,
+      emit: () => {},
+      signal: { cancelled: false },
+    });
+    expect(inactive).toBe('inactive');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+    const ended = await attachAgUiSession({
+      sessionId: 'ses_1',
+      existingMessageCount: 0,
+      emit: () => {},
+      signal: { cancelled: false },
+    });
+    expect(ended).toBe('ended');
   });
 });

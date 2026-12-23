@@ -44,6 +44,7 @@ export const AGUI_CUSTOM = {
   questionUpdate: 'question_update',
   assignmentUpdate: 'assignment_update',
   toolUpdate: 'tool_update',
+  thinkingDelta: 'thinking_delta',
   taskUpdate: 'task_update',
   fileCreated: 'file_created',
   fileDelta: 'file_delta',
@@ -266,6 +267,12 @@ export class AgUiDecoder {
         }
         break;
       }
+      case AGUI_CUSTOM.thinkingDelta: {
+        if (typeof v.messageId === 'string' && typeof v.delta === 'string') {
+          out.push({ type: 'thinking_delta', message_id: v.messageId, delta: v.delta });
+        }
+        break;
+      }
       case AGUI_CUSTOM.taskUpdate: {
         if (v.task) out.push({ type: 'task_update', task: v.task as Task });
         break;
@@ -444,6 +451,14 @@ export class MockAgUiEncoder {
         if (!meta) break;
         this.openText(out, event.message_id);
         out.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: event.message_id, delta: event.delta });
+        break;
+      }
+      case 'thinking_delta': {
+        out.push({
+          type: 'CUSTOM',
+          name: AGUI_CUSTOM.thinkingDelta,
+          value: { messageId: event.message_id, delta: event.delta },
+        });
         break;
       }
       case 'message_end': {
