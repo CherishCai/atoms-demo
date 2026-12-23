@@ -102,6 +102,7 @@
 | POST | `/api/sessions` | 新建会话 `{project_id, title?, id?}` → 201（`id` 可选：调用方预先分配时沿用该 id，已存在返回 `409`；缺省由后端生成 `ses_*`） |
 | GET | `/api/sessions/{id}` | 会话详情 |
 | PATCH | `/api/sessions/{id}` | 更新 `{title?, status?}` |
+| POST | `/api/sessions/{id}/interrupt` | 取消该会话正在进行的协作并立即回收状态（streaming 消息 `error`、等待提问 `skipped`、会话 `idle`）→ 204；会话不存在返回 404 |
 | DELETE | `/api/sessions/{id}` | 删除会话及消息/任务/文件/步骤 → 204 |
 | POST | `/api/sessions/{id}/title` | 按首条用户消息生成并持久化会话标题：请求体 `{"prompt?":"..."}`（省略时取会话第一条 `user` 消息），响应 `{"session_id","title","source"}`；无可用消息返回 `400` |
 
@@ -161,7 +162,7 @@
 - **默认镜像与执行方式**：`SANDBOX_IMAGE` 默认 `rust:1-bookworm`（官方 Rust 镜像，自带 `python3`、`rustc`、`cargo`）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH。
 - **容器隔离**：每个会话一个容器（`atoms-sbx-<session_id 字母数字>`），把会话全部文本产物按原始相对路径（保留中文与空格文件名，剔除 `..` 等路径穿越）写入宿主机目录（`SANDBOX_WORKDIR/<session_id>`）并挂载到容器 `/workspace`，以 `--network none`、`--memory`、`--cpus`、`--pids-limit 256` 运行 `sleep infinity`；容器不存在或已停止时自动创建/重建。
 - **运行时回退**：`SANDBOX_RUNTIME=auto` 优先 `podman`、回退 `docker`；都不可用或容器启动失败（例如镜像未拉取）时不报错中断，而是回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧保持一致。
-- **终端校验**：命令不能为空、最多 400 字符；首词需在允许列表内（`ls/cat/pwd/echo/whoami/id/uname/head/tail/wc/grep/find/env/date/tree/file/stat/df/du/free/ps/which/rustc/cargo/node/npm/pnpm/python/python3/go/sqlite3/git`，**不含 `sh`/`bash` 等 shell 解释器**），`; | &` 拆分的每一段首词都校验；包含 `rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式直接返回 `400 {"error":{"code":"bad_request","message":"..."}}`。白名单是「首词级过滤 + 危险模式黑名单 + 容器隔离（`--network none`/`--pids-limit`/`--memory`/`--cpus`）」的多层防护，单用户演示期可接受；面向多人共享环境时应改为命令模板白名单。
+- **终端校验**：命令不能为空、最多 400 字符；按 shell 语义解析组合命令（`;` / `&&` / `||` / `|` / `&` 后台 / 换行分段，引号与反斜杠转义内的分隔符属于参数，`2>&1` / `&>` 重定向不拆分，支持 `VAR=value` 前缀），每段首词需在允许列表内（`ls/cat/pwd/echo/whoami/id/uname/head/tail/wc/grep/sed/find/env/date/tree/file/stat/df/du/free/ps/which/rustc/cargo/node/npm/pnpm/python/python3/go/sqlite3/git`，**不含 `sh`/`bash` 等 shell 解释器**）；包含 `rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式直接返回 `400 {"error":{"code":"bad_request","message":"..."}}`。白名单是「首词级过滤 + 危险模式黑名单 + 容器隔离（`--network none`/`--pids-limit`/`--memory`/`--cpus`）」的多层防护，单用户演示期可接受；面向多人共享环境时应改为命令模板白名单。
 - **超时**：单条命令超过 `SANDBOX_TIMEOUT_MS`（默认 20000 ms）会被终止（`kill` 后再 `wait` 回收子进程），输出追加超时说明，退出码 `124`。
 - **SSE 帧格式**：与 AG-UI 端点一致，单行 `data: {"type":"CUSTOM","name":"<事件名>","value":{...}}\n\n`（不带 `event:` 行），前端可直接用 `AgUiDecoder` 解码；每 15 秒 keep-alive。
 - **落库**：每次运行写入 `run_records`（迁移 `0006_run_records.sql`），开始时 `status=running`，结束后更新为 `success`/`failed`、完整输出、退出码与 `finished_at`；删除会话/项目时级联清理并回收容器。
@@ -189,7 +190,7 @@
 
 交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；第一张提问的方向写入规划提示词，第二张追问选择 `opt_note` / `opt_ship` 时跳过修复复检轮。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话、已产出文件与任务上下文直接回复（不重跑提问 / 拆解 / 分派，不新增任务 / 文件 / 步骤）。
 
-真实模型工具调用（`src/agent_tools.rs`）：修复复检轮与多轮追问轮通过 OpenAI 兼容 function calling 声明 `list_files` / `read_file` / `write_file` / `run_command` 四个工具，最多 8 轮；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码；结果以 `FunctionResponse` 回传模型继续推理。首轮调研 / 写作 / 编码 / 评审阶段不调用工具。
+真实模型工具调用（`src/agent_tools.rs`）：修复复检轮与多轮追问轮通过 OpenAI 兼容 function calling 声明 `list_files` / `read_file` / `write_file` / `run_command` 四个工具，最多 256 轮模型调用 / 256 次工具调用；达到上限会发送 `warning`（`工具调用已终止：…`）并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 与后续终止事件；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码；结果以 `FunctionResponse` 回传模型继续推理。首轮调研 / 写作 / 编码 / 评审阶段不调用工具。
 
 真实模型模式的任务计划与产物（`src/planner.rs`）：主控模型输出 4 个任务及交付文件路径（JSON），`parse_plans` 按固定角色顺序归一化并对路径做去除 `..` / 非法字符清洗；各角色模型直接生成文件正文（`generate_deliverable_content`，代码文件剥离外层代码块围栏），工具调用目标与 `python3 -m py_compile '<path>'` / `node --check '<path>'` 等检查命令随计划替换。计划解析失败回退演示计划、文件生成失败写入对应语言注释的占位内容，均发送非终止 `warning`。
 

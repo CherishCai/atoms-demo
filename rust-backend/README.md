@@ -100,7 +100,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
   run_python_artifact_in_real_container_when_enabled -- --nocapture
 ```
 
-- `tests/agent_tools.rs`：脚本化 FunctionCall 驱动 `list_files` / `read_file` / `write_file` / `run_command`，断言工具声明、执行结果、`tool_update` 卡片、文件落库 / 事件、`FunctionResponse` 回传与错误结果（白名单拒绝、文件不存在、路径穿越清洗）。
+- `tests/agent_tools.rs`：脚本化 FunctionCall 驱动 `list_files` / `read_file` / `write_file` / `run_command`，断言工具声明、执行结果、`tool_update` 卡片、文件落库 / 事件、`FunctionResponse` 回传、错误结果（白名单拒绝、文件不存在、路径穿越清洗）以及达到工具轮数 / 调用次数上限时的 `warning` + 正常终止。
 - `tests/interaction.rs`：交互式提问等待与回答（`POST /api/messages/{id}/answer`）、用户选择影响编排（初版方向 / 跳过修复复检轮），以及同一会话再次发送消息走上下文追问回复（不重跑提问 / 拆解 / 分派）。
 - `tests/llm_artifacts.rs`：注入实现 `Llm` trait 的 `FakeLlm`，覆盖「模型生成任务计划 → 生成 Python 产物 → 事件 / 落库 / 工具调用适配」、计划解析失败、文件生成失败两条回退路径，以及多轮追问的上下文注入。
 - `tests/sandbox_api.rs`：`.py` 默认命令与模拟运行；真实容器分支默认跳过，设置 `ATOMS_REAL_CONTAINER_TESTS=1` 后启用，断言 Podman/Docker 容器内 `.py` 运行成功及 `python3` / `rustc` 可用。
@@ -172,10 +172,17 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `write_file` | 创建或覆盖文件 | 路径清洗（去除 `..` / 非法字符），落库并推送 `file_created` / `file_update` / `editor_open` 事件到代码面板；单文件上限 50 万字符 |
 | `run_command` | 在会话沙箱容器 `/workspace` 执行命令 | 复用 `validate_terminal_command` 白名单与 `ensure_container` / `exec_stream`；返回输出与退出码，容器不可用时回退模拟执行 |
 
-- 工具调用循环（`stream_llm_with_tools`，最多 8 轮）：模型返回 `Part::FunctionCall` 后写回 `role = "model"` 的助手消息，逐个执行工具并把 `role = "function"` 的 `FunctionResponse`（`{ok, output}`）加入对话，继续调用模型直到不再请求工具；最终文本流式输出并落库。
+- 工具调用循环（`stream_llm_with_tools`，最多 256 轮模型调用、最多执行 256 次工具调用）：模型返回 `Part::FunctionCall` 后写回 `role = "model"` 的助手消息，逐个执行工具并把 `role = "function"` 的 `FunctionResponse`（`{ok, output}`）加入对话，继续调用模型直到不再请求工具；最终文本流式输出并落库。
+- **终止保证**：达到 256 轮或 256 次上限时立即停止继续调用工具（不再发起下一次模型调用），发送 `warning`（`工具调用已终止：已达到最大工具调用轮数（256 轮）/ 已达到工具调用次数上限（256 次），已停止继续调用工具，已输出当前结果`），并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 并继续后续阶段 / `session_done`；流中断或模型空响应则走已有回退文案（同样以 `message_end` + `session_done` 收尾），不会无限循环。
 - 每次工具调用先广播 `tool_update(status=running)` 卡片，执行后更新为 `done` / `error`，保存入参、输出、起止时间到消息 `tools` 字段；模型给出的未知工具或非法参数返回错误结果而不中断循环。
 - 工具失败（命令被白名单拒绝、文件不存在等）会以 `ok=false` 回传给模型，由模型自行调整；`write_file` 修改的产物可直接被后续 `run_command` 使用（`ensure_container` 会把最新文件同步到宿主挂载目录）。
 - 首轮调研 / 写作 / 编码 / 评审阶段仍按原有规划 + 一次性文件生成流程，不调用工具。
+
+### 中断、客户端断开与启动恢复
+
+- `POST /api/sessions/{id}/interrupt`：取消该会话当前运行（`orchestrator::request_cancel` 通过 session → watch 通道通知后台 worker），并立即调用 `recover_after_failure` 回收会话状态（`idle`、streaming 文件归位 `done`、任务 / 步骤回落 `pending`、streaming 消息标记 `error`、等待中的提问置为 `skipped`），用户可马上发送新消息；旧 worker 检测到取消后在 streaming / 工具循环 / 等待提问 / 停顿处尽快退出，且若已有新运行接替则不再覆盖其状态。
+- 客户端断开 SSE 流（刷新 / 关闭页面 / 停止）时，响应流的 `Drop` 守卫会把取消标志置位；没有新运行接替时 worker 自动执行 `recover_after_failure`，避免会话停留在 `running` 导致后续请求 409。
+- 服务启动时 `recover_stale_running_sessions` 会把数据库中上次进程残留的 `running` 会话全部回收为 `idle`（含清理流式中间态）。
 
 ### 会话标题生成
 
@@ -282,7 +289,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 - 容器以 `--network none`、`--memory`、`--cpus`、`--pids-limit 256`、`sleep infinity` 启动，容器名带 `atoms.sandbox=1` 标签；
 - 单条命令超时 `SANDBOX_TIMEOUT_MS`（默认 20 s），超时强制终止并返回退出码 `124`；
-- 终端命令白名单校验（首词必须在允许列表内，`; | &` 拆分的每一段都校验；`sh`/`bash` 等 shell 解释器不在白名单内；`rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等直接拒绝并返回 400）；白名单为「首词过滤 + 黑名单 + 容器隔离（`--network none`/`--pids-limit`/资源限制）」的多层防护，单用户演示期可接受，多人共享环境建议改为命令模板白名单；
+- 终端命令白名单校验（按 shell 语义拆分：`;` / `&&` / `||` / `|` / `&`（后台）与换行分段，引号与反斜杠转义内的分隔符视为参数，`2>&1` / `&>` 等重定向不拆分，支持 `VAR=value` 命令前缀；每段跳过环境变量前缀后校验首词；`sh`/`bash` 等 shell 解释器不在白名单内；`rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等直接拒绝并返回 400）；白名单为「首词过滤 + 黑名单 + 容器隔离（`--network none`/`--pids-limit`/资源限制）」的多层防护，单用户演示期可接受，多人共享环境建议改为命令模板白名单；
 - 删除会话 / 项目时回收对应容器并级联清理 `run_records`。
 
 **接口与事件**
@@ -312,7 +319,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 初版没有用户体系与鉴权：所有项目/会话属于单一工作空间；上生产前请按需增加鉴权与按用户隔离。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
-- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（121 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）已实测通过。
+- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（127 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）已实测通过。
 - 真实模型模式首轮固定生成 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），首轮生成阶段不调用工具；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
 - `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；沙箱运行时不可用时工具命令回退模拟执行。
 - 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。

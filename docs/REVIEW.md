@@ -16,8 +16,9 @@
 
 1. **AG-UI 协议与回退语义**：阶段级模型失败发送非终止 `CUSTOM warning` 并回退演示文案；仅致命错误发送终止性 `error`（`AgUiMapper` 带终止守卫），并回收会话状态、任务 / 步骤、流式消息与流式文件状态。
 2. **真实模型任务计划与产物（`src/planner.rs`）**：主控模型按固定 4 个角色（调研 / 写作 / 编码 / 评审）输出 JSON 计划决定交付文件路径与语言（路径清洗去除 `..` 与非法字符）；各角色模型直接生成完整文件正文（代码文件剥离外层围栏）；工具调用的读写目标与检查命令随计划替换（`.py` → `python3 -m py_compile '<path>'`，`.js` → `node --check '<path>'`）。计划解析失败回退演示计划，文件生成失败写入对应语言注释的占位内容，均发送 `warning`。
-3. **真实模型工具调用**：修复复检轮与多轮追问轮通过 OpenAI function calling 提供 `list_files` / `read_file` / `write_file` / `run_command`（`src/agent_tools.rs`）；工具调用以真实 `tool_update` 卡片展示，写文件同步代码面板，命令在会话沙箱执行（白名单限制、容器不可用回退模拟），结果以 `FunctionResponse` 回传模型（最多 8 轮）。
-4. **交互式提问与多轮追问**：首轮 `kind=question` 卡片等待 `POST /api/messages/{id}/answer`（最长 60 秒，超时 / 跳过按默认选项继续），用户选择影响规划方向与是否执行修复复检轮；同一会话再次发送消息走上下文追问回复，不重跑两轮编排。
+3. **真实模型工具调用**：修复复检轮与多轮追问轮通过 OpenAI function calling 提供 `list_files` / `read_file` / `write_file` / `run_command`（`src/agent_tools.rs`）；工具调用以真实 `tool_update` 卡片展示，写文件同步代码面板，命令在会话沙箱执行（白名单限制、容器不可用回退模拟），结果以 `FunctionResponse` 回传模型（最多 256 轮模型调用 / 256 次工具调用；达到上限发送 `warning`，前端以「工具调用已终止」toast 展示原因并在回复内追加引用说明，随后正常 `message_end` / `session_done`；前端对缺失终止事件的远端流补发 `error` 收尾）。
+4. **中断与状态回收**：`POST /api/sessions/{id}/interrupt` 取消后台运行并立即回收会话状态；客户端断开 SSE 流时响应流 `Drop` 取消 worker；服务启动时 `recover_stale_running_sessions` 回收上次进程残留的 `running` 会话，避免「会话正在运行」卡死。
+5. **交互式提问与多轮追问**：首轮 `kind=question` 卡片等待 `POST /api/messages/{id}/answer`（最长 60 秒，超时 / 跳过按默认选项继续），用户选择影响规划方向与是否执行修复复检轮；同一会话再次发送消息走上下文追问回复，不重跑两轮编排。
 5. **容器沙箱（`src/sandbox.rs`）**：默认镜像 `rust:1-bookworm`（自带 Python 3.11、rustc、cargo）；默认运行命令覆盖 `.py`（`python3 '<path>'`）、`.js/.mjs/.cjs`（`node '<path>'`）、`.rs`（`rustc` 编译运行）、`.md`、`.json` 等；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）；产物挂载目录解析为宿主机绝对路径，兼容中文与空格文件名并剔除路径穿越；运行时不可用时自动回退模拟运行。
 6. **数据契约与前端远端层**：`remoteData.ts` 封装 REST 读写与健康探测，项目 / 会话创建沿用本地生成的 `id`；会话标题规则前后端同口径（≤10 词直接取首条消息，>10 词模型总结，≤9 词 / ≤24 字符，失败回退本地规则）；连接设置页支持覆盖后端地址并即时重连。
 7. **测试体系**：后端单元测试内嵌于 `src/*.rs`，集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`（FakeLlm 注入）与 `tests/sandbox_api.rs`（含 `ATOMS_REAL_CONTAINER_TESTS=1` 启用的真实容器分支）；前端有单元 / 集成（Vitest）与基于本地演示引擎的 Playwright e2e。

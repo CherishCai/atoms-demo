@@ -8,6 +8,7 @@
 - **项目与会话管理**：项目列表 / 新建 / 切换、会话创建与历史记录、会话标题自动生成（首条消息 ≤10 词直接作标题，>10 词总结，≤24 字符 / ≤9 词）；项目页支持会话搜索、行内重命名（Enter 保存 / Esc 取消）与删除确认弹窗。
 - **提问卡片与消息队列**：主控在关键节点发出单选 / 自定义输入的追问卡片，远端后端会等待用户选择（最长 60 秒，倒计时结束按默认选项继续，也可「全部跳过」），用户选择通过 `POST /api/messages/{id}/answer` 回传并影响后续编排（如初版方向、是否立即修复复检）；运行中输入的消息进入队列并在本轮结束后自动发送。
 - **多轮追问**：同一会话再次发送消息时，主控结合历史对话与已产出文件直接回复，不重新执行提问 / 拆解 / 分派 / 产物生成流程。
+- **运行中断与状态回收**：前端「中断」或离开会话时调用 `POST /api/sessions/{id}/interrupt`，后端取消对应后台运行并立即回收会话状态（流式消息 / 文件 / 待答提问归位），可立刻发送新消息；客户端断开流式连接时后端自动取消；服务启动时自动回收上次进程残留的 `running` 会话，避免「会话正在运行」卡死。
 - **指派卡片与工具调用层级**：主控 → 子 Agent 的指派卡片（待接手 / 已接手 / 已完成），工具调用卡片（思考意图、动作、入参 / 结果展开）。
 - **代码面板**：深色代码查看器，含文件目录树（搜索、展开 / 收起）、行号、多语言语法高亮（Rust / TS / JS / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）、格式化、自动换行、复制 / 下载、Markdown 预览、流式写入自动滚动。
 - **运行与终端（容器沙箱）**：对产物执行构建 / 运行，底部停靠区切换「运行输出 / 终端」；运行面板提供「参数 / 完整命令」设置入口（在默认命令后追加参数，如 `data/sales.csv --top 10`，或直接填写整体命令覆盖），支持全屏（Esc 退出）、清屏、命令历史（↑ / ↓）、命令与文件补全（Tab / 点击建议）；后端封装 podman / docker CLI，默认镜像 `rust:1-bookworm` 自带 Python 3 与 Rust 工具链，可直接运行 `.py` / `.rs` 产物，运行时不可用时自动回退模拟运行。
@@ -111,7 +112,8 @@ cargo run                 # 首次会拉取依赖并编译
 - **联动适配**：工具调用的读 / 写目标同步替换为计划中的实际文件路径，编码检查命令按语言切换（`.py` → `python3 -m py_compile '<path>'`，`.js` → `node --check '<path>'`）。
 - **失败回退**：计划 JSON 解析失败回退演示计划并发 `warning`；单个文件生成失败写入对应语言注释的占位内容并发 `warning`；对话阶段失败回退演示文案并发 `warning`；只有致命错误才发送终止性的 `error` 并回收会话状态（流式文件归位为 `done`）。模型生成的长文件按内容长度自适应放大分块（4–48 字/块），避免逐字推送拖慢整轮。
 - **多轮追问**：同一会话再次发送消息时，主控把历史对话、已产出文件摘要与任务列表作为上下文交给模型直接回复，不再重跑两轮协作（演示模式返回上下文相关的确定性回复）；真实模型在追问中可调用工具创建 / 修改文件并在沙箱运行命令，追问轮不新增任务 / 步骤。
-- **Tools 工具调用**：修复复检轮与多轮追问轮向模型声明 4 个工具并通过 OpenAI 兼容 function calling 交互（最多 8 轮工具调用）：`list_files` 列出工作区文件；`read_file` 读取文件内容；`write_file` 创建或覆盖文件（清洗路径、禁止 `..` 穿越，落库并推送 `file_created` / `file_update` / `editor_open` 事件）；`run_command` 在会话沙箱容器 `/workspace` 中执行命令（受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）。每次调用先以 `running` 广播工具卡片、执行后更新为 `done` / `error` 并保存入参、输出与耗时，结果以 `FunctionResponse` 回传模型进入下一轮推理。首轮调研 / 写作 / 编码 / 评审阶段仍保持一次性文本与文件生成流程。
+- **Tools 工具调用**：修复复检轮与多轮追问轮向模型声明 4 个工具并通过 OpenAI 兼容 function calling 交互（最多 256 轮模型调用 / 256 次工具调用）：`list_files` 列出工作区文件；`read_file` 读取文件内容；`write_file` 创建或覆盖文件（清洗路径、禁止 `..` 穿越，落库并推送 `file_created` / `file_update` / `editor_open` 事件）；`run_command` 在会话沙箱容器 `/workspace` 中执行命令（受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）。每次调用先以 `running` 广播工具卡片、执行后更新为 `done` / `error` 并保存入参、输出与耗时，结果以 `FunctionResponse` 回传模型进入下一轮推理。首轮调研 / 写作 / 编码 / 评审阶段仍保持一次性文本与文件生成流程。
+- **工具循环终止保证**：单轮最多 256 轮模型调用、最多执行 256 次工具调用；达到任一上限时立即停止继续调用工具，发送 `warning`（消息以「工具调用已终止：…」开头）并在回复末尾追加引用块说明终止原因（随后仍正常发出 `message_end` / `session_done` 或落入回退文案），不会无限循环；前端收到该 `warning` 时以「工具调用已终止」为标题的 toast 展示原因（12 秒），同时终止说明持久化在回复消息中；若远端流在未收到 `session_done` / `error` 时提前结束，前端会补发带 `session_id` 的 `error` 事件收束运行状态，避免页面一直等待。
 
 已用 OpenAI 兼容接口（`deepseek-v4.1-flash`）实测：Python 需求生成 `todo_cli.py` / `scripts/sales_stats.py` 与调研 / 方案 / 评审文档，`/api/health` 返回 `llm_mode: "llm"`，全程无回退 `warning`，生成的 Python 脚本在 Podman 沙箱容器中运行通过（见「测试说明与当前验证状态」）。
 
@@ -122,6 +124,7 @@ cargo run                 # 首次会拉取依赖并编译
 - 需本机已安装 `podman` 或 `docker`，并提前拉取镜像（默认 `rust:1-bookworm`：`podman pull rust:1-bookworm`，官方 Rust 镜像同时自带 Python 3.11 与 rustc/cargo，可直接运行 `.py` / `.rs` 产物）。
 - 默认运行命令按文件类型推导：`.py` → `python3 '<path>'`、`.js/.mjs/.cjs` → `node '<path>'`、`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`、`.md` → `wc -l && head`、`.json` → `cat | head`，其他 → `ls -la && head`；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 rust 镜像的 `/usr/local/cargo/bin`）。
 - `SANDBOX_ENABLED=false` 或运行时均不可用（`SANDBOX_RUNTIME=none` / 未检测到）时，自动回退「模拟运行 / mock 终端」，接口与事件行为一致。真实容器集成测试默认跳过，设置 `ATOMS_REAL_CONTAINER_TESTS=1` 后启用。
+- 终端命令白名单按 shell 语义解析：`;` / `&&` / `||` / `|` / `&`（后台）与换行才作为命令分隔符，引号与反斜杠转义内的字符（如 `grep "a\|b"`）属于参数，`2>&1` / `&>` 重定向不拆分，支持 `VAR=value` 命令前缀。
 - 主要环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`、`SANDBOX_TIMEOUT_MS`、`SANDBOX_MEMORY`、`SANDBOX_CPUS`、`SANDBOX_WORKDIR`。详见 `rust-backend/.env.example`。
 
 ## 测试说明与当前验证状态
@@ -154,8 +157,8 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 **当前验证状态（2026-12-23 更新）**
 
-- 前端：`pnpm run typecheck` 通过；`pnpm exec vitest run tests/unit tests/integration` 22 个文件 253/253 通过（含运行参数 / 完整命令组合、RunPanel 控件、沙箱客户端 `.py` / `.js` 默认命令、远端提问回答接口用例）；`pnpm run lint`、`pnpm run build`、Playwright e2e 6/6 沿用此前验证记录。
-- 后端：Rust 1.100.1 环境 `cargo build` 通过；`cargo test` 全部通过：86 个单元测试 + `agent_tools` 2 + `agui_stream` 7 + `interaction` 3 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 7（共 121 项）。`agent_tools` 用脚本化 FunctionCall 覆盖 4 个工具的执行、错误回传与路径清洗；`interaction` 覆盖交互式提问等待 / 回答、用户选择生效与跳过修复轮；`llm_artifacts` 覆盖模型计划、Python 产物、失败回退与多轮追问上下文注入。真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`）实机通过：`.py` 产物运行成功，容器内 `python3 --version` / `rustc --version` / `cargo --version` 均正常，删除会话可回收容器。
+- 前端：`pnpm run typecheck` 通过；`pnpm exec vitest run tests/unit tests/integration` 22 个文件 255/255 通过（含运行参数 / 完整命令组合、RunPanel 控件、沙箱客户端 `.py` / `.js` 默认命令、远端提问回答接口、远端流缺失终止事件补发 error 用例）；`pnpm run lint`、`pnpm run build`、Playwright e2e 6/6 沿用此前验证记录。
+- 后端：Rust 1.100.1 环境 `cargo build` 通过；`cargo test` 全部通过：87 个单元测试 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 8（共 127 项）。`agent_tools` 用脚本化 FunctionCall 覆盖 4 个工具的执行、错误回传、路径清洗与轮数 / 次数上限终止；`interaction` 覆盖交互式提问等待 / 回答、用户选择生效与跳过修复轮；`llm_artifacts` 覆盖模型计划、Python 产物、失败回退与多轮追问上下文注入。真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`）实机通过：`.py` 产物运行成功，容器内 `python3 --version` / `rustc --version` / `cargo --version` 均正常，删除会话可回收容器。
 - 真实模型联调：以 OpenAI 兼容接口 `deepseek-v4.1-flash` 实测两轮 Python 需求（待办 CLI、CSV 销售统计），模型生成任务计划与 4 个交付文件、全程无回退 `warning`；生成的 `scripts/sales_stats.py` 在 Podman 容器内执行输出正确结果。另实测交互式提问（等待作答、选择写入规划方向、选择跳过修复复检轮）与多轮追问（仅主控流式回复，任务 / 文件不变）均通过；追问中真实工具调用实测通过：模型自主 `list_files → read_file → run_command → write_file` 修改 `scripts/sales_stats.py` 并在沙箱运行验证（命令白名单拒绝 `cd` 后模型自适应改用纯命令）。
 
 ## 已知限制
