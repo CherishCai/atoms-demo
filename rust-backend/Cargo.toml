@@ -1,0 +1,42 @@
+[package]
+name = "multiagent-backend"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+description = "AI Agent 多智能体工作台后端：adk-rust + axum + SQLite（sqlx），提供 REST CRUD 与 SSE 流式协作接口。默认内置演示编排，可通过环境变量切换到真实大模型（adk-rust OpenAI 兼容接口）。"
+license = "MIT"
+
+[dependencies]
+# Agent Development Kit（zavora-ai）。启用 openai 特性以使用 OpenAI 兼容的 Chat Completions 客户端。
+# adk-rust 3.0.0 要求 Rust 1.95+ / edition 2024。
+adk-rust = { version = "3.0.0", features = ["openai"] }
+
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono", "json"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+async-stream = "0.3"
+futures-util = "0.3"
+
+# AG-UI 协议（1.0）Rust SDK：提供标准事件类型（Event）、SSE 编码（SseFormatter）与 axum 0.8 集成（SseResponse）。
+# adk-rust 3.0.0 未提供 AG-UI 能力（无 ag-ui 特性/模块），故协议层使用独立的 ag-ui crate。
+ag-ui = { version = "1.0", features = ["axum"] }
+
+dotenvy = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 2
+
+[dev-dependencies]
+# 集成测试使用 tower 的 `ServiceExt::oneshot` 直接驱动 axum Router（无需监听端口）。
+tower = { version = "0.5", features = ["util"] }

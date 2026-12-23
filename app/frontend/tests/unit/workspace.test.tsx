@@ -1,0 +1,567 @@
+import { act, renderHook } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
+import type { EngineEvent, FileArtifact, ProcessStep, Task } from '@/lib/types';
+
+const wrapper = ({ children }: { children: ReactNode }) => (
+  <WorkspaceProvider>{children}</WorkspaceProvider>
+);
+
+const ts = '2026-01-01T00:00:00.000Z';
+
+describe('workspace store actions', () => {
+  it('bootstraps the seed state on first use', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    expect(result.current.state.sessions[0].id).toBe('ses_demo');
+    expect(result.current.state.files).toHaveLength(4);
+  });
+
+  it('creates projects and sessions and appends user messages', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let sessionId = '';
+    act(() => {
+      const project = result.current.createProject('测试项目', '描述');
+      expect(project.name).toBe('测试项目');
+      const session = result.current.createSession(project.id, '帮我做一个多智能体工作台', 'running');
+      sessionId = session.id;
+      expect(session.title).toBe('帮我做一个多智能体工作台');
+      result.current.addUserMessage(session.id, '帮我做一个多智能体工作台');
+    });
+    const session = result.current.state.sessions.find((s) => s.id === sessionId)!;
+    expect(session.status).toBe('running');
+    expect(result.current.state.active_session_id).toBe(sessionId);
+    const msg = result.current.state.messages.find((m) => m.session_id === sessionId)!;
+    expect(msg.role).toBe('user');
+    expect(msg.seq).toBe(1);
+  });
+
+  it('queues and removes pending messages', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let id = '';
+    act(() => {
+      const item = result.current.enqueueMessage('ses_demo', '下一条');
+      id = item.id;
+    });
+    expect(result.current.state.queued).toHaveLength(1);
+    act(() => result.current.removeQueued(id));
+    expect(result.current.state.queued).toHaveLength(0);
+  });
+
+  it('opens, switches and closes file tabs in the code panel', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => result.current.openFile('ses_demo', 'fil_demo_research'));
+    expect(result.current.state.editor).toMatchObject({
+      session_id: 'ses_demo',
+      active_file_id: 'fil_demo_research',
+      tabs: ['fil_demo_research'],
+    });
+    act(() => result.current.openFile('ses_demo', 'fil_demo_2'));
+    expect(result.current.state.editor?.tabs).toEqual(['fil_demo_research', 'fil_demo_2']);
+    expect(result.current.state.editor?.active_file_id).toBe('fil_demo_2');
+
+    act(() => result.current.setActiveFile('fil_demo_research'));
+    expect(result.current.state.editor?.active_file_id).toBe('fil_demo_research');
+
+    act(() => result.current.closeFileTab('fil_demo_research'));
+    expect(result.current.state.editor?.tabs).toEqual(['fil_demo_2']);
+    expect(result.current.state.editor?.active_file_id).toBe('fil_demo_2');
+
+    act(() => result.current.closeFileTab('fil_demo_2'));
+    expect(result.current.state.editor).toBeNull();
+  });
+
+  it('ignores opening a file that belongs to another session', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => result.current.openFile('ses_other', 'fil_demo_research'));
+    expect(result.current.state.editor).toBeNull();
+  });
+
+  it('deletes a session with its messages, tasks, files and steps', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => result.current.deleteSession('ses_demo'));
+    expect(result.current.state.sessions.find((s) => s.id === 'ses_demo')).toBeUndefined();
+    expect(result.current.state.messages.filter((m) => m.session_id === 'ses_demo')).toHaveLength(0);
+    expect(result.current.state.files.filter((f) => f.session_id === 'ses_demo')).toHaveLength(0);
+    expect(result.current.state.tasks.filter((t) => t.session_id === 'ses_demo')).toHaveLength(0);
+    expect(result.current.state.steps.filter((s) => s.session_id === 'ses_demo')).toHaveLength(0);
+  });
+
+  it('deletes a project with all of its sessions', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => result.current.deleteProject('prj_demo'));
+    expect(result.current.state.projects.find((p) => p.id === 'prj_demo')).toBeUndefined();
+    expect(result.current.state.sessions).toHaveLength(0);
+    expect(result.current.state.messages).toHaveLength(0);
+  });
+
+  it('clears terminal output', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_demo',
+        stream: 'stdout',
+        delta: 'hello\n',
+      });
+    });
+    expect(result.current.state.terminal).toHaveLength(1);
+    act(() => result.current.clearTerminal());
+    expect(result.current.state.terminal).toEqual([]);
+  });
+});
+
+describe('workspace applyEngineEvent', () => {
+  it('applies message, tool, task and step updates', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const task: Task = {
+      id: 'tsk_1',
+      session_id: 'ses_demo',
+      seq: 9,
+      title: '新任务',
+      description: '',
+      assignee_agent_id: 'coder',
+      status: 'pending',
+      created_at: ts,
+      updated_at: ts,
+    };
+    const step: ProcessStep = {
+      id: 'stp_run_x_decompose',
+      session_id: 'ses_demo',
+      seq: 1,
+      key: 'decompose',
+      title: '主控拆解',
+      detail: '',
+      agent_id: 'lead',
+      status: 'in_progress',
+      created_at: ts,
+      updated_at: ts,
+    };
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'message_start',
+        message: {
+          id: 'msg_new',
+          session_id: 'ses_demo',
+          seq: 99,
+          role: 'agent',
+          agent_id: 'lead',
+          content: '',
+          status: 'streaming',
+          created_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({ type: 'message_delta', message_id: 'msg_new', delta: '你好' });
+      result.current.applyEngineEvent({ type: 'message_delta', message_id: 'msg_new', delta: '世界' });
+      result.current.applyEngineEvent({ type: 'message_end', message_id: 'msg_new', kind: 'normal' });
+      result.current.applyEngineEvent({
+        type: 'tool_update',
+        message_id: 'msg_new',
+        tool: {
+          id: 'tool_1',
+          name: 'read_file',
+          action: '读取文件',
+          target: 'a.md',
+          status: 'running',
+          started_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'tool_update',
+        message_id: 'msg_new',
+        tool: {
+          id: 'tool_1',
+          name: 'read_file',
+          action: '读取文件',
+          target: 'a.md',
+          status: 'done',
+          output: 'ok',
+          started_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({ type: 'task_update', task });
+      result.current.applyEngineEvent({ type: 'step_update', step });
+    });
+
+    const msg = result.current.state.messages.find((m) => m.id === 'msg_new')!;
+    expect(msg.content).toBe('你好世界');
+    expect(msg.status).toBe('done');
+    expect(msg.tools).toHaveLength(1);
+    expect(msg.tools?.[0].status).toBe('done');
+    expect(msg.tools?.[0].output).toBe('ok');
+    expect(result.current.state.tasks.find((t) => t.id === 'tsk_1')).toBeTruthy();
+    expect(result.current.state.steps.find((s) => s.id === 'stp_run_x_decompose')?.status).toBe('in_progress');
+  });
+
+  it('updates question and assignment cards', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'question_update',
+        message_id: 'msg_demo_question_fix',
+        question: {
+          prompt: 'p',
+          options: [],
+          status: 'answered',
+          selected_option_id: 'opt_fix',
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'assignment_update',
+        message_id: 'msg_demo_assign_research',
+        assignment: {
+          from: 'lead',
+          to: 'research',
+          title: 't',
+          status: 'accepted',
+        },
+      });
+    });
+    expect(
+      result.current.state.messages.find((m) => m.id === 'msg_demo_question_fix')?.question?.status,
+    ).toBe('answered');
+    expect(
+      result.current.state.messages.find((m) => m.id === 'msg_demo_assign_research')?.assignment?.status,
+    ).toBe('accepted');
+  });
+
+  it('streams file content and opens the editor tab', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const file: FileArtifact = {
+      id: 'fil_stream',
+      session_id: 'ses_demo',
+      name: 'new.md',
+      path: 'docs/new.md',
+      language: 'markdown',
+      size_bytes: 0,
+      summary: '',
+      content: '',
+      status: 'streaming',
+      created_at: ts,
+    };
+    act(() => {
+      result.current.applyEngineEvent({ type: 'file_created', file });
+      result.current.applyEngineEvent({ type: 'file_delta', file_id: 'fil_stream', delta: 'abc' });
+      result.current.applyEngineEvent({ type: 'file_delta', file_id: 'fil_stream', delta: '中' });
+      result.current.applyEngineEvent({ type: 'editor_open', session_id: 'ses_demo', file_id: 'fil_stream' });
+    });
+    const current = result.current.state.files.find((f) => f.id === 'fil_stream')!;
+    expect(current.content).toBe('abc中');
+    expect(current.size_bytes).toBe(6);
+    expect(result.current.state.editor?.active_file_id).toBe('fil_stream');
+
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'file_update',
+        file: { ...current, status: 'done' },
+      });
+    });
+    expect(result.current.state.files.find((f) => f.id === 'fil_stream')?.status).toBe('done');
+  });
+
+  it('tracks a sandbox run from run_started through run_finished', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'run_started',
+        run: {
+          id: 'run_1',
+          session_id: 'ses_demo',
+          file_id: 'fil_demo_2',
+          command: 'rustc models.rs',
+          status: 'running',
+          output: '',
+          runtime: 'podman',
+          container_id: 'atoms-sbx-sesdemo',
+          created_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'run_output',
+        run_id: 'run_1',
+        stream: 'stdout',
+        delta: 'Compiling\n',
+      });
+      result.current.applyEngineEvent({
+        type: 'run_output',
+        run_id: 'run_1',
+        stream: 'stdout',
+        delta: 'Finished\n',
+      });
+    });
+    let run = result.current.state.runs?.find((r) => r.id === 'run_1')!;
+    expect(run.status).toBe('running');
+    expect(run.output).toBe('Compiling\nFinished\n');
+
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'run_finished',
+        run: { ...run, status: 'success', exit_code: 0, finished_at: ts },
+      });
+    });
+    run = result.current.state.runs?.find((r) => r.id === 'run_1')!;
+    expect(run.status).toBe('success');
+    expect(run.exit_code).toBe(0);
+  });
+
+  it('applies session_title events from the engine', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => result.current.applyEngineEvent({
+      type: 'session_title',
+      session_id: 'ses_demo',
+      title: '新的会话标题',
+      source: 'llm',
+    }));
+    expect(result.current.state.sessions.find((s) => s.id === 'ses_demo')?.title).toBe('新的会话标题');
+  });
+
+  it('only applies title updates for the session the event belongs to', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const before = result.current.state.sessions.map((s) => s.title);
+    act(() => result.current.applyEngineEvent({
+      type: 'session_title',
+      session_id: 'ses_missing',
+      title: '不会生效',
+      source: 'llm',
+    }));
+    expect(result.current.state.sessions.map((s) => s.title)).toEqual(before);
+  });
+
+  it('sets the direct title from the first user message and ignores follow-ups', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let sessionId = '';
+    act(() => {
+      const project = result.current.createProject('标题项目', '');
+      const session = result.current.createSession(project.id, '新的协作会话', 'idle');
+      sessionId = session.id;
+      result.current.addUserMessage(session.id, '做一个工作台');
+    });
+    expect(result.current.state.sessions.find((s) => s.id === sessionId)?.title).toBe('做一个工作台');
+    act(() => result.current.addUserMessage(sessionId, '再加一个导出按钮'));
+    expect(result.current.state.sessions.find((s) => s.id === sessionId)?.title).toBe('做一个工作台');
+  });
+
+  it('creates a provisional title for long first messages until the summary arrives', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let sessionId = '';
+    const prompt = '帮我做一个 Rust + React 的多智能体协作工作台，支持流式输出与提问卡片';
+    act(() => {
+      const project = result.current.createProject('标题项目', '');
+      const session = result.current.createSession(project.id, prompt, 'running');
+      sessionId = session.id;
+      expect(session.title).toBe('帮我做一个 Rust + React 的多智能体');
+      result.current.addUserMessage(session.id, prompt);
+    });
+    expect(result.current.state.sessions.find((s) => s.id === sessionId)?.title).toBe('帮我做一个 Rust + React 的多智能体');
+    act(() => result.current.applyEngineEvent({
+      type: 'session_title',
+      session_id: sessionId,
+      title: 'Rust React 多智能体协作工',
+      source: 'fallback',
+    }));
+    expect(result.current.state.sessions.find((s) => s.id === sessionId)?.title).toBe('Rust React 多智能体协作工');
+  });
+
+  it('merges terminal deltas per stream and closes open lines on terminal_done', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_demo',
+        stream: 'stdout',
+        delta: 'docs/\n',
+      });
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_demo',
+        stream: 'stdout',
+        delta: 'models.rs\n',
+      });
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_demo',
+        stream: 'stderr',
+        delta: 'oops\n',
+      });
+    });
+    let lines = result.current.state.terminal ?? [];
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({ stream: 'stdout', text: 'docs/\nmodels.rs\n', open: true });
+    expect(lines[1]).toMatchObject({ stream: 'stderr', text: 'oops\n', open: true });
+
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'terminal_done',
+        session_id: 'ses_demo',
+        command: 'ls',
+        exit_code: 0,
+      });
+    });
+    lines = result.current.state.terminal ?? [];
+    expect(lines.every((l) => !l.open)).toBe(true);
+  });
+
+  it('settles sessions, files, tasks and steps on session_done / error / interrupt', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'session_status',
+        session_id: 'ses_demo',
+        status: 'running',
+      });
+      result.current.applyEngineEvent({
+        type: 'file_update',
+        file: {
+          id: 'fil_demo_research',
+          session_id: 'ses_demo',
+          name: '调研报告.md',
+          path: 'docs/调研报告.md',
+          language: 'markdown',
+          size_bytes: 1,
+          summary: '',
+          content: 'x',
+          status: 'streaming',
+          created_at: ts,
+        },
+      });
+    });
+    act(() => {
+      result.current.applyEngineEvent({ type: 'session_done', session_id: 'ses_demo' });
+    });
+    expect(result.current.state.sessions.find((s) => s.id === 'ses_demo')?.status).toBe('done');
+    expect(result.current.state.files.find((f) => f.id === 'fil_demo_research')?.status).toBe('done');
+
+    // interrupt_session settles in-flight cards back to a stable state
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'session_status',
+        session_id: 'ses_demo',
+        status: 'running',
+      });
+      result.current.interruptSession('ses_demo');
+    });
+    expect(result.current.state.sessions.find((s) => s.id === 'ses_demo')?.status).toBe('done');
+    expect(
+      result.current.state.messages
+        .filter((m) => m.session_id === 'ses_demo')
+        .every((m) => m.status !== 'streaming'),
+    ).toBe(true);
+  });
+
+  it('marks streaming messages as error when an error event arrives', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const event: EngineEvent = { type: 'error', message: 'boom' };
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'message_start',
+        message: {
+          id: 'msg_stream',
+          session_id: 'ses_demo',
+          seq: 200,
+          role: 'agent',
+          content: '',
+          status: 'streaming',
+          created_at: ts,
+        },
+      });
+      result.current.applyEngineEvent(event);
+    });
+    expect(result.current.state.messages.find((m) => m.id === 'msg_stream')?.status).toBe('error');
+  });
+
+  it('keeps state unchanged when a non-terminating warning event arrives', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const before = result.current.state;
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'warning',
+        message: '阶段已回退演示文案',
+        session_id: 'ses_demo',
+      });
+    });
+    expect(result.current.state.sessions).toBe(before.sessions);
+    expect(result.current.state.messages).toBe(before.messages);
+    expect(result.current.state.files).toBe(before.files);
+    expect(result.current.state.sessions.find((s) => s.id === 'ses_demo')?.status).toBe('done');
+  });
+
+  it('scopes an error event with session_id to that session only and settles its in-flight state', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let otherSessionId = '';
+    let failedSessionId = '';
+    act(() => {
+      const project = result.current.createProject('隔离项目', '');
+      otherSessionId = result.current.createSession(project.id, '另一个会话', 'running').id;
+      failedSessionId = result.current.createSession(project.id, '出错会话', 'running').id;
+    });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'task_update',
+        task: { id: 'tsk_a', session_id: failedSessionId, seq: 1, title: 'A 任务', description: '', assignee_agent_id: 'coder', status: 'in_progress', created_at: ts, updated_at: ts },
+      });
+      result.current.applyEngineEvent({
+        type: 'task_update',
+        task: { id: 'tsk_b', session_id: otherSessionId, seq: 1, title: 'B 任务', description: '', assignee_agent_id: 'coder', status: 'in_progress', created_at: ts, updated_at: ts },
+      });
+      result.current.applyEngineEvent({
+        type: 'step_update',
+        step: { id: 'stp_a', session_id: failedSessionId, seq: 1, key: 'decompose', title: '拆解', detail: '', agent_id: 'lead', status: 'in_progress', created_at: ts, updated_at: ts },
+      });
+      result.current.applyEngineEvent({
+        type: 'step_update',
+        step: { id: 'stp_b', session_id: otherSessionId, seq: 1, key: 'decompose', title: '拆解', detail: '', agent_id: 'lead', status: 'in_progress', created_at: ts, updated_at: ts },
+      });
+      result.current.applyEngineEvent({
+        type: 'file_created',
+        file: { id: 'fil_a', session_id: failedSessionId, name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 0, summary: '', content: '', status: 'streaming', created_at: ts },
+      });
+      result.current.applyEngineEvent({
+        type: 'file_created',
+        file: { id: 'fil_b', session_id: otherSessionId, name: 'b.md', path: 'docs/b.md', language: 'markdown', size_bytes: 0, summary: '', content: '', status: 'streaming', created_at: ts },
+      });
+    });
+    act(() => {
+      result.current.applyEngineEvent({ type: 'error', message: 'boom', session_id: failedSessionId });
+    });
+    const state = result.current.state;
+    expect(state.sessions.find((s) => s.id === failedSessionId)?.status).toBe('done');
+    expect(state.sessions.find((s) => s.id === otherSessionId)?.status).toBe('running');
+    expect(state.tasks.find((t) => t.id === 'tsk_a')?.status).toBe('pending');
+    expect(state.tasks.find((t) => t.id === 'tsk_b')?.status).toBe('in_progress');
+    expect(state.steps.find((s) => s.id === 'stp_a')?.status).toBe('pending');
+    expect(state.steps.find((s) => s.id === 'stp_b')?.status).toBe('in_progress');
+    expect(state.files.find((f) => f.id === 'fil_a')?.status).toBe('done');
+    expect(state.files.find((f) => f.id === 'fil_b')?.status).toBe('streaming');
+  });
+
+  it('orders projects by updated_at descending and moves an updated project to the front', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const { result } = renderHook(() => useWorkspace(), { wrapper });
+      let firstId = '';
+      let secondId = '';
+      act(() => {
+        firstId = result.current.createProject('项目一', '').id;
+        vi.setSystemTime(new Date('2026-01-01T00:00:01.000Z'));
+        secondId = result.current.createProject('项目二', '').id;
+      });
+      expect(result.current.state.projects.map((p) => p.id).indexOf(secondId)).toBeLessThan(
+        result.current.state.projects.map((p) => p.id).indexOf(firstId),
+      );
+
+      act(() => {
+        vi.setSystemTime(new Date('2026-01-01T00:00:02.000Z'));
+        result.current.updateProject(firstId, { name: '项目一（改）' });
+      });
+      expect(result.current.state.projects.map((p) => p.id).indexOf(firstId)).toBeLessThan(
+        result.current.state.projects.map((p) => p.id).indexOf(secondId),
+      );
+      expect(result.current.state.projects.find((p) => p.id === firstId)?.updated_at).toBe(
+        '2026-01-01T00:00:02.000Z',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

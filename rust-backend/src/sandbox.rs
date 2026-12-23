@@ -1,0 +1,641 @@
+//! 容器沙箱：通过 podman / docker CLI 管理会话级容器并执行命令。
+//!
+//! 说明（adk-rust 能力核实）：`adk-rust 3.0.0` 的 `full` 特性档虽然包含 `sandbox` / `code` /
+//! `code-tools`（其 `adk-code` 的 `docker` 特性依赖 `bollard 0.18`），但当前工程只启用 `openai`
+//! 特性，且该层没有面向「会话级容器 + 交互式终端」的稳定 API；因此这里直接封装容器运行时 CLI
+//! （优先 podman，回退 docker），保持零新依赖。运行时不可用时回退为「模拟运行」，接口行为一致。
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use crate::config::Config;
+use crate::models::EngineEvent;
+
+/// 实际选用的沙箱运行时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runtime {
+    Podman,
+    Docker,
+    Simulated,
+}
+
+impl Runtime {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Runtime::Podman => "podman",
+            Runtime::Docker => "docker",
+            Runtime::Simulated => "simulated",
+        }
+    }
+}
+
+/// 终端命令白名单（首词）与危险模式黑名单。
+///
+/// 说明：白名单只做「首词」级过滤（组合命令按 `;` `|` `&` 拆分后逐段校验），并叠加黑名单与容器隔离
+/// （`--network none`、`--pids-limit`、`--memory`、`--cpus`）形成多层防护；`sh`/`bash` 这类 shell 解释器
+/// 可执行任意子命令，因此不在白名单内。单用户演示期该防护足够；若面向多人共享环境，应改为命令模板白名单。
+const ALLOWED: &[&str] = &[
+    "ls", "cat", "pwd", "echo", "whoami", "id", "uname", "head", "tail", "wc", "grep", "find",
+    "env", "date", "tree", "file", "stat", "df", "du", "free", "ps", "which", "rustc", "cargo",
+    "node", "npm", "pnpm", "python", "python3", "go", "sqlite3", "git",
+];
+const FORBIDDEN: &[&str] = &["rm -rf /", ":(){", "mkfs", "dd if=", "shutdown", "reboot", "sudo "];
+
+/// 校验终端命令：白名单 + 黑名单 + 长度限制。
+pub fn validate_terminal_command(raw: &str) -> Result<String, String> {
+    let cmd = raw.trim();
+    if cmd.is_empty() {
+        return Err("命令不能为空".into());
+    }
+    if cmd.chars().count() > 400 {
+        return Err("命令过长（最多 400 字符）".into());
+    }
+    let lower = cmd.to_ascii_lowercase();
+    if FORBIDDEN.iter().any(|f| lower.contains(*f)) {
+        return Err("该命令被沙箱安全策略禁止".into());
+    }
+    // 组合命令按 `;` `&&` `||` `|` 拆分后逐个校验首词。
+    for part in cmd.split([';', '|', '&']).filter(|p| !p.trim().is_empty()) {
+        let head = part.trim().split_whitespace().next().unwrap_or("");
+        let base = head.rsplit('/').next().unwrap_or(head);
+        if !ALLOWED.contains(&base) {
+            return Err(format!("命令 `{base}` 不在白名单内（允许：ls/cat/rustc/cargo/node 等）"));
+        }
+    }
+    Ok(cmd.to_string())
+}
+
+/// 把产物路径规范化为容器 `/workspace` 下的安全相对路径：
+/// 保留中文、空格等原始文件名（避免同名覆盖），只移除路径穿越（`..`、`.`）与绝对路径前缀。
+pub fn sandbox_rel_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.replace('\\', "/").split('/') {
+        let seg = segment.trim();
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "artifact.txt".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// 按文件类型推导默认运行命令（使用容器内完整相对路径，与写入路径保持一致）。
+pub fn default_command_for(path: &str) -> String {
+    let rel = sandbox_rel_path(path);
+    if rel.ends_with(".rs") {
+        format!("rustc --crate-type bin -o /tmp/app '{}' && /tmp/app", rel)
+    } else if rel.ends_with(".md") {
+        format!("wc -l '{}' && head -n 20 '{}'", rel, rel)
+    } else if rel.ends_with(".json") {
+        format!("cat '{}' | head -n 40", rel)
+    } else {
+        format!("ls -la && head -n 30 '{}'", rel)
+    }
+}
+
+/// 检测可用运行时：`auto` 优先 podman，回退 docker；`none` 或未启用沙箱 → 模拟。
+pub async fn detect_runtime(config: &Config) -> Runtime {
+    if !config.sandbox_enabled {
+        return Runtime::Simulated;
+    }
+    let pref = config.sandbox_runtime.trim().to_ascii_lowercase();
+    let mut order: Vec<Runtime> = Vec::new();
+    match pref.as_str() {
+        "podman" => order.push(Runtime::Podman),
+        "docker" => order.push(Runtime::Docker),
+        "none" | "simulated" => return Runtime::Simulated,
+        _ => {
+            order.push(Runtime::Podman);
+            order.push(Runtime::Docker);
+        }
+    }
+    for rt in order {
+        let bin = rt.as_str();
+        let ok = Command::new(bin)
+            .arg("version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return rt;
+        }
+    }
+    Runtime::Simulated
+}
+
+fn container_name(session_id: &str) -> String {
+    format!("atoms-sbx-{}", session_id.replace(|c: char| !c.is_ascii_alphanumeric(), ""))
+}
+
+fn host_workdir(config: &Config, session_id: &str) -> String {
+    format!("{}/{}", config.sandbox_workdir.trim_end_matches('/'), session_id)
+}
+
+/// 确保会话容器存在并处于运行状态；返回容器名。模拟模式下返回 None。
+pub async fn ensure_container(
+    config: &Config,
+    runtime: Runtime,
+    session_id: &str,
+    files: &[(String, String)],
+) -> Result<Option<String>, String> {
+    if runtime == Runtime::Simulated {
+        return Ok(None);
+    }
+    let bin = runtime.as_str();
+    let name = container_name(session_id);
+    let host_dir = host_workdir(config, session_id);
+    std::fs::create_dir_all(&host_dir).map_err(|e| format!("创建沙箱目录失败: {e}"))?;
+    // 把会话产物写入宿主机挂载目录（保留原始相对路径与中文文件名，避免不同目录下的同名文件互相覆盖）。
+    for (path, content) in files {
+        let rel = sandbox_rel_path(path);
+        let target = format!("{host_dir}/{rel}");
+        if let Some(parent) = std::path::Path::new(&target).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&target, content);
+    }
+    // 容器已存在：检查是否在运行。
+    let running = Command::new(bin)
+        .args(["inspect", "-f", "{{.State.Running}}", name.as_str()])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false);
+    if running {
+        return Ok(Some(name));
+    }
+    // 清理已停止的同名容器后重新创建。
+    let _ = Command::new(bin).args(["rm", "-f", name.as_str()]).output().await;
+    let mount = format!("{host_dir}:/workspace");
+    let output = Command::new(bin)
+        .args([
+            "run",
+            "-d",
+            "--name",
+            name.as_str(),
+            "--workdir",
+            "/workspace",
+            "-v",
+            mount.as_str(),
+            "--memory",
+            config.sandbox_memory.as_str(),
+            "--cpus",
+            config.sandbox_cpus.as_str(),
+            "--pids-limit",
+            "256",
+            "--network",
+            "none",
+            "--label",
+            "atoms.sandbox=1",
+            config.sandbox_image.as_str(),
+            "sleep",
+            "infinity",
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("无法启动 {bin}：{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "{bin} 启动容器失败（请确认镜像 {} 已拉取）：{}",
+            config.sandbox_image,
+            stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(Some(name))
+}
+
+/// 在容器内执行命令并流式发送 `EngineEvent`（`RunOutput` / `TerminalOutput`）。
+/// 返回 (完整输出, 退出码)。`kind`: `run` | `terminal`。
+pub async fn exec_stream(
+    config: &Config,
+    runtime: Runtime,
+    container: Option<&str>,
+    session_id: &str,
+    run_id: &str,
+    command: &str,
+    kind: &str,
+    tx: mpsc::Sender<EngineEvent>,
+) -> (String, i64) {
+    if runtime == Runtime::Simulated || container.is_none() {
+        return simulate_exec(config, session_id, run_id, command, kind, tx).await;
+    }
+    let bin = runtime.as_str();
+    let name = container.unwrap_or_default();
+    let mut child = match Command::new(bin)
+        .args(["exec", name, "sh", "-lc", command])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("{bin} exec 启动失败: {e}\n");
+            let _ = send_chunk(&tx, kind, session_id, run_id, "stderr", &msg).await;
+            return (msg, 127);
+        }
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let tx_out = tx.clone();
+    let sid = session_id.to_string();
+    let rid = run_id.to_string();
+    let k = kind.to_string();
+    let out_task = tokio::spawn(async move {
+        let mut acc = String::new();
+        if let Some(pipe) = stdout {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let chunk = format!("{line}\n");
+                acc.push_str(&chunk);
+                let _ = send_chunk(&tx_out, &k, &sid, &rid, "stdout", &chunk).await;
+            }
+        }
+        acc
+    });
+    let tx_err = tx.clone();
+    let sid2 = session_id.to_string();
+    let rid2 = run_id.to_string();
+    let k2 = kind.to_string();
+    let err_task = tokio::spawn(async move {
+        let mut acc = String::new();
+        if let Some(pipe) = stderr {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let chunk = format!("{line}\n");
+                acc.push_str(&chunk);
+                let _ = send_chunk(&tx_err, &k2, &sid2, &rid2, "stderr", &chunk).await;
+            }
+        }
+        acc
+    });
+    let timeout = Duration::from_millis(config.sandbox_timeout_ms.max(1000));
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => {
+            let _ = child.kill().await;
+            // 回收子进程，避免留下僵尸进程。
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return ("命令执行失败".into(), 1);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            // 超时终止后同样等待子进程退出，再返回超时结果。
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let msg = format!("命令超时（超过 {} ms），已终止。\n", timeout.as_millis());
+            let _ = send_chunk(&tx, kind, session_id, run_id, "stderr", &msg).await;
+            (msg, 124)
+        }
+    };
+    let out = out_task.await.unwrap_or_default();
+    let err = err_task.await.unwrap_or_default();
+    let code = status.code().unwrap_or(1) as i64;
+    (format!("{out}{err}"), code)
+}
+
+async fn send_chunk(
+    tx: &mpsc::Sender<EngineEvent>,
+    kind: &str,
+    session_id: &str,
+    run_id: &str,
+    stream: &str,
+    delta: &str,
+) -> Result<(), ()> {
+    let event = if kind == "terminal" {
+        EngineEvent::TerminalOutput {
+            session_id: session_id.to_string(),
+            stream: stream.to_string(),
+            delta: delta.to_string(),
+        }
+    } else {
+        EngineEvent::RunOutput {
+            run_id: run_id.to_string(),
+            stream: stream.to_string(),
+            delta: delta.to_string(),
+        }
+    };
+    tx.send(event).await.map_err(|_| ())
+}
+
+/// 模拟运行：按命令类型产出贴近真实的输出并流式发送，保证无容器环境也可完整演示。
+async fn simulate_exec(
+    config: &Config,
+    session_id: &str,
+    run_id: &str,
+    command: &str,
+    kind: &str,
+    tx: mpsc::Sender<EngineEvent>,
+) -> (String, i64) {
+    let delay = config.demo_delay_ms.clamp(10, 120);
+    let (lines, code): (Vec<String>, i64) = if command.contains("rustc") {
+        (
+            vec![
+                "   Compiling sandbox output v0.1.0 (/workspace)".to_string(),
+                "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.84s".to_string(),
+                "     Running `/tmp/app`".to_string(),
+                "sandbox check ok: 1 artifact compiled and executed".to_string(),
+                "[simulated] 容器运行时不可用，以上为模拟输出".to_string(),
+            ],
+            0,
+        )
+    } else if command.contains("ls") {
+        (
+            vec![
+                "总用量 8".to_string(),
+                "drwxr-xr-x 2 root root 4096 docs".to_string(),
+                "-rw-r--r-- 1 root root  512 models.rs".to_string(),
+                "[simulated] 容器运行时不可用，以上为模拟输出".to_string(),
+            ],
+            0,
+        )
+    } else if command.contains("fail") || command.contains("exit 1") {
+        (
+            vec![
+                "error: build failed with 1 previous error".to_string(),
+                "[simulated] 退出码 1".to_string(),
+            ],
+            1,
+        )
+    } else {
+        (
+            vec![
+                format!("$ {command}"),
+                "[simulated] 沙箱未连接容器运行时（podman / docker 不可用）".to_string(),
+                "已按演示模式返回结果，退出码 0".to_string(),
+            ],
+            0,
+        )
+    };
+    let mut acc = String::new();
+    for line in lines {
+        let chunk = format!("{line}\n");
+        acc.push_str(&chunk);
+        let _ = send_chunk(&tx, kind, session_id, run_id, "stdout", &chunk).await;
+        tokio::time::sleep(Duration::from_millis(delay * 6)).await;
+    }
+    (acc, code)
+}
+
+/// 销毁会话容器（删除项目 / 会话或显式清理时调用）；模拟模式无操作。
+pub async fn remove_container(runtime: Runtime, session_id: &str) {
+    if runtime == Runtime::Simulated {
+        return;
+    }
+    let name = container_name(session_id);
+    let _ = Command::new(runtime.as_str()).args(["rm", "-f", name.as_str()]).output().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn config_from(pairs: &[(&str, &str)]) -> Config {
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        Config::from_lookup(move |key| {
+            owned
+                .iter()
+                .find(|(k, _)| k.as_str() == key)
+                .map(|(_, v)| v.clone())
+        })
+    }
+
+    fn simulated_config() -> Config {
+        config_from(&[
+            ("SANDBOX_ENABLED", "false"),
+            ("SANDBOX_RUNTIME", "simulated"),
+            ("DEMO_DELAY_MS", "10"),
+        ])
+    }
+
+    #[test]
+    fn runtime_as_str_matches_cli_names() {
+        assert_eq!(Runtime::Podman.as_str(), "podman");
+        assert_eq!(Runtime::Docker.as_str(), "docker");
+        assert_eq!(Runtime::Simulated.as_str(), "simulated");
+    }
+
+    #[test]
+    fn validate_trims_and_accepts_allowed_commands() {
+        assert_eq!(validate_terminal_command("  ls -la  ").unwrap(), "ls -la");
+        assert_eq!(validate_terminal_command("echo hello").unwrap(), "echo hello");
+        assert_eq!(
+            validate_terminal_command("cat docs/调研报告.md | head -n 20").unwrap(),
+            "cat docs/调研报告.md | head -n 20"
+        );
+        assert_eq!(
+            validate_terminal_command("cargo check && rustc --version").unwrap(),
+            "cargo check && rustc --version"
+        );
+        assert_eq!(
+            validate_terminal_command("/usr/bin/env node -v").unwrap(),
+            "/usr/bin/env node -v"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_command() {
+        assert_eq!(validate_terminal_command("").unwrap_err(), "命令不能为空");
+        assert_eq!(validate_terminal_command("   \t ").unwrap_err(), "命令不能为空");
+    }
+
+    #[test]
+    fn validate_rejects_overlong_command() {
+        let long = "a".repeat(401);
+        assert_eq!(
+            validate_terminal_command(&long).unwrap_err(),
+            "命令过长（最多 400 字符）"
+        );
+        let edge = format!("echo {}", "b".repeat(395));
+        assert!(validate_terminal_command(&edge).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_forbidden_patterns() {
+        for raw in [
+            "rm -rf /",
+            "ls; rm -rf / ",
+            ":(){ :|:& };:",
+            "mkfs.ext4 /dev/sda",
+            "dd if=/dev/zero of=/dev/sda",
+            "shutdown -h now",
+            "reboot",
+            "sudo cat /etc/shadow",
+        ] {
+            assert_eq!(
+                validate_terminal_command(raw).unwrap_err(),
+                "该命令被沙箱安全策略禁止",
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_commands_outside_allowlist() {
+        assert_eq!(
+            validate_terminal_command("curl http://example.com").unwrap_err(),
+            "命令 `curl` 不在白名单内（允许：ls/cat/rustc/cargo/node 等）"
+        );
+        assert_eq!(
+            validate_terminal_command("ls && foobar --x").unwrap_err(),
+            "命令 `foobar` 不在白名单内（允许：ls/cat/rustc/cargo/node 等）"
+        );
+        // basename 参与白名单校验：路径有效时仍放行；无效路径则拒绝。
+        assert_eq!(
+            validate_terminal_command("/opt/custom/tool").unwrap_err(),
+            "命令 `tool` 不在白名单内（允许：ls/cat/rustc/cargo/node 等）"
+        );
+        assert!(validate_terminal_command("/bin/ls -la").is_ok());
+    }
+
+    #[test]
+    fn default_command_for_matches_file_type() {
+        assert_eq!(
+            default_command_for("rust-backend/src/main.rs"),
+            "rustc --crate-type bin -o /tmp/app 'rust-backend/src/main.rs' && /tmp/app"
+        );
+        assert_eq!(
+            default_command_for("docs/调研报告.md"),
+            "wc -l 'docs/调研报告.md' && head -n 20 'docs/调研报告.md'"
+        );
+        assert_eq!(
+            default_command_for("data/config.json"),
+            "cat 'data/config.json' | head -n 40"
+        );
+        assert_eq!(
+            default_command_for("notes/readme.txt"),
+            "ls -la && head -n 30 'notes/readme.txt'"
+        );
+        assert_eq!(
+            default_command_for("plain"),
+            "ls -la && head -n 30 'plain'"
+        );
+    }
+
+    #[test]
+    fn sandbox_rel_path_preserves_chinese_names_and_blocks_traversal() {
+        assert_eq!(sandbox_rel_path("docs/调研报告.md"), "docs/调研报告.md");
+        assert_eq!(sandbox_rel_path("docs/协作方案说明.md"), "docs/协作方案说明.md");
+        assert_eq!(sandbox_rel_path("docs/评审报告.md"), "docs/评审报告.md");
+        assert_eq!(sandbox_rel_path("/rust-backend/src/models.rs"), "rust-backend/src/models.rs");
+        assert_eq!(sandbox_rel_path("../../etc/passwd"), "etc/passwd");
+        assert_eq!(sandbox_rel_path("a/./b/../c.txt"), "a/b/c.txt");
+        assert_eq!(sandbox_rel_path("a\\b\\c.txt"), "a/b/c.txt");
+        assert_eq!(sandbox_rel_path(""), "artifact.txt");
+        // 三份中文文档不再互相覆盖，默认命令与写入路径一致。
+        assert_ne!(
+            sandbox_rel_path("docs/调研报告.md"),
+            sandbox_rel_path("docs/评审报告.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_runtime_returns_simulated_when_disabled_or_explicit() {
+        let disabled = config_from(&[("SANDBOX_ENABLED", "false"), ("SANDBOX_RUNTIME", "podman")]);
+        assert_eq!(detect_runtime(&disabled).await, Runtime::Simulated);
+
+        let explicit_none = config_from(&[("SANDBOX_ENABLED", "true"), ("SANDBOX_RUNTIME", "none")]);
+        assert_eq!(detect_runtime(&explicit_none).await, Runtime::Simulated);
+
+        let explicit_sim = config_from(&[("SANDBOX_ENABLED", "true"), ("SANDBOX_RUNTIME", "simulated")]);
+        assert_eq!(detect_runtime(&explicit_sim).await, Runtime::Simulated);
+    }
+
+    #[tokio::test]
+    async fn ensure_container_is_noop_when_simulated() {
+        let cfg = simulated_config();
+        let result = ensure_container(&cfg, Runtime::Simulated, "ses_test", &[( "docs/a.md".into(), "# hi".into() )]).await;
+        assert_eq!(result, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn exec_stream_simulates_rustc_output() {
+        let cfg = simulated_config();
+        let (tx, mut rx) = mpsc::channel::<EngineEvent>(16);
+        let (output, code) = exec_stream(
+            &cfg,
+            Runtime::Simulated,
+            None,
+            "ses_test",
+            "run_1",
+            "rustc --version",
+            "run",
+            tx,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert!(output.contains("Compiling sandbox output"));
+        assert!(output.contains("[simulated] 容器运行时不可用，以上为模拟输出"));
+        let mut lines = 0;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::RunOutput { run_id, delta, .. } => {
+                    assert_eq!(run_id, "run_1");
+                    assert!(delta.ends_with('\n'));
+                    lines += 1;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(lines, 5);
+    }
+
+    #[tokio::test]
+    async fn exec_stream_simulates_ls_fail_and_generic_commands() {
+        let cfg = simulated_config();
+
+        let (tx, mut rx) = mpsc::channel::<EngineEvent>(16);
+        let (out, code) = exec_stream(&cfg, Runtime::Simulated, None, "ses_t", "run_ls", "ls -la", "run", tx).await;
+        assert_eq!(code, 0);
+        assert!(out.contains("docs"));
+        assert_eq!(rx.try_recv().unwrap().event_name(), "run_output");
+
+        let (tx, _rx) = mpsc::channel::<EngineEvent>(16);
+        let (out, code) = exec_stream(&cfg, Runtime::Simulated, None, "ses_t", "run_fail", "cargo test --fail", "run", tx).await;
+        assert_eq!(code, 1);
+        assert!(out.contains("退出码 1"));
+
+        let (tx, mut rx) = mpsc::channel::<EngineEvent>(16);
+        let (out, code) = exec_stream(&cfg, Runtime::Simulated, None, "ses_t", "terminal", "whoami", "terminal", tx).await;
+        assert_eq!(code, 0);
+        assert!(out.contains("$ whoami"));
+        match rx.try_recv().unwrap() {
+            EngineEvent::TerminalOutput { session_id, stream, delta } => {
+                assert_eq!(session_id, "ses_t");
+                assert_eq!(stream, "stdout");
+                assert!(delta.contains("$ whoami"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_stream_simulates_exit_1_command() {
+        let cfg = simulated_config();
+        let (tx, _rx) = mpsc::channel::<EngineEvent>(16);
+        let (out, code) = exec_stream(&cfg, Runtime::Simulated, None, "ses_t", "run_x", "echo exit 1", "run", tx).await;
+        assert_eq!(code, 1);
+        assert!(out.contains("build failed"));
+    }
+
+    #[tokio::test]
+    async fn remove_container_is_noop_when_simulated() {
+        remove_container(Runtime::Simulated, "ses_any").await;
+    }
+}

@@ -1,0 +1,269 @@
+# multiagent-backend
+
+「AI Agent 多智能体工作台」的 Rust 后端：**adk-rust + axum + SQLite（sqlx）**。
+提供项目 / 会话 / 消息 / 任务 / 文件 / 过程步骤的 REST CRUD，以及 SSE 流式多智能体协作接口。
+数据模型与前端 `app/frontend/src/lib/types.ts` 一一对应，前端可平滑切换到本后端。
+
+默认使用**内置演示编排**（不发起任何外部请求）；设置 `LLM_ENABLED=true` 后，通过 **adk-rust 的 OpenAI 兼容 Chat Completions 客户端**调用真实大模型，两种模式共用同一套编排流程、SSE 协议与落库逻辑。
+
+## 版本要求
+
+| 项目 | 要求 |
+|------|------|
+| Rust | **1.95+**（`edition = "2024"` 本身要求 1.85+，但 `adk-rust 3.0.0` 声明 `rust-version = "1.95"`，因此整体以 1.95 为准）；未安装可用 `rustup update stable` |
+| SQLite | 无需单独安装，`sqlx` 的 `sqlite` 特性默认捆绑编译 SQLite |
+| 网络 | 仅真实模型模式需要访问 `LLM_BASE_URL` |
+
+## 依赖版本（最新稳定版，2026-12 核对 crates.io）
+
+| 依赖 | `Cargo.toml` 约束 | 选用版本 | 说明 |
+|------|------------------|----------|------|
+| `adk-rust` | `3.0.0`，`features = ["openai"]` | 3.0.0 | 启用 `openai` 特性使用 `OpenAICompatible` 客户端 |
+| `axum` | `0.8` | 0.8.9 | 路由路径参数改为 `/{id}` 语法（axum 0.8 起不再使用 `:id`） |
+| `sqlx` | `0.9` | 0.9.1 | `runtime-tokio` + `sqlite`（含 bundled）+ `migrate` + `chrono` + `json`（`Message` 的 `question/assignment/tools` 使用 `#[sqlx(json(nullable))]`） |
+| `tokio` | `1` | 1.55.0 | `features = ["full"]` |
+| `tower-http` | `0.7` | 0.7.1 | `cors`、`trace` |
+| `serde` | `1` | 1.0.230 | `derive` |
+| `serde_json` | `1` | 1.0.157 | |
+| `uuid` | `1` | 1.29.3 | `v4` |
+| `chrono` | `0.4` | 0.4.46 | `serde` |
+| `async-stream` | `0.3` | 0.3.6 | SSE 事件流 |
+| `futures-util` | `0.3` | 0.3.34 | 流遍历 |
+| `ag-ui` | `1.0`，`features = ["axum"]` | 1.0.0 | AG-UI 1.0 协议 SDK（`ag_ui::Event`、`SseFormatter`、`ag_ui::axum::SseResponse`，自带 axum 0.8 集成）；`adk-rust 3.0.0` 无 AG-UI 能力，故协议层使用此独立 crate |
+| `dotenvy` | `0.15` | 0.15.7 | 读取 `.env` |
+| `tracing` | `0.1` | 0.1.45 | |
+| `tracing-subscriber` | `0.3` | 0.3.24 | `env-filter` |
+
+> 说明：项目使用 `edition = "2024"`。当前演示阶段不做旧版兼容，依赖均为最新稳定版；若本地 `cargo` 版本低于 1.95，请先升级工具链。
+
+## 目录结构
+
+```
+rust-backend/
+├── Cargo.toml
+├── .env.example
+├── migrations/
+│   ├── 0001_init.sql              # 表结构 + 索引
+│   ├── 0002_message_run_ref.sql   # messages.run_ref
+│   ├── 0003_message_question.sql  # messages.question（提问卡片 JSON）
+│   ├── 0004_message_nested.sql    # messages.assignment / tools / parent_ref（指派卡片、工具调用、嵌套回复）
+│   ├── 0005_file_streaming.sql    # file_artifacts.agent_id / status（文件流式产出）
+│   └── 0006_run_records.sql       # run_records（沙箱运行记录：命令、状态、输出、退出码、容器 id）
+├── docs/API.md                    # 接口清单与 curl 示例
+└── src/
+    ├── main.rs                    # 入口：配置、CORS、路由、优雅退出、模式切换、沙箱运行时检测
+    ├── config.rs                  # 环境变量配置
+    ├── state.rs                   # AppState（连接池 + 配置 + 可选 LLM 客户端 + 沙箱运行时）
+    ├── db.rs                      # 连接池与迁移
+    ├── models.rs                  # 实体、请求体、SSE 事件（EngineEvent）
+    ├── repo.rs                    # SQL 读写（sqlx 运行时查询）
+    ├── mock.rs                    # 演示编排文案生成（根据用户输入动态生成）
+    ├── orchestrator.rs            # 两轮协作：提问 → 拆解 → 分派（指派卡片）→ 执行（工具调用）→ 评审 → 追问 → 修复复检 → 汇总（SSE，演示/真实模型共用）
+    ├── agui.rs                    # AG-UI 协议适配层：EngineEvent → ag_ui::Event 映射（AgUiMapper）与事件流转换
+    ├── title.rs                   # 会话标题规则：≤10 词直接取首条消息，>10 词调用模型总结（失败回退本地规则），≤9 词 / ≤24 字符
+    ├── sandbox.rs                 # 容器沙箱：podman / docker CLI 管理会话容器、流式执行、终端白名单校验、模拟回退
+    ├── agents.rs                  # 5 个 Agent 角色 + adk-rust OpenAI 兼容客户端构建
+    ├── routes/mod.rs              # REST + SSE 路由（含 AG-UI 端点、运行 / 终端接口）
+    └── error.rs                   # 统一错误响应
+```
+
+## 启动方式
+
+```bash
+cd rust-backend
+cp .env.example .env          # 按需修改 HOST / PORT / DATABASE_URL / 编排模式
+cargo run                     # 首次会拉取依赖并编译
+```
+
+启动后：
+
+- 服务地址：`http://127.0.0.1:8080`
+- 健康检查：`curl http://127.0.0.1:8080/api/health`（返回 `llm_mode: "mock" | "llm"`）
+- 数据库文件：`rust-backend/data/multiagent.db`（自动创建并执行迁移）
+
+生产构建：
+
+```bash
+cargo build --release
+./target/release/multiagent-backend
+```
+
+## 配置项（.env）
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `HOST` | `127.0.0.1` | 监听地址 |
+| `PORT` | `8080` | 监听端口 |
+| `DATABASE_URL` | `sqlite://data/multiagent.db` | SQLite 位置；可用 `sqlite::memory:` 做临时演示 |
+| `CORS_ORIGIN` | `*` | 允许的前端来源，多个用逗号分隔 |
+| `DEMO_DELAY_MS` | `30` | 流式分块基准间隔（毫秒），演示与真实模型共用；`0` 为瞬时 |
+| `LLM_ENABLED` | `false` | `false`：内置演示编排；`true`：调用真实模型（OpenAI 兼容接口） |
+| `LLM_API_KEY` | 空 | 真实模型 API Key（`LLM_ENABLED=true` 时必填） |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口 Base URL（不带 `/chat/completions`） |
+| `LLM_MODEL` | `gpt-4o-mini` | 传给接口的模型名；会话首条消息超过 10 个词时也用它总结会话标题 |
+| `LLM_PROVIDER_NAME` | `openai-compatible` | 供应商显示名（日志/错误信息） |
+| `SANDBOX_ENABLED` | `true` | 是否启用容器沙箱；`false` 时运行 / 终端直接走模拟模式 |
+| `SANDBOX_RUNTIME` | `auto` | `auto`（优先 podman，回退 docker）/ `podman` / `docker` / `none` |
+| `SANDBOX_IMAGE` | `rust:latest` | 沙箱镜像（需提前拉取，如 `podman pull rust:latest`） |
+| `SANDBOX_TIMEOUT_MS` | `20000` | 单条命令超时（毫秒），超时终止并返回退出码 124 |
+| `SANDBOX_MEMORY` | `512m` | 容器内存限制 |
+| `SANDBOX_CPUS` | `1` | 容器 CPU 限制 |
+| `SANDBOX_WORKDIR` | `data/sandboxes` | 会话产物挂载目录（每会话一个子目录，挂载到容器 `/workspace`） |
+| `AGUI_ENDPOINT` | 空 | `GET /api/config` 下发给前端的 AG-UI 端点（如 `http://127.0.0.1:8080/api/ag-ui`）；留空时前端使用本地 mock 数据源 |
+| `RUST_LOG` | `multiagent_backend=info` | 日志级别 |
+
+## 多智能体编排
+
+两种模式的编排流程、SSE 事件与数据库写入完全一致，区别只在于「每个阶段的文本从哪里来」：
+
+- **演示模式**（默认）：`src/mock.rs` 依据用户输入动态生成任务计划、调研结论、文档内容、代码契约、评审意见与汇总（关键词识别前端/后端/文档/数据类需求，并嵌入需求原文摘录），文案不写死；
+- **真实模型模式**：`src/orchestrator.rs` 把每个阶段的系统提示词（`src/agents.rs` 中的 5 个角色）+ 用户需求 + 前序产出摘要发给 adk-rust 客户端，按模型流式增量推送；单个阶段失败会发送非终止的 `warning` 事件（前端以 toast 轻提示展示）并回退到该阶段的演示文案，保证整轮协作仍能完成（只有致命错误才发送终止性的 `error`，并回收会话状态为 `idle`、进行中任务/步骤回落 `pending`、流式消息标记 `error`、流式文件归位 `done`）。
+
+流式输出按大小不等的分块（2–6 字）推送，分块间隔在 `DEMO_DELAY_MS` 基础上上下浮动，阶段之间带短暂停顿，更接近真实协作节奏。
+
+一次协作的 SSE 事件顺序（两轮协作）：
+
+1. `session_status`（running）
+2. `message_start`（用户消息）
+3. 提问卡片：`message_start`（`kind=question`，`question` 字段为 Clarification JSON）→ `message_end` → `question_update`（演示编排按默认选项自动继续，`status=answered`）
+4. `message_start(activity)`（主控活动卡片，`run_ref` 关联本轮步骤）→ `step_update` × 5（过程步骤初始化）
+5. 主控拆解：`message_start` → 多个 `message_delta` → `message_end`；`task_update` × 4（pending）
+6. 分派：主控 `dispatch` 消息（`@调研 @写作 @编码 @评审` 提及）→ 3 张指派卡片 `message_start(kind=assignment)` + `message_end` + `assignment_update(pending→accepted)`；`step_update`
+7. 子 Agent 执行：任务 `in_progress` → 子 Agent 消息 `message_start`（`parent_ref` 指向对应指派卡片）→ 每个工具调用 `tool_update(running→done)` → 子 Agent 消息流 → 任务 `done` + `result` → `assignment_update(done)` → 文件流：`file_created(status=streaming)` → `editor_open` → `file_delta` × N → `file_update(status=done)`（调研 Agent 产出 `docs/调研报告.md`、写作 Agent 产出 `docs/协作方案说明.md`、编码 Agent 产出 `rust-backend/src/models.rs`）
+8. 评审：评审指派卡片（`kind=assignment`）→ 评审消息 `message_start`（`parent_ref`）→ `tool_update` × 3 → 评审消息流 → 评审报告文件流（`docs/评审报告.md`）
+9. 追问确认：第二张提问卡片 `message_start(kind=question)` → `message_end` → `question_update`（按默认选项「立即修复并复检」自动继续）
+10. 修复复检（第二轮）：任务「修复评审问题并复检」→ 编码指派卡片 → 修复消息（`parent_ref`）+ `tool_update`（`update_file`、`run_tests`）→ 评审复检指派卡片 → 复检消息（`parent_ref`）+ `tool_update`（`run_lint`）
+11. 汇总：主控 `summary` 消息流（提及两轮协作与修复复检）
+12. `session_done`
+
+所有事件对应的数据都会同步写入 SQLite；中途断开时已生成内容仍会保留。
+
+### 会话标题生成
+
+规则位于 `src/title.rs`（与前端 `app/frontend/src/lib/sessionTitle.ts` 同口径）：
+
+- **词数口径**：CJK 字符（汉字 / 假名 / 谚文）每字计 1 个词，其他语言的连续字母数字串（按空白与标点切分）每段计 1 个词，标点不计；
+- **≤ 10 个词**：折叠空白后直接作为标题（`source = "message"`）；
+- **> 10 个词**：调用大模型总结（提示词要求「少于 10 个词」，`source = "llm"`）；`LLM_ENABLED=false` 或调用失败 / 清洗后为空时回退本地规则（去客套前缀与功能词后取关键词，`source = "fallback"`）；
+- **长度约束**：生成标题 ≤ 9 个词且 ≤ 24 个字符，去掉「标题：」前缀、引号与首尾标点；本地回退截断时直接按上限截断，不追加 `…`（与前端口径一致）；
+- **触发时机**：`execute_run` 在某会话第一条 `user` 消息落库后自动生成一次（已有用户消息的会话不再覆盖），写入 `sessions.title`、通过 `CUSTOM session_title` 事件同步前端，日志打印 `会话标题已生成（source=…）：…`；也可用 `POST /api/sessions/{id}/title` 主动生成（见 `docs/API.md`）。
+
+### 切换到真实模型（adk-rust OpenAI 兼容接口）
+
+`src/agents.rs` 使用 adk-rust 3.0.0 的 `OpenAICompatible`（`openai` 特性）：
+
+```rust
+use adk_rust::prelude::{Content, Llm, LlmRequest, OpenAICompatible, OpenAICompatibleConfig};
+
+let config = OpenAICompatibleConfig::new(api_key, model)
+    .with_provider_name("openai-compatible")
+    .with_base_url("https://api.openai.com/v1"); // 任意 OpenAI 兼容地址
+let client = OpenAICompatible::new(config)?;       // Arc<dyn Llm>
+
+let request = LlmRequest::new(
+    model.to_string(),
+    vec![
+        Content::new("system").with_text("你是调研 Agent……"),
+        Content::new("user").with_text("用户需求：……"),
+    ],
+);
+let mut stream = client.generate_content(request, true).await?;
+while let Some(chunk) = stream.next().await { /* chunk.content -> parts -> text() */ }
+```
+
+启用步骤：
+
+```bash
+# .env
+LLM_ENABLED=true
+LLM_API_KEY=sk-xxx
+LLM_BASE_URL=https://api.openai.com/v1     # 或 https://api.deepseek.com/v1 等
+LLM_MODEL=gpt-4o-mini
+LLM_PROVIDER_NAME=openai-compatible
+```
+
+启动日志会打印 `多智能体编排：真实模型（adk-rust OpenAI 兼容，provider=…，model=…，base_url=…）`；
+若 `LLM_ENABLED=true` 但缺少 `LLM_API_KEY` 或客户端构建失败，会自动回退到演示编排并打印警告。
+`GET /api/health` 的 `llm_mode` 可确认当前实际生效的模式（`mock` / `llm`）。
+
+已验证的 API 用法（来自 adk-rust 3.0.0 源码）：`OpenAICompatibleConfig::new(api_key, model)` 为 builder 风格，提供 `.with_provider_name` / `.with_base_url` / `.with_organization` 等；`OpenAICompatible::new(config) -> Result<Self, AdkError>`；`Llm::generate_content(&self, LlmRequest, stream: bool) -> Result<LlmResponseStream>`；请求体为 `LlmRequest::new(model, Vec<Content>)`，消息内容用 `Content::new("system" | "user").with_text(...)` 构造；流式响应为 `LlmResponse { content: Option<Content>, partial, turn_complete, .. }`，文本通过 `Part::text()` 读取。
+
+## AG-UI 协议对接
+
+前后端流式交互统一使用 **AG-UI 1.0** 协议：`POST /api/ag-ui/sessions/{id}/stream`，请求体为标准 `RunAgentInput`，响应为 `text/event-stream`（`data: <AG-UI 事件 JSON>\n\n`）。
+
+```bash
+curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
+  -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
+  -d '{"threadId":"ses_xxx","runId":"run_1","messages":[{"id":"m1","role":"user","content":"帮我做一个多智能体协作工作台"}]}'
+```
+
+编排器（演示 / 真实模型两种模式）仍产出内部 `EngineEvent`，由 `src/agui.rs` 的 `AgUiMapper` 统一映射为标准 AG-UI 事件：
+
+| 内部事件 | AG-UI 事件 | CUSTOM 扩展（`name`） |
+|---|---|---|
+| 会话开始 / 结束 / 出错 | `RUN_STARTED` / `RUN_FINISHED(success)` / `RUN_ERROR` | `session_status`、`session_done` |
+| 会话标题（仅首条用户消息） | — | `session_title`（`{sessionId, title, source}`） |
+| 文本消息（`normal` / `summary` / `dispatch` / 用户消息） | `TEXT_MESSAGE_START` → `TEXT_MESSAGE_CONTENT` × N → `TEXT_MESSAGE_END` | `message`（完整 `Message` 对象） |
+| 工具调用 | `TOOL_CALL_START` → `TOOL_CALL_ARGS` → `TOOL_CALL_END` → `TOOL_CALL_RESULT` | `tool_update`（完整 `ToolCall`） |
+| 过程步骤 | `STEP_STARTED` / `STEP_FINISHED` | `step_update`（完整 `ProcessStep`） |
+| 提问卡片 / 指派卡片 / 活动卡片消息 | —（无正文流） | `message`（含 `question` / `assignment`） |
+| 提问 / 指派状态更新 | — | `question_update` / `assignment_update` |
+| 任务 / 文件 | — | `task_update` / `file_created` / `file_delta` / `file_update` / `editor_open` |
+
+顺序保证：每个 run 以 `RUN_STARTED` 开场、以 `RUN_FINISHED` / `RUN_ERROR` 结束；`TOOL_CALL_START` 前先关闭已打开的文本消息；结束前补发所有未关闭项的 `*_END` / `STEP_FINISHED`。
+
+**关于 `adk-rust`**：已核对本地 `adk-rust 3.0.0` 源码与 crates.io 特性列表（`adk-rust` / `adk-server` / `adk-core`），**均未发现 AG-UI 特性或模块**（只有 A2A、MCP、webhook 等；crates.io 上的 `adk-ui` 是 Agent 绘制 UI 的图表目录，不是 AG-UI 协议）。因此协议层采用 crates.io 上独立的 Rust SDK `ag-ui 1.0.0`（lib 名 `ag_ui`），其 `axum` 特性恰好依赖 axum 0.8。集成方式：`AgUiInput` 提取 `RunAgentInput`（内置 `400/413/415/406` 校验），`SseResponse::negotiate` 协商后 `stream(事件流)` 输出（axum 自带 `Sse` 帧封装 + 15 秒 keep-alive）。完整映射表、`RunAgentInput` 示例与 curl 输出见 [`docs/API.md`](docs/API.md) 的「AG-UI 协议端点」章节。旧的 `POST /api/sessions/{id}/stream`（`event:` + `EngineEvent`）保留兼容。
+
+## 容器沙箱（运行 / 终端）
+
+会话产物可以真正「运行」：后端为每个会话维护一个容器（`atoms-sbx-<session_id>`），把会话里的文本产物写入宿主机目录并挂载到容器 `/workspace`，在容器内执行构建 / 运行命令，边跑边把 stdout / stderr 以 SSE 流式回传。
+
+**前置要求（可选）**
+
+- 安装 [podman](https://podman.io/) 或 [docker](https://docs.docker.com/get-docker/)；
+- 拉取沙箱镜像：`podman pull rust:latest` 或 `docker pull rust:latest`（或改为任意本地已有镜像，通过 `SANDBOX_IMAGE` 配置）；
+- `SANDBOX_RUNTIME=auto`（默认）优先 podman、回退 docker；两者都检测不到、镜像缺失或容器启动失败时**不报错中断**，而是自动回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧完全一致。`SANDBOX_ENABLED=false` 或 `SANDBOX_RUNTIME=none` 则强制模拟。
+
+**adk-rust 能力核实**
+
+- `adk-rust 3.0.0` 的 `full` 特性档包含 `sandbox` / `code` / `code-tools`，其中 `adk-code 3.0.0` 的 `docker` 特性依赖 `bollard ^0.18`（另有 `embedded-js` / `embedded-python` / `vertex-sandbox`）；没有独立的 `terminal` feature，终端能力属于 `harness` / `harness-kernel` 的 sandboxed shell。
+- 当前工程只启用 `openai` 特性，该层没有面向「会话级容器 + 交互式终端」的稳定 API 文档，因此 `src/sandbox.rs` 直接用 `tokio::process::Command` 封装 podman / docker CLI，**零新依赖**。后续若想改用 Rust 原生 Docker API，可引入 `bollard`（最新 `0.22.0`）替换 CLI 调用，路由与事件协议不变。
+
+**隔离与限制**
+
+- 容器以 `--network none`、`--memory`、`--cpus`、`--pids-limit 256`、`sleep infinity` 启动，容器名带 `atoms.sandbox=1` 标签；
+- 单条命令超时 `SANDBOX_TIMEOUT_MS`（默认 20 s），超时强制终止并返回退出码 `124`；
+- 终端命令白名单校验（首词必须在允许列表内，`; | &` 拆分的每一段都校验；`sh`/`bash` 等 shell 解释器不在白名单内；`rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等直接拒绝并返回 400）；白名单为「首词过滤 + 黑名单 + 容器隔离（`--network none`/`--pids-limit`/资源限制）」的多层防护，单用户演示期可接受，多人共享环境建议改为命令模板白名单；
+- 删除会话 / 项目时回收对应容器并级联清理 `run_records`。
+
+**接口与事件**
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/runs` | 运行历史（`RunRecord[]`） |
+| POST | `/api/sessions/{id}/run` | 请求体 `{"file_id?","command?"}`；SSE：`run_started` → `run_output` × N → `run_finished` |
+| POST | `/api/sessions/{id}/terminal` | 请求体 `{"command"}`；SSE：`terminal_output` × N → `terminal_done` |
+
+- 三类接口的 SSE 帧均为 AG-UI `CUSTOM`（`data: {"type":"CUSTOM","name":"...","value":{...}}`，不加 `event:` 行），前端 `AgUiDecoder` 可直接解码；
+- 默认命令按文件类型推导（使用容器 `/workspace` 下的完整相对路径，与写入路径一致）：`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`；产物按原始相对路径写入（保留中文与空格文件名，剔除 `..` 路径穿越）；
+- 每次运行落库 `run_records`（命令、状态、输出、退出码、容器 id、时间），`/api/health` 额外返回 `sandbox_runtime` / `sandbox_image` / `sandbox_enabled`。
+
+## 数据表
+
+见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`：
+`projects`、`sessions`、`messages`（含 `kind`、`task_ref`、`run_ref`、`question`、`assignment`、`tools`、`parent_ref`）、`tasks`、`file_artifacts`（含 `agent_id`、`status`：streaming / done）、`process_steps`、`run_records`（沙箱运行记录）。
+外键均为 `ON DELETE CASCADE`（文件到任务、运行记录到文件为 `SET NULL`），删除项目/会话会级联清理子表并回收容器。
+
+## 接口文档
+
+完整接口清单、字段说明、SSE 事件格式与 curl 示例见 [`docs/API.md`](docs/API.md)。
+
+## 说明与边界
+
+- 初版没有用户体系与鉴权：所有项目/会话属于单一工作空间；上生产前请按需增加鉴权与按用户隔离。
+- 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
+- 后端不托管在 Atoms 平台内，需自行部署运行。
+- 当前交付环境的构建容器未安装 Rust 工具链，本次改动为静态核对，未执行 `cargo build`；请在具备 Rust 1.95+ 的机器上运行 `cargo check` / `cargo run` 验证。
+- 交付环境未安装 podman / docker，容器路径（`ensure_container` / `exec_stream` 的真实分支）未实机运行；无容器运行时后端与前端 Preview 均走「模拟运行」，事件与接口行为一致。
+- 沙箱是单会话单容器、命令级白名单的轻量实现：不提供交互式 PTY（终端是一次命令一次 SSE 流）、不做镜像预热与并发排队，生产使用前请按需加固（如 rootless 运行时、只读挂载、更严格的 seccomp 与配额）。

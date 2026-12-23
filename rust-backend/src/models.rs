@@ -1,0 +1,321 @@
+use serde::Serialize;
+use sqlx::FromRow;
+
+/// 与前端 `Project` 对齐。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 与前端 `Session` 对齐。status: idle | running | done
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct Session {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 与前端 `Message` 对齐。role: user | agent | system；status: streaming | done | error
+/// kind: normal | summary | dispatch | activity | question | assignment；`run_ref` 标记活动卡片所属轮次；
+/// `question` 为提问卡片（kind=question）的结构化内容，与前端 `Clarification` 一致；
+/// `assignment` 为指派卡片（kind=assignment）内容，与前端 `Assignment` 一致；
+/// `tools` 为工具调用列表（JSON 数组），与前端 `ToolCall[]` 一致；`parent_ref` 指向父消息（嵌套回复）。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct Message {
+    pub id: String,
+    pub session_id: String,
+    pub seq: i64,
+    pub role: String,
+    pub agent_id: Option<String>,
+    pub content: String,
+    pub status: String,
+    pub kind: Option<String>,
+    pub task_ref: Option<String>,
+    pub run_ref: Option<String>,
+    #[sqlx(json(nullable))]
+    pub question: Option<serde_json::Value>,
+    #[sqlx(json(nullable))]
+    pub assignment: Option<serde_json::Value>,
+    #[sqlx(json(nullable))]
+    pub tools: Option<serde_json::Value>,
+    pub parent_ref: Option<String>,
+    pub created_at: String,
+}
+
+/// 与前端 `Task` 对齐。status: pending | in_progress | done
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct Task {
+    pub id: String,
+    pub session_id: String,
+    pub seq: i64,
+    pub title: String,
+    pub description: String,
+    pub assignee_agent_id: String,
+    pub status: String,
+    pub result: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 与前端 `FileArtifact` 对齐。status: streaming | done；`agent_id` 为产出该文件的子 Agent。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct FileArtifact {
+    pub id: String,
+    pub session_id: String,
+    pub task_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub name: String,
+    pub path: String,
+    pub language: String,
+    pub size_bytes: i64,
+    pub summary: String,
+    pub content: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+/// 与前端 `ProcessStep` 对齐。key: decompose | dispatch | execute | review | summarize
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct ProcessStep {
+    pub id: String,
+    pub session_id: String,
+    pub seq: i64,
+    pub key: String,
+    pub title: String,
+    pub detail: String,
+    pub agent_id: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 沙箱运行记录：在容器内对会话产物执行构建 / 运行命令的结果。
+/// runtime: podman | docker | simulated；status: running | success | failed
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct RunRecord {
+    pub id: String,
+    pub session_id: String,
+    pub file_id: Option<String>,
+    pub command: String,
+    pub status: String,
+    pub output: String,
+    pub exit_code: Option<i64>,
+    pub container_id: Option<String>,
+    pub runtime: String,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// 支持持久化的 Agent 角色描述（与前端 `Agent` 对齐）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRole {
+    pub id: String,
+    pub name: String,
+    /// 与前端 `Agent.personName` 对齐（camelCase，其余实体字段保持 snake_case）。
+    #[serde(rename = "personName")]
+    pub person_name: Option<String>,
+    pub role: String,
+    pub description: String,
+    pub accent: String,
+    pub status: String,
+}
+
+/// 会话流式事件。JSON 形如 `{"type":"message_delta","message_id":"...","delta":"..."}`，
+/// 与前端 `EngineEvent` 定义一致；SSE 中同时写入 `event:` 字段。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineEvent {
+    SessionStatus { session_id: String, status: String },
+    /// 会话标题（首条用户消息生成：≤10 词直接取消息 / 模型总结 / 本地回退）。
+    SessionTitle { session_id: String, title: String, source: String },
+    MessageStart { message: Message },
+    MessageDelta { message_id: String, delta: String },
+    MessageEnd { message_id: String, kind: Option<String> },
+    /// 提问卡片状态更新（已回答 / 跳过 / 自动继续），`question` 为更新后的完整 Clarification 对象。
+    QuestionUpdate { message_id: String, question: serde_json::Value },
+    /// 指派卡片状态更新（pending → accepted → done），`assignment` 为更新后的完整 Assignment 对象。
+    AssignmentUpdate { message_id: String, assignment: serde_json::Value },
+    /// 工具调用新增或状态更新（running → done / error），`tool` 为更新后的完整 ToolCall 对象。
+    ToolUpdate { message_id: String, tool: serde_json::Value },
+    StepUpdate { step: ProcessStep },
+    TaskUpdate { task: Task },
+    FileCreated { file: FileArtifact },
+    /// 文件内容流式增量（代码面板实时刷新正在生成的报告 / 代码）。
+    FileDelta { file_id: String, delta: String },
+    /// 文件状态或完整内容更新（流式生成结束）。
+    FileUpdate { file: FileArtifact },
+    /// 打开代码面板并聚焦到指定文件。
+    EditorOpen { session_id: String, file_id: String },
+    /// 沙箱运行开始（容器已就绪或进入模拟模式）。
+    RunStarted { run: RunRecord },
+    /// 运行输出增量（stdout / stderr）。
+    RunOutput { run_id: String, stream: String, delta: String },
+    /// 沙箱运行结束（含退出码与完整输出）。
+    RunFinished { run: RunRecord },
+    /// 终端输出增量。
+    TerminalOutput { session_id: String, stream: String, delta: String },
+    /// 终端命令结束（退出码）。
+    TerminalDone { session_id: String, command: String, exit_code: i64 },
+    SessionDone { session_id: String },
+    /// 非终止告警（例如真实模型某阶段失败后回退演示文案），不影响本轮继续输出。
+    Warning { message: String },
+    /// 致命错误（终止本轮）；`session_id` 用于前端只收尾出错的那个会话（旧版本缺省为 None 时按全局收尾）。
+    Error {
+        message: String,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+}
+
+impl EngineEvent {
+    /// SSE `event:` 名称，与 `type` 字段一致。
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            EngineEvent::SessionStatus { .. } => "session_status",
+            EngineEvent::SessionTitle { .. } => "session_title",
+            EngineEvent::MessageStart { .. } => "message_start",
+            EngineEvent::MessageDelta { .. } => "message_delta",
+            EngineEvent::MessageEnd { .. } => "message_end",
+            EngineEvent::QuestionUpdate { .. } => "question_update",
+            EngineEvent::AssignmentUpdate { .. } => "assignment_update",
+            EngineEvent::ToolUpdate { .. } => "tool_update",
+            EngineEvent::StepUpdate { .. } => "step_update",
+            EngineEvent::TaskUpdate { .. } => "task_update",
+            EngineEvent::FileCreated { .. } => "file_created",
+            EngineEvent::FileDelta { .. } => "file_delta",
+            EngineEvent::FileUpdate { .. } => "file_update",
+            EngineEvent::EditorOpen { .. } => "editor_open",
+            EngineEvent::RunStarted { .. } => "run_started",
+            EngineEvent::RunOutput { .. } => "run_output",
+            EngineEvent::RunFinished { .. } => "run_finished",
+            EngineEvent::TerminalOutput { .. } => "terminal_output",
+            EngineEvent::TerminalDone { .. } => "terminal_done",
+            EngineEvent::SessionDone { .. } => "session_done",
+            EngineEvent::Warning { .. } => "warning",
+            EngineEvent::Error { .. } => "error",
+        }
+    }
+}
+
+// ===== 请求体 =====
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CreateProject {
+    /// 可选：调用方（前端）预先分配的 id，便于本地状态与后端记录保持一致；缺省时由后端生成 `prj_*`。
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpdateProject {
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CreateSession {
+    /// 可选：调用方（前端）预先分配的 id，便于本地状态与后端记录保持一致；缺省时由后端生成 `ses_*`。
+    pub id: Option<String>,
+    pub project_id: String,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpdateSession {
+    pub title: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CreateMessage {
+    pub role: String,
+    pub agent_id: Option<String>,
+    pub content: String,
+    pub kind: Option<String>,
+    pub task_ref: Option<String>,
+    pub run_ref: Option<String>,
+    /// 仅当 `kind=question` 时使用，结构同前端 `Clarification`。
+    pub question: Option<serde_json::Value>,
+    /// 仅当 `kind=assignment` 时使用，结构同前端 `Assignment`。
+    pub assignment: Option<serde_json::Value>,
+    /// 工具调用列表，结构同前端 `ToolCall[]`。
+    pub tools: Option<serde_json::Value>,
+    /// 嵌套回复的父消息 id。
+    pub parent_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpdateMessage {
+    pub content: Option<String>,
+    pub status: Option<String>,
+    pub kind: Option<String>,
+    pub question: Option<serde_json::Value>,
+    pub assignment: Option<serde_json::Value>,
+    pub tools: Option<serde_json::Value>,
+    pub parent_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CreateTask {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub assignee_agent_id: String,
+    pub seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpdateTask {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub assignee_agent_id: Option<String>,
+    pub status: Option<String>,
+    pub result: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CreateFile {
+    pub task_id: Option<String>,
+    /// 产出该文件的子 Agent（可选）。
+    pub agent_id: Option<String>,
+    pub name: String,
+    pub path: String,
+    pub language: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RunSessionRequest {
+    pub prompt: String,
+}
+
+/// 会话标题生成请求：优先使用 `prompt`，缺省时取会话的第一条用户消息。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct TitleRequest {
+    pub prompt: Option<String>,
+}
+
+/// 运行请求：指定产物文件（可选）与自定义命令（可选，缺省按文件类型推导）。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RunCommandRequest {
+    pub file_id: Option<String>,
+    pub command: Option<String>,
+}
+
+/// 终端命令请求（白名单校验 + 超时）。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct TerminalRequest {
+    pub command: String,
+}

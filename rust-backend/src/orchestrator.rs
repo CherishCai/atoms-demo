@@ -1,0 +1,1277 @@
+//! 多智能体编排：主控拆解 → 分派子 Agent → 子 Agent 执行 → 评审 → 汇总回复。
+//!
+//! 演示编排与真实模型（adk-rust OpenAI 兼容客户端）共用同一套编排流程、事件协议与落库逻辑：
+//! - `LLM_ENABLED=false`（默认）：文案由 `mock.rs` 根据用户输入动态生成，不发起任何外部请求；
+//! - `LLM_ENABLED=true`：每个阶段通过 `adk_rust::prelude::Llm::generate_content` 流式调用模型，
+//!   收到的增量再按小块节奏推给 SSE，失败时自动回退到演示文案。
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_rust::prelude::{Content, Llm, LlmRequest};
+use async_stream::stream;
+use axum::response::sse::Event;
+use futures_util::{Stream, StreamExt};
+use sqlx::SqlitePool;
+use tokio::sync::mpsc;
+
+use crate::agents;
+use crate::error::AppError;
+use crate::mock;
+use crate::models::{EngineEvent, FileArtifact, Message, ProcessStep, Task, UpdateTask};
+use crate::repo::{self, byte_len, new_id, now_iso};
+
+/// 将内部事件转为 SSE 帧：`event: <type>` + JSON data。
+pub fn to_sse(event: &EngineEvent) -> Event {
+    let name = event.event_name();
+    let data = serde_json::to_string(event)
+        .unwrap_or_else(|_| "{\"type\":\"error\",\"message\":\"serialize failed\"}".to_string());
+    Event::default().event(name).data(data)
+}
+
+/// 把文本按字符切分为大小不等的分块，让流式输出更接近真实打字节奏。
+fn split_chunks(text: &str, base: usize) -> Vec<String> {
+    const PATTERN: [usize; 5] = [3, 5, 2, 6, 4];
+    let base = base.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let mut chunks = Vec::new();
+    let mut idx = 0;
+    let mut step = 0;
+    while idx < chars.len() {
+        let size = (PATTERN[step % PATTERN.len()] * base / 4).max(1);
+        let end = (idx + size).min(chars.len());
+        chunks.push(chars[idx..end].iter().collect());
+        idx = end;
+        step += 1;
+    }
+    chunks
+}
+
+/// 单个分块之间的抖动间隔：基准值上下浮动，避免机械式的等间隔输出。
+fn chunk_delay(delay_ms: u64, step: usize) -> u64 {
+    let jitter = [100u64, 60, 130, 80, 50][step % 5];
+    delay_ms * jitter / 100
+}
+
+fn agent_label(id: &str) -> &'static str {
+    match id {
+        "lead" => "主控调度",
+        "research" => "调研 Agent",
+        "writer" => "写作 Agent",
+        "coder" => "编码 Agent",
+        "reviewer" => "评审 Agent",
+        _ => "Agent",
+    }
+}
+
+fn stage_label(stage: &str) -> &'static str {
+    match stage {
+        "decompose" => "拆解任务",
+        "dispatch" => "分派任务",
+        "research" => "调研背景与约束",
+        "writer" => "撰写说明文档",
+        "coder" => "实现核心模块",
+        "review" => "评审产出",
+        "fix" => "修复评审问题",
+        "recheck" => "复检修复结果",
+        "summary" => "汇总回复",
+        _ => "处理任务",
+    }
+}
+
+fn step_defs(run_id: &str, session_id: &str) -> Vec<ProcessStep> {
+    let now = now_iso();
+    let defs: [(&str, &str, &str, &str); 5] = [
+        ("decompose", "主控拆解", "理解需求并拆解为可执行任务", "lead"),
+        ("dispatch", "分派子 Agent", "按任务类型分派给调研、写作、编码与评审", "lead"),
+        ("execute", "子 Agent 执行", "各子 Agent 并行产出并流式回传", "coder"),
+        ("review", "评审", "核对一致性、完整性与风险，并复检修复结果", "reviewer"),
+        ("summarize", "汇总回复", "主控整合各子 Agent 结果并交付", "lead"),
+    ];
+    defs.iter()
+        .enumerate()
+        .map(|(i, (key, title, detail, agent))| ProcessStep {
+            id: format!("stp_{run_id}_{key}"),
+            session_id: session_id.to_string(),
+            seq: (i + 1) as i64,
+            key: (*key).to_string(),
+            title: (*title).to_string(),
+            detail: (*detail).to_string(),
+            agent_id: (*agent).to_string(),
+            status: "pending".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .collect()
+}
+
+/// 文本来源：内置演示文案，或 adk-rust OpenAI 兼容客户端。
+#[derive(Clone)]
+pub enum TextBackend {
+    Mock,
+    Llm { client: Arc<dyn Llm>, model: String },
+}
+
+/// 编排器的执行上下文：持有连接池、事件发送端、分块间隔与文本来源。
+struct RunContext {
+    pool: SqlitePool,
+    tx: mpsc::Sender<EngineEvent>,
+    delay_ms: u64,
+    session_id: String,
+    prompt: String,
+    steps: Vec<ProcessStep>,
+    tasks: Vec<Task>,
+    backend: TextBackend,
+}
+
+impl RunContext {
+    async fn emit(&self, event: EngineEvent) {
+        let _ = self.tx.send(event).await;
+    }
+
+    async fn pause(&self, multiplier: u64) {
+        if self.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.delay_ms * multiplier.min(30))).await;
+        }
+    }
+
+    async fn set_step(&mut self, idx: usize, status: &str) -> Result<(), AppError> {
+        let updated = repo::update_step_status(&self.pool, &self.steps[idx].id, status).await?;
+        self.steps[idx] = updated.clone();
+        self.emit(EngineEvent::StepUpdate { step: updated }).await;
+        Ok(())
+    }
+
+    /// 写入并广播一条消息（不携带 assignment / parent_ref 的简化入口）。
+    #[allow(clippy::too_many_arguments)]
+    async fn start_message(
+        &self,
+        role: &str,
+        agent_id: Option<&str>,
+        kind: Option<&str>,
+        task_ref: Option<&str>,
+        run_ref: Option<&str>,
+        question: Option<serde_json::Value>,
+        initial_content: &str,
+        status: &str,
+    ) -> Result<Message, AppError> {
+        self.start_message_full(
+            role,
+            agent_id,
+            kind,
+            task_ref,
+            run_ref,
+            question,
+            None,
+            None,
+            initial_content,
+            status,
+        )
+        .await
+    }
+
+    /// 写入并广播一条完整消息（含指派卡片 `assignment` 与嵌套回复 `parent_ref`）。
+    #[allow(clippy::too_many_arguments)]
+    async fn start_message_full(
+        &self,
+        role: &str,
+        agent_id: Option<&str>,
+        kind: Option<&str>,
+        task_ref: Option<&str>,
+        run_ref: Option<&str>,
+        question: Option<serde_json::Value>,
+        assignment: Option<serde_json::Value>,
+        parent_ref: Option<&str>,
+        initial_content: &str,
+        status: &str,
+    ) -> Result<Message, AppError> {
+        let seq = repo::next_message_seq(&self.pool, &self.session_id).await?;
+        let message = Message {
+            id: new_id("msg"),
+            session_id: self.session_id.clone(),
+            seq,
+            role: role.to_string(),
+            agent_id: agent_id.map(str::to_string),
+            content: initial_content.to_string(),
+            status: status.to_string(),
+            kind: kind.map(str::to_string),
+            task_ref: task_ref.map(str::to_string),
+            run_ref: run_ref.map(str::to_string),
+            question,
+            assignment,
+            tools: None,
+            parent_ref: parent_ref.map(str::to_string),
+            created_at: now_iso(),
+        };
+        repo::insert_message(&self.pool, &message).await?;
+        self.emit(EngineEvent::MessageStart {
+            message: message.clone(),
+        })
+        .await;
+        Ok(message)
+    }
+
+    /// 广播一条非流式消息的结束事件（内容已在 `start_message_full` 中落库）。
+    async fn end_message(&self, msg: &Message, kind: &str) {
+        self.emit(EngineEvent::MessageEnd {
+            message_id: msg.id.clone(),
+            kind: Some(kind.to_string()),
+        })
+        .await;
+    }
+
+    /// 逐块写出一个产出文件：`file_created(streaming)` → `editor_open` → `file_delta` → `file_update(done)`。
+    ///
+    /// 与前端 `demoEngine.streamFile` 一致：代码面板随 `file_delta` 实时刷新正在生成的报告 / 代码。
+    async fn stream_file(
+        &self,
+        task_id: &str,
+        agent: &str,
+        d: &mock::Deliverable,
+    ) -> Result<(), AppError> {
+        let language = if d.path.ends_with(".rs") {
+            "rust"
+        } else if d.path.ends_with(".md") {
+            "markdown"
+        } else {
+            "text"
+        };
+        let file = FileArtifact {
+            id: new_id("fil"),
+            session_id: self.session_id.clone(),
+            task_id: Some(task_id.to_string()),
+            agent_id: Some(agent.to_string()),
+            name: d.name.to_string(),
+            path: d.path.to_string(),
+            language: language.to_string(),
+            size_bytes: 0,
+            summary: d.summary.to_string(),
+            content: String::new(),
+            status: "streaming".to_string(),
+            created_at: now_iso(),
+        };
+        repo::insert_file(&self.pool, &file).await?;
+        self.emit(EngineEvent::FileCreated { file: file.clone() }).await;
+        self.emit(EngineEvent::EditorOpen {
+            session_id: self.session_id.clone(),
+            file_id: file.id.clone(),
+        })
+        .await;
+        let mut acc = String::new();
+        for (i, chunk) in split_chunks(&d.content, 4).into_iter().enumerate() {
+            acc.push_str(&chunk);
+            let _ = repo::update_file_content(&self.pool, &file.id, &acc, byte_len(&acc), "streaming").await;
+            self.emit(EngineEvent::FileDelta {
+                file_id: file.id.clone(),
+                delta: chunk,
+            })
+            .await;
+            let dly = chunk_delay(self.delay_ms, i);
+            if dly > 0 {
+                tokio::time::sleep(Duration::from_millis(dly)).await;
+            }
+        }
+        let size = byte_len(&acc);
+        let _ = repo::update_file_content(&self.pool, &file.id, &acc, size, "done").await;
+        let done = FileArtifact {
+            content: acc,
+            size_bytes: size,
+            status: "done".to_string(),
+            ..file
+        };
+        self.emit(EngineEvent::FileUpdate { file: done }).await;
+        self.pause(6).await;
+        Ok(())
+    }
+
+    /// 主控 → 子 Agent 指派卡片：先以 pending 广播，短暂停顿后更新为 accepted。
+    async fn open_assignment(
+        &self,
+        to: &str,
+        title: &str,
+        detail: &str,
+        task_ref: Option<&str>,
+        run_ref: &str,
+    ) -> Result<Message, AppError> {
+        let assignment = serde_json::json!({
+            "from": "lead",
+            "to": to,
+            "title": title,
+            "detail": detail,
+            "task_ref": task_ref,
+            "status": "pending"
+        });
+        let mut accepted = self
+            .start_message_full(
+                "agent",
+                Some("lead"),
+                Some("assignment"),
+                task_ref,
+                Some(run_ref),
+                None,
+                Some(assignment),
+                None,
+                "",
+                "done",
+            )
+            .await?;
+        self.end_message(&accepted, "assignment").await;
+        self.pause(12).await;
+        if let Some(a) = accepted.assignment.as_mut() {
+            a["status"] = serde_json::json!("accepted");
+        }
+        if let Some(a) = accepted.assignment.clone() {
+            let _ = repo::save_message_assignment(&self.pool, &accepted.id, &a).await;
+            self.emit(EngineEvent::AssignmentUpdate {
+                message_id: accepted.id.clone(),
+                assignment: a,
+            })
+            .await;
+        }
+        self.pause(4).await;
+        Ok(accepted)
+    }
+
+    /// 子 Agent 完成（或被复检覆盖）后，把指派卡片标记为 done 并广播。
+    async fn close_assignment(&self, msg: &Message) {
+        let Some(mut assignment) = msg.assignment.clone() else {
+            return;
+        };
+        assignment["status"] = serde_json::json!("done");
+        let _ = repo::save_message_assignment(&self.pool, &msg.id, &assignment).await;
+        self.emit(EngineEvent::AssignmentUpdate {
+            message_id: msg.id.clone(),
+            assignment,
+        })
+        .await;
+    }
+
+    /// 模拟工具调用：每条先广播 running，等待片刻后再广播 done，并同步写入消息的 tools 字段。
+    async fn run_tools(&self, message_id: &str, stage: &str) {
+        let specs = mock::tools_for_stage(stage, &self.prompt);
+        let mut calls: Vec<serde_json::Value> = Vec::new();
+        for spec in specs {
+            let slot = calls.len();
+            let mut tool = serde_json::json!({
+                "id": new_id("tool"),
+                "name": spec.name,
+                "action": spec.action,
+                "target": spec.target,
+                "note": spec.note,
+                "input": serde_json::to_string_pretty(&spec.input).unwrap_or_default(),
+                "status": "running",
+                "started_at": now_iso()
+            });
+            calls.push(tool.clone());
+            let _ = repo::save_message_tools(
+                &self.pool,
+                message_id,
+                &serde_json::Value::Array(calls.clone()),
+            )
+            .await;
+            self.emit(EngineEvent::ToolUpdate {
+                message_id: message_id.to_string(),
+                tool: tool.clone(),
+            })
+            .await;
+            self.pause(14).await;
+            tool["status"] = serde_json::json!("done");
+            tool["output"] = serde_json::json!(spec.output);
+            tool["finished_at"] = serde_json::json!(now_iso());
+            calls[slot] = tool.clone();
+            let _ = repo::save_message_tools(
+                &self.pool,
+                message_id,
+                &serde_json::Value::Array(calls.clone()),
+            )
+            .await;
+            self.emit(EngineEvent::ToolUpdate {
+                message_id: message_id.to_string(),
+                tool,
+            })
+            .await;
+            self.pause(4).await;
+        }
+    }
+
+    /// 发布一张提问卡片并立即按指定选项自动继续（后端编排不等待前端交互）。
+    async fn ask_question_auto(
+        &self,
+        question: serde_json::Value,
+        option_id: &str,
+        intro: &str,
+        run_ref: &str,
+    ) -> Result<Message, AppError> {
+        let msg = self
+            .start_message_full(
+                "agent",
+                Some("lead"),
+                Some("question"),
+                None,
+                Some(run_ref),
+                Some(question.clone()),
+                None,
+                None,
+                intro,
+                "done",
+            )
+            .await?;
+        self.end_message(&msg, "question").await;
+        self.pause(20).await;
+        let mut answered = question;
+        answered["status"] = serde_json::json!("answered");
+        answered["selected_option_id"] = serde_json::json!(option_id);
+        let _ = repo::save_message_question(&self.pool, &msg.id, &answered).await;
+        self.emit(EngineEvent::QuestionUpdate {
+            message_id: msg.id.clone(),
+            question: answered,
+        })
+        .await;
+        Ok(msg)
+    }
+
+    /// 逐块广播已有文本，同时保存进度；结束后落库完整内容与状态。
+    async fn stream_text(&self, msg: &Message, text: &str, kind: Option<&str>) -> String {
+        let mut acc = String::new();
+        for (i, chunk) in split_chunks(text, 4).into_iter().enumerate() {
+            acc.push_str(&chunk);
+            let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+            self.emit(EngineEvent::MessageDelta {
+                message_id: msg.id.clone(),
+                delta: chunk,
+            })
+            .await;
+            let d = chunk_delay(self.delay_ms, i);
+            if d > 0 {
+                tokio::time::sleep(Duration::from_millis(d)).await;
+            }
+        }
+        let _ = repo::finish_message(&self.pool, &msg.id, &acc, "done", kind).await;
+        self.emit(EngineEvent::MessageEnd {
+            message_id: msg.id.clone(),
+            kind: kind.map(str::to_string),
+        })
+        .await;
+        acc
+    }
+
+    /// 调用真实模型并按其输出增量流式推送；出错时返回错误信息，由调用方决定回退。
+    async fn stream_from_llm(
+        &self,
+        client: &Arc<dyn Llm>,
+        model: &str,
+        msg: &Message,
+        role_id: &str,
+        stage: &str,
+        kind: Option<&str>,
+        extra_context: &str,
+    ) -> Result<String, String> {
+        let system = agents::instruction_for(role_id);
+        let user_prompt = if extra_context.trim().is_empty() {
+            format!(
+                "用户需求：{}\n\n请以「{}」角色完成「{}」阶段，直接用简洁的中文输出结果（不超过 260 字），不要复述指令。",
+                self.prompt,
+                agent_label(role_id),
+                stage_label(stage)
+            )
+        } else {
+            format!(
+                "用户需求：{}\n\n前序产出摘要：\n{}\n\n请以「{}」角色完成「{}」阶段，直接用简洁的中文输出结果（不超过 260 字），不要复述指令。",
+                self.prompt,
+                extra_context,
+                agent_label(role_id),
+                stage_label(stage)
+            )
+        };
+        let request = LlmRequest::new(
+            model.to_string(),
+            vec![
+                Content::new("system").with_text(system),
+                Content::new("user").with_text(user_prompt),
+            ],
+        );
+        let mut stream = client
+            .generate_content(request, true)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut acc = String::new();
+        let mut chunk_step = 0usize;
+        while let Some(item) = stream.next().await {
+            let response = match item {
+                Ok(r) => r,
+                Err(err) => {
+                    if acc.is_empty() {
+                        return Err(err.to_string());
+                    }
+                    acc.push_str("\n\n（模型输出中断，已保留已生成内容）");
+                    break;
+                }
+            };
+            let delta: String = match response.content {
+                Some(content) => content
+                    .parts
+                    .iter()
+                    .filter_map(|p| p.text())
+                    .collect::<Vec<_>>()
+                    .join(""),
+                None => String::new(),
+            };
+            if delta.is_empty() {
+                continue;
+            }
+            // 模型分片通常较长，这里再切成小块推送，保持与演示模式一致的流式观感。
+            for chunk in split_chunks(&delta, 4) {
+                acc.push_str(&chunk);
+                let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+                self.emit(EngineEvent::MessageDelta {
+                    message_id: msg.id.clone(),
+                    delta: chunk,
+                })
+                .await;
+                let d = chunk_delay(self.delay_ms, chunk_step);
+                chunk_step += 1;
+                if d > 0 {
+                    tokio::time::sleep(Duration::from_millis(d)).await;
+                }
+            }
+        }
+        if acc.trim().is_empty() {
+            return Err("模型返回了空内容".to_string());
+        }
+        let kind = kind.map(str::to_string);
+        let _ = repo::finish_message(&self.pool, &msg.id, &acc, "done", kind.as_deref()).await;
+        self.emit(EngineEvent::MessageEnd {
+            message_id: msg.id.clone(),
+            kind,
+        })
+        .await;
+        Ok(acc)
+    }
+
+    /// 生成并流式输出一个阶段的文本，返回最终完整内容（用于任务结果与汇总）。
+    async fn stream_stage(
+        &self,
+        msg: &Message,
+        role_id: &str,
+        stage: &str,
+        kind: Option<&str>,
+        extra_context: &str,
+    ) -> String {
+        if let TextBackend::Llm { client, model } = &self.backend {
+            match self
+                .stream_from_llm(client, model, msg, role_id, stage, kind, extra_context)
+                .await
+            {
+                Ok(text) => return text,
+                Err(err) => {
+                    tracing::warn!("真实模型调用失败（阶段 {stage}），回退到演示文案：{err}");
+                    // 阶段级失败不是致命错误：发出非终止的 warning，并继续输出演示文案完成本轮。
+                    let _ = self
+                        .emit(EngineEvent::Warning {
+                            message: format!("模型调用失败，已回退到演示文案：{err}"),
+                        })
+                        .await;
+                    let fallback = mock::stage_text(role_id, stage, &self.prompt, extra_context);
+                    return self.stream_text(msg, &fallback, kind).await;
+                }
+            }
+        }
+        let text = mock::stage_text(role_id, stage, &self.prompt, extra_context);
+        self.stream_text(msg, &text, kind).await
+    }
+
+    async fn update_task(&mut self, idx: usize, status: &str, result: Option<String>) -> Result<(), AppError> {
+        let id = self.tasks[idx].id.clone();
+        let updated = repo::update_task(
+            &self.pool,
+            &id,
+            UpdateTask {
+                title: None,
+                description: None,
+                assignee_agent_id: None,
+                status: Some(status.to_string()),
+                result,
+            },
+        )
+        .await?;
+        self.tasks[idx] = updated.clone();
+        self.emit(EngineEvent::TaskUpdate { task: updated }).await;
+        Ok(())
+    }
+}
+
+/// 核心编排逻辑：提问卡片 → 主控拆解 → 分派子 Agent → 子 Agent 执行 → 评审 → 汇总回复。
+async fn execute_run(
+    pool: SqlitePool,
+    session_id: String,
+    prompt: String,
+    delay_ms: u64,
+    backend: TextBackend,
+    tx: mpsc::Sender<EngineEvent>,
+) -> Result<(), AppError> {
+    repo::set_session_status(&pool, &session_id, "running").await?;
+    let _ = tx
+        .send(EngineEvent::SessionStatus {
+            session_id: session_id.clone(),
+            status: "running".into(),
+        })
+        .await;
+
+    // 会话标题只在首条用户消息时生成（此时用户消息尚未落库）。
+    let has_prior_user = repo::list_messages(&pool, &session_id)
+        .await?
+        .iter()
+        .any(|m| m.role == "user");
+
+    let run_id = new_id("run");
+    let mut ctx = RunContext {
+        pool: pool.clone(),
+        tx: tx.clone(),
+        delay_ms,
+        session_id: session_id.clone(),
+        prompt: prompt.clone(),
+        steps: step_defs(&run_id, &session_id),
+        tasks: Vec::new(),
+        backend,
+    };
+
+    // 持久化用户消息并广播
+    let _user_msg = ctx
+        .start_message("user", None, None, None, None, None, &prompt, "done")
+        .await?;
+
+    // 首条用户消息生成会话标题：≤10 词直接取消息，>10 词调用模型总结（失败回退本地规则），
+    // 结果持久化并通过 CUSTOM `session_title` 事件同步给前端。
+    if !has_prior_user {
+        let title_backend = ctx.backend.clone();
+        let result = match &title_backend {
+            TextBackend::Llm { client, model } => {
+                crate::title::generate_title(&prompt, Some(client), model).await
+            }
+            TextBackend::Mock => crate::title::generate_title(&prompt, None, "").await,
+        };
+        tracing::info!("会话标题已生成（source={}）：{}", result.source, result.title);
+        if let Err(err) = repo::set_session_title(&pool, &session_id, &result.title).await {
+            tracing::warn!("会话标题持久化失败：{err}");
+        }
+        ctx.emit(EngineEvent::SessionTitle {
+            session_id: session_id.clone(),
+            title: result.title,
+            source: result.source,
+        })
+        .await;
+    }
+
+    // 主控发布提问卡片（kind=question）：与前端 Clarification 结构一致。
+    // 后端演示编排不等待前端交互，短暂停顿后按默认选项自动继续并广播 question_update。
+    let auto_continue_at = (chrono::Utc::now() + chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut question = mock::build_question(&prompt, &auto_continue_at);
+    let q_msg = ctx
+        .start_message(
+            "agent",
+            Some("lead"),
+            Some("question"),
+            None,
+            Some(&run_id),
+            Some(question.clone()),
+            "我已收到你的需求。在生成草案前，还有一个关键点需要与你确认，确认后我会立即开始拆解任务。",
+            "done",
+        )
+        .await?;
+    ctx.pause(20).await;
+    question["status"] = serde_json::json!("answered");
+    question["selected_option_id"] = serde_json::json!(mock::DEFAULT_OPTION_ID);
+    let _ = repo::save_message_question(&pool, &q_msg.id, &question).await;
+    ctx.emit(EngineEvent::QuestionUpdate {
+        message_id: q_msg.id.clone(),
+        question: question.clone(),
+    })
+    .await;
+    let confirmed = mock::DEFAULT_OPTION_LABEL.to_string();
+
+    // 主控发布「已处理 N 个步骤」活动卡片（空内容，前端按 run_ref 关联过程步骤）
+    let activity = ctx
+        .start_message("agent", Some("lead"), Some("activity"), None, Some(&run_id), None, "", "done")
+        .await?;
+    ctx.stream_text(&activity, "", Some("activity")).await;
+
+    // 创建 5 个过程步骤并广播待处理状态
+    for step in &ctx.steps {
+        repo::insert_step(&pool, step).await?;
+        ctx.emit(EngineEvent::StepUpdate { step: step.clone() }).await;
+    }
+
+    let plans = mock::plan_from_prompt(&prompt);
+    let topic = mock::truncate_chars(&prompt, 30);
+
+    // ---------- 1. 主控拆解 ----------
+    ctx.set_step(0, "in_progress").await?;
+    let lead1 = ctx
+        .start_message("agent", Some("lead"), Some("normal"), None, None, None, "", "streaming")
+        .await?;
+    let intro_head = format!(
+        "收到需求（已确认：{confirmed}）。我先将「{topic}」拆解为 {} 个任务，再分派给对应的子 Agent：\n",
+        plans.len()
+    );
+    let lead_intro = format!(
+        "{intro_head}{}",
+        plans
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{}. {} → {}\n", i + 1, p.title, agent_label(p.agent)))
+            .collect::<String>()
+    );
+    ctx.stream_text(&lead1, &lead_intro, Some("normal")).await;
+
+    // 创建任务（pending）并广播
+    let now = now_iso();
+    for (i, plan) in plans.iter().enumerate() {
+        let seq = repo::next_task_seq(&pool, &session_id).await?;
+        let task = Task {
+            id: format!("tsk_{run_id}_{}", i + 1),
+            session_id: session_id.clone(),
+            seq,
+            title: plan.title.clone(),
+            description: plan.description.clone(),
+            assignee_agent_id: plan.agent.to_string(),
+            status: "pending".into(),
+            result: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        repo::insert_task(&pool, &task).await?;
+        ctx.emit(EngineEvent::TaskUpdate { task: task.clone() }).await;
+        ctx.tasks.push(task);
+    }
+    ctx.set_step(0, "done").await?;
+    ctx.pause(8).await;
+
+    // ---------- 2. 分派（@提及 + 指派卡片）----------
+    ctx.set_step(1, "in_progress").await?;
+    let lead2 = ctx
+        .start_message("agent", Some("lead"), Some("dispatch"), None, Some(&run_id), None, "", "streaming")
+        .await?;
+    ctx.stream_stage(&lead2, "lead", "dispatch", Some("dispatch"), "").await;
+    ctx.pause(6).await;
+
+    let exec_count = plans.len().saturating_sub(1);
+    let mut assigns: Vec<Option<Message>> = Vec::new();
+    for i in 0..exec_count {
+        let plan = &plans[i];
+        let task_id = ctx.tasks[i].id.clone();
+        let assignment = ctx
+            .open_assignment(plan.agent, &plan.title, &plan.description, Some(&task_id), &run_id)
+            .await?;
+        assigns.push(Some(assignment));
+    }
+    ctx.set_step(1, "done").await?;
+    ctx.pause(8).await;
+
+    // ---------- 3. 子 Agent 执行（嵌套回复 + 工具调用）----------
+    ctx.set_step(2, "in_progress").await?;
+    let mut exec_results: Vec<String> = Vec::new();
+    for i in 0..exec_count {
+        ctx.update_task(i, "in_progress", None).await?;
+        let task_id = ctx.tasks[i].id.clone();
+        let plan = &plans[i];
+        let role_id = plan.agent;
+        let stage = match role_id {
+            "research" => "research",
+            "writer" => "writer",
+            "coder" => "coder",
+            _ => "research",
+        };
+        let parent_id = assigns[i].as_ref().map(|m| m.id.clone());
+        let msg = ctx
+            .start_message_full(
+                "agent",
+                Some(role_id),
+                Some("normal"),
+                Some(&task_id),
+                Some(&run_id),
+                None,
+                None,
+                parent_id.as_deref(),
+                "",
+                "streaming",
+            )
+            .await?;
+        ctx.pause(10).await;
+        ctx.run_tools(&msg.id, stage).await;
+        let result = ctx.stream_stage(&msg, role_id, stage, Some("normal"), "").await;
+        ctx.update_task(i, "done", Some(result.clone())).await?;
+        if let Some(assign) = &assigns[i] {
+            ctx.close_assignment(assign).await;
+        }
+        exec_results.push(result);
+
+        if let Some(d) = &plan.deliverable {
+            ctx.stream_file(&task_id, role_id, d).await?;
+        }
+        ctx.pause(10).await;
+    }
+    ctx.set_step(2, "done").await?;
+
+    // ---------- 4. 评审（指派卡片 + 嵌套回复 + 工具调用）----------
+    ctx.set_step(3, "in_progress").await?;
+    let review_idx = plans.len() - 1;
+    let review_task_id = ctx.tasks[review_idx].id.clone();
+    let review_assign = ctx
+        .open_assignment(
+            "reviewer",
+            &plans[review_idx].title,
+            &plans[review_idx].description,
+            Some(&review_task_id),
+            &run_id,
+        )
+        .await?;
+    ctx.update_task(review_idx, "in_progress", None).await?;
+    let review_context = exec_results
+        .iter()
+        .map(|r| mock::truncate_chars(r, 90))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let review_msg = ctx
+        .start_message_full(
+            "agent",
+            Some("reviewer"),
+            Some("normal"),
+            Some(&review_task_id),
+            Some(&run_id),
+            None,
+            None,
+            Some(&review_assign.id),
+            "",
+            "streaming",
+        )
+        .await?;
+    ctx.pause(10).await;
+    ctx.run_tools(&review_msg.id, "review").await;
+    let review_result = ctx
+        .stream_stage(&review_msg, "reviewer", "review", Some("normal"), &review_context)
+        .await;
+    ctx.update_task(review_idx, "done", Some(review_result.clone()))
+        .await?;
+    if let Some(d) = &plans[review_idx].deliverable {
+        ctx.stream_file(&review_task_id, "reviewer", d).await?;
+    }
+
+    // ---------- 4.1 追问确认：是否立即安排修复 ----------
+    let auto_continue_at = (chrono::Utc::now() + chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    ctx.ask_question_auto(
+        mock::build_follow_up_question(&auto_continue_at),
+        mock::DEFAULT_FIX_OPTION_ID,
+        "评审已完成。在收尾前，还有一个点需要与你确认：评审发现 2 个待改进项，确认后我会安排编码 Agent 修复并请评审复检。",
+        &run_id,
+    )
+    .await?;
+
+    // ---------- 4.2 修复 + 复检（按默认选项「立即修复并复检」继续）----------
+    let fix_task_seq = repo::next_task_seq(&pool, &session_id).await?;
+    let now_fix = now_iso();
+    let fix_task = Task {
+        id: format!("tsk_{run_id}_5"),
+        session_id: session_id.clone(),
+        seq: fix_task_seq,
+        title: mock::FIX_TASK_TITLE.to_string(),
+        description: mock::FIX_TASK_DESCRIPTION.to_string(),
+        assignee_agent_id: "coder".into(),
+        status: "pending".into(),
+        result: None,
+        created_at: now_fix.clone(),
+        updated_at: now_fix,
+    };
+    repo::insert_task(&pool, &fix_task).await?;
+    ctx.emit(EngineEvent::TaskUpdate { task: fix_task.clone() }).await;
+    ctx.tasks.push(fix_task);
+    let fix_idx = ctx.tasks.len() - 1;
+
+    let fix_assign = ctx
+        .open_assignment(
+            "coder",
+            "修复评审问题",
+            "修正字段命名不一致，并补充异常路径兜底；完成后交给评审复检。",
+            None,
+            &run_id,
+        )
+        .await?;
+    ctx.update_task(fix_idx, "in_progress", None).await?;
+    let fix_msg = ctx
+        .start_message_full(
+            "agent",
+            Some("coder"),
+            Some("normal"),
+            Some(ctx.tasks[fix_idx].id.as_str()),
+            Some(&run_id),
+            None,
+            None,
+            Some(&fix_assign.id),
+            "",
+            "streaming",
+        )
+        .await?;
+    ctx.pause(10).await;
+    ctx.run_tools(&fix_msg.id, "fix").await;
+    let fix_result = ctx
+        .stream_stage(&fix_msg, "coder", "fix", Some("normal"), &review_context)
+        .await;
+    ctx.update_task(fix_idx, "done", Some(fix_result.clone())).await?;
+    ctx.close_assignment(&fix_assign).await;
+    ctx.pause(6).await;
+
+    let recheck_assign = ctx
+        .open_assignment("reviewer", "复检修复结果", "确认 2 个待改进项均已关闭。", None, &run_id)
+        .await?;
+    let recheck_msg = ctx
+        .start_message_full(
+            "agent",
+            Some("reviewer"),
+            Some("normal"),
+            Some(ctx.tasks[fix_idx].id.as_str()),
+            Some(&run_id),
+            None,
+            None,
+            Some(&recheck_assign.id),
+            "",
+            "streaming",
+        )
+        .await?;
+    ctx.pause(8).await;
+    ctx.run_tools(&recheck_msg.id, "recheck").await;
+    let recheck_result = ctx
+        .stream_stage(&recheck_msg, "reviewer", "recheck", Some("normal"), &fix_result)
+        .await;
+    ctx.close_assignment(&recheck_assign).await;
+    ctx.close_assignment(&review_assign).await;
+    ctx.set_step(3, "done").await?;
+    ctx.pause(8).await;
+
+    // ---------- 5. 汇总回复 ----------
+    ctx.set_step(4, "in_progress").await?;
+    let summary_msg = ctx
+        .start_message("agent", Some("lead"), Some("summary"), None, Some(&run_id), None, "", "streaming")
+        .await?;
+    let file_list: Vec<&str> = plans
+        .iter()
+        .filter_map(|p| p.deliverable.as_ref().map(|d| d.path))
+        .collect();
+    match &ctx.backend {
+        TextBackend::Mock => {
+            let mut summary = String::from(
+                "本次协作已完成，共经过两轮协作（拆解 → 指派 → 执行 → 评审 → 确认 → 修复复检 → 汇总），汇总如下：\n\n",
+            );
+            summary.push_str(&format!("1. 调研：{}\n", exec_results[0]));
+            summary.push_str(&format!("2. 写作：{}\n", exec_results[1]));
+            summary.push_str(&format!("3. 编码：{}\n", exec_results[2]));
+            summary.push_str(&format!("4. 评审：{}\n", review_result));
+            summary.push_str(&format!("5. 修复复检：{}\n\n", recheck_result));
+            if !file_list.is_empty() {
+                summary.push_str(&format!("产出文件：{}。\n", file_list.join("、")));
+            }
+            summary.push_str("你可以在任务 / 文件面板查看详情，也可以继续追问，我会开启新一轮协作。");
+            ctx.stream_text(&summary_msg, &summary, Some("summary")).await;
+        }
+        TextBackend::Llm { .. } => {
+            let context = format!(
+                "调研：{}\n写作：{}\n编码：{}\n评审：{}\n修复：{}\n复检：{}\n产出文件：{}",
+                mock::truncate_chars(&exec_results[0], 120),
+                mock::truncate_chars(&exec_results[1], 120),
+                mock::truncate_chars(&exec_results[2], 120),
+                mock::truncate_chars(&review_result, 120),
+                mock::truncate_chars(&fix_result, 120),
+                mock::truncate_chars(&recheck_result, 120),
+                file_list.join("、")
+            );
+            ctx.stream_stage(&summary_msg, "lead", "summary", Some("summary"), &context)
+                .await;
+        }
+    }
+    ctx.set_step(4, "done").await?;
+
+    repo::set_session_status(&pool, &session_id, "done").await?;
+    ctx.emit(EngineEvent::SessionDone {
+        session_id: session_id.clone(),
+    })
+    .await;
+    Ok(())
+}
+
+/// 运行出现致命错误后回收会话状态：把会话从 `running` 回写为 `idle`，
+/// 并把仍在进行中的任务 / 步骤回落为 `pending`、流式消息标为 `error`、流式文件归位为 `done`，
+/// 避免会话永久停在 `running` 导致后续流式请求全部返回 409。
+pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
+    if let Err(err) = repo::set_session_status(pool, session_id, "idle").await {
+        tracing::warn!("会话状态回收失败（{session_id}）：{err}");
+    }
+    match repo::list_files(pool, session_id).await {
+        Ok(files) => {
+            for file in files.into_iter().filter(|f| f.status == "streaming") {
+                if let Err(err) = repo::update_file_content(
+                    pool,
+                    &file.id,
+                    &file.content,
+                    file.size_bytes,
+                    "done",
+                )
+                .await
+                {
+                    tracing::warn!("文件状态回收失败（{}）：{err}", file.id);
+                }
+            }
+        }
+        Err(err) => tracing::warn!("读取文件失败（{session_id}）：{err}"),
+    }
+    match repo::list_tasks(pool, session_id).await {
+        Ok(tasks) => {
+            for task in tasks.into_iter().filter(|t| t.status == "in_progress") {
+                let update = UpdateTask {
+                    title: None,
+                    description: None,
+                    assignee_agent_id: None,
+                    status: Some("pending".to_string()),
+                    result: None,
+                };
+                if let Err(err) = repo::update_task(pool, &task.id, update).await {
+                    tracing::warn!("任务状态回收失败（{}）：{err}", task.id);
+                }
+            }
+        }
+        Err(err) => tracing::warn!("读取任务失败（{session_id}）：{err}"),
+    }
+    match repo::list_steps(pool, session_id).await {
+        Ok(steps) => {
+            for step in steps.into_iter().filter(|s| s.status == "in_progress") {
+                if let Err(err) = repo::update_step_status(pool, &step.id, "pending").await {
+                    tracing::warn!("步骤状态回收失败（{}）：{err}", step.id);
+                }
+            }
+        }
+        Err(err) => tracing::warn!("读取步骤失败（{session_id}）：{err}"),
+    }
+    match repo::list_messages(pool, session_id).await {
+        Ok(messages) => {
+            for message in messages.into_iter().filter(|m| m.status == "streaming") {
+                if let Err(err) = repo::finish_message(
+                    pool,
+                    &message.id,
+                    &message.content,
+                    "error",
+                    message.kind.as_deref(),
+                )
+                .await
+                {
+                    tracing::warn!("消息状态回收失败（{}）：{err}", message.id);
+                }
+            }
+        }
+        Err(err) => tracing::warn!("读取消息失败（{session_id}）：{err}"),
+    }
+}
+
+/// 启动一次协作：后台任务写入 SQLite 并通过 channel 推送事件，返回原始 `EngineEvent` 流。
+///
+/// - `llm = None`：内置演示编排；`llm = Some(client)`：真实模型（adk-rust OpenAI 兼容客户端）。
+/// - 客户端断开后，`tx.send` 失败会被忽略；已生成的内容仍会写入数据库，会话状态也会正常收尾。
+pub fn run_session_events(
+    pool: SqlitePool,
+    session_id: String,
+    prompt: String,
+    delay_ms: u64,
+    llm: Option<Arc<dyn Llm>>,
+    model: String,
+) -> impl Stream<Item = EngineEvent> + Send + 'static {
+    let (tx, mut rx) = mpsc::channel::<EngineEvent>(64);
+    let backend = match llm {
+        Some(client) => TextBackend::Llm { client, model },
+        None => TextBackend::Mock,
+    };
+
+    let worker_tx = tx.clone();
+    let worker_session = session_id.clone();
+    let worker_pool = pool.clone();
+    tokio::spawn(async move {
+        if let Err(err) = execute_run(pool, session_id, prompt, delay_ms, backend, worker_tx.clone()).await {
+            tracing::error!("协作运行失败（会话 {worker_session}）：{err}");
+            // 致命错误：先把会话状态从 running 回收，避免后续请求全部 409，再通知客户端终止。
+            recover_after_failure(&worker_pool, &worker_session).await;
+            let _ = worker_tx
+                .send(EngineEvent::Error {
+                    message: err.to_string(),
+                    session_id: Some(worker_session.clone()),
+                })
+                .await;
+        }
+    });
+
+    stream! {
+        while let Some(event) = rx.recv().await {
+            yield event;
+        }
+    }
+}
+
+/// 启动一次协作并把内部事件转成旧版 `event:` + JSON 的 SSE 帧（`/api/sessions/{id}/stream`）。
+pub fn run_session_stream(
+    pool: SqlitePool,
+    session_id: String,
+    prompt: String,
+    delay_ms: u64,
+    llm: Option<Arc<dyn Llm>>,
+    model: String,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
+    let events = run_session_events(pool, session_id, prompt, delay_ms, llm, model);
+    stream! {
+        futures_util::pin_mut!(events);
+        while let Some(event) = events.next().await {
+            yield Ok::<Event, Infallible>(to_sse(&event));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_chunks_round_trips_text_and_respects_base() {
+        let text = "多智能体协作工作台：主控拆解 → 分派 → 执行 → 评审 → 汇总。";
+        let chunks = split_chunks(text, 4);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), text);
+        assert!(chunks.iter().all(|c| !c.is_empty()));
+
+        // 基准为 4 时，块大小为 PATTERN 原值（3,5,2,6,4 循环）。
+        let ascii = "abcdefghijklmnopqrstuvwxyz";
+        let sizes: Vec<usize> = split_chunks(ascii, 4).iter().map(|c| c.chars().count()).collect();
+        assert_eq!(sizes, vec![3, 5, 2, 6, 4, 3, 3]);
+        assert_eq!(split_chunks(ascii, 4).concat(), ascii);
+    }
+
+    #[test]
+    fn split_chunks_handles_empty_and_tiny_inputs() {
+        assert!(split_chunks("", 4).is_empty());
+        assert_eq!(split_chunks("a", 4), vec!["a"]);
+        assert_eq!(split_chunks("ab", 0), vec!["a", "b"]);
+        assert_eq!(split_chunks("abcd", 0), vec!["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn split_chunks_preserves_unicode_boundaries() {
+        let text = "调研报告：目标用户、核心场景与约束条件";
+        let chunks = split_chunks(text, 4);
+        for chunk in &chunks {
+            assert!(text.contains(chunk.as_str()));
+        }
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn chunk_delay_follows_jitter_pattern_and_zero_base() {
+        assert_eq!(chunk_delay(0, 0), 0);
+        assert_eq!(chunk_delay(100, 0), 100);
+        assert_eq!(chunk_delay(100, 1), 60);
+        assert_eq!(chunk_delay(100, 2), 130);
+        assert_eq!(chunk_delay(100, 3), 80);
+        assert_eq!(chunk_delay(100, 4), 50);
+        assert_eq!(chunk_delay(100, 5), 100);
+        assert_eq!(chunk_delay(30, 2), 39);
+    }
+
+    #[test]
+    fn agent_and_stage_labels_cover_known_and_unknown_ids() {
+        assert_eq!(agent_label("lead"), "主控调度");
+        assert_eq!(agent_label("research"), "调研 Agent");
+        assert_eq!(agent_label("writer"), "写作 Agent");
+        assert_eq!(agent_label("coder"), "编码 Agent");
+        assert_eq!(agent_label("reviewer"), "评审 Agent");
+        assert_eq!(agent_label("unknown"), "Agent");
+
+        assert_eq!(stage_label("decompose"), "拆解任务");
+        assert_eq!(stage_label("dispatch"), "分派任务");
+        assert_eq!(stage_label("research"), "调研背景与约束");
+        assert_eq!(stage_label("writer"), "撰写说明文档");
+        assert_eq!(stage_label("coder"), "实现核心模块");
+        assert_eq!(stage_label("review"), "评审产出");
+        assert_eq!(stage_label("fix"), "修复评审问题");
+        assert_eq!(stage_label("recheck"), "复检修复结果");
+        assert_eq!(stage_label("summary"), "汇总回复");
+        assert_eq!(stage_label("other"), "处理任务");
+    }
+
+    #[test]
+    fn step_defs_build_five_ordered_pending_steps() {
+        let steps = step_defs("run_x", "ses_x");
+        assert_eq!(steps.len(), 5);
+        let keys: Vec<&str> = steps.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, vec!["decompose", "dispatch", "execute", "review", "summarize"]);
+        let agents: Vec<&str> = steps.iter().map(|s| s.agent_id.as_str()).collect();
+        assert_eq!(agents, vec!["lead", "lead", "coder", "reviewer", "lead"]);
+        for (i, step) in steps.iter().enumerate() {
+            assert_eq!(step.id, format!("stp_run_x_{}", keys[i]));
+            assert_eq!(step.session_id, "ses_x");
+            assert_eq!(step.seq, (i + 1) as i64);
+            assert_eq!(step.status, "pending");
+            assert!(!step.title.is_empty());
+            assert!(!step.detail.is_empty());
+            assert_eq!(step.created_at, steps[0].created_at);
+            assert_eq!(step.updated_at, steps[0].created_at);
+        }
+        assert_eq!(steps[0].title, "主控拆解");
+        assert_eq!(steps[1].title, "分派子 Agent");
+        assert_eq!(steps[2].title, "子 Agent 执行");
+        assert_eq!(steps[3].title, "评审");
+        assert_eq!(steps[4].title, "汇总回复");
+    }
+
+    #[tokio::test]
+    async fn to_sse_frames_event_name_and_json_payload() {
+        use axum::response::IntoResponse;
+        let event = EngineEvent::MessageDelta {
+            message_id: "msg_1".into(),
+            delta: "你好".into(),
+        };
+        let frame = to_sse(&event);
+        let sse = axum::response::Sse::new(futures_util::stream::iter(vec![Ok::<
+            Event,
+            Infallible,
+        >(frame)]));
+        let resp = sse.into_response();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("event: message_delta"), "frame: {text}");
+        assert!(text.contains("\"type\":\"message_delta\""), "frame: {text}");
+        assert!(text.contains("msg_1"), "frame: {text}");
+        assert!(text.contains("你好"), "frame: {text}");
+    }
+
+    #[test]
+    fn to_sse_event_name_matches_event_variant() {
+        assert_eq!(
+            EngineEvent::SessionStatus {
+                session_id: "ses".into(),
+                status: "running".into()
+            }
+            .event_name(),
+            "session_status"
+        );
+        assert_eq!(
+            EngineEvent::SessionDone {
+                session_id: "ses".into()
+            }
+            .event_name(),
+            "session_done"
+        );
+        assert_eq!(
+            EngineEvent::Error {
+                message: "x".into(),
+                session_id: None
+            }
+            .event_name(),
+            "error"
+        );
+    }
+}

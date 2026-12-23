@@ -1,0 +1,110 @@
+use std::sync::Arc;
+
+use adk_rust::prelude::*;
+
+use crate::models::AgentRole;
+
+/// 预置的 5 个 Agent 角色，与前端 `src/lib/agents.ts` 保持一致。
+pub fn agent_roles() -> Vec<AgentRole> {
+    vec![
+        AgentRole {
+            id: "lead".into(),
+            name: "主控调度".into(),
+            person_name: Some("Mike".into()),
+            role: "Lead Orchestrator".into(),
+            description: "理解需求、拆解任务并分派给子 Agent，最后汇总结果回复用户。".into(),
+            accent: "#C8322B".into(),
+            status: "idle".into(),
+        },
+        AgentRole {
+            id: "research".into(),
+            name: "调研".into(),
+            role: "Researcher".into(),
+            description: "收集背景信息、梳理约束与风险，为方案提供依据。".into(),
+            accent: "#2563A8".into(),
+            status: "idle".into(),
+        },
+        AgentRole {
+            id: "writer".into(),
+            name: "写作".into(),
+            role: "Writer".into(),
+            description: "撰写文档、方案与说明，保证结构清晰、表达准确。".into(),
+            accent: "#8A5A2B".into(),
+            status: "idle".into(),
+        },
+        AgentRole {
+            id: "coder".into(),
+            name: "编码".into(),
+            person_name: Some("Alex".into()),
+            role: "Engineer".into(),
+            description: "产出工程代码、配置与脚本，落实可执行的实现。".into(),
+            accent: "#2F7D5B".into(),
+            status: "idle".into(),
+        },
+        AgentRole {
+            id: "reviewer".into(),
+            name: "评审".into(),
+            role: "Reviewer".into(),
+            description: "检查产出质量、一致性与风险，给出改进意见。".into(),
+            accent: "#6B4FA3".into(),
+            status: "idle".into(),
+        },
+    ]
+}
+
+/// 角色系统提示词：真实模型模式下作为 system 消息，也是演示编排的文案依据。
+pub fn instructions() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        (
+            "lead",
+            "主控调度",
+            "你是主控调度 Agent。理解用户需求，将其拆解为 3-5 个可执行任务并分派给调研、写作、编码、评审子 Agent；待子 Agent 返回结果后整合为简洁的汇总回复。",
+        ),
+        (
+            "research",
+            "调研",
+            "你是调研 Agent。围绕任务梳理背景、目标用户、约束条件与潜在风险，输出要点清晰的调研结论。",
+        ),
+        (
+            "writer",
+            "写作",
+            "你是写作 Agent。将调研与方案整理成结构清晰、可直接查阅的中文文档，避免空话。",
+        ),
+        (
+            "coder",
+            "编码",
+            "你是编码 Agent。根据任务产出可执行的代码、配置或数据模型定义，并说明关键设计取舍。",
+        ),
+        (
+            "reviewer",
+            "评审",
+            "你是评审 Agent。核对交付的一致性、完整性与风险，给出明确结论和可执行的改进建议。",
+        ),
+    ]
+}
+
+/// 按角色 id 取系统提示词（真实模型模式下作为 system 消息）。
+pub fn instruction_for(role_id: &str) -> &'static str {
+    instructions()
+        .into_iter()
+        .find(|(id, _, _)| *id == role_id)
+        .map(|(_, _, instruction)| instruction)
+        .unwrap_or("你是多智能体工作台中的协作 Agent，请用简洁的中文回复。")
+}
+
+/// 真实模型启用时构建 adk-rust 的 OpenAI 兼容客户端（`LLM_ENABLED=true` 且提供 `LLM_API_KEY`）。
+///
+/// 使用 `OpenAICompatibleConfig::new(api_key, model)` + `with_base_url` / `with_provider_name`
+/// 指向任意 OpenAI 兼容的 Chat Completions 服务（OpenAI、DeepSeek、通义、vLLM、Ollama 等）。
+pub fn build_llm_client(
+    api_key: &str,
+    model: &str,
+    base_url: &str,
+    provider_name: &str,
+) -> Result<Arc<dyn Llm>, String> {
+    let config = OpenAICompatibleConfig::new(api_key, model)
+        .with_provider_name(provider_name)
+        .with_base_url(base_url);
+    let client = OpenAICompatible::new(config).map_err(|e| e.to_string())?;
+    Ok(Arc::new(client))
+}

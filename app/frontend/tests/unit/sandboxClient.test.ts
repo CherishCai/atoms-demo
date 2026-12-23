@@ -1,0 +1,462 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defaultRunCommand, runArtifact, runTerminalCommand, sandboxLabel } from '@/lib/sandboxClient';
+import type { EngineEvent, FileArtifact, RunRecord } from '@/lib/types';
+
+const ts = '2026-01-01T00:00:00.000Z';
+
+function file(overrides: Partial<FileArtifact> = {}): FileArtifact {
+  return {
+    id: 'fil_1',
+    session_id: 'ses_demo',
+    name: '调研报告.md',
+    path: 'docs/调研报告.md',
+    language: 'markdown',
+    size_bytes: 10,
+    summary: '',
+    content: '# 报告\nline a\nline b',
+    status: 'done',
+    created_at: ts,
+    ...overrides,
+  };
+}
+
+function run(overrides: Partial<RunRecord> = {}): RunRecord {
+  return {
+    id: 'run_1',
+    session_id: 'ses_demo',
+    command: 'ls',
+    status: 'success',
+    output: '',
+    exit_code: 0,
+    runtime: 'podman',
+    created_at: ts,
+    ...overrides,
+  };
+}
+
+describe('defaultRunCommand', () => {
+  it('derives a command per artifact type using the workspace-relative path', () => {
+    expect(defaultRunCommand(file({ name: 'models.rs', path: 'rust-backend/src/models.rs' }))).toBe(
+      "rustc --crate-type bin -o /tmp/app 'rust-backend/src/models.rs' && /tmp/app",
+    );
+    expect(defaultRunCommand(file({ name: '调研报告.md', path: 'docs/调研报告.md' }))).toBe(
+      "wc -l 'docs/调研报告.md' && head -n 20 'docs/调研报告.md'",
+    );
+    expect(defaultRunCommand(file({ name: 'data.json', path: 'data.json' }))).toBe(
+      "cat 'data.json' | head -n 40",
+    );
+    expect(defaultRunCommand(file({ name: 'notes.txt', path: 'notes/notes.txt' }))).toBe(
+      "ls -la && head -n 30 'notes/notes.txt'",
+    );
+    // 路径穿越被剔除，缺失路径时回退到文件名。
+    expect(defaultRunCommand(file({ name: 'x.txt', path: '../etc/passwd' }))).toBe(
+      "ls -la && head -n 30 'etc/passwd'",
+    );
+    expect(defaultRunCommand(file({ name: 'plain', path: '' }))).toBe(
+      "ls -la && head -n 30 'plain'",
+    );
+  });
+});
+
+describe('sandboxLabel', () => {
+  it('describes simulated, podman and docker runs', () => {
+    expect(sandboxLabel(run({ runtime: 'simulated' }))).toBe('模拟运行（未检测到 podman / docker）');
+    expect(sandboxLabel(run({ runtime: 'podman', container_id: 'atoms-sbx-sesdemo' }))).toBe(
+      'Podman 容器 · atoms-sbx-sesdemo',
+    );
+    expect(sandboxLabel(run({ runtime: 'docker', container_id: null }))).toBe('Docker 容器');
+    expect(sandboxLabel(run({ runtime: 'custom', container_id: 'c1' }))).toBe('custom 容器 · c1');
+    expect(sandboxLabel(null)).toBe('Podman 容器');
+    expect(sandboxLabel(null, 'docker')).toBe('Docker 容器');
+  });
+});
+
+describe('runArtifact (mock stream)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function runToCompletion(
+    opts: Parameters<typeof runArtifact>[0],
+  ): Promise<EngineEvent[]> {
+    const events: EngineEvent[] = [];
+    const promise = runArtifact({ ...opts, emit: (e) => events.push(e) });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+    return events;
+  }
+
+  it('streams run_started → run_output → run_finished for a markdown file', async () => {
+    const events = await runToCompletion({ sessionId: 'ses_demo', file: file() });
+    expect(events[0]).toMatchObject({
+      type: 'run_started',
+      run: {
+        status: 'running',
+        runtime: 'podman',
+        container_id: 'atoms-sbx-sesdemo',
+        command: "wc -l 'docs/调研报告.md' && head -n 20 'docs/调研报告.md'",
+      },
+    });
+    const outputs = events.filter((e) => e.type === 'run_output');
+    expect(outputs.length).toBeGreaterThan(1);
+    expect(events[events.length - 1]).toMatchObject({
+      type: 'run_finished',
+      run: { status: 'success', exit_code: 0 },
+    });
+    const finished = events[events.length - 1];
+    if (finished.type === 'run_finished') {
+      expect(finished.run.output).toContain('3 调研报告.md');
+      expect(finished.run.output).toContain('# 报告');
+    }
+  });
+
+  it('compiles a Rust file and reports the struct field count', async () => {
+    const rs = file({
+      name: 'models.rs',
+      path: 'rust-backend/src/models.rs',
+      language: 'rust',
+      content: 'pub struct Task {\n    pub id: String,\n    pub seq: i64,\n}',
+    });
+    const events = await runToCompletion({ sessionId: 'ses_demo', file: rs });
+    const finished = events[events.length - 1];
+    expect(finished).toMatchObject({ type: 'run_finished', run: { status: 'success', exit_code: 0 } });
+    if (finished.type === 'run_finished') {
+      expect(finished.run.output).toContain('Compiling models v0.1.0');
+      expect(finished.run.output).toContain('运行通过：Task 共 2 个字段');
+    }
+  });
+
+  it('fails with exit code 1 when the file contains compile_error!', async () => {
+    const rs = file({
+      name: 'broken.rs',
+      language: 'rust',
+      content: 'compile_error!("nope");',
+    });
+    const events = await runToCompletion({ sessionId: 'ses_demo', file: rs });
+    const finished = events[events.length - 1];
+    expect(finished).toMatchObject({
+      type: 'run_finished',
+      run: { status: 'failed', exit_code: 1 },
+    });
+    if (finished.type === 'run_finished') {
+      expect(finished.run.output).toContain('error: could not compile');
+    }
+  });
+
+  it('fails when a custom command contains fail', async () => {
+    const events = await runToCompletion({
+      sessionId: 'ses_demo',
+      file: file(),
+      command: 'run-fail',
+    });
+    expect(events[events.length - 1]).toMatchObject({
+      type: 'run_finished',
+      run: { status: 'failed', exit_code: 1, command: 'run-fail' },
+    });
+  });
+});
+
+describe('runTerminalCommand (mock stream)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function runCommand(
+    command: string,
+    files: FileArtifact[] = [file()],
+  ): Promise<EngineEvent[]> {
+    const events: EngineEvent[] = [];
+    const promise = runTerminalCommand({
+      sessionId: 'ses_demo',
+      command,
+      files,
+      emit: (e) => events.push(e),
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+    return events;
+  }
+
+  function finalText(events: EngineEvent[]): string {
+    return events
+      .filter((e) => e.type === 'terminal_output')
+      .map((e) => (e.type === 'terminal_output' ? e.delta : ''))
+      .join('');
+  }
+
+  it('answers pwd, whoami and ls from the mock shell', async () => {
+    const pwd = await runCommand('pwd');
+    expect(finalText(pwd)).toContain('/workspace');
+    expect(pwd[pwd.length - 1]).toMatchObject({
+      type: 'terminal_done',
+      command: 'pwd',
+      exit_code: 0,
+    });
+
+    const ls = await runCommand('ls');
+    expect(finalText(ls)).toContain('docs/');
+    expect(finalText(ls)).toContain('docs/调研报告.md');
+    expect(ls[ls.length - 1]).toMatchObject({ type: 'terminal_done', exit_code: 0 });
+  });
+
+  it('reads a known file and reports missing files with exit code 1', async () => {
+    const cat = await runCommand('cat 调研报告.md');
+    expect(finalText(cat)).toContain('# 报告');
+    expect(cat[cat.length - 1]).toMatchObject({ type: 'terminal_done', exit_code: 0 });
+
+    const missing = await runCommand('cat missing.md');
+    const outputs = missing.filter((e) => e.type === 'terminal_output');
+    expect(outputs.some((e) => e.type === 'terminal_output' && e.stream === 'stderr')).toBe(true);
+    expect(finalText(missing)).toContain('No such file or directory');
+    expect(missing[missing.length - 1]).toMatchObject({ type: 'terminal_done', exit_code: 1 });
+  });
+
+  it('reports unknown commands with exit code 127', async () => {
+    const events = await runCommand('foobar');
+    expect(finalText(events)).toContain('sh: 1: foobar: not found');
+    expect(events[events.length - 1]).toMatchObject({
+      type: 'terminal_done',
+      command: 'foobar',
+      exit_code: 127,
+    });
+  });
+
+  it('supports echo, wc and rustc', async () => {
+    const echo = await runCommand('echo hello world');
+    expect(finalText(echo)).toBe('hello world\n');
+
+    const wc = await runCommand('wc -l 调研报告.md');
+    expect(finalText(wc)).toBe('3 调研报告.md\n');
+
+    const rustc = await runCommand('rustc models.rs');
+    expect(finalText(rustc)).toContain('Compiling models.rs v0.1.0');
+    expect(rustc[rustc.length - 1]).toMatchObject({ type: 'terminal_done', exit_code: 0 });
+  });
+});
+
+describe('remote backend unavailable fallback', () => {
+  const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('falls back to the mock run stream and notifies onFallback when the endpoint is unreachable', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const promise = runArtifact({
+      sessionId: 'ses_demo',
+      file: file(),
+      emit: (e) => events.push(e),
+      onFallback,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    expect(onFallback.mock.calls[0][0]).toContain('Failed to fetch');
+    expect(events[0]).toMatchObject({ type: 'run_started', run: { runtime: 'podman' } });
+    expect(events[events.length - 1]).toMatchObject({
+      type: 'run_finished',
+      run: { status: 'success', exit_code: 0 },
+    });
+  });
+
+  it('falls back to the mock run stream when the endpoint answers with an HTTP error', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('nope', { status: 500 }));
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const promise = runArtifact({
+      sessionId: 'ses_demo',
+      file: file(),
+      emit: (e) => events.push(e),
+      onFallback,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    expect(onFallback.mock.calls[0][0]).toContain('HTTP 500');
+    expect(events[events.length - 1]).toMatchObject({ type: 'run_finished', run: { status: 'success' } });
+  });
+
+  it('treats a remote run HTTP 404 as a business rejection and continues with the mock stream', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: '会话不存在' } }), { status: 404 }),
+    );
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const onRemoteRejected = vi.fn();
+    const promise = runArtifact({
+      sessionId: 'ses_demo',
+      file: file(),
+      emit: (e) => events.push(e),
+      onFallback,
+      onRemoteRejected,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(onRemoteRejected).toHaveBeenCalledWith(404, '远端无此会话，已按本地演示处理');
+    expect(events[0]).toMatchObject({ type: 'run_started' });
+    expect(events[events.length - 1]).toMatchObject({
+      type: 'run_finished',
+      run: { status: 'success', exit_code: 0 },
+    });
+  });
+
+  it('treats a remote run HTTP 409 as a business rejection without falling back', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: '会话正在运行' } }), { status: 409 }),
+    );
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const onRemoteRejected = vi.fn();
+    await runArtifact({
+      sessionId: 'ses_demo',
+      file: file(),
+      emit: (e) => events.push(e),
+      onFallback,
+      onRemoteRejected,
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(onRemoteRejected).toHaveBeenCalledWith(409, '会话正在运行，请稍候');
+    expect(events).toEqual([]);
+  });
+
+  it('treats a remote terminal HTTP 404 as a business rejection and continues with the mock shell', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: '会话不存在' } }), { status: 404 }),
+    );
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const onRemoteRejected = vi.fn();
+    const promise = runTerminalCommand({
+      sessionId: 'ses_demo',
+      command: 'pwd',
+      files: [file()],
+      emit: (e) => events.push(e),
+      onFallback,
+      onRemoteRejected,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(onRemoteRejected).toHaveBeenCalledWith(404, '远端无此会话，已按本地演示处理');
+    expect(events[events.length - 1]).toMatchObject({ type: 'terminal_done', exit_code: 0 });
+  });
+
+  it('treats a remote terminal HTTP 409 as a business rejection without falling back', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: '会话正在运行' } }), { status: 409 }),
+    );
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const onRemoteRejected = vi.fn();
+    await runTerminalCommand({
+      sessionId: 'ses_demo',
+      command: 'pwd',
+      files: [file()],
+      emit: (e) => events.push(e),
+      onFallback,
+      onRemoteRejected,
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(onRemoteRejected).toHaveBeenCalledWith(409, '会话正在运行，请稍候');
+    expect(events).toEqual([]);
+  });
+
+  it('falls back to the mock shell when the terminal endpoint is unreachable', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const promise = runTerminalCommand({
+      sessionId: 'ses_demo',
+      command: 'pwd',
+      files: [file()],
+      emit: (e) => events.push(e),
+      onFallback,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    const text = events
+      .filter((e) => e.type === 'terminal_output')
+      .map((e) => (e.type === 'terminal_output' ? e.delta : ''))
+      .join('');
+    expect(text).toContain('/workspace');
+    expect(events[events.length - 1]).toMatchObject({ type: 'terminal_done', exit_code: 0 });
+  });
+
+  it('does not fall back when the remote terminal rejects a command with HTTP 400', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: '命令不在白名单内' } }), { status: 400 }),
+    );
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    await runTerminalCommand({
+      sessionId: 'ses_demo',
+      command: 'rm -rf /',
+      files: [file()],
+      emit: (e) => events.push(e),
+      onFallback,
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events[0]).toMatchObject({
+      type: 'terminal_output',
+      stream: 'stderr',
+    });
+    expect(events[events.length - 1]).toMatchObject({ type: 'terminal_done', exit_code: 1 });
+  });
+
+  it('keeps a working remote terminal stream and never calls onFallback', async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"CUSTOM","name":"terminal_output","value":{"sessionId":"ses_demo","stream":"stdout","delta":"ok\\n"}}\n\n',
+          ),
+        );
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"CUSTOM","name":"terminal_done","value":{"sessionId":"ses_demo","command":"pwd","exitCode":0}}\n\n',
+          ),
+        );
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body, { status: 200 }));
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    await runTerminalCommand({
+      sessionId: 'ses_demo',
+      command: 'pwd',
+      files: [file()],
+      emit: (e) => events.push(e),
+      onFallback,
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events.some((e) => e.type === 'terminal_done' && e.exit_code === 0)).toBe(true);
+  });
+});

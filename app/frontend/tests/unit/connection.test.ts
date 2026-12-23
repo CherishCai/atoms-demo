@@ -1,0 +1,200 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  CONNECTION_OVERRIDE_KEY,
+  clearConnectionOverride,
+  getAPIBaseURL,
+  getAgUiEndpoint,
+  getConnectionOverride,
+  normalizeBackendBase,
+  saveConnectionOverride,
+} from '@/lib/config';
+import { healthUrl, parseHealthPayload, testBackendConnection } from '@/lib/connection';
+import { isRemoteDataEnabled, remoteApiBase, resetRemoteState } from '@/lib/remoteData';
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('connection override priority', () => {
+  beforeEach(() => {
+    resetRemoteState();
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    window.localStorage.clear();
+    resetRemoteState();
+  });
+
+  it('normalizes backend addresses and strips /api or /ag-ui suffixes', () => {
+    expect(normalizeBackendBase('  http://127.0.0.1:8080/ ')).toBe('http://127.0.0.1:8080');
+    expect(normalizeBackendBase('http://127.0.0.1:8080/api')).toBe('http://127.0.0.1:8080');
+    expect(normalizeBackendBase('http://127.0.0.1:8080/api/ag-ui/')).toBe('http://127.0.0.1:8080');
+    expect(normalizeBackendBase('https://demo.example.com/')).toBe('https://demo.example.com');
+    expect(normalizeBackendBase('')).toBe('');
+    expect(normalizeBackendBase('127.0.0.1:8080')).toBe('');
+    expect(normalizeBackendBase('ftp://127.0.0.1')).toBe('');
+  });
+
+  it('keeps the default local mock behaviour when no override is saved', () => {
+    expect(getConnectionOverride()).toBe('');
+    expect(getAgUiEndpoint()).toBe('');
+    expect(isRemoteDataEnabled()).toBe(false);
+    expect(remoteApiBase()).toBe('');
+  });
+
+  it('lets the localStorage override win over environment variables', () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://env-host:9000/api/ag-ui');
+    vi.stubEnv('VITE_API_BASE_URL', 'http://env-host:9000');
+
+    expect(getAgUiEndpoint()).toBe('http://env-host:9000/api/ag-ui');
+    expect(isRemoteDataEnabled()).toBe(true);
+
+    saveConnectionOverride('http://127.0.0.1:8080');
+    expect(window.localStorage.getItem(CONNECTION_OVERRIDE_KEY)).toBe('http://127.0.0.1:8080');
+    expect(getAgUiEndpoint()).toBe('http://127.0.0.1:8080/api/ag-ui');
+    expect(getAPIBaseURL()).toBe('http://127.0.0.1:8080');
+    expect(remoteApiBase()).toBe('http://127.0.0.1:8080');
+    expect(isRemoteDataEnabled()).toBe(true);
+  });
+
+  it('enables remote mode from a saved override even without env variables', () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', '');
+    expect(isRemoteDataEnabled()).toBe(false);
+
+    saveConnectionOverride('http://127.0.0.1:8080/api');
+    expect(getConnectionOverride()).toBe('http://127.0.0.1:8080');
+    expect(getAgUiEndpoint()).toBe('http://127.0.0.1:8080/api/ag-ui');
+    expect(isRemoteDataEnabled()).toBe(true);
+    expect(remoteApiBase()).toBe('http://127.0.0.1:8080');
+  });
+
+  it('clears the override and restores env defaults or local mock', () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', '');
+    saveConnectionOverride('http://127.0.0.1:8080');
+    expect(getAgUiEndpoint()).toBe('http://127.0.0.1:8080/api/ag-ui');
+
+    clearConnectionOverride();
+    expect(window.localStorage.getItem(CONNECTION_OVERRIDE_KEY)).toBeNull();
+    expect(getAgUiEndpoint()).toBe('');
+    expect(isRemoteDataEnabled()).toBe(false);
+
+    // An empty or invalid value also clears the stored override.
+    saveConnectionOverride('http://127.0.0.1:8080');
+    saveConnectionOverride('not-a-url');
+    expect(window.localStorage.getItem(CONNECTION_OVERRIDE_KEY)).toBeNull();
+  });
+
+  it('falls back to the env endpoint after clearing an override that shadowed it', () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://env-host:9000/api/ag-ui');
+    saveConnectionOverride('http://127.0.0.1:8080');
+    expect(getAgUiEndpoint()).toBe('http://127.0.0.1:8080/api/ag-ui');
+
+    clearConnectionOverride();
+    expect(getAgUiEndpoint()).toBe('http://env-host:9000/api/ag-ui');
+  });
+});
+
+describe('connection test helpers', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('builds the health url and rejects invalid bases', () => {
+    expect(healthUrl('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080/api/health');
+    expect(healthUrl('http://127.0.0.1:8080/api/')).toBe('http://127.0.0.1:8080/api/health');
+    expect(healthUrl('')).toBe('');
+    expect(healthUrl('localhost:8080')).toBe('');
+  });
+
+  it('parses health payloads and rejects malformed bodies', () => {
+    expect(parseHealthPayload({ status: 'ok', llm_mode: 'mock' })).toEqual({
+      status: 'ok',
+      llm_mode: 'mock',
+    });
+    expect(parseHealthPayload({ status: 'ok' })).not.toBeNull();
+    expect(parseHealthPayload({})).toBeNull();
+    expect(parseHealthPayload({ status: 1 })).toBeNull();
+    expect(parseHealthPayload(null)).toBeNull();
+    expect(parseHealthPayload([])).toBeNull();
+  });
+
+  it('reports success with llm_mode and sandbox_runtime from /api/health', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      jsonResponse({
+        status: 'ok',
+        service: 'multiagent-backend',
+        llm_mode: 'mock',
+        llm_model: null,
+        sandbox_runtime: 'none',
+        sandbox_image: 'rust:latest',
+        sandbox_enabled: true,
+      }),
+    );
+
+    const result = await testBackendConnection('http://127.0.0.1:8080/');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/api/health',
+      expect.objectContaining({ headers: { Accept: 'application/json' } }),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.base).toBe('http://127.0.0.1:8080');
+    expect(result.health?.llm_mode).toBe('mock');
+    expect(result.health?.sandbox_runtime).toBe('none');
+  });
+
+  it('reports the reason for HTTP errors, abnormal status and network failures', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: { message: 'boom' } }, 500));
+    expect(await testBackendConnection('http://127.0.0.1:8080')).toEqual({
+      ok: false,
+      base: 'http://127.0.0.1:8080',
+      reason: '健康检查失败（HTTP 500）',
+    });
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: 'degraded' }));
+    const degraded = await testBackendConnection('http://127.0.0.1:8080');
+    expect(degraded.ok).toBe(false);
+    expect(degraded.reason).toBe('健康检查返回异常状态');
+
+    fetchMock.mockResolvedValueOnce(new Response('not json', { status: 200 }));
+    const badBody = await testBackendConnection('http://127.0.0.1:8080');
+    expect(badBody.ok).toBe(false);
+    expect(badBody.reason).toBe('健康检查返回了无法解析的响应');
+
+    fetchMock.mockRejectedValueOnce(new Error('Failed to fetch'));
+    expect(await testBackendConnection('http://127.0.0.1:8080')).toEqual({
+      ok: false,
+      base: 'http://127.0.0.1:8080',
+      reason: 'Failed to fetch',
+    });
+  });
+
+  it('reports a timeout and rejects an empty address without fetching', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }),
+    );
+
+    const timeout = await testBackendConnection('http://127.0.0.1:8080', 10);
+    expect(timeout.ok).toBe(false);
+    expect(timeout.reason).toBe('请求超时');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockClear();
+    const empty = await testBackendConnection('   ');
+    expect(empty.ok).toBe(false);
+    expect(empty.reason).toContain('请先填写有效的后端地址');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});

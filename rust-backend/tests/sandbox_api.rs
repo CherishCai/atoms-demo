@@ -1,0 +1,393 @@
+//! 沙箱运行与交互式终端的集成测试（`Simulated` 运行时，不依赖 Docker / podman）。
+//!
+//! 覆盖 `POST /api/sessions/{id}/run`、`POST /api/sessions/{id}/terminal` 的 SSE 帧、
+//! 运行记录落库、自定义命令、退出码与校验错误。
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::json;
+
+async fn setup_session_with_file(app: &axum::Router, file_body: serde_json::Value) -> String {
+    let (status, _, body) = send(
+        app,
+        req_json(Method::POST, "/api/projects", &json!({ "name": "沙箱项目" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = str_field(&parse_json(&body), "id");
+
+    let (status, _, body) = send(
+        app,
+        req_json(Method::POST, "/api/sessions", &json!({ "project_id": pid, "title": "沙箱测试" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = str_field(&parse_json(&body), "id");
+
+    if !file_body.is_null() {
+        let (status, _, body) = send(
+            app,
+            req_json(Method::POST, &format!("/api/sessions/{sid}/files"), &file_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let _fid = str_field(&parse_json(&body), "id");
+    }
+    sid
+}
+
+async fn setup_session(app: &axum::Router) -> String {
+    let (status, _, body) = send(
+        app,
+        req_json(Method::POST, "/api/projects", &json!({ "name": "沙箱项目" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = str_field(&parse_json(&body), "id");
+    let (status, _, body) = send(
+        app,
+        req_json(Method::POST, "/api/sessions", &json!({ "project_id": pid, "title": "终端测试" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    str_field(&parse_json(&body), "id")
+}
+
+#[tokio::test]
+async fn run_artifact_streams_simulated_output_and_records_run() {
+    let t = new_app().await;
+    let sid = setup_session_with_file(
+        &t.app,
+        json!({
+            "name": "api-contract.rs",
+            "path": "rust-backend/src/models.rs",
+            "content": "fn main() { println!(\"ok\"); }"
+        }),
+    )
+    .await;
+
+    // 缺省命令按文件类型推导（.rs → rustc …），运行后落到 run_records。
+    let (status, headers, body) = send(
+        &t.app,
+        req_json(Method::POST, &format!("/api/sessions/{sid}/run"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream")
+    );
+
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    assert!(!frames.is_empty());
+    let names = agui_custom_names(&frames);
+    assert_eq!(names.first().unwrap(), "run_started");
+    assert_eq!(names.last().unwrap(), "run_finished");
+    assert!(contains(&names, "run_output"));
+    // 每帧都是 CUSTOM（无 event: 行）
+    assert!(frames.iter().all(|f| f.data["type"] == "CUSTOM"));
+    assert!(frames.iter().all(|f| f.event.is_none()));
+
+    let started = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_started")
+        .expect("run_started frame");
+    assert_eq!(started.data["value"]["run"]["runtime"], "simulated");
+    assert_eq!(started.data["value"]["run"]["status"], "running");
+    assert!(
+        started.data["value"]["run"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("rustc")
+    );
+
+    let output: String = frames
+        .iter()
+        .filter(|f| f.data["name"] == "run_output")
+        .filter_map(|f| f.data["value"]["delta"].as_str())
+        .collect();
+    assert!(output.contains("Compiling sandbox output"));
+    assert!(output.contains("[simulated]"));
+
+    let finished = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_finished")
+        .expect("run_finished frame");
+    assert_eq!(finished.data["value"]["run"]["status"], "success");
+    assert_eq!(finished.data["value"]["run"]["exit_code"], 0);
+    assert!(finished.data["value"]["run"]["finished_at"].is_string());
+
+    // 历史记录接口与数据库状态一致
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/runs"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let runs = parse_json(&body);
+    let list = runs.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["status"], "success");
+    assert_eq!(list[0]["runtime"], "simulated");
+    assert_eq!(list[0]["exit_code"], 0);
+    assert!(list[0]["output"].as_str().unwrap().contains("sandbox check ok"));
+    assert!(list[0]["file_id"].as_str().unwrap().starts_with("fil_"));
+}
+
+#[tokio::test]
+async fn run_artifact_honors_custom_command_and_reports_failure() {
+    let t = new_app().await;
+    let sid = setup_session_with_file(
+        &t.app,
+        json!({ "name": "调研报告.md", "path": "docs/调研报告.md", "content": "# 调研报告" }),
+    )
+    .await;
+
+    // 自定义失败命令 → exit_code 1 / status failed
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({ "command": "cargo build --fail" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let finished = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_finished")
+        .expect("run_finished frame");
+    assert_eq!(finished.data["value"]["run"]["status"], "failed");
+    assert_eq!(finished.data["value"]["run"]["exit_code"], 1);
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/runs"))).await;
+    let runs = parse_json(&body);
+    let failed = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["status"] == "failed")
+        .expect("failed run record persisted");
+    assert_eq!(failed["exit_code"], 1);
+    assert_eq!(failed["runtime"], "simulated");
+
+    // 非 .rs 文件缺省命令：md → wc -l / head
+    let (status, _, body) = send(
+        &t.app,
+        req_json(Method::POST, &format!("/api/sessions/{sid}/run"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let started = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_started")
+        .expect("run_started frame");
+    assert!(
+        started.data["value"]["run"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("wc -l 'docs/调研报告.md'")
+    );
+}
+
+#[tokio::test]
+async fn run_artifact_validation_errors() {
+    let t = new_app().await;
+
+    // 会话不存在 → 404
+    let (status, _, body) = send(
+        &t.app,
+        req_json(Method::POST, "/api/sessions/ses_missing/run", &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(parse_json(&body)["error"]["code"], "not_found");
+
+    // 会话没有文件 → 400
+    let empty_sid = setup_session(&t.app).await;
+    let (status, _, body) = send(
+        &t.app,
+        req_json(Method::POST, &format!("/api/sessions/{empty_sid}/run"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&body)["error"]["message"], "session has no deliverable file to run");
+
+    // file_id 不属于该会话 → 404
+    let sid = setup_session_with_file(
+        &t.app,
+        json!({ "name": "a.md", "path": "docs/a.md", "content": "# a" }),
+    )
+    .await;
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({ "file_id": "fil_missing" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(parse_json(&body)["error"]["message"].as_str().unwrap().contains("fil_missing"));
+
+    // 命令过长（> 400 字符）→ 400
+    let long = "echo ".to_string() + &"x".repeat(401);
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({ "command": long }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&body)["error"]["message"], "command too long");
+}
+
+#[tokio::test]
+async fn terminal_streams_output_and_done_frame() {
+    let t = new_app().await;
+    let sid = setup_session_with_file(
+        &t.app,
+        json!({ "name": "调研报告.md", "path": "docs/调研报告.md", "content": "# 调研报告" }),
+    )
+    .await;
+
+    let (status, headers, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": "ls -la" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream")
+    );
+
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let names = agui_custom_names(&frames);
+    assert!(contains(&names, "terminal_output"));
+    assert_eq!(names.last().unwrap(), "terminal_done");
+    assert!(frames.iter().all(|f| f.data["type"] == "CUSTOM"));
+
+    let output: String = frames
+        .iter()
+        .filter(|f| f.data["name"] == "terminal_output")
+        .filter_map(|f| f.data["value"]["delta"].as_str())
+        .collect();
+    assert!(output.contains("docs"));
+    let output_frame = frames
+        .iter()
+        .find(|f| f.data["name"] == "terminal_output")
+        .unwrap();
+    assert_eq!(output_frame.data["value"]["sessionId"], sid);
+    assert_eq!(output_frame.data["value"]["stream"], "stdout");
+
+    let done = frames.last().unwrap();
+    assert_eq!(done.data["name"], "terminal_done");
+    assert_eq!(done.data["value"]["sessionId"], sid);
+    assert_eq!(done.data["value"]["command"], "ls -la");
+    assert_eq!(done.data["value"]["exitCode"], 0);
+    assert_eq!(done.data["value"]["runtime"], "simulated");
+
+    // 失败命令（模拟分支：包含 fail → exit 1）；shell 解释器不在白名单内，这里用白名单内的 cargo 触发失败。
+    let (_, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": "cargo build --fail" }),
+        ),
+    )
+    .await;
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let done = frames.last().unwrap();
+    assert_eq!(done.data["name"], "terminal_done");
+    assert_eq!(done.data["value"]["exitCode"], 1);
+}
+
+#[tokio::test]
+async fn terminal_rejects_invalid_commands_and_unknown_session() {
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+
+    // 未知会话 → 404
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/sessions/ses_missing/terminal",
+            &json!({ "command": "ls" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(parse_json(&body)["error"]["code"], "not_found");
+
+    // 空命令 → 400
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": "   " }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&body)["error"]["message"], "命令不能为空");
+
+    // 黑名单 → 400
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": "rm -rf /" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&body)["error"]["message"], "该命令被沙箱安全策略禁止");
+
+    // 不在白名单 → 400（含命令名）
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": "curl http://example.com" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let msg = parse_json(&body)["error"]["message"].as_str().unwrap().to_string();
+    assert!(msg.contains("`curl`"), "unexpected message: {msg}");
+    assert!(msg.contains("不在白名单内"));
+
+    // 过长命令 → 400
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": format!("echo {}", "a".repeat(400)) }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&body)["error"]["message"], "命令过长（最多 400 字符）");
+}

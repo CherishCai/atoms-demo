@@ -1,0 +1,153 @@
+import { useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
+  FileJson,
+  FileTerminal,
+  FileText,
+  Folder,
+  FolderOpen,
+  Loader2,
+  Search,
+} from 'lucide-react';
+import { cn } from '@/lib/utils';
+import {
+  buildFileTree,
+  filterFileTree,
+  type FileTreeItem,
+  type FileTreeNode,
+} from '@/lib/fileTree';
+
+interface FileTreeProps {
+  files: FileTreeItem[];
+  activeId: string | null;
+  /** Opens (or focuses) the file in the code panel tabs. */
+  onOpen: (id: string) => void;
+}
+
+function FileTypeIcon({ language }: { language: string }) {
+  if (language === 'json') return <FileJson className="h-3.5 w-3.5 text-[#dcb67a]" aria-hidden />;
+  if (language === 'shell') {
+    return <FileTerminal className="h-3.5 w-3.5 text-[#89d185]" aria-hidden />;
+  }
+  if (language === 'markdown' || language === 'text') {
+    return <FileText className="h-3.5 w-3.5 text-[#7aa6da]" aria-hidden />;
+  }
+  return <FileCode2 className="h-3.5 w-3.5 text-[#7aa6da]" aria-hidden />;
+}
+
+/**
+ * Dark file explorer shown in the code panel's left rail: folder / file tree built from artifact
+ * paths, collapsible folders, search filter and a blue selection highlight for the active file.
+ */
+export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [query, setQuery] = useState('');
+
+  const tree = useMemo(() => buildFileTree(files), [files]);
+  const visible = useMemo(() => filterFileTree(tree, query), [tree, query]);
+  const searching = query.trim().length > 0;
+
+  const toggleFolder = (path: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const renderNodes = (nodes: FileTreeNode[], depth: number) =>
+    nodes.map((node) => {
+      const padding = 8 + depth * 12;
+      if (node.type === 'folder') {
+        const open = searching || !collapsed.has(node.path);
+        return (
+          <li key={`dir:${node.path}`} role="treeitem" aria-expanded={open}>
+            <button
+              type="button"
+              onClick={() => toggleFolder(node.path)}
+              className="flex h-7 w-full items-center gap-1 pr-2 text-left text-[12.5px] text-[#d4d4d4] transition-colors hover:bg-white/[0.06]"
+              style={{ paddingLeft: padding }}
+              aria-expanded={open}
+              aria-label={`${open ? '收起' : '展开'}目录 ${node.name}`}
+              title={node.path}
+            >
+              {open ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#9d9d9d]" aria-hidden />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#9d9d9d]" aria-hidden />
+              )}
+              {open ? (
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#dcb67a]" aria-hidden />
+              ) : (
+                <Folder className="h-3.5 w-3.5 shrink-0 text-[#dcb67a]" aria-hidden />
+              )}
+              <span className="truncate font-medium">{node.name}</span>
+            </button>
+            {open && (
+              <ul role="group" className="m-0 list-none p-0">
+                {renderNodes(node.children, depth + 1)}
+              </ul>
+            )}
+          </li>
+        );
+      }
+      const file = node.file!;
+      const active = file.id === activeId;
+      return (
+        <li key={`file:${file.id}`} role="treeitem" aria-selected={active}>
+          <button
+            type="button"
+            onClick={() => onOpen(file.id)}
+            className={cn(
+              'flex h-7 w-full items-center gap-1.5 pr-2 text-left text-[12.5px] transition-colors',
+              active
+                ? 'bg-[#2d4686] text-white'
+                : 'text-[#c8c8c8] hover:bg-white/[0.06] hover:text-white',
+            )}
+            style={{ paddingLeft: padding + 16 }}
+            aria-label={`打开文件 ${file.path}`}
+            aria-current={active ? 'true' : undefined}
+            title={file.path}
+          >
+            <FileTypeIcon language={file.language} />
+            <span className="truncate">{node.name}</span>
+            {file.streaming && (
+              <Loader2 className="ml-auto h-3 w-3 shrink-0 animate-spin text-[#7fb3ff]" aria-hidden />
+            )}
+          </button>
+        </li>
+      );
+    });
+
+  return (
+    <div
+      className="flex h-full min-h-0 w-[196px] shrink-0 flex-col border-r border-black/50 bg-[#181818]"
+      data-testid="file-tree"
+      aria-label="文件目录树"
+    >
+      <div className="flex shrink-0 items-center gap-1.5 border-b border-black/40 px-2 py-2">
+        <Search className="h-3.5 w-3.5 shrink-0 text-[#8a8a8a]" aria-hidden />
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="搜索文件"
+          aria-label="搜索文件"
+          className="w-full min-w-0 bg-transparent text-[12px] text-[#e0e0e0] outline-none placeholder:text-[#7a7a7a]"
+        />
+      </div>
+      <div className="scroll-dark min-h-0 flex-1 overflow-auto py-1">
+        {visible.length === 0 ? (
+          <p className="px-3 py-4 text-center text-[12px] text-[#8a8a8a]">没有匹配的文件</p>
+        ) : (
+          <ul role="tree" aria-label="工作区文件" className="m-0 list-none p-0">
+            {renderNodes(visible, 0)}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}

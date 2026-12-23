@@ -1,0 +1,460 @@
+# 接口文档 — multiagent-backend
+
+基础地址：`http://127.0.0.1:8080`，全部业务接口位于 `/api` 前缀下。
+请求与响应均为 `application/json; charset=utf-8`；时间字段为 RFC 3339 字符串（UTC）。
+错误统一格式：
+
+```json
+{ "error": { "code": "not_found", "message": "session xxx not found" } }
+```
+
+| HTTP | code | 含义 |
+|------|------|------|
+| 400 | `bad_request` | 参数缺失或取值非法 |
+| 404 | `not_found` | 资源不存在 |
+| 409 | `conflict` | 会话正在运行中，不能重复发起 |
+| 500 | `internal_error` | 数据库等内部错误 |
+
+> 路径参数说明：服务基于 **axum 0.8**，路由路径参数使用 `{id}` 语法（axum 0.8 起不再支持 `:id`）。下文表格统一写作 `/api/projects/{id}` 等形式。
+
+## 1. 数据模型
+
+字段与前端 `app/frontend/src/lib/types.ts` 完全一致（snake_case）。
+
+| 实体 | 字段 |
+|------|------|
+| `Project` | `id, name, description, created_at, updated_at` |
+| `Session` | `id, project_id, title, status(idle\|running\|done), created_at, updated_at` |
+| `Message` | `id, session_id, seq, role(user\|agent\|system), agent_id?, content, status(streaming\|done\|error), kind?(normal\|summary\|dispatch\|activity\|question\|assignment), task_ref?, run_ref?, question?, assignment?, tools?, parent_ref?, created_at` |
+| `Task` | `id, session_id, seq, title, description, assignee_agent_id, status(pending\|in_progress\|done), result?, created_at, updated_at` |
+| `FileArtifact` | `id, session_id, task_id?, agent_id?, name, path, language, size_bytes, summary, content, status(streaming\|done), created_at` |
+| `ProcessStep` | `id, session_id, seq, key(decompose\|dispatch\|execute\|review\|summarize), title, detail, agent_id, status, created_at, updated_at` |
+| `RunRecord` | `id, session_id, file_id?, command, status(running\|success\|failed), output, exit_code?, container_id?, runtime(podman\|docker\|simulated), created_at, finished_at?` |
+| `AgentRole` | `id, name, personName?, role, description, accent, status` |
+
+预置 Agent：`lead`（主控调度 Mike）、`research`（调研）、`writer`（写作）、`coder`（编码 Alex）、`reviewer`（评审）。
+
+说明：
+
+- `kind=activity` 的消息是主控在每轮协作开始时发布的「已处理 N 个步骤」活动卡片，`run_ref` 指向该轮次（与步骤 id `stp_<run_ref>_<key>` 对应），`content` 为空字符串。
+- `kind=question` 的消息是主控在生成草案前的提问卡片，`question` 字段为 JSON 对象，结构同前端 `Clarification`：
+
+```json
+{
+  "prompt": "在生成草案前，还有一个关键点需要与你确认：围绕「…」，初版希望优先交付什么？",
+  "options": [
+    { "id": "opt_runnable", "label": "先做可运行版本 + 设计文档" },
+    { "id": "opt_prototype", "label": "前端原型 + 后端代码" },
+    { "id": "opt_frontend", "label": "只做前端原型" }
+  ],
+  "allow_custom": true,
+  "status": "waiting | answered | skipped | expired",
+  "selected_option_id": "opt_runnable",
+  "custom_text": null,
+  "auto_continue_at": "2026-12-22T08:00:00.000Z"
+}
+```
+
+- `kind=assignment` 的消息是主控 → 子 Agent 的指派卡片，`assignment` 字段为 JSON 对象，结构同前端 `Assignment`：
+
+```json
+{
+  "from": "lead",
+  "to": "coder",
+  "title": "设计前后端一致的数据模型",
+  "detail": "定义项目、会话、消息、任务、文件、过程步骤与流式事件。",
+  "task_ref": "tsk_run_xxx_3",
+  "status": "pending | accepted | done"
+}
+```
+
+- `tools` 字段是消息携带的工具调用列表（`ToolCall[]` JSON），按执行顺序保存；每个工具调用包含 `id, name, action, target, note?, input?, output?, status(running|done|error), started_at, finished_at?`，其中 `input` 为 JSON 文本（展开时展示入参）。
+- `parent_ref` 指向父消息 id：子 Agent 的执行消息嵌套在对应的指派卡片下，前端据此缩进显示并标注「子任务回复」。
+- 队列（`QueuedMessage`）是前端的会话内状态（`localStorage` 持久化），后端不单独建表。
+
+## 2. 接口清单
+
+### 基础
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/` | 服务信息 |
+| GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:latest","sandbox_enabled":true}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`） |
+| GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
+| GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`；`AGUI_ENDPOINT` 取自环境变量（默认空，前端据此使用本地 mock 数据源） |
+
+### 项目 Projects
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/projects` | 项目列表（按 updated_at 倒序） |
+| POST | `/api/projects` | 新建项目 `{name, description?, id?}` → 201（`id` 可选：调用方预先分配时沿用该 id，已存在返回 `409`；缺省由后端生成 `prj_*`） |
+| GET | `/api/projects/{id}` | 项目详情 |
+| PATCH | `/api/projects/{id}` | 更新 `{name?, description?}` |
+| DELETE | `/api/projects/{id}` | 删除项目并级联删除其会话及子表 → 204 |
+| GET | `/api/projects/{id}/sessions` | 项目下的会话列表 |
+
+### 会话 Sessions
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions?project_id=` | 会话列表（可按项目过滤） |
+| POST | `/api/sessions` | 新建会话 `{project_id, title?, id?}` → 201（`id` 可选：调用方预先分配时沿用该 id，已存在返回 `409`；缺省由后端生成 `ses_*`） |
+| GET | `/api/sessions/{id}` | 会话详情 |
+| PATCH | `/api/sessions/{id}` | 更新 `{title?, status?}` |
+| DELETE | `/api/sessions/{id}` | 删除会话及消息/任务/文件/步骤 → 204 |
+| POST | `/api/sessions/{id}/title` | 按首条用户消息生成并持久化会话标题：请求体 `{"prompt?":"..."}`（省略时取会话第一条 `user` 消息），响应 `{"session_id","title","source"}`；无可用消息返回 `400` |
+
+**会话标题规则**：
+
+- **词数口径**：CJK 字符（汉字 / 假名 / 谚文）每个字符计 1 个词；其他语言的连续字母数字串（按空白与标点切分）每个片段计 1 个词；标点不计入词数。
+- **≤ 10 个词**：规范化空白（折叠换行与首尾空白）后直接作为标题，`source = "message"`。
+- **> 10 个词**：调用大模型总结（复用 `LLM_ENABLED` / `LLM_MODEL` 配置，提示词要求「少于 10 个词」），`source = "llm"`；模型未启用或调用失败时回退本地规则（去客套前缀与功能词后取关键词），`source = "fallback"`。
+- **长度约束**：总结与回退生成的标题均 ≤ 9 个词且 ≤ 24 个字符，去掉「标题：」前缀、引号与首尾多余标点；本地回退截断时直接按上限截断，不追加 `…`（与前端 `localTitle` 口径一致）。
+- **自动触发**：`POST /api/ag-ui/sessions/{id}/stream` 与旧版 `/api/sessions/{id}/stream` 在某会话**首条**用户消息落库后自动执行一次（已有用户消息的会话不再重新生成），同步写入 `sessions.title` 并下发 `session_title` 事件；日志输出 `会话标题已生成（source=…）：…`，回退时另输出 `warn`。新建会话仍默认标题「新的协作会话」。
+
+### 消息 Messages
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/messages` | 消息列表（按 seq 升序） |
+| POST | `/api/sessions/{id}/messages` | 新增消息 `{role, agent_id?, content, kind?, task_ref?, run_ref?, question?, assignment?, tools?, parent_ref?}` → 201 |
+| PATCH | `/api/messages/{id}` | 更新 `{content?, status?, kind?, question?, assignment?, tools?, parent_ref?}` |
+| DELETE | `/api/messages/{id}` | 删除消息 → 204 |
+
+### 任务 Tasks
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/tasks` | 任务清单（按 seq 升序） |
+| POST | `/api/sessions/{id}/tasks` | 新增任务 `{title, description?, assignee_agent_id, seq?}` → 201 |
+| PATCH | `/api/tasks/{id}` | 更新 `{title?, description?, assignee_agent_id?, status?, result?}` |
+| DELETE | `/api/tasks/{id}` | 删除任务 → 204 |
+
+### 文件 Files
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/files` | 会话产出文件列表 |
+| POST | `/api/sessions/{id}/files` | 新增文件 `{task_id?, agent_id?, name, path, language?, size_bytes?, summary?, content}` → 201（`status` 固定为 `done`） |
+| GET | `/api/files/{id}` | 文件详情（含 content） |
+| DELETE | `/api/files/{id}` | 删除文件 → 204 |
+
+### 过程步骤 Steps
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/steps` | 五步协作过程（按 seq 升序） |
+| DELETE | `/api/steps/{id}` | 删除步骤 → 204 |
+
+### 运行与终端 Sandbox
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/runs` | 运行历史（`RunRecord[]`，按 `created_at` 升序） |
+| POST | `/api/sessions/{id}/run` | 在会话容器内运行产物：请求体 `{"file_id?","command?"}`，响应 `text/event-stream`，帧为 AG-UI `CUSTOM`：`run_started` → `run_output` × N → `run_finished` |
+| POST | `/api/sessions/{id}/terminal` | 在会话容器内执行一条终端命令：请求体 `{"command"}`，响应 `text/event-stream`，帧为 `terminal_output` × N → `terminal_done` |
+
+- **目标文件**：`file_id` 省略时取会话下第一个 `language=rust` 的产物，否则取最后一个产物；会话没有产物返回 `400`，`file_id` 不存在返回 `404`。
+- **默认命令**：`command` 省略时按文件类型推导，命令使用产物在容器 `/workspace` 下的完整相对路径（与写入路径一致，例如 `docs/调研报告.md`）——`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`。命令超过 400 字符返回 `400`。
+- **容器隔离**：每个会话一个容器（`atoms-sbx-<session_id 字母数字>`），把会话全部文本产物按原始相对路径（保留中文与空格文件名，剔除 `..` 等路径穿越）写入宿主机目录（`SANDBOX_WORKDIR/<session_id>`）并挂载到容器 `/workspace`，以 `--network none`、`--memory`、`--cpus`、`--pids-limit 256` 运行 `sleep infinity`；容器不存在或已停止时自动创建/重建。
+- **运行时回退**：`SANDBOX_RUNTIME=auto` 优先 `podman`、回退 `docker`；都不可用或容器启动失败（例如镜像未拉取）时不报错中断，而是回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧保持一致。
+- **终端校验**：命令不能为空、最多 400 字符；首词需在允许列表内（`ls/cat/pwd/echo/whoami/id/uname/head/tail/wc/grep/find/env/date/tree/file/stat/df/du/free/ps/which/rustc/cargo/node/npm/pnpm/python/python3/go/sqlite3/git`，**不含 `sh`/`bash` 等 shell 解释器**），`; | &` 拆分的每一段首词都校验；包含 `rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式直接返回 `400 {"error":{"code":"bad_request","message":"..."}}`。白名单是「首词级过滤 + 危险模式黑名单 + 容器隔离（`--network none`/`--pids-limit`/`--memory`/`--cpus`）」的多层防护，单用户演示期可接受；面向多人共享环境时应改为命令模板白名单。
+- **超时**：单条命令超过 `SANDBOX_TIMEOUT_MS`（默认 20000 ms）会被终止（`kill` 后再 `wait` 回收子进程），输出追加超时说明，退出码 `124`。
+- **SSE 帧格式**：与 AG-UI 端点一致，单行 `data: {"type":"CUSTOM","name":"<事件名>","value":{...}}\n\n`（不带 `event:` 行），前端可直接用 `AgUiDecoder` 解码；每 15 秒 keep-alive。
+- **落库**：每次运行写入 `run_records`（迁移 `0006_run_records.sql`），开始时 `status=running`，结束后更新为 `success`/`failed`、完整输出、退出码与 `finished_at`；删除会话/项目时级联清理并回收容器。
+
+`run_started` / `run_finished` 的 `value`：`{"run": RunRecord}`；`run_output`：`{"runId","stream":"stdout"|"stderr","delta"}`；`terminal_output`：`{"sessionId","stream","delta"}`；`terminal_done`：`{"sessionId","command","exitCode","runtime"}`。
+
+### 流式协作 SSE
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/sessions/{id}/stream` | 请求体 `{"prompt":"..."}`，响应 `text/event-stream`（旧版内部事件协议，兼容保留） |
+| GET | `/api/sessions/{id}/stream?prompt=...` | 同上，便于 `EventSource` / `curl -N` 直接订阅 |
+| POST | `/api/ag-ui/sessions/{id}/stream` | **AG-UI 1.0 协议端点**：请求体为 `RunAgentInput`，响应为标准 AG-UI SSE 事件流 |
+
+- 会话 `status=running` 时再次调用返回 `409 conflict`。
+- 响应帧格式：`event: <事件名>\ndata: <JSON>\n\n`，每 15 秒发送一次 keep-alive 注释帧。
+- 同一次调用中，`prompt` 会被保存为一条 `user` 消息，随后由主控编排写入其余消息、任务、步骤与文件。
+
+#### 两种编排模式
+
+| 模式 | 触发条件 | 文本来源 |
+|------|----------|----------|
+| 演示编排（默认） | `LLM_ENABLED=false`，或为 `true` 但缺少 `LLM_API_KEY` / 客户端构建失败 | `src/mock.rs` 按用户输入动态生成各阶段文案（不发起外部请求） |
+| 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions` |
+
+两种模式的编排流程、事件与落库一致。真实模型模式下某个阶段调用失败时，会发送**非终止**的 `warning` 事件（`CUSTOM name="warning"`）并在该阶段回退为演示文案，整轮协作继续完成；只有致命错误才发送终止性的 `error` 事件（`RUN_ERROR`），并先把会话状态从 `running` 回收为 `idle`、进行中的任务/步骤回落为 `pending`、流式消息标记为 `error`、流式文件归位为 `done`。`warning` 由前端以非阻塞 toast 轻提示展示，不改变会话状态。请求示例：
+
+```bash
+# 默认：演示编排
+LLM_ENABLED=false cargo run
+
+# 真实模型（任意 OpenAI 兼容服务）
+LLM_ENABLED=true LLM_API_KEY=sk-xxx LLM_BASE_URL=https://api.openai.com/v1 LLM_MODEL=gpt-4o-mini cargo run
+```
+
+#### SSE 事件
+
+| `event` | data 示例 |
+|---------|-----------|
+| `session_status` | `{"type":"session_status","session_id":"ses_x","status":"running"}` |
+| `session_title` | `{"type":"session_title","session_id":"ses_x","title":"Rust React 多智能体协作工","source":"fallback"}`（仅会话首条用户消息时下发；`source` 为 `message` \| `llm` \| `fallback`） |
+| `message_start` | `{"type":"message_start","message":{...Message}}` |
+| `message_delta` | `{"type":"message_delta","message_id":"msg_x","delta":"收到需求"}` |
+| `message_end` | `{"type":"message_end","message_id":"msg_x","kind":"summary"}` |
+| `question_update` | `{"type":"question_update","message_id":"msg_x","question":{...Clarification}}` |
+| `assignment_update` | `{"type":"assignment_update","message_id":"msg_x","assignment":{...Assignment}}` |
+| `tool_update` | `{"type":"tool_update","message_id":"msg_x","tool":{...ToolCall}}` |
+| `step_update` | `{"type":"step_update","step":{...ProcessStep}}` |
+| `task_update` | `{"type":"task_update","task":{...Task}}` |
+| `file_created` | `{"type":"file_created","file":{...FileArtifact}}`（流式产出时 `status=streaming`、`content=""`） |
+| `file_delta` | `{"type":"file_delta","file_id":"fil_x","delta":"## 调研报告\n"}` |
+| `file_update` | `{"type":"file_update","file":{...FileArtifact}}`（收尾时 `status=done`，携带完整 `content`） |
+| `editor_open` | `{"type":"editor_open","session_id":"ses_x","file_id":"fil_x"}`（前端据此在代码面板打开该文件） |
+| `run_started` | `{"type":"run_started","run":{...RunRecord}}`（`status=running`，含 `command`、`container_id`、`runtime`） |
+| `run_output` | `{"type":"run_output","run_id":"run_x","stream":"stdout","delta":"   Compiling ..."}` |
+| `run_finished` | `{"type":"run_finished","run":{...RunRecord}}`（`status=success|failed`，含 `exit_code`、完整 `output`、`finished_at`） |
+| `terminal_output` | `{"type":"terminal_output","session_id":"ses_x","stream":"stdout","delta":"docs/\n"}` |
+| `terminal_done` | `{"type":"terminal_done","session_id":"ses_x","command":"ls","exit_code":0}` |
+| `session_done` | `{"type":"session_done","session_id":"ses_x"}` |
+| `error` | `{"type":"error","message":"...","session_id":"ses_x"}`（仅致命错误，终止事件，之后不再发任何事件；`session_id` 可选，用于前端只收尾出错会话，缺省时按全局收尾） |
+| `warning` | `{"type":"warning","message":"模型调用失败，已回退到演示文案：..."}`（非终止，阶段级失败时下发，运行继续；前端以 toast 轻提示展示） |
+
+事件顺序（两轮协作）：`session_status` → `message_start(user)` → `session_title`（仅首条用户消息）→ 提问卡片 `message_start(kind=question)` → `message_end` → `question_update` → `message_start(activity 卡片)` → `step_update × 5` → 主控拆解消息与 `task_update(pending) × 4` → 分派消息（`kind=dispatch`，含 `@调研 @写作 @编码 @评审`）→ 3 张指派卡片 `message_start(kind=assignment)` + `assignment_update(pending→accepted)` → 子 Agent 消息（`parent_ref` 指向指派卡片）/ `tool_update(running→done)` / 任务状态 / `assignment_update(done)` / 文件流（`file_created(status=streaming)` → `editor_open` → `file_delta` × N → `file_update(status=done)`；调研 Agent 产出 `docs/调研报告.md`、写作 Agent 产出 `docs/协作方案说明.md`、编码 Agent 产出 `rust-backend/src/models.rs`）→ 评审指派卡片与评审消息（`parent_ref` + `tool_update`）→ 评审报告文件流（`docs/评审报告.md`）→ 第二张追问卡片 `message_start(kind=question)` + `question_update`（默认选项「立即修复并复检」）→ 修复轮（任务「修复评审问题并复检」、编码指派卡片、修复消息 `parent_ref` + `tool_update`）→ 复检轮（评审指派卡片、复检消息 `parent_ref` + `tool_update`）→ 汇总消息 → `session_done`。`message_start(activity)` 的 `message.run_ref` 与同轮 `step_update.step.id` 前缀 `stp_<run_ref>_` 一致，提问卡片与指派卡片消息同样带 `run_ref`。
+
+演示模式下的分块节奏：文本按 2–6 字的不等分块输出，分块间隔在 `DEMO_DELAY_MS` 基础上按 50%–130% 浮动，阶段之间穿插 `DEMO_DELAY_MS × 8~20` 的停顿；真实模型模式把模型返回的增量再切成小块按同样节奏推送。
+
+## 3. curl 示例
+
+以下示例假设服务运行在 `http://127.0.0.1:8080`。
+
+### 创建项目 → 创建会话
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/projects \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"AI 多智能体工程","description":"主控调度子 Agent 的协作工作台"}'
+
+curl -s -X POST http://127.0.0.1:8080/api/sessions \
+  -H 'Content-Type: application/json' \
+  -d '{"project_id":"prj_xxx","title":"多智能体协作初版方案"}'
+```
+
+### 发起流式协作（SSE）
+
+```bash
+curl -N -X POST http://127.0.0.1:8080/api/sessions/ses_xxx/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"请设计一个主控 Agent 调度子 Agent 的多智能体协作工作台初版，前端 React，后端 Rust（adk-rust + axum）。"}'
+```
+
+返回片段：
+
+```text
+event: session_status
+data: {"type":"session_status","session_id":"ses_xxx","status":"running"}
+
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","session_id":"ses_xxx","seq":1,"role":"user",...}}
+
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_2","session_id":"ses_xxx","seq":2,"role":"agent","agent_id":"lead","kind":"question","question":{"prompt":"在生成草案前…","options":[...],"status":"waiting",...},...}}
+
+event: question_update
+data: {"type":"question_update","message_id":"msg_2","question":{"status":"answered","selected_option_id":"opt_runnable",...}}
+
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_9","role":"agent","agent_id":"lead","kind":"assignment","assignment":{"from":"lead","to":"coder","title":"实现前后端核心模块","status":"pending"},"parent_ref":null,...}}
+
+event: assignment_update
+data: {"type":"assignment_update","message_id":"msg_9","assignment":{"from":"lead","to":"coder","status":"accepted",...}}
+
+event: tool_update
+data: {"type":"tool_update","message_id":"msg_10","tool":{"id":"tool_xxx","name":"read_file","action":"读取文件","target":"src/lib/types.ts","status":"running",...}}
+
+event: tool_update
+data: {"type":"tool_update","message_id":"msg_10","tool":{"id":"tool_xxx","name":"read_file","action":"读取文件","target":"src/lib/types.ts","status":"done","output":"已读取 158 行…",...}}
+
+event: file_created
+data: {"type":"file_created","file":{"id":"fil_xxx","name":"协作方案说明.md","path":"docs/协作方案说明.md",...}}
+
+event: session_done
+data: {"type":"session_done","session_id":"ses_xxx"}
+```
+
+event: step_update
+data: {"type":"step_update","step":{"id":"stp_run_xxx_decompose","seq":1,"key":"decompose","status":"pending",...}}
+
+event: message_delta
+data: {"type":"message_delta","message_id":"msg_4","delta":"收到需求（已确认：先做"}
+
+event: task_update
+data: {"type":"task_update","task":{"id":"tsk_run_xxx_1","seq":1,"title":"调研背景与约束","status":"pending",...}}
+
+event: file_created
+data: {"type":"file_created","file":{"id":"fil_xxx","name":"调研报告.md","path":"docs/调研报告.md","status":"streaming","content":"",...}}
+
+event: editor_open
+data: {"type":"editor_open","session_id":"ses_xxx","file_id":"fil_xxx"}
+
+event: file_delta
+data: {"type":"file_delta","file_id":"fil_xxx","delta":"# 调研报告\n"}
+
+event: file_update
+data: {"type":"file_update","file":{"id":"fil_xxx","name":"调研报告.md","status":"done","content":"# 调研报告\n…",...}}
+
+event: session_done
+data: {"type":"session_done","session_id":"ses_xxx"}
+```
+
+### 查询结果
+
+```bash
+curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/messages
+curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/tasks
+curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/files
+curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/steps
+```
+
+### 手动维护任务 / 文件
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/sessions/ses_xxx/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"补充接口文档","assignee_agent_id":"writer"}'
+
+curl -s -X PATCH http://127.0.0.1:8080/api/tasks/tsk_xxx \
+  -H 'Content-Type: application/json' \
+  -d '{"status":"done","result":"已完成接口文档"}'
+
+curl -s -X POST http://127.0.0.1:8080/api/sessions/ses_xxx/files \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"README.md","path":"docs/README.md","content":"# 说明","summary":"项目说明"}'
+```
+
+### 删除
+
+```bash
+curl -s -X DELETE http://127.0.0.1:8080/api/sessions/ses_xxx -i   # 204
+curl -s -X DELETE http://127.0.0.1:8080/api/projects/prj_xxx -i   # 204，级联删除
+```
+
+## AG-UI 协议端点（推荐对接方式）
+
+前后端交互统一采用 [AG-UI](https://github.com/ag-ui-protocol/ag-ui) 1.0 协议：一次协作 = 一个 run，服务端以 `text/event-stream` 逐帧输出标准 AG-UI 事件。
+
+### 请求
+
+`POST /api/ag-ui/sessions/{id}/stream`，`Content-Type: application/json`，`Accept: text/event-stream`（缺失 `Accept` 视为 `*/*`；`Accept` 不含可响应类型返回 `406`；`Content-Type` 非 JSON 返回 `415`；请求体非法返回 `400`）。
+
+```json
+{
+  "threadId": "ses_xxx",
+  "runId": "run_xxx",
+  "messages": [
+    { "id": "msg_u1", "role": "user", "content": "帮我做一个多智能体协作工作台，包含前端页面与 Rust 后端接口" }
+  ],
+  "state": {},
+  "tools": [],
+  "context": [],
+  "forwardedProps": {}
+}
+```
+
+- `threadId` 可缺省（默认取路径中的会话 id），`runId` 可缺省（服务端生成）；
+- 提示词取自最后一条 `role=user` 消息的文本（`content` 为字符串或文本 parts），也可用 `forwardedProps.prompt`；
+- 会话 `status=running` 时返回 `409 conflict`；
+- 响应头 `Content-Type: text/event-stream`，SSE 帧形如 `data: {"type":"RUN_STARTED",...}\n\n`，空闲时每 15 秒发送 `: keep-alive` 注释帧；
+- 事件类型与 SSE 编码使用 `ag-ui` crate（`ag_ui::Event`、`ag_ui::axum::SseResponse`）；编排器（演示 / 真实模型两种模式）仍走原有 `EngineEvent` 流程，由 `src/agui.rs` 的 `AgUiMapper` 映射为标准事件。
+
+### 事件类型（标准 AG-UI 1.0）
+
+```bash
+curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
+  -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
+  -d '{"threadId":"ses_xxx","runId":"run_1","messages":[{"id":"m1","role":"user","content":"帮我做一个多智能体协作工作台"}]}'
+```
+
+```text
+data: {"type":"RUN_STARTED","threadId":"ses_xxx","runId":"run_1","protocolVersion":"1.0"}
+
+data: {"type":"TEXT_MESSAGE_START","messageId":"msg_x","role":"assistant","name":"research"}
+
+data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"msg_x","delta":"核心模块已实现"}
+
+data: {"type":"TEXT_MESSAGE_END","messageId":"msg_x"}
+
+data: {"type":"CUSTOM","name":"step_update","value":{"step":{...ProcessStep}}}
+
+data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"type":"success"}}
+```
+
+### AG-UI 事件映射表
+
+内部 `EngineEvent` → AG-UI 事件（由 `src/agui.rs` 的 `AgUiMapper` 完成；所有消息都另外通过 `CUSTOM name="message"` 下发完整 `Message` 对象）：
+
+| 内部事件 / 业务对象 | AG-UI 标准事件 | 补充 `CUSTOM`（`name` / `value`） | 说明 |
+|---|---|---|---|
+| 会话开始（`session_status=running`） | `RUN_STARTED`（`threadId`=会话 id，`runId`） | `session_status`：`{sessionId, status}` | 每轮固定以 `RUN_STARTED` 开场 |
+| 会话标题（`session_title`） | — | `session_title`：`{sessionId, title, source}`（`source`：`message` \| `llm` \| `fallback`） | 仅会话首条用户消息时下发，紧随该条 `message` 之后，早于提问卡片 |
+| 会话结束（`session_done`） | `RUN_FINISHED`（`outcome:{type:"success"}`） | `session_done`：`{sessionId}` | 结束前先补发所有未关闭项的 `*_END` / `STEP_FINISHED` |
+| `error` | `RUN_ERROR`（`message`） | — | 终止事件（仅致命错误），之后不再发任何事件；`AgUiMapper` 终止后丢弃后续事件。前端 `AgUiDecoder` 解码 `RUN_ERROR` 时会补上当前会话 `session_id`，使 `applyEngineEvent` 只收尾出错会话 |
+| `warning` | — | `warning`：`{message}` | 非终止事件，阶段级模型调用失败回退演示文案时下发，运行继续完成 |
+| 用户消息 / `kind=normal\|summary\|dispatch` 文本消息 | `TEXT_MESSAGE_START`（`messageId`,`role`,`name`,`metadata`）→ `TEXT_MESSAGE_CONTENT` × N → `TEXT_MESSAGE_END` | `message`：`{message}`（完整对象，含 `agent_id`/`kind`/`task_ref`/`run_ref`/`parent_ref`） | 流式消息收到首段正文时开启；非流式消息立即 START→CONTENT→END |
+| 提问卡片（`kind=question`）/ 指派卡片（`kind=assignment`）/ 活动卡片（`kind=activity`） | 不发文本流 | `message`：`{message}`（含 `question` / `assignment` 字段） | 卡片类消息无正文，直接由 CUSTOM 下发 |
+| `question_update` | — | `question_update`：`{messageId, question}`（完整 Clarification） | 状态：waiting / answered / skipped / expired |
+| `assignment_update` | — | `assignment_update`：`{messageId, assignment}`（完整 Assignment） | 状态：pending → accepted → done |
+| `tool_update`（running） | `TOOL_CALL_START`（`toolCallId`,`toolCallName`,`parentMessageId`）→ `TOOL_CALL_ARGS`（`delta`=入参 JSON） | `tool_update`：`{messageId, tool}`（完整 ToolCall） | 工具调用前先关闭已打开的文本消息（AG-UI 顺序要求）；`parentMessageId` 为所属 Agent 消息 id |
+| `tool_update`（done / error） | `TOOL_CALL_END` → `TOOL_CALL_RESULT`（`messageId`=`{toolId}_result`,`content`=输出） | `tool_update`：`{messageId, tool}` | `CUSTOM` 先于标准事件下发，携带 `status`/`action`/`target`/`note`/`input`/`output` |
+| `step_update`（`in_progress`） | `STEP_STARTED`（`stepName`=`<key>:<title>`） | `step_update`：`{step}`（完整 ProcessStep） | 步骤进行中 |
+| `step_update`（`done`） | `STEP_FINISHED`（`stepName`） | `step_update`：`{step}` | 步骤完成 |
+| `step_update`（`pending`） | — | `step_update`：`{step}` | 仅下发初始化状态 |
+| `task_update` | — | `task_update`：`{task}`（完整 Task） | 任务新增 / 状态变更 |
+| `file_created` | — | `file_created`：`{file}`（完整 FileArtifact） | 产出文件（流式产出时 `status=streaming`，内容随后由 `file_delta` 追加） |
+| `file_delta` | — | `file_delta`：`{fileId, delta}` | 文件内容增量，前端追加到对应文件并刷新代码面板 |
+| `file_update` | — | `file_update`：`{file}`（完整 FileArtifact） | 文件收尾 / 状态变更（`status=done`，含完整 `content`） |
+| `editor_open` | — | `editor_open`：`{sessionId, fileId}` | 请求前端在代码面板打开并聚焦该文件 |
+| `run_started`（运行接口直接下发） | — | `run_started`：`{run}`（完整 RunRecord） | `POST /api/sessions/{id}/run` 的首帧 |
+| `run_output`（运行接口直接下发） | — | `run_output`：`{runId, stream, delta}` | 运行输出增量（stdout / stderr） |
+| `run_finished`（运行接口直接下发） | — | `run_finished`：`{run}`（含 `exit_code`、完整 `output`、`finished_at`） | 运行结束帧 |
+| `terminal_output`（终端接口直接下发） | — | `terminal_output`：`{sessionId, stream, delta}` | 终端输出增量 |
+| `terminal_done`（终端接口直接下发） | — | `terminal_done`：`{sessionId, command, exitCode, runtime}` | 终端命令结束帧（含退出码） |
+| 队列消息（前端 `QueueBar`） | — | — | 纯前端本地状态，不经过 AG-UI |
+
+说明：
+
+- **顺序规则**：一条文本消息只开启一次；`TOOL_CALL_START` 之前必先发 `TEXT_MESSAGE_END`；同一 `toolCallId` 先 `TOOL_CALL_START` → `TOOL_CALL_ARGS` → `TOOL_CALL_END` → `TOOL_CALL_RESULT`；`RUN_FINISHED` / `RUN_ERROR` 前必须关闭所有已开启的消息、工具调用与步骤。
+- **提问卡片**：后端编排不等待前端交互，按默认选项自动继续并下发 `question_update(status=answered)`；客户端可自行以 `question_update` 覆盖交互状态（前端 mock 数据源即如此）。
+- **CUSTOM 扩展**：AG-UI 规范允许应用自定义事件（`CUSTOM {name, value}`），通用客户端可忽略；本项目前端适配层（`src/lib/agui.ts`）同时识别标准事件与这些 `CUSTOM` 事件。
+- 旧的 `POST /api/sessions/{id}/stream`（`event: <type>\ndata: <EngineEvent JSON>`）保留兼容，内部逻辑与 AG-UI 端点共用同一编排器。
+
+### 关于 `adk-rust` 与 `ag-ui`
+
+- 核对结论：**`adk-rust 3.0.0`（含 `adk-server` / `adk-core`）没有 AG-UI 特性或模块**——本地源码与 crates.io 特性列表都只有 A2A / MCP / webhook 等，未发现 ag-ui 相关 Cargo feature 或类型；`adk-ui` 是 Agent 绘制 UI 的图表目录，也不是 AG-UI 协议。
+- 因此协议层改用 crates.io 上的独立 Rust SDK **`ag-ui 1.0.0`**（crate 名 `ag-ui`，lib 名 `ag_ui`，edition 2024，MIT）：`Cargo.toml` 中 `ag-ui = { version = "1.0", features = ["axum"] }`。
+- axum 0.8 集成方式：`ag_ui::axum::{SseResponse, AgUiInput}`。本端点采用「手写 handler + `SseResponse::stream(impl Stream<Item = ag_ui::Event>)`」——先用 `AgUiInput` 提取 `RunAgentInput`（自动做 Content-Type / JSON 校验与 `400/413/415/406` 拒绝），再调用 `SseResponse::negotiate(accept)` 协商 `text/event-stream`，最后 `keep_alive(Duration::from_secs(15)).stream(事件流)` 输出 SSE。`SseResponse` 内部用 axum 自己的 `Sse` 做帧封装，事件 JSON 由 `SseFormatter` 生成单行 `data: {...}`。没有使用 `RouterExt::route_agui`（它要求 `impl ag_ui::server::Agent` 且没有 axum `State` 注入，本项目的会话校验、数据库与 LLM 客户端在 `AppState` 中，因此手写 handler 更直接）。
+
+### 关于容器沙箱（adk-rust 能力核实）
+
+- 核实结论：`adk-rust 3.0.0` 的 `full` 特性档包含 `sandbox` / `code` / `code-tools`，其中 `adk-code 3.0.0` 的 `docker` 特性依赖 `bollard ^0.18`（另有 `embedded-js` / `embedded-python` / `vertex-sandbox`）；**没有独立的 `terminal` feature**，终端能力属于 `harness` / `harness-kernel` 的 sandboxed shell（`enterprise` / `full` 档）。当前工程只启用 `openai` 特性，且这一层没有面向「会话级容器 + 交互式终端」的稳定 API 文档，因此直接封装 `podman` / `docker` CLI（`tokio::process::Command`），**零新依赖**；容器运行时不可用时回退「模拟运行」，接口与事件保持一致。
+- 如果后续希望改用 Rust 原生 Docker API，可引入 `bollard`（最新 `0.22.0`）替换 `rust-backend/src/sandbox.rs` 里的 CLI 调用，路由层与事件协议无需改动。
+
+## 4. 前端对接说明
+
+前端的流式交互统一经过 AG-UI 适配层：
+
+- `src/lib/agui.ts`：AG-UI 事件类型、`AgUiDecoder`（AG-UI 事件 → 现有 `EngineEvent`，供 `applyEngineEvent` 消费）、`MockAgUiEncoder`（把演示脚本的 `EngineEvent` 编码为标准 AG-UI 事件）；文件流事件同样走 CUSTOM：`file_created` / `file_delta` / `file_update` / `editor_open`（`value` 的键为 camelCase：`fileId`、`sessionId`）；会话标题走 `CUSTOM name="session_title"`（`value`：`{sessionId, title, source}`），`applyEngineEvent` 据此更新会话标题与侧栏/页头；
+- `src/lib/sessionTitle.ts`：前端会话标题规则（与后端 `title.rs` 同口径）；`src/lib/aguiClient.ts` 在本地 mock 路径下对会话首条用户消息先经 `generateSessionTitle`（默认 `mockSummarize` 延迟 300ms）生成标题并发出 `session_title`，再进入演示脚本；远端模式由后端自动生成并随流下发；
+- `src/lib/aguiClient.ts`：`runAgUiSession` —— 配置了端点时 `POST RunAgentInput` 并解析 SSE 帧；否则使用「本地 mock AG-UI 事件流」（演示脚本 → 编码 → 解码 → UI），保证无后端时 Preview 完整可用；
+- 切换开关：在 `/api/config` 返回 `AGUI_ENDPOINT` 或构建时设置 `VITE_AGUI_ENDPOINT=http://127.0.0.1:8080/api/ag-ui` 即可直连本后端；留空则用 mock。
+
+切换真实后端时：
+
+1. 前端 `src/lib/remoteData.ts` 已封装下表全部 REST 读写，远端模式下 `WorkspaceProvider` 启动即探测 `GET /api/health` 并拉取 `GET /api/projects`、`GET /api/sessions` 写入本地状态；
+2. `runAgUiSession` 在远端模式下发送 `POST {endpoint}/sessions/{id}/stream`，`AgUiDecoder` 把事件交给同一个 `applyEngineEvent`（含 `question_update`、`assignment_update`、`tool_update`）；
+3. 进入会话（或刷新）时通过 `GET /api/sessions/{id}/{messages,tasks,files,steps,runs}` 恢复完整历史（`?new=1` 待发起协作的新会话跳过，避免覆盖待发送的用户消息）；
+4. 后端演示编排的提问卡片会自动以默认选项继续（`question_update.status = "answered"`），前端收到后直接展示为已确认状态；队列消息由前端在本轮结束后逐条发起新的 run 请求。
+5. 远端模式下新建项目 / 会话会带上本地生成的 `id` 调用 `POST /api/projects`、`POST /api/sessions`，后端沿用该 id，保证前后端记录一致；`user` 消息与 `running` 状态由流式端点统一落库，前端不重复 `POST /messages` 或提前 `PATCH status`（避免与流式端点的 `409` 校验冲突）。
+6. 远端不可用（探测失败、超时、非 2xx）时前端回退本地 mock / `localStorage`，显示「后端不可用，已回退本地演示」提示条与 toast，TTL 内不再重复请求远端；`VITE_REMOTE_DATA=0` 可强制关闭远端数据层，`VITE_REMOTE_DATA=1` 可在无 `AGUI_ENDPOINT` 时按 `API_BASE_URL` 显式开启。

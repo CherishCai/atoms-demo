@@ -1,0 +1,187 @@
+import { useEffect, useRef } from 'react';
+import { ArrowUp, AudioLines, Check, ChevronDown, ListPlus, Plus, Square } from 'lucide-react';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { cn } from '@/lib/utils';
+
+interface ComposerProps {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  onStop?: () => void;
+  running?: boolean;
+  disabled?: boolean;
+  compact?: boolean;
+  /** While a run is active, submitted text joins the session queue instead of sending at once. */
+  queueMode?: boolean;
+  onQueue?: () => void;
+  onAttach?: () => void;
+  onVoice?: () => void;
+  onSingleAgent?: () => void;
+}
+
+/**
+ * Prompt card shared by the home hero and the session footer.
+ * Enter or Cmd/Ctrl+Enter sends; the send button turns into Stop while a run is active.
+ */
+export function Composer({
+  value,
+  onChange,
+  onSubmit,
+  onStop,
+  running = false,
+  disabled = false,
+  compact = false,
+  queueMode = false,
+  onQueue,
+  onAttach,
+  onVoice,
+  onSingleAgent,
+}: ComposerProps) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, compact ? 132 : 220)}px`;
+  }, [value, compact]);
+
+  const canSend = value.trim().length > 0 && !running && !disabled;
+  const canQueue = value.trim().length > 0 && queueMode && !!onQueue;
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
+      if (e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      if (canSend) onSubmit();
+      else if (canQueue) onQueue?.();
+    }
+  };
+
+  return (
+    <div
+      className={cn(
+        'border border-line bg-surface transition-shadow focus-within:border-ink/25',
+        compact ? 'rounded-2xl' : 'hero-card-shadow rounded-[24px]',
+      )}
+    >
+      <label className="sr-only" htmlFor={compact ? 'composer-compact' : 'composer-home'}>
+        输入你的需求
+      </label>
+      <textarea
+        id={compact ? 'composer-compact' : 'composer-home'}
+        ref={ref}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={handleKeyDown}
+        rows={1}
+        disabled={disabled}
+        placeholder={
+          queueMode
+            ? '按 Return 将消息加入队列'
+            : '描述你想完成的任务，例如：帮我设计一个多智能体协作工作台初版…'
+        }
+        className={cn(
+          'block w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-ink placeholder:text-ink-muted/70 focus:outline-none disabled:opacity-60 scroll-thin',
+          compact ? 'px-4 pt-3' : 'px-5 pt-5 text-[15px]',
+        )}
+      />
+
+      <div className={cn('flex items-center gap-1.5', compact ? 'px-3 pb-2.5 pt-1' : 'px-3.5 pb-3.5 pt-2')}>
+        <button
+          type="button"
+          onClick={onAttach}
+          className="flex h-8 w-8 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-secondary hover:text-ink"
+          aria-label="添加附件"
+        >
+          <Plus className="h-4 w-4" aria-hidden />
+        </button>
+
+        <div className="ml-auto flex items-center gap-1.5">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className="inline-flex h-8 items-center gap-1 rounded-full border border-line px-3 text-[12.5px] font-semibold text-ink transition-colors hover:bg-secondary"
+              >
+                多智能体调度
+                <ChevronDown className="h-3.5 w-3.5 text-ink-muted" aria-hidden />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56 rounded-xl border-line bg-surface">
+              <DropdownMenuLabel className="text-[11.5px] font-medium text-ink-muted">
+                协作模式
+              </DropdownMenuLabel>
+              <DropdownMenuItem className="gap-2 text-[13px] focus:bg-secondary">
+                <Check className="h-3.5 w-3.5 text-brand" aria-hidden />
+                <div className="flex flex-col">
+                  <span className="font-semibold text-ink">多智能体调度</span>
+                  <span className="text-[11.5px] text-ink-muted">主控拆解 → 分派 → 评审 → 汇总</span>
+                </div>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className="gap-2 text-[13px] focus:bg-secondary"
+                onSelect={() => onSingleAgent?.()}
+              >
+                <span className="h-3.5 w-3.5" aria-hidden />
+                <div className="flex flex-col">
+                  <span className="font-semibold text-ink">单 Agent 模式</span>
+                  <span className="text-[11.5px] text-ink-muted">即将上线</span>
+                </div>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <button
+            type="button"
+            onClick={onVoice}
+            className="flex h-8 w-8 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-secondary hover:text-ink"
+            aria-label="语音输入"
+          >
+            <AudioLines className="h-4 w-4" aria-hidden />
+          </button>
+
+          {running ? (
+            <>
+              {canQueue && (
+                <button
+                  type="button"
+                  onClick={onQueue}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-ink px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand"
+                  aria-label="将消息加入队列"
+                >
+                  <ListPlus className="h-3.5 w-3.5" aria-hidden />
+                  加入队列
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onStop}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-ink text-white transition-colors hover:bg-brand"
+                aria-label="停止本轮协作"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" aria-hidden />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={onSubmit}
+              disabled={!canSend}
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-ink text-white transition-colors hover:bg-brand disabled:cursor-not-allowed disabled:bg-ink disabled:text-white disabled:opacity-35"
+              aria-label="发送需求"
+            >
+              <ArrowUp className="h-4 w-4" aria-hidden />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,248 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { describe, expect, it, vi } from 'vitest';
+import SessionPage from '@/pages/SessionPage';
+import HomePage from '@/pages/HomePage';
+import { WorkspaceProvider } from '@/lib/workspace';
+import { ComingSoonProvider } from '@/components/common/ComingSoon';
+
+function renderSession(path = '/sessions/ses_demo') {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <WorkspaceProvider>
+        <ComingSoonProvider>
+          <Routes>
+            <Route path="/sessions/:sessionId" element={<SessionPage />} />
+          </Routes>
+        </ComingSoonProvider>
+      </WorkspaceProvider>
+    </MemoryRouter>,
+  );
+}
+
+describe('SessionPage integration', () => {
+  it('renders the seeded session timeline, tasks, files and steps', () => {
+    renderSession();
+    expect(screen.getByRole('heading', { name: '多智能体协作初版方案' })).toBeInTheDocument();
+    expect(screen.getAllByText('AI 多智能体工程').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('已完成').length).toBeGreaterThan(0);
+    expect(screen.getByText(/初版方案已完成汇总/)).toBeInTheDocument();
+    expect(screen.getByText('信息架构梳理完成：页面采用「首页输入 → 会话工作台」两段式；会话页由对话流、过程步骤、任务与文件面板组成，核心流程可完整走通。')).toBeInTheDocument();
+    const assignmentCards = screen.getAllByTestId('assignment-card');
+    expect(assignmentCards.length).toBeGreaterThan(0);
+    expect(assignmentCards[0]).toHaveAttribute('data-assignment-status', 'done');
+    // task / file tabs
+    fireEvent.click(screen.getByRole('tab', { name: /任务/ }));
+    expect(screen.getAllByText('梳理信息架构与交互范围').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('tab', { name: /文件/ }));
+    expect(screen.getAllByText('调研报告.md').length).toBeGreaterThan(0);
+  });
+
+  it('shows the empty state for a missing session', () => {
+    renderSession('/sessions/does_not_exist');
+    expect(screen.getByText('会话不存在或已被删除')).toBeInTheDocument();
+  });
+
+  it('opens a file in the code panel, runs it, then uses the terminal and fullscreen', async () => {
+    renderSession();
+    fireEvent.click(screen.getByRole('tab', { name: /文件/ }));
+    fireEvent.click(screen.getByRole('button', { name: '在代码面板打开 调研报告.md' }));
+
+    const codePanel = await screen.findByTestId('code-panel');
+    expect(within(codePanel).getByRole('tab', { name: /调研报告.md/ })).toBeInTheDocument();
+
+    // Run the file: sandbox dock appears and the mock stream finishes successfully.
+    fireEvent.click(within(codePanel).getByRole('button', { name: '运行当前文件' }));
+    const dock = await screen.findByTestId('sandbox-dock');
+    expect(within(dock).getByRole('tab', { name: /运行输出/ })).toHaveAttribute('aria-selected', 'true');
+    await waitFor(
+      () => expect(screen.getByTestId('run-status')).toHaveTextContent('运行成功 · 退出码 0'),
+      { timeout: 6000 },
+    );
+    expect(screen.getByTestId('run-sandbox')).toHaveTextContent('Podman 容器');
+    expect(screen.getByTestId('run-output')).toHaveTextContent('调研报告.md');
+
+    // Switch to terminal and run a command.
+    fireEvent.click(within(dock).getByRole('tab', { name: /终端/ }));
+    const input = await screen.findByLabelText('终端命令输入');
+    fireEvent.change(input, { target: { value: 'ls' } });
+    fireEvent.click(screen.getByRole('button', { name: '执行命令' }));
+    await waitFor(
+      () => expect(screen.getByTestId('terminal-output')).toHaveTextContent('docs/调研报告.md'),
+      { timeout: 6000 },
+    );
+
+    // Fullscreen toggle and Esc.
+    fireEvent.click(screen.getByRole('button', { name: '全屏显示' }));
+    expect(screen.getByTestId('sandbox-dock')).toHaveAttribute('data-fullscreen', 'true');
+    expect(screen.getByTestId('terminal-panel')).toHaveAttribute('data-fullscreen', 'true');
+    expect(screen.getByText('全屏模式 · 按 Esc 退出')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() =>
+      expect(screen.getByTestId('sandbox-dock')).toHaveAttribute('data-fullscreen', 'false'),
+    );
+
+    // Clear terminal and collapse the dock.
+    fireEvent.click(screen.getByRole('button', { name: '清屏' }));
+    expect(screen.getByTestId('terminal-output')).toHaveTextContent('已连接到会话沙箱容器');
+    fireEvent.click(screen.getByRole('button', { name: '收起运行与终端面板' }));
+    await waitFor(() => expect(screen.queryByTestId('sandbox-dock')).not.toBeInTheDocument());
+  });
+
+  it('opens the terminal from the header button and persists terminal lines on close', async () => {
+    renderSession();
+    const timeline = screen.getByLabelText('会话消息时间线');
+    expect(timeline.parentElement).not.toHaveClass('hidden');
+    const headerBtn = screen.getByRole('button', { name: '打开终端' });
+    fireEvent.click(headerBtn);
+    expect(await screen.findByTestId('terminal-panel')).toBeInTheDocument();
+    // The dock takes over the column: the timeline yields while the terminal is open.
+    const dock = screen.getByTestId('sandbox-dock');
+    expect(dock).toHaveAttribute('data-dock-layout', 'fill');
+    expect(dock.className).toContain('flex-1');
+    expect(timeline.parentElement).toHaveClass('hidden');
+    fireEvent.change(screen.getByLabelText('终端命令输入'), { target: { value: 'pwd' } });
+    fireEvent.click(screen.getByRole('button', { name: '执行命令' }));
+    await waitFor(() => expect(screen.getByTestId('terminal-output')).toHaveTextContent('/workspace'), {
+      timeout: 6000,
+    });
+    fireEvent.click(screen.getByRole('button', { name: '关闭终端' }));
+    await waitFor(() => expect(screen.queryByTestId('terminal-panel')).not.toBeInTheDocument());
+    expect(timeline.parentElement).not.toHaveClass('hidden');
+  });
+
+  it('sets the session title from the first user message in the composer', async () => {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <WorkspaceProvider>
+          <ComingSoonProvider>
+            <Routes>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/sessions/:sessionId" element={<SessionPage />} />
+            </Routes>
+          </ComingSoonProvider>
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+    const input = document.querySelector('#composer-home') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '做一个工作台' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送需求' }));
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('做一个工作台'),
+    );
+  });
+
+  it('opens the narrow-view info panel as the single switcher and fills the content area', async () => {
+    renderSession();
+    const switcher = screen.getByRole('group', { name: '信息面板切换' });
+    const timelineWrap = screen.getByLabelText('会话消息时间线').parentElement!;
+    expect(timelineWrap).not.toHaveClass('max-xl:hidden');
+
+    // The header switcher is the only tab entry for the narrow drawer: its panel has no tab row of its own.
+    fireEvent.click(within(switcher).getByRole('button', { name: '过程 5' }));
+    const panel = await screen.findByTestId('mobile-info-panel');
+    expect(panel).toHaveClass('flex-1');
+    expect(panel.className).not.toContain('max-h-[46vh]');
+    expect(panel.querySelectorAll('[role="tab"]')).toHaveLength(0);
+    expect(within(panel).getByText('协作进度')).toBeInTheDocument();
+    expect(timelineWrap).toHaveClass('max-xl:hidden');
+    expect(within(switcher).getByRole('button', { name: '过程 5' })).toHaveAttribute('aria-expanded', 'true');
+
+    // Switching to another key swaps the content; clicking the active key closes the drawer and restores the timeline.
+    fireEvent.click(within(switcher).getByRole('button', { name: '任务 5' }));
+    expect(await screen.findByLabelText('任务清单')).toBeInTheDocument();
+    expect(within(switcher).getByRole('button', { name: '过程 5' })).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(within(switcher).getByRole('button', { name: '任务 5' }));
+    await waitFor(() => expect(screen.queryByTestId('mobile-info-panel')).not.toBeInTheDocument());
+    expect(timelineWrap).not.toHaveClass('max-xl:hidden');
+
+    // Opening the terminal takes over the content area and closes the narrow drawer.
+    fireEvent.click(within(switcher).getByRole('button', { name: '文件 4' }));
+    expect(await screen.findByTestId('mobile-info-panel')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '打开终端' }));
+    await waitFor(() => expect(screen.queryByTestId('mobile-info-panel')).not.toBeInTheDocument());
+    expect(screen.getByTestId('sandbox-dock')).toBeInTheDocument();
+  });
+
+  it('exports the session as Markdown and JSON downloads from the header menu', async () => {
+    const created: Blob[] = [];
+    const createObjectURL = vi.fn((blob: Blob) => {
+      created.push(blob);
+      return 'blob:session-export';
+    });
+    const revokeObjectURL = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    Object.assign(URL, { createObjectURL, revokeObjectURL });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      renderSession();
+      const trigger = screen.getByRole('button', { name: '导出会话' });
+      // Radix opens the menu on pointerdown (button 0) or keyboard Enter.
+      fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: 'mouse' });
+      const markdownItem = await screen.findByRole('menuitem', { name: /导出为 Markdown/ });
+      expect(markdownItem).toBeInTheDocument();
+      fireEvent.click(markdownItem);
+
+      await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+      const mdAnchor = click.mock.instances[0] as HTMLAnchorElement;
+      expect(mdAnchor.download).toBe('多智能体协作初版方案.md');
+      expect(await created[0].text()).toContain('# 多智能体协作初版方案');
+      expect(await created[0].text()).toContain('docs/调研报告.md');
+
+      fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: 'mouse' });
+      const jsonItem = await screen.findByRole('menuitem', { name: /导出为 JSON/ });
+      fireEvent.click(jsonItem);
+
+      await waitFor(() => expect(click).toHaveBeenCalledTimes(2));
+      const jsonAnchor = click.mock.instances[1] as HTMLAnchorElement;
+      expect(jsonAnchor.download).toBe('多智能体协作初版方案.json');
+      const parsed = JSON.parse(await created[1].text());
+      expect(parsed.session.id).toBe('ses_demo');
+      expect(parsed.files).toHaveLength(4);
+      expect(parsed.tasks).toHaveLength(5);
+    } finally {
+      click.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  });
+
+  it('shows the code panel when a tool call detail is opened from the timeline', async () => {
+    renderSession();
+    const toolBtn = screen.getAllByRole('button', { name: /查看 检索资料 需求关键词 详情/ })[0];
+    fireEvent.click(toolBtn);
+    const codePanel = await screen.findByTestId('code-panel');
+    expect(codePanel).toHaveTextContent('工具调用详情 · search_notes');
+    expect(codePanel).toHaveTextContent('"scope": "docs/**"');
+  });
+
+  it('shows a fallback notice and keeps the demo running when the remote backend is unreachable', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
+    try {
+      renderSession();
+      const composer = document.querySelector('#composer-compact') as HTMLTextAreaElement;
+      fireEvent.change(composer, { target: { value: '帮我做一个数据看板' } });
+      fireEvent.click(screen.getByRole('button', { name: '发送需求' }));
+
+      const notice = await screen.findByTestId('backend-fallback-notice');
+      expect(notice).toHaveTextContent('后端不可用，已回退本地演示');
+      expect(notice).toHaveTextContent('Failed to fetch');
+      expect(fetchSpy).toHaveBeenCalled();
+
+      // The mock run took over instead of stalling: the session switches to running.
+      await waitFor(() => expect(screen.getAllByText('协作中').length).toBeGreaterThan(0), {
+        timeout: 4000,
+      });
+
+      // The notice can be dismissed.
+      fireEvent.click(screen.getByRole('button', { name: '关闭回退提示' }));
+      expect(screen.queryByTestId('backend-fallback-notice')).not.toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+});

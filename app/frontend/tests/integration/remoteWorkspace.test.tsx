@@ -1,0 +1,364 @@
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ReactNode } from 'react';
+import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
+import { resetRemoteState } from '@/lib/remoteData';
+import SessionPage from '@/pages/SessionPage';
+import { ComingSoonProvider } from '@/components/common/ComingSoon';
+import type {
+  FileArtifact,
+  Message,
+  ProcessStep,
+  Project,
+  RunRecord,
+  Session,
+  Task,
+} from '@/lib/types';
+
+const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+const ts = '2026-01-01T00:00:00.000Z';
+
+const project: Project = {
+  id: 'prj_remote',
+  name: '远端项目',
+  description: '来自后端',
+  created_at: ts,
+  updated_at: ts,
+};
+
+const session: Session = {
+  id: 'ses_remote',
+  project_id: 'prj_remote',
+  title: '远端会话标题',
+  status: 'done',
+  created_at: ts,
+  updated_at: ts,
+};
+
+const message: Message = {
+  id: 'msg_remote_1',
+  session_id: 'ses_remote',
+  seq: 1,
+  role: 'user',
+  content: '远端历史消息',
+  status: 'done',
+  created_at: ts,
+};
+
+const task: Task = {
+  id: 'tsk_remote_1',
+  session_id: 'ses_remote',
+  seq: 1,
+  title: '远端调研任务',
+  description: '',
+  assignee_agent_id: 'research',
+  status: 'done',
+  created_at: ts,
+  updated_at: ts,
+};
+
+const file: FileArtifact = {
+  id: 'fil_remote_1',
+  session_id: 'ses_remote',
+  name: '远端报告.md',
+  path: 'docs/远端报告.md',
+  language: 'markdown',
+  size_bytes: 10,
+  summary: '远端文件',
+  content: '# 远端报告',
+  status: 'done',
+  created_at: ts,
+};
+
+const step: ProcessStep = {
+  id: 'stp_run_remote_1_decompose',
+  session_id: 'ses_remote',
+  seq: 1,
+  key: 'decompose',
+  title: '主控拆解',
+  detail: '',
+  agent_id: 'lead',
+  status: 'done',
+  created_at: ts,
+  updated_at: ts,
+};
+
+const run: RunRecord = {
+  id: 'run_remote_1',
+  session_id: 'ses_remote',
+  command: 'ls',
+  status: 'success',
+  output: 'docs/远端报告.md\n',
+  exit_code: 0,
+  runtime: 'simulated',
+  created_at: ts,
+  finished_at: ts,
+};
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+interface BackendState {
+  projects: Project[];
+  sessions: Session[];
+  healthy: boolean;
+}
+
+/** Minimal in-memory REST backend mirroring rust-backend routes. */
+function mockBackend(initial: Partial<BackendState> = {}) {
+  const state: BackendState = {
+    projects: initial.projects ?? [],
+    sessions: initial.sessions ?? [],
+    healthy: initial.healthy ?? true,
+  };
+  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const path = url.pathname;
+    calls.push({ method, path, body });
+
+    if (path === '/api/health') {
+      return state.healthy
+        ? json({ status: 'ok', service: 'multiagent-backend' })
+        : json({ error: { code: 'internal_error', message: 'down' } }, 500);
+    }
+    if (path === '/api/projects' && method === 'GET') return json(state.projects);
+    if (path === '/api/projects' && method === 'POST') {
+      const created: Project = {
+        id: (body?.id as string) ?? 'prj_generated',
+        name: body?.name as string,
+        description: (body?.description as string) ?? '',
+        created_at: ts,
+        updated_at: ts,
+      };
+      state.projects = [created, ...state.projects];
+      return json(created, 201);
+    }
+    if (path.startsWith('/api/projects/') && method === 'PATCH') {
+      const id = path.split('/').pop()!;
+      const current = state.projects.find((p) => p.id === id)!;
+      const updated = { ...current, ...(body as Partial<Project>) };
+      state.projects = state.projects.map((p) => (p.id === id ? updated : p));
+      return json(updated);
+    }
+    if (path.startsWith('/api/projects/') && method === 'DELETE') {
+      const id = path.split('/').pop()!;
+      state.projects = state.projects.filter((p) => p.id !== id);
+      state.sessions = state.sessions.filter((s) => s.project_id !== id);
+      return new Response(null, { status: 204 });
+    }
+    if (path === '/api/sessions' && method === 'GET') return json(state.sessions);
+    if (path === '/api/sessions' && method === 'POST') {
+      const created: Session = {
+        id: (body?.id as string) ?? 'ses_generated',
+        project_id: body?.project_id as string,
+        title: (body?.title as string) ?? '新的协作会话',
+        status: 'idle',
+        created_at: ts,
+        updated_at: ts,
+      };
+      state.sessions = [created, ...state.sessions];
+      return json(created, 201);
+    }
+    if (path.startsWith('/api/sessions/') && method === 'PATCH') {
+      const id = path.split('/').pop()!;
+      const current = state.sessions.find((s) => s.id === id)!;
+      const updated = { ...current, ...(body as Partial<Session>) };
+      state.sessions = state.sessions.map((s) => (s.id === id ? updated : s));
+      return json(updated);
+    }
+    if (path.startsWith('/api/sessions/') && method === 'DELETE') {
+      const id = path.split('/').pop()!;
+      state.sessions = state.sessions.filter((s) => s.id !== id);
+      return new Response(null, { status: 204 });
+    }
+    if (path === '/api/sessions/ses_remote/messages') return json([message]);
+    if (path === '/api/sessions/ses_remote/tasks') return json([task]);
+    if (path === '/api/sessions/ses_remote/files') return json([file]);
+    if (path === '/api/sessions/ses_remote/steps') return json([step]);
+    if (path === '/api/sessions/ses_remote/runs') return json([run]);
+    if (path.endsWith('/messages') || path.endsWith('/tasks') || path.endsWith('/files')) {
+      return json([]);
+    }
+    if (path.endsWith('/steps') || path.endsWith('/runs')) return json([]);
+    return json({ error: { code: 'not_found', message: `unhandled ${method} ${path}` } }, 404);
+  });
+  return { state, calls, spy };
+}
+
+const wrapper = ({ children }: { children: ReactNode }) => (
+  <WorkspaceProvider>{children}</WorkspaceProvider>
+);
+
+describe('remote workspace data layer', () => {
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('hydrates projects and sessions from the backend on mount', async () => {
+    const { state } = mockBackend({ projects: [project], sessions: [session] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    expect(result.current.state.projects.map((p) => p.id)).toEqual([project.id]);
+    expect(result.current.state.sessions.map((s) => s.id)).toEqual([session.id]);
+    expect(result.current.state.active_project_id).toBe(project.id);
+    expect(result.current.remoteFallback).toBeNull();
+    expect(state.projects).toHaveLength(1);
+  });
+
+  it('keeps local seed state and notifies fallback when the backend is unreachable', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new TypeError('Failed to fetch'));
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    expect(result.current.remoteFallback).toBe('Failed to fetch');
+    // The local seed workspace stays intact and usable.
+    expect(result.current.state.projects[0].id).toBe('prj_demo');
+    expect(result.current.state.sessions[0].id).toBe('ses_demo');
+
+    // While degraded, writes stay local and do not hit the network again.
+    const callsBefore = fetchSpy.mock.calls.length;
+    act(() => {
+      result.current.createProject('离线项目', '');
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchSpy.mock.calls.length).toBe(callsBefore);
+    expect(result.current.state.projects.some((p) => p.name === '离线项目')).toBe(true);
+
+    act(() => result.current.dismissRemoteFallback());
+    expect(result.current.remoteFallback).toBeNull();
+  });
+
+  it('writes new projects and sessions to the backend and keeps ids aligned', async () => {
+    const backend = mockBackend();
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    let createdProjectId = '';
+    let createdSessionId = '';
+    act(() => {
+      const created = result.current.createProject('远端创建的项目', '说明');
+      createdProjectId = created.id;
+      const createdSession = result.current.createSession(created.id, '新的协作会话', 'idle');
+      createdSessionId = createdSession.id;
+    });
+
+    await waitFor(() => {
+      expect(backend.state.sessions.some((s) => s.id === createdSessionId)).toBe(true);
+    });
+    expect(backend.state.projects.some((p) => p.id === createdProjectId)).toBe(true);
+
+    const postProject = backend.calls.find(
+      (c) => c.method === 'POST' && c.path === '/api/projects',
+    );
+    expect(postProject?.body).toMatchObject({
+      id: createdProjectId,
+      name: '远端创建的项目',
+      description: '说明',
+    });
+    const postSession = backend.calls.find(
+      (c) => c.method === 'POST' && c.path === '/api/sessions',
+    );
+    expect(postSession?.body).toMatchObject({
+      id: createdSessionId,
+      project_id: createdProjectId,
+    });
+
+    // Deleting the project is also mirrored to the backend.
+    act(() => result.current.deleteProject(createdProjectId));
+    await waitFor(() => {
+      expect(backend.state.projects.some((p) => p.id === createdProjectId)).toBe(false);
+    });
+  });
+
+  it('restores messages, tasks, files, steps and runs for a session after reload', async () => {
+    mockBackend({ projects: [project], sessions: [session] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    expect(result.current.state.messages.filter((m) => m.session_id === session.id)).toEqual([
+      message,
+    ]);
+    expect(result.current.state.tasks.filter((t) => t.session_id === session.id)).toEqual([task]);
+    expect(result.current.state.files.filter((f) => f.session_id === session.id)).toEqual([file]);
+    expect(result.current.state.steps.filter((s) => s.session_id === session.id)).toEqual([step]);
+    expect(result.current.state.runs?.filter((r) => r.session_id === session.id)).toEqual([run]);
+  });
+
+  it('reports a fallback when refreshing a session fails with a server error', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [session] });
+    backend.spy.mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (path === '/api/health') return json({ status: 'ok' });
+      if (path === '/api/projects') return json([project]);
+      if (path === '/api/sessions') return json([session]);
+      if (method === 'GET' && path.endsWith('/messages')) {
+        return json({ error: { code: 'internal_error', message: 'db down' } }, 500);
+      }
+      return json([]);
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+    expect(result.current.remoteFallback).toBe('db down');
+  });
+});
+
+describe('SessionPage remote hydration', () => {
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('loads the remote session timeline from the backend when opened directly', async () => {
+    mockBackend({ projects: [project], sessions: [session] });
+    render(
+      <MemoryRouter initialEntries={[`/sessions/${session.id}`]}>
+        <WorkspaceProvider>
+          <ComingSoonProvider>
+            <Routes>
+              <Route path="/sessions/:sessionId" element={<SessionPage />} />
+            </Routes>
+          </ComingSoonProvider>
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
+    expect(await screen.findByText('远端历史消息')).toBeInTheDocument();
+    expect(screen.queryByTestId('backend-fallback-notice')).not.toBeInTheDocument();
+  });
+});

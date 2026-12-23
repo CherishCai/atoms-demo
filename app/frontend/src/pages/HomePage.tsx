@@ -1,0 +1,152 @@
+import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Clapperboard, Gamepad2, Gift, Link2, Presentation, Video } from 'lucide-react';
+import { AppShell } from '@/components/layout/AppShell';
+import { AgentOrbit } from '@/components/common/AgentOrbit';
+import { Composer } from '@/components/chat/Composer';
+import { useComingSoon } from '@/components/common/ComingSoon';
+import { useWorkspace } from '@/lib/workspace';
+import { toast } from '@/components/ui/sonner';
+
+const QUICK_PROMPTS = [
+  { label: '幻灯片', icon: Presentation, prompt: '帮我规划一份 10 页的产品发布幻灯片大纲，并给出每页要点。' },
+  { label: '游戏', icon: Gamepad2, prompt: '设计一个轻量网页小游戏，说明玩法、关卡与数据结构，并给出核心代码。' },
+  { label: '视频', icon: Video, prompt: '为一个 30 秒的产品宣传视频写分镜脚本，包含画面、旁白与字幕。' },
+];
+
+const TOOLS = ['GitHub', 'Notion', 'Slack', 'Figma', 'Linear', 'Drive'];
+
+export default function HomePage() {
+  const [prompt, setPrompt] = useState('');
+  const navigate = useNavigate();
+  const { state, createProject, createSession, addUserMessage } = useWorkspace();
+  const { openComingSoon } = useComingSoon();
+
+  const activeProject = state.projects.find((p) => p.id === state.active_project_id) ?? state.projects[0];
+
+  const startSession = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+
+    // Reuse the active project. If the workspace is empty, bootstrap one on the fly.
+    const project = activeProject ?? createProject('我的第一个项目', '由首页输入自动创建的项目。');
+    const session = createSession(project.id, clean, 'running');
+    addUserMessage(session.id, clean);
+
+    // The session page picks up `?new=1` and drives the demo run for this message.
+    navigate(`/sessions/${session.id}?new=1`);
+  };
+
+  const handleQuick = (text: string) => {
+    setPrompt(text);
+    toast('已填入示例需求，可直接发送或继续修改', { duration: 2200 });
+  };
+
+  return (
+    <AppShell>
+      <div className="px-5 pb-12 pt-12 sm:px-8 sm:pt-16 lg:pt-14">
+        <div className="mx-auto w-full max-w-[820px]">
+          <div className="flex flex-col items-center text-center">
+            <AgentOrbit className="h-[170px] w-auto sm:h-[200px]" />
+
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => openComingSoon('resources')}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface px-3.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-secondary"
+              >
+                <Gift className="h-3.5 w-3.5 text-brand" aria-hidden />
+                圣诞礼物小屋
+              </button>
+              <button
+                type="button"
+                onClick={() => openComingSoon('upgrade')}
+                className="inline-flex h-8 items-center gap-1 rounded-full bg-brand px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand-deep"
+              >
+                打开今日礼物
+                <span aria-hidden>→</span>
+              </button>
+            </div>
+
+            <h1 className="mt-7 text-balance text-[26px] font-extrabold leading-[1.28] tracking-[-0.02em] text-ink sm:text-[34px]">
+              输入想法，产出产品。开始吧，蔡Cherish。
+            </h1>
+            <p className="mt-3 max-w-[560px] text-[14px] leading-relaxed text-ink-muted">
+              主控 Agent 拆解任务，分派给调研、写作、编码与评审子 Agent 协作完成，并汇总结果回复你。
+            </p>
+          </div>
+
+          <div className="mt-7">
+            <Composer
+              value={prompt}
+              onChange={setPrompt}
+              onSubmit={() => startSession(prompt)}
+              onAttach={() => openComingSoon('attach')}
+              onVoice={() => openComingSoon('tools')}
+              onSingleAgent={() => openComingSoon('single-agent')}
+            />
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-2 text-[12.5px] text-ink-muted">
+            <button
+              type="button"
+              onClick={() => openComingSoon('tools')}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors hover:text-ink"
+            >
+              <Link2 className="h-3.5 w-3.5" aria-hidden />
+              将你的工具连接到 Atoms
+            </button>
+            <div className="flex items-center gap-1.5">
+              {TOOLS.map((t, i) => (
+                <span
+                  key={t}
+                  className="flex h-6 w-6 items-center justify-center rounded-full border border-line bg-surface text-[10px] font-bold"
+                  style={{ color: ['#24292F', '#221F1C', '#611F69', '#A259FF', '#5E6AD2', '#1A73E8'][i] }}
+                  title={t}
+                  aria-label={t}
+                >
+                  {t.slice(0, 1)}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-2">
+            {QUICK_PROMPTS.map((q) => {
+              const Icon = q.icon;
+              return (
+                <button
+                  key={q.label}
+                  type="button"
+                  onClick={() => handleQuick(q.prompt)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-line bg-surface px-4 text-[13px] font-medium text-ink transition-colors hover:border-ink/20 hover:bg-secondary"
+                >
+                  <Icon className="h-4 w-4 text-ink-muted" aria-hidden />
+                  {q.label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => openComingSoon('tools')}
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-dashed border-line px-4 text-[13px] font-medium text-ink-muted transition-colors hover:border-ink/25 hover:text-ink"
+            >
+              <Clapperboard className="h-4 w-4" aria-hidden />
+              更多能力
+            </button>
+          </div>
+
+          <div className="mt-10 flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-[12px] text-ink-muted/85">
+            <span>预置 5 个 Agent 角色</span>
+            <span aria-hidden>·</span>
+            <span>过程可视化</span>
+            <span aria-hidden>·</span>
+            <span>本地持久化</span>
+            <span aria-hidden>·</span>
+            <span>可对接 Rust 后端</span>
+          </div>
+        </div>
+      </div>
+    </AppShell>
+  );
+}

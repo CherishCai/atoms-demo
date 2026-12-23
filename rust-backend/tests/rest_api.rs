@@ -1,0 +1,699 @@
+//! REST API 集成测试：健康检查、Agent 角色、Projects / Sessions / Messages / Tasks / Files / Steps 的
+//! CRUD、校验错误、级联删除与 404 兜底。使用内存 SQLite，不依赖 Docker 或外部服务。
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::json;
+
+#[tokio::test]
+async fn root_and_health_expose_service_metadata() {
+    let t = new_app().await;
+
+    let (status, _, body) = send(&t.app, req_get("/")).await;
+    assert_eq!(status, StatusCode::OK);
+    let root = parse_json(&body);
+    assert_eq!(root["service"], "multiagent-backend");
+    assert_eq!(root["api_base"], "/api");
+
+    let (status, _, body) = send(&t.app, req_get("/api/health")).await;
+    assert_eq!(status, StatusCode::OK);
+    let health = parse_json(&body);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["service"], "multiagent-backend");
+    assert_eq!(health["llm_enabled"], false);
+    assert_eq!(health["llm_mode"], "mock");
+    assert!(health["llm_model"].is_null());
+    assert_eq!(health["sandbox_runtime"], "simulated");
+    assert_eq!(health["sandbox_enabled"], false);
+    assert_eq!(health["sandbox_image"], "rust:latest");
+}
+
+#[tokio::test]
+async fn agents_endpoint_lists_five_roles() {
+    let t = new_app().await;
+    let (status, _, body) = send(&t.app, req_get("/api/agents")).await;
+    assert_eq!(status, StatusCode::OK);
+    let agents = parse_json(&body);
+    let list = agents.as_array().expect("agents array");
+    assert_eq!(list.len(), 5);
+    let ids: Vec<&str> = list.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["lead", "research", "writer", "coder", "reviewer"]);
+    assert_eq!(list[0]["personName"], "Mike");
+    assert_eq!(list[3]["personName"], "Alex");
+    assert!(list[0].get("person_name").is_none());
+    assert_eq!(list[1]["status"], "idle");
+}
+
+#[tokio::test]
+async fn config_endpoint_exposes_runtime_settings_for_the_frontend() {
+    let t = new_app().await;
+    let (status, _, body) = send(&t.app, req_get("/api/config")).await;
+    assert_eq!(status, StatusCode::OK);
+    let config = parse_json(&body);
+    assert_eq!(config["API_BASE_URL"], "http://127.0.0.1:8080");
+    // 默认留空：前端据此使用本地 mock AG-UI 事件流。
+    assert_eq!(config["AGUI_ENDPOINT"], "");
+}
+
+#[tokio::test]
+async fn projects_crud_and_validation() {
+    let t = new_app().await;
+
+    // Create
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": " 多智能体协作 ", "description": "端到端测试" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let project = parse_json(&body);
+    let pid = str_field(&project, "id");
+    assert!(pid.starts_with("prj_"));
+    assert_eq!(project["name"], "多智能体协作");
+    assert_eq!(project["description"], "端到端测试");
+
+    // List
+    let (status, _, body) = send(&t.app, req_get("/api/projects")).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = parse_json(&body);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Get
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/projects/{pid}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body)["id"], pid);
+
+    // Update
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/projects/{pid}"),
+            &json!({ "name": "新名称" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = parse_json(&body);
+    assert_eq!(updated["name"], "新名称");
+    assert_eq!(updated["description"], "端到端测试");
+
+    // Blank name is rejected
+    let (status, _, body) = send(
+        &t.app,
+        req_json(Method::POST, "/api/projects", &json!({ "name": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err = parse_json(&body);
+    assert_eq!(err["error"]["code"], "bad_request");
+    assert_eq!(err["error"]["message"], "project name is required");
+
+    // Delete → 204, then 404
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/projects/{pid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/projects/{pid}"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let err = parse_json(&body);
+    assert_eq!(err["error"]["code"], "not_found");
+    assert!(err["error"]["message"].as_str().unwrap().contains(&pid));
+}
+
+#[tokio::test]
+async fn sessions_crud_filtering_and_status_validation() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "项目A").await;
+    let other_pid = create_project(&t.app, "项目B").await;
+
+    // Create session
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": pid, "title": "第一轮协作" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session = parse_json(&body);
+    let sid = str_field(&session, "id");
+    assert!(sid.starts_with("ses_"));
+    assert_eq!(session["status"], "idle");
+    assert_eq!(session["title"], "第一轮协作");
+    assert_eq!(session["project_id"], pid);
+
+    // Default title when omitted/blank
+    let (status, _, body) = send(
+        &t.app,
+        req_json(Method::POST, "/api/sessions", &json!({ "project_id": other_pid })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(parse_json(&body)["title"], "新的协作会话");
+
+    // Unknown project → 404
+    let (status, _, _) = send(
+        &t.app,
+        req_json(Method::POST, "/api/sessions", &json!({ "project_id": "prj_missing" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Filter by project
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions?project_id={pid}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/projects/{pid}/sessions"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+    let (status, _, body) = send(&t.app, req_get("/api/sessions")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 2);
+
+    // Update title & status
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            &json!({ "title": "改名", "status": "running" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = parse_json(&body);
+    assert_eq!(updated["title"], "改名");
+    assert_eq!(updated["status"], "running");
+
+    // Invalid status → 400
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            &json!({ "status": "bogus" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&body)["error"]["code"], "bad_request");
+
+    // Delete → 204, then 404
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn session_title_endpoint_generates_direct_and_fallback_titles() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "标题项目").await;
+    let sid = create_session(&t.app, &pid, "新的协作会话").await;
+
+    // 没有 prompt 且没有用户消息 → 400
+    let (status, _, body) = send(
+        &t.app,
+        req_json(Method::POST, &format!("/api/sessions/{sid}/title"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "prompt is required (or add a user message first)"
+    );
+
+    // 未知会话 → 404
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/sessions/ses_missing/title",
+            &json!({ "prompt": "做一个工作台" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(parse_json(&body)["error"]["code"], "not_found");
+
+    // ≤ 10 个词：规范化空白后直接取消息，并持久化到会话
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/title"),
+            &json!({ "prompt": "  做一个工作台  " }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = parse_json(&body);
+    assert_eq!(result["session_id"], sid);
+    assert_eq!(result["title"], "做一个工作台");
+    assert_eq!(result["source"], "message");
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(parse_json(&body)["title"], "做一个工作台");
+
+    // > 10 个词且未启用模型：回退本地规则（≤ 9 个词、≤ 24 个字符）
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/title"),
+            &json!({ "prompt": "帮我做一个 Rust + React 的多智能体协作工作台" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = parse_json(&body);
+    assert_eq!(result["source"], "fallback");
+    assert_eq!(result["title"], "Rust React 多智能体协作工");
+    let title = result["title"].as_str().unwrap();
+    assert!(title.chars().count() <= 24);
+    assert!(multiagent_backend::title::count_words(title) <= 9);
+
+    // 未显式传 prompt：取会话第一条 user 消息生成标题
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            &json!({ "role": "user", "content": "关注 React 性能优化" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, body) = send(
+        &t.app,
+        req_json(Method::POST, &format!("/api/sessions/{sid}/title"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = parse_json(&body);
+    assert_eq!(result["title"], "关注 React 性能优化");
+    assert_eq!(result["source"], "message");
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(parse_json(&body)["title"], "关注 React 性能优化");
+}
+
+#[tokio::test]
+async fn messages_crud_roles_and_status_validation() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "项目").await;
+    let sid = create_session(&t.app, &pid, "消息测试").await;
+
+    // Create user message
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            &json!({ "role": "user", "content": "帮我做一个工作台" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let msg = parse_json(&body);
+    let mid = str_field(&msg, "id");
+    assert!(mid.starts_with("msg_"));
+    assert_eq!(msg["seq"], 1);
+    assert_eq!(msg["status"], "done");
+    assert_eq!(msg["content"], "帮我做一个工作台");
+
+    // Create agent question card with structured payload
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            &json!({
+                "role": "agent",
+                "agent_id": "lead",
+                "kind": "question",
+                "content": "请确认",
+                "run_ref": "run_1",
+                "question": { "prompt": "优先交付什么？", "status": "waiting" }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let qmsg = parse_json(&body);
+    assert_eq!(qmsg["seq"], 2);
+    assert_eq!(qmsg["kind"], "question");
+    assert_eq!(qmsg["question"]["status"], "waiting");
+    let qid = str_field(&qmsg, "id");
+
+    // Invalid role → 400
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            &json!({ "role": "robot", "content": "x" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&body)["error"]["message"], "role must be user | agent | system");
+
+    // List in seq order
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = parse_json(&body);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["seq"], 1);
+    assert_eq!(list[1]["seq"], 2);
+
+    // Update content & status
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/messages/{qid}"),
+            &json!({ "content": "已确认", "status": "done" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = parse_json(&body);
+    assert_eq!(updated["content"], "已确认");
+    assert_eq!(updated["question"]["prompt"], "优先交付什么？");
+
+    // Invalid status → 400
+    let (status, _, _) = send(
+        &t.app,
+        req_json(Method::PATCH, &format!("/api/messages/{mid}"), &json!({ "status": "weird" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Delete → 204, then 404
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/messages/{mid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/messages/{mid}"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn tasks_crud_defaults_and_status_validation() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "项目").await;
+    let sid = create_session(&t.app, &pid, "任务测试").await;
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/tasks"),
+            &json!({ "title": "调研背景", "description": "梳理约束", "assignee_agent_id": "research" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let task = parse_json(&body);
+    let tid = str_field(&task, "id");
+    assert!(tid.starts_with("tsk_"));
+    assert_eq!(task["seq"], 1);
+    assert_eq!(task["status"], "pending");
+    assert_eq!(task["assignee_agent_id"], "research");
+
+    // Explicit seq is honored; next default seq continues from max
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/tasks"),
+            &json!({ "title": "评审", "assignee_agent_id": "reviewer", "seq": 10 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(parse_json(&body)["seq"], 10);
+
+    // Update status & result
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/tasks/{tid}"),
+            &json!({ "status": "in_progress" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body)["status"], "in_progress");
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/tasks/{tid}"),
+            &json!({ "status": "done", "result": "已完成调研" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let done = parse_json(&body);
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["result"], "已完成调研");
+
+    // Invalid status → 400
+    let (status, _, _) = send(
+        &t.app,
+        req_json(Method::PATCH, &format!("/api/tasks/{tid}"), &json!({ "status": "finished" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // List sorted by seq
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = parse_json(&body);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["seq"], 1);
+    assert_eq!(list[1]["seq"], 10);
+
+    // Delete → 204, then 404
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/tasks/{tid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/tasks/{tid}"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn files_crud_language_inference_and_size() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "项目").await;
+    let sid = create_session(&t.app, &pid, "文件测试").await;
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({
+                "name": "调研报告.md",
+                "path": "docs/调研报告.md",
+                "agent_id": "research",
+                "summary": "调研结论",
+                "content": "# 调研报告\n内容"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let file = parse_json(&body);
+    let fid = str_field(&file, "id");
+    assert!(fid.starts_with("fil_"));
+    assert_eq!(file["language"], "markdown");
+    assert_eq!(file["status"], "done");
+    assert_eq!(file["size_bytes"], "# 调研报告\n内容".len() as i64);
+
+    // Explicit language and rust file
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({ "name": "main.rs", "path": "src/main.rs", "content": "fn main() {}" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(parse_json(&body)["language"], "rust");
+
+    // Get & list
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let fetched = parse_json(&body);
+    assert_eq!(fetched["content"], "# 调研报告\n内容");
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 2);
+
+    // File with unknown task_id → 404
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({ "name": "x.md", "path": "docs/x.md", "task_id": "tsk_missing" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Delete → 204, then 404
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/files/{fid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(&t.app, req_get(&format!("/api/files/{fid}"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn steps_list_and_delete_returns_not_found_for_missing_step() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "项目").await;
+    let sid = create_session(&t.app, &pid, "步骤测试").await;
+
+    let step = multiagent_backend::models::ProcessStep {
+        id: "stp_run_t_decompose".to_string(),
+        session_id: sid.clone(),
+        seq: 1,
+        key: "decompose".to_string(),
+        title: "主控拆解".to_string(),
+        detail: "拆解".to_string(),
+        agent_id: "lead".to_string(),
+        status: "pending".to_string(),
+        created_at: multiagent_backend::repo::now_iso(),
+        updated_at: multiagent_backend::repo::now_iso(),
+    };
+    multiagent_backend::repo::insert_step(&t.pool, &step)
+        .await
+        .expect("insert step");
+
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/steps"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = parse_json(&body);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["key"], "decompose");
+
+    let (status, _, _) = send(&t.app, req_delete("/api/steps/stp_run_t_decompose")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = send(&t.app, req_delete("/api/steps/stp_run_t_decompose")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(parse_json(&body)["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn deleting_project_cascades_sessions_and_children() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "级联项目").await;
+    let sid = create_session(&t.app, &pid, "级联会话").await;
+
+    let (_, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            &json!({ "role": "user", "content": "hi" }),
+        ),
+    )
+    .await;
+    assert_eq!(parse_json(&body)["seq"], 1);
+
+    let (_, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/tasks"),
+            &json!({ "title": "t", "assignee_agent_id": "research" }),
+        ),
+    )
+    .await;
+    let tid = str_field(&parse_json(&body), "id");
+
+    let (_, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({ "name": "a.md", "path": "docs/a.md", "content": "x" }),
+        ),
+    )
+    .await;
+    let fid = str_field(&parse_json(&body), "id");
+
+    let step = multiagent_backend::models::ProcessStep {
+        id: "stp_run_c_decompose".to_string(),
+        session_id: sid.clone(),
+        seq: 1,
+        key: "decompose".to_string(),
+        title: "主控拆解".to_string(),
+        detail: "拆解".to_string(),
+        agent_id: "lead".to_string(),
+        status: "pending".to_string(),
+        created_at: multiagent_backend::repo::now_iso(),
+        updated_at: multiagent_backend::repo::now_iso(),
+    };
+    multiagent_backend::repo::insert_step(&t.pool, &step)
+        .await
+        .expect("insert step");
+
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/projects/{pid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Session and all children are gone.
+    let (status, _, _) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    assert_eq!(parse_json(&body)["error"]["code"], "not_found");
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/tasks/{tid}"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(&t.app, req_get(&format!("/api/files/{fid}"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(&t.app, req_delete("/api/steps/stp_run_c_decompose")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn unknown_route_returns_unified_not_found_payload() {
+    let t = new_app().await;
+    let (status, _, body) = send(&t.app, req_get("/api/does-not-exist")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let err = parse_json(&body);
+    assert_eq!(err["error"]["code"], "not_found");
+    assert_eq!(err["error"]["message"], "route not found");
+}
+
+async fn create_project(app: &axum::Router, name: &str) -> String {
+    let (status, _, body) = send(
+        app,
+        req_json(Method::POST, "/api/projects", &json!({ "name": name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    str_field(&parse_json(&body), "id")
+}
+
+async fn create_session(app: &axum::Router, project_id: &str, title: &str) -> String {
+    let (status, _, body) = send(
+        app,
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": project_id, "title": title }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    str_field(&parse_json(&body), "id")
+}

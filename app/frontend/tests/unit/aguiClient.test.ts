@@ -1,0 +1,302 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { aguiSource, parseSse, runAgUiSession } from '@/lib/aguiClient';
+import type { AgUiEvent } from '@/lib/agui';
+import type { EngineEvent } from '@/lib/types';
+
+function streamOf(chunks: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+}
+
+async function collect(body: ReadableStream<Uint8Array>): Promise<AgUiEvent[]> {
+  const out: AgUiEvent[] = [];
+  for await (const event of parseSse(body)) out.push(event);
+  return out;
+}
+
+describe('parseSse', () => {
+  it('parses multiple frames and ignores comments, event lines and bad JSON', async () => {
+    const body = streamOf([
+      'event: message\ndata: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n',
+      ': keep-alive\n\n',
+      'data: not-json\n\n',
+      'data: {"type":"CUSTOM","name":"message","value":{"message":{"id":"m1"}}}\n\n',
+    ]);
+    const events = await collect(body);
+    expect(events.map((e) => e.type)).toEqual(['RUN_STARTED', 'CUSTOM']);
+  });
+
+  it('reassembles frames split across chunks and handles CRLF and multi-line data', async () => {
+    const body = streamOf([
+      'data: {"type":"RUN_FIN',
+      'ISHED","threadId":"ses_1","runId":"r1"}\r\n\r\n',
+      'data: {"type":"CUSTOM",\ndata: "name":"session_done","value":{"sessionId":"ses_1"}}\n\n',
+    ]);
+    const events = await collect(body);
+    expect(events.map((e) => e.type)).toEqual(['RUN_FINISHED', 'CUSTOM']);
+    expect(events[1]).toMatchObject({ name: 'session_done' });
+  });
+
+  it('flushes a trailing frame without a final blank line', async () => {
+    const body = streamOf(['data: {"type":"RUN_ERROR","message":"tail"}']);
+    const events = await collect(body);
+    expect(events).toEqual([{ type: 'RUN_ERROR', message: 'tail' }]);
+  });
+
+  it('skips frames without data or without a type field', async () => {
+    const body = streamOf(['event: ping\n\n', 'data: {"foo":1}\n\n', 'data: {"type":"RUN_STARTED"}\n\n']);
+    const events = await collect(body);
+    expect(events).toHaveLength(1);
+    expect(events[0].type).toBe('RUN_STARTED');
+  });
+});
+
+describe('aguiSource', () => {
+  it('defaults to the local mock stream when no endpoint is configured', () => {
+    expect(aguiSource()).toBe('mock');
+  });
+});
+
+describe('runAgUiSession (mock path)', () => {
+  it('stops promptly when the run signal is already cancelled', async () => {
+    const events: EngineEvent[] = [];
+    const signal = { cancelled: true };
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '帮我设计一个多智能体协作工作台',
+      existingMessageCount: 0,
+      emit: (e) => events.push(e),
+      signal,
+    });
+    expect(events.some((e) => e.type === 'session_status' && e.status === 'running')).toBe(true);
+    expect(events.some((e) => e.type === 'session_done')).toBe(false);
+  });
+
+  it('emits a direct session_title for a short first message and summarizes a long one', async () => {
+    const shortEvents: EngineEvent[] = [];
+    const shortSignal = { cancelled: false };
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '做一个工作台',
+      existingMessageCount: 0,
+      firstUserMessage: true,
+      emit: (e) => {
+        shortEvents.push(e);
+        if (e.type === 'session_title') shortSignal.cancelled = true;
+      },
+      signal: shortSignal,
+    });
+    expect(shortEvents.find((e) => e.type === 'session_title')).toEqual({
+      type: 'session_title',
+      session_id: 'ses_1',
+      title: '做一个工作台',
+      source: 'message',
+    });
+
+    const longEvents: EngineEvent[] = [];
+    const longSignal = { cancelled: false };
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '帮我做一个 Rust + React 的多智能体协作工作台',
+      existingMessageCount: 0,
+      firstUserMessage: true,
+      emit: (e) => {
+        longEvents.push(e);
+        if (e.type === 'session_title') longSignal.cancelled = true;
+      },
+      signal: longSignal,
+    });
+    const title = longEvents.find((e) => e.type === 'session_title');
+    expect(title).toEqual({
+      type: 'session_title',
+      session_id: 'ses_1',
+      title: 'Rust React 多智能体协作工',
+      source: 'llm',
+    });
+    // 标题事件先于本轮状态与消息事件到达。
+    expect(longEvents.findIndex((e) => e.type === 'session_title')).toBeLessThan(
+      longEvents.findIndex((e) => e.type === 'session_status'),
+    );
+  });
+
+  it('emits a question card and records the answer before stopping', async () => {
+    const events: EngineEvent[] = [];
+    const signal = { cancelled: false };
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '帮我设计一个多智能体协作工作台',
+      existingMessageCount: 0,
+      emit: (e) => {
+        events.push(e);
+        if (e.type === 'question_update') signal.cancelled = true;
+      },
+      waitForAnswer: async () => ({ optionId: 'opt_runnable' }),
+      signal,
+    });
+    const q = events.find((e) => e.type === 'question_update');
+    expect(q).toBeTruthy();
+    expect(q && q.type === 'question_update' && q.question.status).toBe('answered');
+    expect(q && q.type === 'question_update' && q.question.selected_option_id).toBe('opt_runnable');
+  });
+});
+
+describe('runAgUiSession (remote backend unavailable)', () => {
+  const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  function remoteOptions(overrides: Partial<Parameters<typeof runAgUiSession>[0]> = {}) {
+    const events: EngineEvent[] = [];
+    const signal = { cancelled: false };
+    return {
+      events,
+      signal,
+      opts: {
+        sessionId: 'ses_1',
+        prompt: '做一个工作台',
+        existingMessageCount: 0,
+        emit: (e: EngineEvent) => {
+          events.push(e);
+          if (e.type === 'session_status' && e.status === 'running') signal.cancelled = true;
+        },
+        signal,
+        ...overrides,
+      },
+    };
+  }
+
+  it('reports aguiSource() as remote when an endpoint is configured', () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    expect(aguiSource()).toBe('remote');
+  });
+
+  it('falls back to the mock stream when the endpoint is unreachable', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
+    const onFallback = vi.fn();
+    const { opts, events } = remoteOptions({ onFallback });
+
+    await runAgUiSession(opts);
+
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    expect(onFallback.mock.calls[0][0]).toContain('Failed to fetch');
+    // The local demo took over: the run started instead of ending in an error.
+    expect(events.some((e) => e.type === 'session_status' && e.status === 'running')).toBe(true);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+  });
+
+  it('falls back when the backend answers with an HTTP error', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('boom', { status: 503 }));
+    const onFallback = vi.fn();
+    const { opts, events } = remoteOptions({ onFallback });
+
+    await runAgUiSession(opts);
+
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    expect(onFallback.mock.calls[0][0]).toContain('HTTP 503');
+    expect(events.some((e) => e.type === 'session_status' && e.status === 'running')).toBe(true);
+  });
+
+  it('falls back when the backend returns a stream without any usable event', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 200 }));
+    const onFallback = vi.fn();
+    const { opts, events } = remoteOptions({ onFallback });
+
+    await runAgUiSession(opts);
+
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    expect(events.some((e) => e.type === 'session_status' && e.status === 'running')).toBe(true);
+  });
+
+  it('keeps a working remote stream and never calls onFallback', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const body = streamOf([
+      'data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n',
+      'data: {"type":"CUSTOM","name":"session_done","value":{"sessionId":"ses_1"}}\n\n',
+      'data: {"type":"RUN_FINISHED","threadId":"ses_1","runId":"r1"}\n\n',
+    ]);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body, { status: 200 }));
+    const onFallback = vi.fn();
+    const events: EngineEvent[] = [];
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '做一个工作台',
+      existingMessageCount: 0,
+      emit: (e) => events.push(e),
+      onFallback,
+      signal: { cancelled: false },
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events.map((e) => e.type)).toEqual(['session_status', 'session_done']);
+  });
+
+  it('settles with an error event instead of replaying the demo after partial remote output', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const encoder = new TextEncoder();
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(encoder.encode('data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n'));
+          return;
+        }
+        controller.error(new Error('connection reset'));
+      },
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body, { status: 200 }));
+    const onFallback = vi.fn();
+    const events: EngineEvent[] = [];
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '做一个工作台',
+      existingMessageCount: 0,
+      emit: (e) => events.push(e),
+      onFallback,
+      signal: { cancelled: false },
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events.map((e) => e.type)).toEqual(['session_status', 'error']);
+  });
+
+  it('treats HTTP 409 as a business error: notifies rejection and settles without mock replay', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('running', { status: 409 }));
+    const onFallback = vi.fn();
+    const onRemoteRejected = vi.fn();
+    const { opts, events } = remoteOptions({ onFallback, onRemoteRejected });
+
+    await runAgUiSession(opts);
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(onRemoteRejected).toHaveBeenCalledWith(409, '会话正在运行，请稍候');
+    expect(events).toEqual([{ type: 'error', message: '会话正在运行，请稍候', session_id: 'ses_1' }]);
+  });
+
+  it('treats HTTP 404 as a business error: notifies rejection and runs the local demo without fallback banner', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('missing', { status: 404 }));
+    const onFallback = vi.fn();
+    const onRemoteRejected = vi.fn();
+    const { opts, events } = remoteOptions({ onFallback, onRemoteRejected });
+
+    await runAgUiSession(opts);
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(onRemoteRejected).toHaveBeenCalledWith(404, '远端无此会话，已按本地演示处理');
+    // 本地演示接管：收到 running 状态并继续产出事件。
+    expect(events.some((e) => e.type === 'session_status' && e.status === 'running')).toBe(true);
+  });
+});

@@ -1,0 +1,257 @@
+export type AgentId = 'lead' | 'research' | 'writer' | 'coder' | 'reviewer';
+
+export type AgentStatus = 'idle' | 'working' | 'done';
+
+export interface Agent {
+  id: AgentId;
+  name: string;
+  /** Human teammate name shown next to the role (e.g. Mike, Alex). */
+  personName?: string;
+  role: string;
+  description: string;
+  accent: string;
+  status: AgentStatus;
+}
+
+export type MessageRole = 'user' | 'agent' | 'system';
+export type RunStatus = 'streaming' | 'done' | 'error';
+
+export interface ClarificationOption {
+  id: string;
+  label: string;
+}
+
+/** Interactive single-choice question the lead posts before starting a run. */
+export interface Clarification {
+  prompt: string;
+  options: ClarificationOption[];
+  /** Allow the user to type a free-form answer instead of picking an option. */
+  allow_custom?: boolean;
+  selected_option_id?: string;
+  custom_text?: string;
+  status: 'waiting' | 'answered' | 'skipped' | 'expired';
+  /** ISO timestamp when the card auto-continues with the default option. */
+  auto_continue_at?: string;
+}
+
+/** User's response to a `kind=question` card. */
+export interface QuestionAnswer {
+  optionId?: string;
+  customText?: string;
+  skip?: boolean;
+  /** True when the countdown ran out and the card auto-continued. */
+  expired?: boolean;
+}
+
+export type ToolStatus = 'running' | 'done' | 'error';
+
+/** A single tool invocation attached to an agent message (rendered as a nested tree). */
+export interface ToolCall {
+  id: string;
+  /** Machine name, e.g. `read_file` / `write_file` / `update_file` / `run_tests` / `search_notes`. */
+  name: string;
+  /** Localized action shown in the card header, e.g. `读取文件`. */
+  action: string;
+  /** Target of the action: file name, command, or index. */
+  target: string;
+  /** Short thought shown above the tool card (e.g. "先读取文件确认当前状态"). */
+  note?: string;
+  /** Serialized arguments (JSON text) shown in the expanded 入参 block. */
+  input?: string;
+  /** Result summary shown in the expanded 结果 block. */
+  output?: string;
+  status: ToolStatus;
+  started_at: string;
+  finished_at?: string;
+}
+
+export type AssignmentStatus = 'pending' | 'accepted' | 'done';
+
+/** Lead → sub-agent handoff displayed as a dispatch card (`kind=assignment`). */
+export interface Assignment {
+  from: AgentId;
+  to: AgentId;
+  title: string;
+  detail?: string;
+  task_ref?: string;
+  status: AssignmentStatus;
+}
+
+export interface Message {
+  id: string;
+  session_id: string;
+  seq: number;
+  role: MessageRole;
+  agent_id?: AgentId;
+  content: string;
+  status: RunStatus;
+  kind?: 'normal' | 'summary' | 'dispatch' | 'activity' | 'question' | 'assignment';
+  task_ref?: string;
+  /** Run id that an `activity` card belongs to (matches `stp_<run_ref>_*` step ids). */
+  run_ref?: string;
+  /** Payload for `kind=question` cards (backend stores it as a JSON text column). */
+  question?: Clarification;
+  /** Payload for `kind=assignment` handoff cards. */
+  assignment?: Assignment;
+  /** Nested tool invocations of this agent message, in execution order. */
+  tools?: ToolCall[];
+  /** Parent message id: nested messages are indented under their parent in the timeline. */
+  parent_ref?: string;
+  created_at: string;
+}
+
+/** A user message waiting for the active run to finish before it is sent. */
+export interface QueuedMessage {
+  id: string;
+  session_id: string;
+  content: string;
+  created_at: string;
+}
+
+export type TaskStatus = 'pending' | 'in_progress' | 'done';
+
+export interface Task {
+  id: string;
+  session_id: string;
+  seq: number;
+  title: string;
+  description: string;
+  assignee_agent_id: AgentId;
+  status: TaskStatus;
+  result?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FileArtifact {
+  id: string;
+  session_id: string;
+  task_id?: string;
+  /** Agent that produced the file (research / writer / coder / reviewer). */
+  agent_id?: AgentId;
+  name: string;
+  path: string;
+  language: string;
+  size_bytes: number;
+  summary: string;
+  content: string;
+  /** `streaming` while the agent is still writing the file (code panel updates live). */
+  status?: 'streaming' | 'done';
+  created_at: string;
+}
+
+/** Code panel state: open file tabs and the active tab (driven by AG-UI `editor_open` events). */
+export interface EditorState {
+  session_id: string;
+  active_file_id: string | null;
+  tabs: string[];
+}
+
+/** Sandbox run record: a command executed inside the session container (or simulated fallback). */
+export interface RunRecord {
+  id: string;
+  session_id: string;
+  file_id?: string | null;
+  command: string;
+  status: 'running' | 'success' | 'failed';
+  output: string;
+  exit_code?: number | null;
+  container_id?: string | null;
+  /** `podman` | `docker` | `simulated` */
+  runtime: string;
+  created_at: string;
+  finished_at?: string | null;
+}
+
+/** One line group in the interactive terminal panel. */
+export interface TerminalLine {
+  id: string;
+  /** Session that owns the line (the terminal is isolated per session). */
+  session_id?: string;
+  stream: 'stdout' | 'stderr' | 'input' | 'system';
+  text: string;
+  /** True while the line is still receiving `terminal_output` deltas. */
+  open?: boolean;
+}
+
+export type StepStatus = 'pending' | 'in_progress' | 'done';
+export type StepKey = 'decompose' | 'dispatch' | 'execute' | 'review' | 'summarize';
+
+export interface ProcessStep {
+  id: string;
+  session_id: string;
+  seq: number;
+  key: StepKey;
+  title: string;
+  detail: string;
+  agent_id: AgentId;
+  status: StepStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export type SessionStatus = 'idle' | 'running' | 'done';
+
+export interface Session {
+  id: string;
+  project_id: string;
+  title: string;
+  status: SessionStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceState {
+  version: 1;
+  projects: Project[];
+  sessions: Session[];
+  messages: Message[];
+  tasks: Task[];
+  files: FileArtifact[];
+  steps: ProcessStep[];
+  queued: QueuedMessage[];
+  /** Code panel (file tabs + active file); `null` when closed. */
+  editor?: EditorState | null;
+  /** Sandbox run records (latest runs shown in the run output panel). */
+  runs?: RunRecord[];
+  /** Terminal transcript lines (persisted so a refresh keeps the output). */
+  terminal?: TerminalLine[];
+  active_project_id: string | null;
+  active_session_id: string | null;
+}
+
+/** 会话标题来源：直接取首条消息 / 模型总结 / 本地规则回退。 */
+export type SessionTitleSource = 'message' | 'llm' | 'fallback';
+
+/** SSE / demo-engine event payloads. Mirrors rust-backend/src/models.rs */
+export type EngineEvent =
+  | { type: 'session_status'; session_id: string; status: SessionStatus }
+  | { type: 'session_title'; session_id: string; title: string; source: SessionTitleSource }
+  | { type: 'message_start'; message: Message }
+  | { type: 'message_delta'; message_id: string; delta: string }
+  | { type: 'message_end'; message_id: string; kind?: Message['kind'] }
+  | { type: 'question_update'; message_id: string; question: Clarification }
+  | { type: 'assignment_update'; message_id: string; assignment: Assignment }
+  | { type: 'tool_update'; message_id: string; tool: ToolCall }
+  | { type: 'step_update'; step: ProcessStep }
+  | { type: 'task_update'; task: Task }
+  | { type: 'file_created'; file: FileArtifact }
+  | { type: 'file_delta'; file_id: string; delta: string }
+  | { type: 'file_update'; file: FileArtifact }
+  | { type: 'editor_open'; session_id: string; file_id: string }
+  | { type: 'run_started'; run: RunRecord }
+  | { type: 'run_output'; run_id: string; stream: string; delta: string }
+  | { type: 'run_finished'; run: RunRecord }
+  | { type: 'terminal_output'; session_id: string; stream: string; delta: string }
+  | { type: 'terminal_done'; session_id: string; command: string; exit_code: number }
+  | { type: 'session_done'; session_id: string }
+  | { type: 'warning'; message: string; session_id?: string }
+  | { type: 'error'; message: string; session_id?: string };

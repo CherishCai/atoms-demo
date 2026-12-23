@@ -1,0 +1,428 @@
+/**
+ * 远端数据访问层：远端模式（配置了 `AGUI_ENDPOINT` 或显式 `VITE_REMOTE_DATA=1`）下，
+ * 通过 rust-backend 的 REST 接口读写项目、会话、消息、任务、文件、步骤与运行记录。
+ *
+ * 字段映射：后端实体与前端 `src/lib/types.ts` 的同名字段完全一致（均为 snake_case），
+ * 因此响应对象可直接作为前端实体使用；仅 `AgentRole.personName` 为 camelCase（本模块不使用）。
+ * 错误格式：`{"error":{"code","message"}}`（400/404/409/500），统一抛出 `RemoteError`。
+ *
+ * 可用性判定：`probeBackend()` 通过 `GET {base}/api/health` 探测并缓存结果（按 base + TTL），
+ * 远端不可用、超时或探测失败时，调用方回退本地 mock / localStorage 并在界面提示。
+ */
+import type {
+  FileArtifact,
+  Message,
+  ProcessStep,
+  Project,
+  RunRecord,
+  Session,
+  Task,
+} from './types';
+import { getAPIBaseURL, getAgUiEndpoint } from './config';
+
+/** 远端探测结果缓存有效期（毫秒）。 */
+export const PROBE_TTL_MS = 30_000;
+/** 单个 REST 请求的超时时间（毫秒）。 */
+export const REQUEST_TIMEOUT_MS = 8_000;
+
+export class RemoteError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = 'RemoteError';
+    this.status = status;
+  }
+}
+
+/** 取错误消息用于界面提示。 */
+export function remoteErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  return '未知错误';
+}
+
+/** 404：资源不存在（例如本地演示会话在远端没有对应记录），不应视作后端不可用。 */
+export function isRemoteNotFound(err: unknown): boolean {
+  return err instanceof RemoteError && err.status === 404;
+}
+
+/** 409：资源冲突（例如相同 id 已存在），按幂等处理，不触发回退提示。 */
+export function isRemoteConflict(err: unknown): boolean {
+  return err instanceof RemoteError && err.status === 409;
+}
+
+interface ProbeCache {
+  base: string;
+  ok: boolean;
+  at: number;
+  reason?: string;
+}
+
+let probeCache: ProbeCache | null = null;
+
+/** 测试辅助：清空探测与降级缓存。 */
+export function resetRemoteState(): void {
+  probeCache = null;
+}
+
+/**
+ * 是否启用远端数据层。
+ * - `VITE_REMOTE_DATA=0|false`：强制关闭（保持本地 mock / localStorage 行为）；
+ * - `VITE_REMOTE_DATA=1|true`：显式开启（基址取 `/api/config` 的 `API_BASE_URL` 或 `VITE_API_BASE_URL`）；
+ * - 未设置：配置了 `AGUI_ENDPOINT` 即自动开启，否则保持本地模式。
+ */
+export function isRemoteDataEnabled(): boolean {
+  const flag = (import.meta.env.VITE_REMOTE_DATA as string | undefined)?.trim().toLowerCase();
+  if (flag === '0' || flag === 'false') return false;
+  if (flag === '1' || flag === 'true') return true;
+  return getAgUiEndpoint() !== '';
+}
+
+/**
+ * 远端 REST 基址（不含 `/api`，例如 `http://127.0.0.1:8080`）。
+ * 优先由 `AGUI_ENDPOINT` 去掉 `/ag-ui` 后缀推导（与 `sandboxClient` 一致），
+ * 否则使用运行时配置的 `API_BASE_URL`。
+ */
+export function remoteApiBase(): string {
+  const endpoint = getAgUiEndpoint();
+  if (endpoint) {
+    return endpoint
+      .replace(/\/ag-ui\/?$/, '')
+      .replace(/\/api\/?$/, '')
+      .replace(/\/+$/, '');
+  }
+  if (!isRemoteDataEnabled()) return '';
+  // 运行时配置尚未加载时 `getAPIBaseURL()` 会回退到默认值，这里优先读取构建期环境变量。
+  const fromEnv = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
+  const raw = (fromEnv.trim() || getAPIBaseURL()).trim();
+  return raw.replace(/\/api\/?$/, '').replace(/\/+$/, '');
+}
+
+function apiUrl(path: string): string {
+  return `${remoteApiBase()}/api${path}`;
+}
+
+/** 读取最近一次探测结果（未探测或过期返回 `null`）。 */
+export function cachedProbeResult(): boolean | null {
+  const base = remoteApiBase();
+  if (!base || !probeCache || probeCache.base !== base) return null;
+  if (Date.now() - probeCache.at > PROBE_TTL_MS) return null;
+  return probeCache.ok;
+}
+
+/**
+ * 当前是否应走远端读写：远端已启用且未被判定为不可用。
+ * 探测尚未完成（缓存为空）时先尝试远端，失败后由调用方标记降级。
+ */
+export function remoteOperational(): boolean {
+  return isRemoteDataEnabled() && cachedProbeResult() !== false;
+}
+
+/** 标记远端不可用（降级），TTL 内不再重复发起远端请求，期间操作走本地 mock/localStorage。 */
+export function markBackendDegraded(reason = '后端不可用'): void {
+  const base = remoteApiBase();
+  if (!base) return;
+  probeCache = { base, ok: false, at: Date.now(), reason };
+}
+
+/** 最近一次探测失败的原因（未失败或已过期返回 `null`）。 */
+export function cachedProbeFailure(): string | null {
+  const base = remoteApiBase();
+  if (!base || !probeCache || probeCache.base !== base || probeCache.ok) return null;
+  if (Date.now() - probeCache.at > PROBE_TTL_MS) return null;
+  return probeCache.reason ?? '后端不可用';
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Response> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    const aborted =
+      typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError';
+    throw new RemoteError(
+      aborted ? '请求超时' : err instanceof Error ? err.message : '网络请求失败',
+    );
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+async function readError(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: { message?: string } };
+    if (body?.error?.message) return body.error.message;
+  } catch {
+    // 非 JSON 响应：退回 HTTP 状态描述
+  }
+  return `HTTP ${response.status}`;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetchWithTimeout(apiUrl(path), {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+  });
+  if (!response.ok) {
+    throw new RemoteError(await readError(response), response.status);
+  }
+  if (response.status === 204) return undefined as T;
+  const text = await response.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+export interface ProbeResult {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * 探测后端是否可用（`GET /api/health`）并返回失败原因。结果按 base + TTL 缓存，
+ * 避免每次操作都重复探测；`force=true` 时忽略缓存重新探测。
+ */
+export async function probeBackendDetailed(force = false): Promise<ProbeResult> {
+  const base = remoteApiBase();
+  if (!base) return { ok: false, reason: '未配置远端地址' };
+  if (
+    !force &&
+    probeCache &&
+    probeCache.base === base &&
+    Date.now() - probeCache.at <= PROBE_TTL_MS
+  ) {
+    return probeCache.ok ? { ok: true } : { ok: false, reason: probeCache.reason };
+  }
+  let result: ProbeResult = { ok: false };
+  try {
+    const response = await fetchWithTimeout(apiUrl('/health'));
+    if (response.ok) {
+      const body = (await response.json()) as { status?: string };
+      result = body?.status === 'ok' ? { ok: true } : { ok: false, reason: '健康检查返回异常状态' };
+    } else {
+      result = { ok: false, reason: `健康检查失败（HTTP ${response.status}）` };
+    }
+  } catch (err) {
+    result = { ok: false, reason: remoteErrorMessage(err) };
+  }
+  probeCache = { base, ok: result.ok, at: Date.now(), reason: result.reason };
+  return result;
+}
+
+/** 探测后端是否可用（`GET /api/health`），结果按 base + TTL 缓存。 */
+export async function probeBackend(force = false): Promise<boolean> {
+  return (await probeBackendDetailed(force)).ok;
+}
+
+/** 确保远端可用：已缓存则直接返回，否则执行一次探测。 */
+export async function ensureBackendAvailable(): Promise<boolean> {
+  const cached = cachedProbeResult();
+  if (cached !== null) return cached;
+  return probeBackend();
+}
+
+// ===================== Projects =====================
+
+export interface CreateProjectInput {
+  /** 可选：沿用前端本地生成的 id，创建后本地 / 远端 id 保持一致（后端缺省时自行生成）。 */
+  id?: string;
+  name: string;
+  description?: string;
+}
+
+export function listProjects(): Promise<Project[]> {
+  return request<Project[]>('/projects');
+}
+
+export function createProject(input: CreateProjectInput): Promise<Project> {
+  return request<Project>('/projects', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(input.id ? { id: input.id } : {}),
+      name: input.name,
+      description: input.description ?? '',
+    }),
+  });
+}
+
+export function updateProject(
+  id: string,
+  patch: Partial<Pick<Project, 'name' | 'description'>>,
+): Promise<Project> {
+  return request<Project>(`/projects/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteProject(id: string): Promise<void> {
+  return request<void>(`/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ===================== Sessions =====================
+
+export function listSessions(projectId?: string): Promise<Session[]> {
+  const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+  return request<Session[]>(`/sessions${query}`);
+}
+
+export interface CreateSessionInput {
+  /** 可选：沿用前端本地生成的 id（见 CreateProjectInput.id）。 */
+  id?: string;
+  project_id: string;
+  title?: string;
+}
+
+export function createSession(input: CreateSessionInput): Promise<Session> {
+  return request<Session>('/sessions', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(input.id ? { id: input.id } : {}),
+      project_id: input.project_id,
+      title: input.title,
+    }),
+  });
+}
+
+export function updateSession(
+  id: string,
+  patch: Partial<Pick<Session, 'title' | 'status'>>,
+): Promise<Session> {
+  return request<Session>(`/sessions/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteSession(id: string): Promise<void> {
+  return request<void>(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ===================== Messages =====================
+
+export function listMessages(sessionId: string): Promise<Message[]> {
+  return request<Message[]>(`/sessions/${encodeURIComponent(sessionId)}/messages`);
+}
+
+export function createMessage(
+  sessionId: string,
+  input: Partial<Message> & { role: Message['role']; content: string },
+): Promise<Message> {
+  return request<Message>(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: input.role,
+      agent_id: input.agent_id,
+      content: input.content,
+      kind: input.kind,
+      task_ref: input.task_ref,
+      run_ref: input.run_ref,
+      question: input.question,
+      assignment: input.assignment,
+      tools: input.tools,
+      parent_ref: input.parent_ref,
+    }),
+  });
+}
+
+export function deleteMessage(id: string): Promise<void> {
+  return request<void>(`/messages/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ===================== Tasks =====================
+
+export function listTasks(sessionId: string): Promise<Task[]> {
+  return request<Task[]>(`/sessions/${encodeURIComponent(sessionId)}/tasks`);
+}
+
+export function createTask(
+  sessionId: string,
+  input: {
+    title: string;
+    description?: string;
+    assignee_agent_id: Task['assignee_agent_id'];
+    seq?: number;
+  },
+): Promise<Task> {
+  return request<Task>(`/sessions/${encodeURIComponent(sessionId)}/tasks`, {
+    method: 'POST',
+    body: JSON.stringify({ description: '', ...input }),
+  });
+}
+
+export function updateTask(
+  id: string,
+  patch: Partial<Pick<Task, 'title' | 'description' | 'assignee_agent_id' | 'status' | 'result'>>,
+): Promise<Task> {
+  return request<Task>(`/tasks/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteTask(id: string): Promise<void> {
+  return request<void>(`/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ===================== Files =====================
+
+export function listFiles(sessionId: string): Promise<FileArtifact[]> {
+  return request<FileArtifact[]>(`/sessions/${encodeURIComponent(sessionId)}/files`);
+}
+
+export function createFile(
+  sessionId: string,
+  input: Pick<FileArtifact, 'name' | 'path'> & Partial<FileArtifact>,
+): Promise<FileArtifact> {
+  return request<FileArtifact>(`/sessions/${encodeURIComponent(sessionId)}/files`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteFile(id: string): Promise<void> {
+  return request<void>(`/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ===================== Process steps =====================
+
+export function listSteps(sessionId: string): Promise<ProcessStep[]> {
+  return request<ProcessStep[]>(`/sessions/${encodeURIComponent(sessionId)}/steps`);
+}
+
+// ===================== Sandbox runs =====================
+
+export function listRuns(sessionId: string): Promise<RunRecord[]> {
+  return request<RunRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/runs`);
+}
+
+export interface RemoteSessionData {
+  messages: Message[];
+  tasks: Task[];
+  files: FileArtifact[];
+  steps: ProcessStep[];
+  runs: RunRecord[];
+}
+
+/** 一次性拉取会话的全部子数据（消息 / 任务 / 文件 / 步骤 / 运行记录），用于刷新后恢复。 */
+export async function fetchSessionData(sessionId: string): Promise<RemoteSessionData> {
+  const [messages, tasks, files, steps, runs] = await Promise.all([
+    listMessages(sessionId),
+    listTasks(sessionId),
+    listFiles(sessionId),
+    listSteps(sessionId),
+    listRuns(sessionId),
+  ]);
+  return { messages, tasks, files, steps, runs };
+}
+
+/** 供调试 / 测试读取当前生效的配置来源（不触发网络请求）。 */
+export function remoteDataStatus(): {
+  enabled: boolean;
+  base: string;
+  available: boolean | null;
+} {
+  return {
+    enabled: isRemoteDataEnabled(),
+    base: remoteApiBase(),
+    available: cachedProbeResult(),
+  };
+}

@@ -1,0 +1,72 @@
+//! AI Agent 多智能体工作台后端库：供二进制入口与集成测试共用。
+//!
+//! 模块划分：配置（`config`）、存储（`db` / `repo`）、模型（`models`）、
+//! 编排（`orchestrator` / `mock` / `agents`）、协议适配（`agui`）、
+//! 沙箱（`sandbox`）、HTTP 路由（`routes`）与共享状态（`state`）。
+
+pub mod agents;
+pub mod agui;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod mock;
+pub mod models;
+pub mod orchestrator;
+pub mod repo;
+pub mod routes;
+pub mod sandbox;
+pub mod state;
+pub mod title;
+
+use axum::http::{HeaderValue, StatusCode};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+
+use crate::state::AppState;
+
+/// 服务根路径：返回服务名、版本与 API 前缀。
+pub async fn root() -> Json<serde_json::Value> {
+    Json(json!({
+        "service": "multiagent-backend",
+        "version": env!("CARGO_PKG_VERSION"),
+        "docs": "见 rust-backend/docs/API.md 与 README.md",
+        "api_base": "/api",
+    }))
+}
+
+/// 未匹配路由的统一 404 响应。
+pub async fn not_found() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": { "code": "not_found", "message": "route not found" } })),
+    )
+}
+
+/// 按配置构建 CORS 层：`*` 允许任意来源，否则按逗号分隔的来源列表放行。
+pub fn build_cors(origin: &str) -> CorsLayer {
+    let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    if origin.trim() == "*" {
+        base.allow_origin(Any)
+    } else {
+        let values: Vec<HeaderValue> = origin
+            .split(',')
+            .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
+            .collect();
+        base.allow_origin(values)
+    }
+}
+
+/// 组装完整的 axum 应用：`/` + `/api` 路由、404 兜底、CORS 与请求追踪。
+pub fn build_app(state: AppState) -> Router {
+    let cors_origin = state.config.cors_origin.clone();
+    Router::new()
+        .route("/", get(root))
+        .nest("/api", routes::api_router())
+        .fallback(not_found)
+        .layer(build_cors(&cors_origin))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}

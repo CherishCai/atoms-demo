@@ -1,0 +1,666 @@
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use futures_util::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::time::Duration;
+
+use ag_ui::axum::{AgUiInput, SseResponse};
+
+use crate::agui;
+use crate::error::AppError;
+use crate::models::{
+    AgentRole, CreateFile, CreateMessage, CreateProject, CreateSession, CreateTask, FileArtifact,
+    Message, ProcessStep, Project, RunCommandRequest, RunRecord, RunSessionRequest, Session, Task,
+    TerminalRequest, TitleRequest, UpdateMessage, UpdateProject, UpdateSession, UpdateTask,
+};
+use crate::orchestrator;
+use crate::repo;
+use crate::sandbox;
+use crate::state::AppState;
+
+/// `/api` 下的全部路由。
+pub fn api_router() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/agents", get(list_agents))
+        // 运行时配置：前端启动时读取（AGUI_ENDPOINT 留空表示使用本地 mock 数据源）
+        .route("/config", get(runtime_config))
+        // Projects
+        .route("/projects", get(list_projects).post(create_project))
+        .route(
+            "/projects/{id}",
+            get(get_project).patch(update_project).delete(delete_project),
+        )
+        .route("/projects/{id}/sessions", get(list_project_sessions))
+        // Sessions
+        .route("/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/sessions/{id}",
+            get(get_session).patch(update_session).delete(delete_session),
+        )
+        // 会话标题生成（首条用户消息：≤10 词直接取消息，>10 词调用模型总结，失败回退本地规则）
+        .route("/sessions/{id}/title", post(generate_session_title))
+        // Streaming run (SSE): POST with JSON body, or GET with ?prompt=
+        .route("/sessions/{id}/stream", post(stream_session).get(stream_session_get))
+        // AG-UI 协议端点（SSE）：请求体为 RunAgentInput，响应为标准 AG-UI 1.0 事件流
+        .route("/ag-ui/sessions/{id}/stream", post(agui_stream_session))
+        // Messages
+        .route(
+            "/sessions/{id}/messages",
+            get(list_messages).post(create_message),
+        )
+        .route("/messages/{id}", patch(update_message).delete(delete_message))
+        // Tasks
+        .route("/sessions/{id}/tasks", get(list_tasks).post(create_task))
+        .route("/tasks/{id}", patch(update_task).delete(delete_task))
+        // Files
+        .route("/sessions/{id}/files", get(list_files).post(create_file))
+        .route("/files/{id}", get(get_file).delete(delete_file))
+        // Process steps
+        .route("/sessions/{id}/steps", get(list_steps))
+        .route("/steps/{id}", axum::routing::delete(delete_step))
+        // Sandbox runs (SSE streaming) + run history
+        .route("/sessions/{id}/runs", get(list_runs))
+        .route("/sessions/{id}/run", post(run_session_artifact))
+        // Interactive terminal (SSE streaming; POST a command and read output frames)
+        .route("/sessions/{id}/terminal", post(terminal_command))
+}
+
+// ===================== SSE 流式协作 =====================
+
+type SseEventStream = Sse<impl Stream<Item = Result<axum::response::sse::Event, Infallible>>>;
+
+fn sse_response(st: &AppState, session_id: String, prompt: String) -> SseEventStream {
+    Sse::new(orchestrator::run_session_stream(
+        st.pool.clone(),
+        session_id,
+        prompt,
+        st.config.demo_delay_ms,
+        st.llm.clone(),
+        st.config.llm_model.clone(),
+    ))
+    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+}
+
+/// `POST /api/sessions/{id}/stream`，请求体 `{"prompt": "..."}`，响应 `text/event-stream`。
+async fn stream_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RunSessionRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let session = repo::get_session(&st.pool, &id).await?;
+    let prompt = body.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err(AppError::BadRequest("prompt is required".into()));
+    }
+    if session.status == "running" {
+        return Err(AppError::Conflict("session is already running".into()));
+    }
+    Ok(sse_response(&st, id, prompt).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamQuery {
+    prompt: String,
+}
+
+/// `GET /api/sessions/{id}/stream?prompt=...`，便于 `EventSource` 或 curl 直接订阅。
+async fn stream_session_get(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let session = repo::get_session(&st.pool, &id).await?;
+    let prompt = q.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err(AppError::BadRequest("prompt is required".into()));
+    }
+    if session.status == "running" {
+        return Err(AppError::Conflict("session is already running".into()));
+    }
+    Ok(sse_response(&st, id, prompt).into_response())
+}
+
+/// `POST /api/ag-ui/sessions/{id}/stream`：AG-UI 协议端点。
+///
+/// 请求体为标准 `RunAgentInput`（`threadId` / `runId` / `messages` / …），
+/// 提示词取自最后一条 `user` 消息（或 `forwardedProps.prompt`）。
+/// 响应为 `text/event-stream`，逐帧输出 AG-UI 1.0 事件，由 `ag-ui` crate 的 `SseResponse` 编码。
+async fn agui_stream_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    AgUiInput(input): AgUiInput,
+) -> Result<Response, AppError> {
+    let session = repo::get_session(&st.pool, &id).await?;
+    let prompt = input
+        .messages
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            ag_ui::Message::User(user) => Some(user.content.to_text()),
+            _ => None,
+        })
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            input
+                .forwarded_props
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err(AppError::BadRequest("prompt is required".into()));
+    }
+    if session.status == "running" {
+        return Err(AppError::Conflict("session is already running".into()));
+    }
+
+    let accept = headers
+        .get(axum::http::header::ACCEPT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).to_string());
+    let response = SseResponse::negotiate(accept.as_deref())
+        .map_err(|err| AppError::BadRequest(err.to_string()))?;
+
+    let thread_id = if input.thread_id.as_str().is_empty() {
+        id.clone()
+    } else {
+        input.thread_id.as_str().to_string()
+    };
+    let run_id = if input.run_id.as_str().is_empty() {
+        crate::repo::new_id("run")
+    } else {
+        input.run_id.as_str().to_string()
+    };
+
+    let events = orchestrator::run_session_events(
+        st.pool.clone(),
+        id,
+        prompt,
+        st.config.demo_delay_ms,
+        st.llm.clone(),
+        st.config.llm_model.clone(),
+    );
+    let agui_stream = agui::map_stream(events, thread_id, run_id);
+    Ok(response.keep_alive(Duration::from_secs(15)).stream(agui_stream))
+}
+
+// ===================== Agents =====================
+
+async fn list_agents() -> Json<Vec<AgentRole>> {
+    Json(crate::agents::agent_roles())
+}
+
+// ===================== Projects =====================
+
+async fn list_projects(State(st): State<AppState>) -> Result<Json<Vec<Project>>, AppError> {
+    Ok(Json(repo::list_projects(&st.pool).await?))
+}
+
+async fn create_project(
+    State(st): State<AppState>,
+    Json(body): Json<CreateProject>,
+) -> Result<(axum::http::StatusCode, Json<Project>), AppError> {
+    let project = repo::create_project(&st.pool, body).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(project)))
+}
+
+async fn get_project(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Project>, AppError> {
+    Ok(Json(repo::get_project(&st.pool, &id).await?))
+}
+
+async fn update_project(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateProject>,
+) -> Result<Json<Project>, AppError> {
+    Ok(Json(repo::update_project(&st.pool, &id, body).await?))
+}
+
+async fn delete_project(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    // 先取会话列表用于回收沙箱容器，再级联删除数据。
+    let sessions = repo::list_sessions(&st.pool, Some(&id)).await.unwrap_or_default();
+    repo::delete_project(&st.pool, &id).await?;
+    for session in sessions {
+        sandbox::remove_container(st.runtime, &session.id).await;
+    }
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn list_project_sessions(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Session>>, AppError> {
+    let _ = repo::get_project(&st.pool, &id).await?;
+    Ok(Json(repo::list_sessions(&st.pool, Some(&id)).await?))
+}
+
+// ===================== Sessions =====================
+
+async fn list_sessions(
+    State(st): State<AppState>,
+    Query(q): Query<SessionQuery>,
+) -> Result<Json<Vec<Session>>, AppError> {
+    Ok(Json(repo::list_sessions(&st.pool, q.project_id.as_deref()).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionQuery {
+    project_id: Option<String>,
+}
+
+async fn create_session(
+    State(st): State<AppState>,
+    Json(body): Json<CreateSession>,
+) -> Result<(axum::http::StatusCode, Json<Session>), AppError> {
+    let session = repo::create_session(&st.pool, body).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(session)))
+}
+
+async fn get_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Session>, AppError> {
+    Ok(Json(repo::get_session(&st.pool, &id).await?))
+}
+
+async fn update_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateSession>,
+) -> Result<Json<Session>, AppError> {
+    Ok(Json(repo::update_session(&st.pool, &id, body).await?))
+}
+
+async fn delete_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_session(&st.pool, &id).await?;
+    // run_records 随会话 ON DELETE CASCADE 清理，这里回收对应的会话容器。
+    sandbox::remove_container(st.runtime, &id).await;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/sessions/{id}/title`：按首条用户消息生成会话标题。
+///
+/// 请求体 `{"prompt": "..."}`（缺省时取会话的第一条用户消息）。
+/// 响应 `{"session_id", "title", "source"}`，`source` 为 `message`（≤10 词直接取消息）/
+/// `llm`（模型总结）/ `fallback`（本地规则回退）；标题同步持久化到会话记录。
+async fn generate_session_title(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<TitleRequest>,
+) -> Result<Json<Value>, AppError> {
+    let session = repo::get_session(&st.pool, &id).await?;
+    let prompt = match body.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(prompt) => prompt.to_string(),
+        None => repo::list_messages(&st.pool, &id)
+            .await?
+            .into_iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.content)
+            .unwrap_or_default(),
+    };
+    if prompt.is_empty() {
+        return Err(AppError::BadRequest(
+            "prompt is required (or add a user message first)".into(),
+        ));
+    }
+    let result = crate::title::generate_title(
+        &prompt,
+        st.llm.as_ref(),
+        &st.config.llm_model,
+    )
+    .await;
+    let updated = repo::set_session_title(&st.pool, &session.id, &result.title).await?;
+    tracing::info!(
+        "会话标题接口：session={} source={} title={}",
+        updated.id,
+        result.source,
+        result.title
+    );
+    Ok(Json(json!({
+        "session_id": updated.id,
+        "title": updated.title,
+        "source": result.source,
+    })))
+}
+
+// ===================== Messages =====================
+
+async fn list_messages(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Message>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_messages(&st.pool, &id).await?))
+}
+
+async fn create_message(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateMessage>,
+) -> Result<(axum::http::StatusCode, Json<Message>), AppError> {
+    let message = repo::create_message(&st.pool, &id, body).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(message)))
+}
+
+async fn update_message(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateMessage>,
+) -> Result<Json<Message>, AppError> {
+    Ok(Json(repo::update_message(&st.pool, &id, body).await?))
+}
+
+async fn delete_message(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_message(&st.pool, &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// ===================== Tasks =====================
+
+async fn list_tasks(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Task>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_tasks(&st.pool, &id).await?))
+}
+
+async fn create_task(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateTask>,
+) -> Result<(axum::http::StatusCode, Json<Task>), AppError> {
+    let task = repo::create_task(&st.pool, &id, body).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(task)))
+}
+
+async fn update_task(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateTask>,
+) -> Result<Json<Task>, AppError> {
+    Ok(Json(repo::update_task(&st.pool, &id, body).await?))
+}
+
+async fn delete_task(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_task(&st.pool, &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// ===================== Files =====================
+
+async fn list_files(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<FileArtifact>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_files(&st.pool, &id).await?))
+}
+
+async fn create_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateFile>,
+) -> Result<(axum::http::StatusCode, Json<FileArtifact>), AppError> {
+    let file = repo::create_file(&st.pool, &id, body).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(file)))
+}
+
+async fn get_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<FileArtifact>, AppError> {
+    Ok(Json(repo::get_file(&st.pool, &id).await?))
+}
+
+async fn delete_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_file(&st.pool, &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// ===================== Process steps =====================
+
+async fn list_steps(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ProcessStep>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_steps(&st.pool, &id).await?))
+}
+
+async fn delete_step(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_step(&st.pool, &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/config`：前端运行时配置（与 `app/frontend/src/lib/config.ts` 对齐）。
+///
+/// `AGUI_ENDPOINT` 默认留空：前端据此继续使用「本地 mock AG-UI 事件流」，保证无后端时 Preview 完整可用；
+/// 需要直连本后端时，在 `.env` 设置 `AGUI_ENDPOINT=http://127.0.0.1:8080/api/ag-ui`（或构建时设置 `VITE_AGUI_ENDPOINT`）。
+async fn runtime_config(State(st): State<AppState>) -> Json<Value> {
+    let host = if st.config.host.trim().is_empty() || st.config.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        st.config.host.as_str()
+    };
+    let api_base = format!("http://{}:{}", host, st.config.port);
+    Json(json!({
+        "API_BASE_URL": api_base,
+        "AGUI_ENDPOINT": st.config.agui_endpoint.trim().trim_end_matches('/'),
+    }))
+}
+
+async fn health(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "multiagent-backend",
+        "llm_enabled": st.config.llm_enabled,
+        "llm_mode": if st.llm.is_some() { "llm" } else { "mock" },
+        "llm_model": if st.llm.is_some() { Some(st.config.llm_model.clone()) } else { None },
+        "sandbox_runtime": st.runtime.as_str(),
+        "sandbox_image": st.config.sandbox_image,
+        "sandbox_enabled": st.config.sandbox_enabled,
+    }))
+}
+
+// ===================== Sandbox runs / terminal =====================
+
+/// 运行 / 终端接口同样使用 AG-UI 的 `CUSTOM` 帧（`data:` 单行 JSON），前端复用同一个 `AgUiDecoder`。
+fn agui_custom(name: &str, value: Value) -> axum::response::sse::Event {
+    let payload = json!({ "type": "CUSTOM", "name": name, "value": value });
+    axum::response::sse::Event::default().data(payload.to_string())
+}
+
+async fn list_runs(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<RunRecord>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_runs(&st.pool, &id).await?))
+}
+
+/// `POST /api/sessions/{id}/run`：对会话产物在容器沙箱内执行构建 / 运行命令。
+///
+/// 请求体 `{file_id?, command?}`；响应为 SSE：
+/// `run_started` → `run_output` × N → `run_finished`。
+async fn run_session_artifact(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RunCommandRequest>,
+) -> Result<Response, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    let files = repo::list_files(&st.pool, &id).await?;
+    let target = match body.file_id.as_deref() {
+        Some(fid) => files
+            .iter()
+            .find(|f| f.id == fid)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("file {fid} not found")))?,
+        None => files
+            .iter()
+            .find(|f| f.language == "rust")
+            .or_else(|| files.last())
+            .cloned()
+            .ok_or_else(|| AppError::BadRequest("session has no deliverable file to run".into()))?,
+    };
+    let command = body
+        .command
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| sandbox::default_command_for(&target.path));
+    if command.chars().count() > 400 {
+        return Err(AppError::BadRequest("command too long".into()));
+    }
+
+    // 挂载该会话的全部文本产物（代码面板中的文件），让容器 /workspace 可见。
+    let mounted: Vec<(String, String)> = files
+        .iter()
+        .map(|f| (f.path.clone(), f.content.clone()))
+        .collect();
+    let container = match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted).await {
+        Ok(c) => c,
+        Err(msg) => {
+            tracing::warn!("沙箱容器不可用，回退模拟运行：{msg}");
+            None
+        }
+    };
+    let runtime_used = if container.is_some() { st.runtime } else { sandbox::Runtime::Simulated };
+    let now = repo::now_iso();
+    let run = RunRecord {
+        id: repo::new_id("run"),
+        session_id: id.clone(),
+        file_id: Some(target.id.clone()),
+        command: command.clone(),
+        status: "running".to_string(),
+        output: String::new(),
+        exit_code: None,
+        container_id: container.clone(),
+        runtime: runtime_used.as_str().to_string(),
+        created_at: now.clone(),
+        finished_at: None,
+    };
+    repo::insert_run(&st.pool, &run).await?;
+
+    let pool = st.pool.clone();
+    let config = st.config.clone();
+    let session_id = id.clone();
+    let run_id = run.id.clone();
+    let events = async_stream::stream! {
+        yield Ok::<axum::response::sse::Event, Infallible>(agui_custom("run_started", json!({ "run": run })));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::models::EngineEvent>(64);
+        let cfg = config.clone();
+        let rt = runtime_used;
+        let cont = container.clone();
+        let sid = session_id.clone();
+        let rid = run_id.clone();
+        let cmd = command.clone();
+        let exec_task = tokio::spawn(async move {
+            sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, &rid, &cmd, "run", tx).await
+        });
+        while let Some(ev) = rx.recv().await {
+            if let crate::models::EngineEvent::RunOutput { run_id: rid, stream, delta } = ev {
+                yield Ok(agui_custom(
+                    "run_output",
+                    json!({ "runId": rid, "stream": stream, "delta": delta }),
+                ));
+            }
+        }
+        let (output, exit_code) = exec_task.await.unwrap_or((String::new(), 1));
+        let status = if exit_code == 0 { "success" } else { "failed" };
+        let finished_at = repo::now_iso();
+        let _ = repo::update_run(&pool, &run_id, status, &output, Some(exit_code), container.as_deref(), Some(&finished_at)).await;
+        let done = RunRecord {
+            status: status.to_string(),
+            output,
+            exit_code: Some(exit_code),
+            finished_at: Some(finished_at),
+            ..run
+        };
+        yield Ok(agui_custom("run_finished", json!({ "run": done })));
+    };
+    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response())
+}
+
+/// `POST /api/sessions/{id}/terminal`：在会话容器内执行一条命令（白名单校验、超时、会话隔离）。
+///
+/// 响应为 SSE：`terminal_output` × N → `terminal_done`。容器不存在时自动创建。
+async fn terminal_command(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<TerminalRequest>,
+) -> Result<Response, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    let command = sandbox::validate_terminal_command(&body.command)
+        .map_err(|msg| AppError::BadRequest(msg))?;
+    let files = repo::list_files(&st.pool, &id).await?;
+    let mounted: Vec<(String, String)> = files
+        .iter()
+        .map(|f| (f.path.clone(), f.content.clone()))
+        .collect();
+    let container = match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted).await {
+        Ok(c) => c,
+        Err(msg) => {
+            tracing::warn!("终端容器不可用，回退模拟模式：{msg}");
+            None
+        }
+    };
+    let runtime_used = if container.is_some() { st.runtime } else { sandbox::Runtime::Simulated };
+    let config = st.config.clone();
+    let session_id = id.clone();
+    let cmd = command.clone();
+    let events = async_stream::stream! {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::models::EngineEvent>(64);
+        let cfg = config.clone();
+        let rt = runtime_used;
+        let cont = container.clone();
+        let sid = session_id.clone();
+        let command2 = cmd.clone();
+        let exec_task = tokio::spawn(async move {
+            sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, "terminal", &command2, "terminal", tx).await
+        });
+        while let Some(ev) = rx.recv().await {
+            if let crate::models::EngineEvent::TerminalOutput { session_id: sid, stream, delta } = ev {
+                yield Ok::<axum::response::sse::Event, Infallible>(agui_custom(
+                    "terminal_output",
+                    json!({ "sessionId": sid, "stream": stream, "delta": delta }),
+                ));
+            }
+        }
+        let (_output, exit_code) = exec_task.await.unwrap_or((String::new(), 1));
+        yield Ok(agui_custom(
+            "terminal_done",
+            json!({ "sessionId": session_id, "command": cmd, "exitCode": exit_code, "runtime": runtime_used.as_str() }),
+        ));
+    };
+    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response())
+}

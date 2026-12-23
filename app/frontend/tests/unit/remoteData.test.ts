@@ -1,0 +1,302 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createProject,
+  createSession,
+  deleteProject,
+  deleteSession,
+  fetchSessionData,
+  isRemoteConflict,
+  isRemoteDataEnabled,
+  isRemoteNotFound,
+  listProjects,
+  listSessions,
+  markBackendDegraded,
+  probeBackend,
+  probeBackendDetailed,
+  remoteApiBase,
+  remoteErrorMessage,
+  remoteOperational,
+  RemoteError,
+  resetRemoteState,
+  updateProject,
+  updateSession,
+} from '@/lib/remoteData';
+import type { Project, Session } from '@/lib/types';
+
+const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+const BASE = 'http://127.0.0.1:8080';
+
+const ts = '2026-01-01T00:00:00.000Z';
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function project(overrides: Partial<Project> = {}): Project {
+  return {
+    id: 'prj_remote',
+    name: '远端项目',
+    description: '来自后端',
+    created_at: ts,
+    updated_at: ts,
+    ...overrides,
+  };
+}
+
+function session(overrides: Partial<Session> = {}): Session {
+  return {
+    id: 'ses_remote',
+    project_id: 'prj_remote',
+    title: '远端会话',
+    status: 'done',
+    created_at: ts,
+    updated_at: ts,
+    ...overrides,
+  };
+}
+
+function fetchCalls(spy: ReturnType<typeof vi.spyOn>): Array<{ url: string; init?: RequestInit }> {
+  return (spy.mock.calls as Array<[string, RequestInit?]>).map(([url, init]) => ({ url, init }));
+}
+
+describe('remoteData switches and base url', () => {
+  beforeEach(() => {
+    resetRemoteState();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('stays disabled by default and enables itself when AGUI_ENDPOINT is configured', () => {
+    expect(isRemoteDataEnabled()).toBe(false);
+    expect(remoteApiBase()).toBe('');
+
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    expect(isRemoteDataEnabled()).toBe(true);
+    // `/ag-ui` suffix is stripped to get the REST base (same as sandboxClient).
+    expect(remoteApiBase()).toBe(BASE);
+  });
+
+  it('lets VITE_REMOTE_DATA force the switch off or on', () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.stubEnv('VITE_REMOTE_DATA', '0');
+    expect(isRemoteDataEnabled()).toBe(false);
+
+    vi.stubEnv('VITE_AGUI_ENDPOINT', '');
+    vi.stubEnv('VITE_REMOTE_DATA', '1');
+    vi.stubEnv('VITE_API_BASE_URL', BASE);
+    expect(isRemoteDataEnabled()).toBe(true);
+    expect(remoteApiBase()).toBe(BASE);
+  });
+});
+
+describe('remoteData health probe', () => {
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('probes /api/health once and caches the result', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse({ status: 'ok', service: 'multiagent-backend' }));
+
+    expect(await probeBackend()).toBe(true);
+    expect(await probeBackend()).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchCalls(fetchSpy)[0].url).toBe(`${BASE}/api/health`);
+    expect(remoteOperational()).toBe(true);
+  });
+
+  it('caches failures with a readable reason and skips further requests while degraded', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse({ error: { code: 'internal_error', message: 'db down' } }, 500));
+
+    const result = await probeBackendDetailed();
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain('HTTP 500');
+    expect(await probeBackend()).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(remoteOperational()).toBe(false);
+
+    // force=true bypasses the cache and recovers when the backend is back.
+    fetchSpy.mockResolvedValue(jsonResponse({ status: 'ok' }));
+    expect(await probeBackend(true)).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats a network error as unavailable', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
+    const result = await probeBackendDetailed();
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('Failed to fetch');
+  });
+
+  it('marks the backend degraded without another network call', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    markBackendDegraded('连接被拒绝');
+    expect(remoteOperational()).toBe(false);
+    const result = await probeBackendDetailed();
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('连接被拒绝');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('remoteData REST mapping', () => {
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('lists projects and sessions with snake_case fields passed through', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse([project()]))
+      .mockResolvedValueOnce(jsonResponse([session()]));
+
+    const projects = await listProjects();
+    expect(projects[0]).toMatchObject({ id: 'prj_remote', description: '来自后端' });
+    const sessions = await listSessions('prj_remote');
+    expect(sessions[0]).toMatchObject({ project_id: 'prj_remote', status: 'done' });
+
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/projects`);
+    expect(calls[1].url).toBe(`${BASE}/api/sessions?project_id=prj_remote`);
+  });
+
+  it('creates projects and sessions carrying the caller-generated id', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(project({ id: 'prj_local' }), 201))
+      .mockResolvedValueOnce(jsonResponse(session({ id: 'ses_local', project_id: 'prj_local' }), 201));
+
+    const created = await createProject({ id: 'prj_local', name: '本地 id 项目', description: 'd' });
+    expect(created.id).toBe('prj_local');
+    const createdSession = await createSession({ id: 'ses_local', project_id: 'prj_local', title: '会话' });
+    expect(createdSession.id).toBe('ses_local');
+
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({
+      id: 'prj_local',
+      name: '本地 id 项目',
+      description: 'd',
+    });
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({
+      id: 'ses_local',
+      project_id: 'prj_local',
+      title: '会话',
+    });
+  });
+
+  it('sends PATCH and DELETE for projects and sessions', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(project({ name: '新名称' })))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(jsonResponse(session({ title: '新标题', status: 'running' })))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    expect((await updateProject('prj_remote', { name: '新名称' })).name).toBe('新名称');
+    await deleteProject('prj_remote');
+    expect((await updateSession('ses_remote', { title: '新标题', status: 'running' })).title).toBe('新标题');
+    await deleteSession('ses_remote');
+
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/projects/prj_remote`);
+    expect(calls[0].init?.method).toBe('PATCH');
+    expect(calls[1].url).toBe(`${BASE}/api/projects/prj_remote`);
+    expect(calls[1].init?.method).toBe('DELETE');
+    expect(calls[2].url).toBe(`${BASE}/api/sessions/ses_remote`);
+    expect(calls[2].init?.method).toBe('PATCH');
+    expect(calls[3].url).toBe(`${BASE}/api/sessions/ses_remote`);
+    expect(calls[3].init?.method).toBe('DELETE');
+  });
+
+  it('fetches the full session detail in one call', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/messages')) return jsonResponse([{ id: 'msg_1', session_id: 'ses_remote', seq: 1, role: 'user', content: 'hi', status: 'done', created_at: ts }]);
+      if (url.endsWith('/tasks')) return jsonResponse([]);
+      if (url.endsWith('/files')) return jsonResponse([]);
+      if (url.endsWith('/steps')) return jsonResponse([]);
+      if (url.endsWith('/runs')) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const data = await fetchSessionData('ses_remote');
+    expect(data.messages).toHaveLength(1);
+    expect(data.tasks).toEqual([]);
+    expect(data.files).toEqual([]);
+    expect(data.steps).toEqual([]);
+    expect(data.runs).toEqual([]);
+    const urls = fetchCalls(fetchSpy).map((c) => c.url).sort();
+    expect(urls).toEqual(
+      [
+        `${BASE}/api/sessions/ses_remote/messages`,
+        `${BASE}/api/sessions/ses_remote/tasks`,
+        `${BASE}/api/sessions/ses_remote/files`,
+        `${BASE}/api/sessions/ses_remote/steps`,
+        `${BASE}/api/sessions/ses_remote/runs`,
+      ].sort(),
+    );
+  });
+
+  it('maps non-2xx responses to RemoteError with the backend message', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      jsonResponse({ error: { code: 'not_found', message: 'session x not found' } }, 404),
+    );
+    let caught: unknown;
+    try {
+      await listSessions();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(RemoteError);
+    expect(caught).toMatchObject({
+      name: 'RemoteError',
+      status: 404,
+      message: 'session x not found',
+    });
+    expect(isRemoteNotFound(caught)).toBe(true);
+    expect(isRemoteConflict(caught)).toBe(false);
+    expect(remoteErrorMessage(caught)).toBe('session x not found');
+  });
+
+  it('falls back to the HTTP status when the error body is not JSON', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('oops', { status: 502 }));
+    await expect(listProjects()).rejects.toMatchObject({ status: 502, message: 'HTTP 502' });
+  });
+
+  it('wraps network failures as RemoteError', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
+    await expect(listProjects()).rejects.toBeInstanceOf(RemoteError);
+  });
+
+  it('flags conflicts separately from not-found', () => {
+    expect(isRemoteConflict(new RemoteError('exists', 409))).toBe(true);
+    expect(isRemoteNotFound(new RemoteError('exists', 409))).toBe(false);
+    expect(isRemoteConflict(new Error('plain'))).toBe(false);
+  });
+});

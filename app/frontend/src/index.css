@@ -1,0 +1,239 @@
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Noto+Sans+SC:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 38 33% 97%;
+    --foreground: 24 10% 12%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 24 10% 12%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 24 10% 12%;
+
+    --primary: 24 10% 12%;
+    --primary-foreground: 40 20% 98%;
+
+    --secondary: 40 18% 93%;
+    --secondary-foreground: 24 10% 16%;
+
+    --muted: 40 16% 94%;
+    --muted-foreground: 28 6% 42%;
+
+    --accent: 40 16% 94%;
+    --accent-foreground: 24 10% 12%;
+
+    --destructive: 0 68% 48%;
+    --destructive-foreground: 0 0% 100%;
+
+    --border: 36 18% 89%;
+    --input: 36 18% 87%;
+    --ring: 3 65% 48%;
+
+    --radius: 0.75rem;
+
+    --brand: 3 65% 48%;
+    --brand-deep: 3 70% 33%;
+    --brand-soft: 4 80% 96%;
+    --canvas: 38 33% 97%;
+    --surface: 0 0% 100%;
+    --ink: 24 10% 12%;
+    --ink-muted: 28 6% 42%;
+    --line: 36 18% 89%;
+    --ok: 152 52% 36%;
+    --run: 28 88% 46%;
+    --idle: 30 8% 55%;
+
+    --sidebar-background: 40 10% 96%;
+    --sidebar-foreground: 24 10% 14%;
+    --sidebar-primary: 24 10% 12%;
+    --sidebar-primary-foreground: 40 20% 98%;
+    --sidebar-accent: 40 14% 91%;
+    --sidebar-accent-foreground: 24 10% 12%;
+    --sidebar-border: 36 16% 88%;
+    --sidebar-ring: 3 65% 48%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-canvas text-foreground antialiased;
+    font-family: 'Plus Jakarta Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei',
+      system-ui, sans-serif;
+    font-feature-settings: 'cv11', 'ss01';
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: hsl(var(--brand) / 0.16);
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--brand));
+    outline-offset: 2px;
+  }
+}
+
+@layer utilities {
+  .font-mono-num {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--line)) transparent;
+  }
+
+  .scroll-thin::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .scroll-thin::-webkit-scrollbar-thumb {
+    background: hsl(var(--line));
+    border-radius: 999px;
+  }
+
+  .scroll-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scroll-dark {
+    scrollbar-width: thin;
+    scrollbar-color: #424242 transparent;
+  }
+
+  .scroll-dark::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  .scroll-dark::-webkit-scrollbar-thumb {
+    background: #424242;
+    border-radius: 999px;
+  }
+
+  .scroll-dark::-webkit-scrollbar-thumb:hover {
+    background: #4f4f4f;
+  }
+
+  .scroll-dark::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .hero-card-shadow {
+    box-shadow:
+      0 18px 50px -22px rgba(34, 31, 28, 0.28),
+      0 2px 6px rgba(34, 31, 28, 0.05);
+  }
+
+  .overlay-shadow {
+    box-shadow: 0 12px 32px -12px rgba(34, 31, 28, 0.25);
+  }
+}
+
+@keyframes caret-blink {
+  0%,
+  45% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes soft-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(2.2);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.2);
+    opacity: 0;
+  }
+}
+
+@keyframes orbit-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.stream-caret {
+  display: inline-block;
+  width: 0.5rem;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.16em;
+  background: hsl(var(--brand));
+  border-radius: 1px;
+  animation: caret-blink 1s steps(1) infinite;
+}
+
+.stream-caret-dark {
+  display: inline-block;
+  width: 0.5rem;
+  height: 1.05em;
+  margin-left: 52px;
+  vertical-align: -0.16em;
+  background: #3b82f6;
+  border-radius: 1px;
+  animation: caret-blink 1s steps(1) infinite;
+}
+
+.animate-fade-up {
+  animation: fade-up 180ms ease-out both;
+}
+
+.animate-soft-ping {
+  animation: soft-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.orbit-ring {
+  animation: orbit-spin 46s linear infinite;
+  transform-origin: 140px 112px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,402 @@
+import { describe, expect, it } from 'vitest';
+import { AGUI_CUSTOM, AgUiDecoder, MockAgUiEncoder, type AgUiEvent } from '@/lib/agui';
+import type { EngineEvent, Message, ProcessStep, ToolCall } from '@/lib/types';
+
+const ts = '2026-01-01T00:00:00.000Z';
+
+function message(overrides: Partial<Message> = {}): Message {
+  return {
+    id: 'msg_1',
+    session_id: 'ses_1',
+    seq: 1,
+    role: 'agent',
+    agent_id: 'lead',
+    content: '',
+    status: 'streaming',
+    created_at: ts,
+    ...overrides,
+  };
+}
+
+function tool(overrides: Partial<ToolCall> = {}): ToolCall {
+  return {
+    id: 'tool_1',
+    name: 'read_file',
+    action: '读取文件',
+    target: 'a.md',
+    input: '{"path":"a.md"}',
+    status: 'running',
+    started_at: ts,
+    ...overrides,
+  };
+}
+
+function step(overrides: Partial<ProcessStep> = {}): ProcessStep {
+  return {
+    id: 'stp_run_1_decompose',
+    session_id: 'ses_1',
+    seq: 1,
+    key: 'decompose',
+    title: '主控拆解',
+    detail: 'd',
+    agent_id: 'lead',
+    status: 'in_progress',
+    created_at: ts,
+    updated_at: ts,
+    ...overrides,
+  };
+}
+
+const decoder = (skipUserEcho = false) =>
+  new AgUiDecoder({ sessionId: 'ses_1', nextSeq: 10, skipUserEcho });
+
+describe('AgUiDecoder core events', () => {
+  it('maps RUN_STARTED to a single session_status running', () => {
+    const d = decoder();
+    expect(d.push({ type: 'RUN_STARTED', threadId: 'ses_1', runId: 'r1' })).toEqual([
+      { type: 'session_status', session_id: 'ses_1', status: 'running' },
+    ]);
+    expect(d.push({ type: 'RUN_STARTED', threadId: 'ses_1', runId: 'r1' })).toEqual([]);
+  });
+
+  it('does not duplicate session_status when CUSTOM session_status came first', () => {
+    const d = decoder();
+    const first = d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.sessionStatus,
+      value: { sessionId: 'ses_1', status: 'running' },
+    });
+    expect(first).toEqual([{ type: 'session_status', session_id: 'ses_1', status: 'running' }]);
+    expect(d.push({ type: 'RUN_STARTED', threadId: 'ses_1', runId: 'r1' })).toEqual([]);
+  });
+
+  it('maps RUN_FINISHED and CUSTOM session_done to a single session_done', () => {
+    const d = decoder();
+    expect(d.push({ type: 'RUN_FINISHED', threadId: 'ses_1', runId: 'r1' })).toEqual([
+      { type: 'session_done', session_id: 'ses_1' },
+    ]);
+    expect(d.push({ type: 'RUN_FINISHED', threadId: 'ses_1', runId: 'r1' })).toEqual([]);
+  });
+
+  it('maps RUN_ERROR to an error event', () => {
+    const d = decoder();
+    expect(d.push({ type: 'RUN_ERROR', message: 'boom' })).toEqual([
+      { type: 'error', message: 'boom', session_id: 'ses_1' },
+    ]);
+  });
+
+  it('ignores unknown events and custom payloads', () => {
+    const d = decoder();
+    expect(d.push({ type: 'CUSTOM', name: 'nope', value: {} })).toEqual([]);
+    expect(d.push({ type: 'TOOL_CALL_END', toolCallId: 'x' })).toEqual([]);
+    expect(d.push({ type: 'SOMETHING_NEW' })).toEqual([]);
+  });
+});
+
+describe('AgUiDecoder messages', () => {
+  it('ignores TEXT_MESSAGE_* for non-streaming CUSTOM messages', () => {
+    const d = decoder();
+    const started = d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.message,
+      value: { message: message({ status: 'done', content: 'final' }) },
+    });
+    expect(started).toHaveLength(1);
+    expect(started[0].type).toBe('message_start');
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' }),
+    ).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: 'final' }),
+    ).toEqual([]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' })).toEqual([]);
+  });
+
+  it('streams deltas into a streaming CUSTOM message and closes on TEXT_MESSAGE_END', () => {
+    const d = decoder();
+    d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.message,
+      value: { message: message({ status: 'streaming' }) },
+    });
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' }),
+    ).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: 'Hi' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_1', delta: 'Hi' }]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' })).toEqual([
+      { type: 'message_end', message_id: 'msg_1', kind: undefined },
+    ]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: 'late' }),
+    ).toEqual([]);
+  });
+
+  it('synthesizes a message from standard TEXT_MESSAGE_* events', () => {
+    const d = decoder();
+    const started = d.push({
+      type: 'TEXT_MESSAGE_START',
+      messageId: 'remote_1',
+      role: 'assistant',
+      name: 'coder',
+    });
+    expect(started).toHaveLength(1);
+    expect(started[0]).toMatchObject({
+      type: 'message_start',
+      message: {
+        id: 'remote_1',
+        seq: 11,
+        role: 'agent',
+        agent_id: 'coder',
+        status: 'streaming',
+      },
+    });
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'remote_1', delta: 'Hel' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'remote_1', delta: 'Hel' }]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'remote_1' })).toEqual([
+      { type: 'message_end', message_id: 'remote_1', kind: undefined },
+    ]);
+  });
+
+  it('skips echoed user messages when skipUserEcho is on', () => {
+    const d = decoder(true);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_START', messageId: 'u1', role: 'user' }),
+    ).toEqual([]);
+    expect(
+      d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.message,
+        value: { message: message({ id: 'u1', role: 'user', status: 'done', content: 'q' }) },
+      }),
+    ).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'u1', delta: 'q' }),
+    ).toEqual([]);
+  });
+});
+
+describe('AgUiDecoder tools and custom payloads', () => {
+  it('synthesizes tool calls from standard TOOL_CALL_* events', () => {
+    const d = decoder();
+    const start = d.push({
+      type: 'TOOL_CALL_START',
+      toolCallId: 'tc1',
+      toolCallName: 'search_notes',
+      parentMessageId: 'msg_1',
+    });
+    expect(start).toHaveLength(1);
+    expect(start[0]).toMatchObject({
+      type: 'tool_update',
+      message_id: 'msg_1',
+      tool: { id: 'tc1', name: 'search_notes', status: 'running', input: '' },
+    });
+    expect(d.push({ type: 'TOOL_CALL_ARGS', toolCallId: 'tc1', delta: '{"q":1}' })).toEqual([]);
+    const done = d.push({ type: 'TOOL_CALL_RESULT', messageId: 'r', toolCallId: 'tc1', content: 'ok' });
+    expect(done).toHaveLength(1);
+    expect(done[0]).toMatchObject({
+      type: 'tool_update',
+      tool: { id: 'tc1', status: 'done', input: '{"q":1}', output: 'ok' },
+    });
+  });
+
+  it('maps every business CUSTOM event', () => {
+    const d = decoder();
+    const cases: Array<[string, unknown, EngineEvent['type']]> = [
+      [AGUI_CUSTOM.questionUpdate, { messageId: 'm', question: { prompt: 'q', options: [], status: 'answered' } }, 'question_update'],
+      [AGUI_CUSTOM.assignmentUpdate, { messageId: 'm', assignment: { from: 'lead', to: 'coder', title: 't', status: 'accepted' } }, 'assignment_update'],
+      [AGUI_CUSTOM.toolUpdate, { messageId: 'm', tool: tool() }, 'tool_update'],
+      [AGUI_CUSTOM.taskUpdate, { task: { id: 't', session_id: 'ses_1', seq: 1, title: 'T', description: '', assignee_agent_id: 'coder', status: 'pending', created_at: ts, updated_at: ts } }, 'task_update'],
+      [AGUI_CUSTOM.fileCreated, { file: { id: 'f', session_id: 'ses_1', name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 0, summary: '', content: '', status: 'streaming', created_at: ts } }, 'file_created'],
+      [AGUI_CUSTOM.fileDelta, { fileId: 'f', delta: 'abc' }, 'file_delta'],
+      [AGUI_CUSTOM.fileUpdate, { file: { id: 'f', session_id: 'ses_1', name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 3, summary: '', content: 'abc', status: 'done', created_at: ts } }, 'file_update'],
+      [AGUI_CUSTOM.editorOpen, { sessionId: 'ses_1', fileId: 'f' }, 'editor_open'],
+      [AGUI_CUSTOM.runStarted, { run: { id: 'r', session_id: 'ses_1', command: 'ls', status: 'running', output: '', runtime: 'podman', created_at: ts } }, 'run_started'],
+      [AGUI_CUSTOM.runOutput, { runId: 'r', stream: 'stdout', delta: 'x' }, 'run_output'],
+      [AGUI_CUSTOM.runFinished, { run: { id: 'r', session_id: 'ses_1', command: 'ls', status: 'success', output: 'x', exit_code: 0, runtime: 'podman', created_at: ts } }, 'run_finished'],
+      [AGUI_CUSTOM.terminalOutput, { sessionId: 'ses_1', stream: 'stderr', delta: 'e' }, 'terminal_output'],
+      [AGUI_CUSTOM.terminalDone, { sessionId: 'ses_1', command: 'ls', exitCode: 1 }, 'terminal_done'],
+      [AGUI_CUSTOM.stepUpdate, { step: step() }, 'step_update'],
+      [AGUI_CUSTOM.sessionStatus, { sessionId: 'ses_1', status: 'running' }, 'session_status'],
+      [AGUI_CUSTOM.sessionTitle, { sessionId: 'ses_1', title: '多智能体协作工作台', source: 'llm' }, 'session_title'],
+      [AGUI_CUSTOM.sessionDone, { sessionId: 'ses_1' }, 'session_done'],
+      [AGUI_CUSTOM.warning, { message: '阶段已回退演示文案' }, 'warning'],
+    ];
+    for (const [name, value, type] of cases) {
+      const out = d.push({ type: 'CUSTOM', name, value } as AgUiEvent);
+      expect(out.map((e) => e.type), name).toContain(type);
+    }
+  });
+
+  it('maps CUSTOM warning to a non-terminating warning event', () => {
+    const d = decoder();
+    expect(
+      d.push({ type: 'CUSTOM', name: AGUI_CUSTOM.warning, value: { message: '阶段已回退演示文案' } }),
+    ).toEqual([{ type: 'warning', message: '阶段已回退演示文案', session_id: 'ses_1' }]);
+    // warning 不影响后续事件解码（非终止）。
+    expect(d.push({ type: 'RUN_FINISHED', threadId: 'ses_1', runId: 'r1' })).toEqual([
+      { type: 'session_done', session_id: 'ses_1' },
+    ]);
+  });
+
+  it('normalizes terminalDone exitCode and editorOpen session fallback', () => {
+    const d = decoder();
+    const done = d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.terminalDone,
+      value: { sessionId: 'ses_1', command: 'ls', exitCode: 127 },
+    });
+    expect(done[0]).toEqual({
+      type: 'terminal_done',
+      session_id: 'ses_1',
+      command: 'ls',
+      exit_code: 127,
+    });
+    const open = d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.editorOpen,
+      value: { fileId: 'f' },
+    });
+    expect(open[0]).toEqual({ type: 'editor_open', session_id: 'ses_1', file_id: 'f' });
+  });
+});
+
+describe('MockAgUiEncoder', () => {
+  it('opens the run on session_status running and closes it on session_done', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    const start = enc.push({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    expect(start[0]).toMatchObject({ type: 'RUN_STARTED', threadId: 'ses_1', runId: 'run_1' });
+    expect(start[1]).toMatchObject({ type: 'CUSTOM', name: AGUI_CUSTOM.sessionStatus });
+
+    const end = enc.push({ type: 'session_done', session_id: 'ses_1' });
+    expect(end.map((e) => e.type)).toEqual(['CUSTOM', 'RUN_FINISHED']);
+  });
+
+  it('streams text messages with START/CONTENT/END ordering', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    enc.push({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    const start = enc.push({
+      type: 'message_start',
+      message: message({ id: 'm1', status: 'streaming' }),
+    });
+    expect(start.map((e) => e.type)).toEqual(['CUSTOM']);
+    const delta = enc.push({ type: 'message_delta', message_id: 'm1', delta: 'Hello' });
+    expect(delta.map((e) => e.type)).toEqual(['TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT']);
+    expect(delta[0]).toMatchObject({ messageId: 'm1', role: 'assistant' });
+    const end = enc.push({ type: 'message_end', message_id: 'm1' });
+    expect(end.map((e) => e.type)).toEqual(['TEXT_MESSAGE_END']);
+  });
+
+  it('emits full text sequence for non-streaming messages and skips cards', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    const full = enc.push({
+      type: 'message_start',
+      message: message({ id: 'm2', status: 'done', content: 'done text' }),
+    });
+    expect(full.map((e) => e.type)).toEqual([
+      'CUSTOM',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_END',
+    ]);
+    const card = enc.push({
+      type: 'message_start',
+      message: message({ id: 'm3', status: 'done', kind: 'assignment', assignment: undefined }),
+    });
+    expect(card.map((e) => e.type)).toEqual(['CUSTOM']);
+  });
+
+  it('closes open text before a tool call and emits TOOL_CALL_* lifecycle', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    enc.push({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    enc.push({ type: 'message_start', message: message({ id: 'm1', status: 'streaming' }) });
+    enc.push({ type: 'message_delta', message_id: 'm1', delta: 'thinking' });
+
+    const started = enc.push({ type: 'tool_update', message_id: 'm1', tool: tool() });
+    expect(started.map((e) => e.type)).toEqual([
+      'CUSTOM',
+      'TEXT_MESSAGE_END',
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+    ]);
+    expect(started[2]).toMatchObject({ toolCallId: 'tool_1', parentMessageId: 'm1' });
+    expect(started[3]).toEqual({ type: 'TOOL_CALL_ARGS', toolCallId: 'tool_1', delta: '{"path":"a.md"}' });
+
+    const done = enc.push({
+      type: 'tool_update',
+      message_id: 'm1',
+      tool: tool({ status: 'done', output: 'ok' }),
+    });
+    expect(done.map((e) => e.type)).toEqual(['CUSTOM', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']);
+    expect(done[2]).toMatchObject({ toolCallId: 'tool_1', content: 'ok' });
+  });
+
+  it('maps step updates to STEP_STARTED / STEP_FINISHED and error to RUN_ERROR', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    enc.push({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    const started = enc.push({ type: 'step_update', step: step({ status: 'in_progress' }) });
+    expect(started.map((e) => e.type)).toEqual(['STEP_STARTED', 'CUSTOM']);
+    expect(started[0]).toEqual({ type: 'STEP_STARTED', stepName: 'decompose:主控拆解' });
+
+    const done = enc.push({ type: 'step_update', step: step({ status: 'done' }) });
+    expect(done.map((e) => e.type)).toEqual(['STEP_FINISHED', 'CUSTOM']);
+
+    const err = enc.push({ type: 'error', message: 'kaput' });
+    expect(err).toEqual([{ type: 'RUN_ERROR', message: 'kaput' }]);
+
+    const warn = enc.push({ type: 'warning', message: '阶段已回退演示文案' });
+    expect(warn).toEqual([
+      {
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.warning,
+        value: { message: '阶段已回退演示文案' },
+      },
+    ]);
+  });
+
+  it('round-trips a session title through encoder and decoder', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    const encEvents = enc.push({
+      type: 'session_title',
+      session_id: 'ses_1',
+      title: '多智能体协作工作台',
+      source: 'llm',
+    });
+    expect(encEvents).toEqual([
+      {
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.sessionTitle,
+        value: { sessionId: 'ses_1', title: '多智能体协作工作台', source: 'llm' },
+      },
+    ]);
+    const d = new AgUiDecoder({ sessionId: 'ses_1', nextSeq: 0 });
+    expect(d.push(encEvents[0])).toEqual([
+      { type: 'session_title', session_id: 'ses_1', title: '多智能体协作工作台', source: 'llm' },
+    ]);
+    // 未知来源归一为 fallback，缺失字段兜底为会话 id 与空标题。
+    expect(
+      d.push({ type: 'CUSTOM', name: AGUI_CUSTOM.sessionTitle, value: { source: 'weird' } }),
+    ).toEqual([{ type: 'session_title', session_id: 'ses_1', title: '', source: 'fallback' }]);
+  });
+
+  it('round-trips a streaming message through encoder and decoder', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    const dec = decoder();
+    const out: EngineEvent[] = [];
+    const send = (event: EngineEvent) => {
+      for (const ev of enc.push(event)) out.push(...dec.push(ev));
+    };
+    send({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    send({ type: 'message_start', message: message({ id: 'm1', status: 'streaming' }) });
+    send({ type: 'message_delta', message_id: 'm1', delta: 'Hel' });
+    send({ type: 'message_delta', message_id: 'm1', delta: 'lo' });
+    send({ type: 'message_end', message_id: 'm1' });
+    send({ type: 'session_done', session_id: 'ses_1' });
+
+    expect(out.filter((e) => e.type === 'message_delta').map((e) => (e as { delta: string }).delta)).toEqual(['Hel', 'lo']);
+    expect(out.some((e) => e.type === 'message_end')).toBe(true);
+    expect(out.some((e) => e.type === 'session_done')).toBe(true);
+  });
+});
