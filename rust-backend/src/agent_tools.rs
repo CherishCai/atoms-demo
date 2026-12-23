@@ -1,0 +1,377 @@
+//! 真实模型模式下的 Agent 工具：查询 / 读取 / 写入工作区文件，并在会话沙箱中运行命令。
+//!
+//! 工具声明通过 adk-rust 的 `LlmRequest.tools`（OpenAI 兼容 function calling）暴露给模型；
+//! 执行结果返回给编排器，由编排器写回 `FunctionResponse` 消息并继续下一轮模型调用。
+
+use adk_rust::ToolDeclarations;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+
+use crate::config::Config;
+use crate::models::{EngineEvent, FileArtifact};
+use crate::planner;
+use crate::repo;
+use crate::sandbox::{self, Runtime};
+
+/// 单次对话中模型可发起的工具调用轮数上限。
+pub const MAX_TOOL_ROUNDS: usize = 8;
+
+/// 单个文件允许写入的最大字符数。
+const MAX_FILE_CHARS: usize = 500_000;
+/// 返回给模型的命令输出 / 文件内容截断上限。
+const MAX_OUTPUT_CHARS: usize = 8_000;
+
+/// 暴露给真实模型的工具声明（OpenAI 兼容 function calling）。
+pub fn declarations() -> ToolDeclarations {
+    let mut tools = ToolDeclarations::new();
+    tools.insert(
+        "list_files".to_string(),
+        json!({
+            "name": "list_files",
+            "description": "列出当前会话工作区（沙箱 /workspace）中的全部文件：路径、语言、大小与摘要。",
+            "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+    );
+    tools.insert(
+        "read_file".to_string(),
+        json!({
+            "name": "read_file",
+            "description": "读取工作区中某个文件的当前完整内容。修改文件前建议先读取。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "相对于工作区的文件路径，例如 scripts/todo.py" }
+                },
+                "required": ["path"]
+            }
+        }),
+    );
+    tools.insert(
+        "write_file".to_string(),
+        json!({
+            "name": "write_file",
+            "description": "在工作区中创建或覆盖文件（写入后可在代码面板看到，并可被 run_command 使用）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "相对于工作区的文件路径，例如 scripts/todo.py" },
+                    "content": { "type": "string", "description": "完整的新文件内容" },
+                    "summary": { "type": "string", "description": "可选的一句话文件摘要" }
+                },
+                "required": ["path", "content"]
+            }
+        }),
+    );
+    tools.insert(
+        "run_command".to_string(),
+        json!({
+            "name": "run_command",
+            "description": "在会话沙箱容器（/workspace，无网络）中执行一条命令并返回输出与退出码；命令受终端白名单限制（ls / cat / python3 / rustc / cargo / node 等，不支持 sh / bash）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "要执行的命令，例如 python3 scripts/todo.py list" }
+                },
+                "required": ["command"]
+            }
+        }),
+    );
+    tools
+}
+
+/// 工具在 UI 卡片上的动作名。
+pub fn action_label(name: &str) -> &'static str {
+    match name {
+        "list_files" => "列出文件",
+        "read_file" => "读取文件",
+        "write_file" => "写入文件",
+        "run_command" => "运行命令",
+        _ => "调用工具",
+    }
+}
+
+/// 工具在 UI 卡片上的目标（文件路径 / 命令 / 会话工作区）。
+pub fn target_for(name: &str, args: &Value) -> String {
+    match name {
+        "list_files" => "workspace".to_string(),
+        "read_file" | "write_file" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| "(unknown)".to_string()),
+        "run_command" => args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(clip_text)
+            .unwrap_or_else(|| "(empty)".to_string()),
+        _ => name.to_string(),
+    }
+}
+
+/// 工具入参预览（用于卡片「入参」展开；大段文件内容只保留前 600 字符）。
+pub fn input_preview(name: &str, args: &Value) -> String {
+    let mut shown = args.clone();
+    if name == "write_file" {
+        if let Some(obj) = shown.as_object_mut() {
+            if let Some(content) = obj.get("content").and_then(Value::as_str).map(str::to_string) {
+                obj.insert("content".to_string(), json!(clip_chars(&content, 600)));
+            }
+        }
+    }
+    serde_json::to_string_pretty(&shown).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn clip_text(text: &str) -> String {
+    clip_chars(text, 80)
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut clipped: String = text.chars().take(max).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+/// 工具执行结果：`ok` 表示成功与否，`output` 回传模型并展示在工具卡片「结果」中。
+pub struct ToolResult {
+    pub ok: bool,
+    pub output: String,
+    /// 工具产生的业务事件（例如 write_file 的 file_created / file_update / editor_open）。
+    pub events: Vec<EngineEvent>,
+}
+
+impl ToolResult {
+    fn ok(output: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            output: output.into(),
+            events: Vec::new(),
+        }
+    }
+
+    fn err(output: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            output: output.into(),
+            events: Vec::new(),
+        }
+    }
+}
+
+fn string_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 执行一次工具调用。
+#[allow(clippy::too_many_arguments)]
+pub async fn execute(
+    pool: &SqlitePool,
+    config: &Config,
+    runtime: Runtime,
+    session_id: &str,
+    agent_id: &str,
+    task_id: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> ToolResult {
+    match name {
+        "list_files" => list_files(pool, session_id).await,
+        "read_file" => read_file(pool, session_id, args).await,
+        "write_file" => write_file(pool, session_id, agent_id, task_id, args).await,
+        "run_command" => run_command(pool, config, runtime, session_id, args).await,
+        other => ToolResult::err(format!("未知工具：{other}（可用：list_files / read_file / write_file / run_command）")),
+    }
+}
+
+async fn list_files(pool: &SqlitePool, session_id: &str) -> ToolResult {
+    match repo::list_files(pool, session_id).await {
+        Ok(files) if files.is_empty() => ToolResult::ok("（工作区暂无文件）"),
+        Ok(files) => {
+            let lines: Vec<String> = files
+                .iter()
+                .map(|f| {
+                    format!(
+                        "- {}（{}，{} 字节）{}",
+                        f.path,
+                        f.language,
+                        f.size_bytes,
+                        if f.summary.is_empty() { String::new() } else { format!("：{}", f.summary) }
+                    )
+                })
+                .collect();
+            ToolResult::ok(lines.join("\n"))
+        }
+        Err(err) => ToolResult::err(format!("列出文件失败：{err}")),
+    }
+}
+
+async fn read_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolResult {
+    let Some(raw_path) = string_arg(args, "path") else {
+        return ToolResult::err("缺少参数 path");
+    };
+    let path = planner::sanitize_rel_path(&raw_path).unwrap_or(raw_path.clone());
+    let files = match repo::list_files(pool, session_id).await {
+        Ok(files) => files,
+        Err(err) => return ToolResult::err(format!("读取文件失败：{err}")),
+    };
+    let hit = files
+        .iter()
+        .find(|f| f.path == path)
+        .or_else(|| files.iter().find(|f| f.name == raw_path || f.name == path));
+    match hit {
+        Some(file) => ToolResult::ok(clip_chars(&file.content, MAX_OUTPUT_CHARS)),
+        None => {
+            let available: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+            ToolResult::err(format!(
+                "文件不存在：{path}（可用文件：{}）",
+                if available.is_empty() { "无".to_string() } else { available.join("、") }
+            ))
+        }
+    }
+}
+
+async fn write_file(
+    pool: &SqlitePool,
+    session_id: &str,
+    agent_id: &str,
+    task_id: Option<&str>,
+    args: &Value,
+) -> ToolResult {
+    let Some(raw_path) = string_arg(args, "path") else {
+        return ToolResult::err("缺少参数 path");
+    };
+    let Some(content) = args.get("content").and_then(Value::as_str) else {
+        return ToolResult::err("缺少参数 content");
+    };
+    let Some(path) = planner::sanitize_rel_path(&raw_path) else {
+        return ToolResult::err("文件路径无效（不能为空或仅包含 .. / 非法字符）");
+    };
+    if content.chars().count() > MAX_FILE_CHARS {
+        return ToolResult::err(format!("文件内容过大（最多 {MAX_FILE_CHARS} 字符）"));
+    }
+    let files = match repo::list_files(pool, session_id).await {
+        Ok(files) => files,
+        Err(err) => return ToolResult::err(format!("写入文件失败：{err}")),
+    };
+    let size_bytes = repo::byte_len(content);
+    if let Some(existing) = files.iter().find(|f| f.path == path) {
+        if let Err(err) =
+            repo::update_file_content(pool, &existing.id, content, size_bytes, "done").await
+        {
+            return ToolResult::err(format!("更新文件失败：{err}"));
+        }
+        let mut updated = existing.clone();
+        updated.content = content.to_string();
+        updated.size_bytes = size_bytes;
+        updated.status = "done".to_string();
+        let mut result = ToolResult::ok(format!(
+            "已更新文件 {path}（{} 字符，{} 字节）",
+            content.chars().count(),
+            size_bytes
+        ));
+        result.events.push(EngineEvent::FileUpdate {
+            file: updated,
+        });
+        result
+    } else {
+        let summary = string_arg(args, "summary")
+            .unwrap_or_else(|| "由模型通过 write_file 工具写入".to_string());
+        let file = FileArtifact {
+            id: repo::new_id("fil"),
+            session_id: session_id.to_string(),
+            task_id: task_id.map(str::to_string),
+            agent_id: Some(agent_id.to_string()),
+            name: planner::file_name_from_path(&path),
+            path: path.clone(),
+            language: repo::language_from_name(&path),
+            size_bytes,
+            summary,
+            content: content.to_string(),
+            status: "done".to_string(),
+            created_at: repo::now_iso(),
+        };
+        if let Err(err) = repo::insert_file(pool, &file).await {
+            return ToolResult::err(format!("创建文件失败：{err}"));
+        }
+        let mut result = ToolResult::ok(format!(
+            "已创建文件 {path}（{} 字符，{} 字节）",
+            content.chars().count(),
+            size_bytes
+        ));
+        result.events.push(EngineEvent::FileCreated {
+            file: file.clone(),
+        });
+        result.events.push(EngineEvent::EditorOpen {
+            session_id: session_id.to_string(),
+            file_id: file.id,
+        });
+        result
+    }
+}
+
+async fn run_command(
+    pool: &SqlitePool,
+    config: &Config,
+    runtime: Runtime,
+    session_id: &str,
+    args: &Value,
+) -> ToolResult {
+    let Some(raw_command) = string_arg(args, "command") else {
+        return ToolResult::err("缺少参数 command");
+    };
+    let command = match sandbox::validate_terminal_command(&raw_command) {
+        Ok(command) => command,
+        Err(err) => return ToolResult::err(format!("命令被拒绝：{err}")),
+    };
+    let files = match repo::list_files(pool, session_id).await {
+        Ok(files) => files,
+        Err(err) => return ToolResult::err(format!("读取工作区文件失败：{err}")),
+    };
+    let mounted: Vec<(String, String)> = files
+        .into_iter()
+        .map(|f| (f.path, f.content))
+        .collect();
+    let container = match sandbox::ensure_container(config, runtime, session_id, &mounted).await {
+        Ok(container) => container,
+        Err(err) => {
+            tracing::warn!("工具 run_command 启动沙箱容器失败，回退模拟执行：{err}");
+            None
+        }
+    };
+    let runtime_used = if container.is_some() {
+        runtime
+    } else {
+        Runtime::Simulated
+    };
+    // 不把工具命令输出混入前端运行面板的 SSE 事件流：丢弃接收端，exec_stream 仍返回完整输出与退出码。
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    drop(rx);
+    let run_id = repo::new_id("run");
+    let (raw_output, code) = sandbox::exec_stream(
+        config,
+        runtime_used,
+        container.as_deref(),
+        session_id,
+        &run_id,
+        &command,
+        "run",
+        tx,
+    )
+    .await;
+    let mut output = format!("$ {command}\n{raw_output}\n[exit code: {code}]");
+    if output.chars().count() > MAX_OUTPUT_CHARS {
+        output = clip_chars(&output, MAX_OUTPUT_CHARS);
+    }
+    ToolResult {
+        ok: code == 0,
+        output,
+        events: Vec::new(),
+    }
+}

@@ -9,20 +9,24 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_rust::prelude::{Content, Llm, LlmRequest};
+use adk_rust::prelude::{Content, Llm, LlmRequest, Part};
+use adk_rust::FunctionResponseData;
 use async_stream::stream;
 use axum::response::sse::Event;
 use futures_util::{Stream, StreamExt};
 use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 
+use crate::agent_tools;
 use crate::agents;
+use crate::config::Config;
 use crate::error::AppError;
 use crate::mock;
 use crate::models::{EngineEvent, FileArtifact, Message, ProcessStep, Task, UpdateTask};
 use crate::planner;
 use crate::questions::{self, Answer, AnswerKind};
 use crate::repo::{self, byte_len, new_id, now_iso};
+use crate::sandbox::Runtime;
 
 /// 将内部事件转为 SSE 帧：`event: <type>` + JSON data。
 pub fn to_sse(event: &EngineEvent) -> Event {
@@ -125,6 +129,8 @@ struct RunContext {
     steps: Vec<ProcessStep>,
     tasks: Vec<Task>,
     backend: TextBackend,
+    config: Config,
+    runtime: Runtime,
 }
 
 /// 提问卡片的最终结果（用于编排上下文与展示）。
@@ -710,16 +716,220 @@ impl RunContext {
         Ok(acc)
     }
 
+    /// 带工具的模型调用循环：执行模型发起的 FunctionCall（list_files / read_file / write_file / run_command），
+    /// 把结果以 FunctionResponse 回传模型继续推理，直到模型不再调用工具或达到轮数上限。
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_llm_with_tools(
+        &self,
+        client: &Arc<dyn Llm>,
+        model: &str,
+        msg: &Message,
+        system: &str,
+        user_prompt: &str,
+        kind: Option<&str>,
+        agent_id: &str,
+        task_id: Option<&str>,
+    ) -> Result<String, String> {
+        let mut contents: Vec<Content> = vec![
+            Content::new("system").with_text(system),
+            Content::new("user").with_text(user_prompt),
+        ];
+        let mut tools_list: Vec<serde_json::Value> = Vec::new();
+        let mut acc = String::new();
+        let mut tool_rounds = 0usize;
+        let mut chunk_step = 0usize;
+        let mut finished = false;
+        let mut need_separator = false;
+
+        for _round in 0..agent_tools::MAX_TOOL_ROUNDS {
+            let mut request = LlmRequest::new(model.to_string(), contents.clone());
+            request.tools = agent_tools::declarations();
+            let mut stream = match client.generate_content(request, true).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    if acc.trim().is_empty() && tools_list.is_empty() {
+                        return Err(err.to_string());
+                    }
+                    acc.push_str("\n\n（模型调用中断，已保留已生成内容）");
+                    break;
+                }
+            };
+            let mut content_parts: Vec<Part> = Vec::new();
+            let mut calls: Vec<(String, String, serde_json::Value, Option<String>)> = Vec::new();
+            let mut pending_text = String::new();
+            while let Some(item) = stream.next().await {
+                let response = match item {
+                    Ok(response) => response,
+                    Err(err) => {
+                        if acc.trim().is_empty() && tools_list.is_empty() && pending_text.is_empty() {
+                            return Err(err.to_string());
+                        }
+                        acc.push_str("\n\n（模型输出中断，已保留已生成内容）");
+                        break;
+                    }
+                };
+                let Some(content) = response.content else {
+                    continue;
+                };
+                for part in content.parts {
+                    match &part {
+                        Part::Text { text } => {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            if need_separator && !acc.is_empty() {
+                                acc.push_str("\n\n");
+                                let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+                                self.emit(EngineEvent::MessageDelta {
+                                    message_id: msg.id.clone(),
+                                    delta: "\n\n".to_string(),
+                                })
+                                .await;
+                                need_separator = false;
+                            }
+                            pending_text.push_str(text);
+                            for chunk in split_chunks(text, 4) {
+                                acc.push_str(&chunk);
+                                let _ =
+                                    repo::save_message_progress(&self.pool, &msg.id, &acc).await;
+                                self.emit(EngineEvent::MessageDelta {
+                                    message_id: msg.id.clone(),
+                                    delta: chunk,
+                                })
+                                .await;
+                                let d = chunk_delay(self.delay_ms, chunk_step);
+                                chunk_step += 1;
+                                if d > 0 {
+                                    tokio::time::sleep(Duration::from_millis(d)).await;
+                                }
+                            }
+                            content_parts.push(part);
+                        }
+                        Part::FunctionCall {
+                            name,
+                            args,
+                            id,
+                            thought_signature,
+                        } => {
+                            let call_id = id.clone().unwrap_or_else(|| new_id("call"));
+                            calls.push((
+                                call_id,
+                                name.clone(),
+                                args.clone(),
+                                thought_signature.clone(),
+                            ));
+                            content_parts.push(part);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if calls.is_empty() {
+                finished = true;
+                break;
+            }
+            contents.push(Content {
+                role: "model".to_string(),
+                parts: content_parts,
+            });
+            for (call_id, name, args, _) in calls {
+                tool_rounds += 1;
+                let action = agent_tools::action_label(&name);
+                let target = agent_tools::target_for(&name, &args);
+                let input = agent_tools::input_preview(&name, &args);
+                let mut tool = serde_json::json!({
+                    "id": new_id("tool"),
+                    "name": name.clone(),
+                    "action": action,
+                    "target": target,
+                    "input": input,
+                    "status": "running",
+                    "started_at": now_iso(),
+                });
+                tools_list.push(tool.clone());
+                let _ = repo::save_message_tools(
+                    &self.pool,
+                    &msg.id,
+                    &serde_json::Value::Array(tools_list.clone()),
+                )
+                .await;
+                self.emit(EngineEvent::ToolUpdate {
+                    message_id: msg.id.clone(),
+                    tool: tool.clone(),
+                })
+                .await;
+                self.pause(8).await;
+                let result = agent_tools::execute(
+                    &self.pool,
+                    &self.config,
+                    self.runtime,
+                    &self.session_id,
+                    agent_id,
+                    task_id,
+                    &name,
+                    &args,
+                )
+                .await;
+                for event in result.events {
+                    self.emit(event).await;
+                }
+                tool["status"] = serde_json::json!(if result.ok { "done" } else { "error" });
+                tool["output"] = serde_json::json!(result.output);
+                tool["finished_at"] = serde_json::json!(now_iso());
+                if let Some(last) = tools_list.last_mut() {
+                    *last = tool.clone();
+                }
+                let _ = repo::save_message_tools(
+                    &self.pool,
+                    &msg.id,
+                    &serde_json::Value::Array(tools_list.clone()),
+                )
+                .await;
+                self.emit(EngineEvent::ToolUpdate {
+                    message_id: msg.id.clone(),
+                    tool,
+                })
+                .await;
+                contents.push(Content {
+                    role: "function".to_string(),
+                    parts: vec![Part::FunctionResponse {
+                        function_response: FunctionResponseData::new(
+                            name,
+                            serde_json::json!({ "ok": result.ok, "output": result.output }),
+                        ),
+                        id: Some(call_id),
+                        annotations: None,
+                    }],
+                });
+            }
+            need_separator = true;
+        }
+        if !finished && acc.trim().is_empty() && tool_rounds > 0 {
+            acc.push_str("（已完成工具调用）");
+        }
+        if acc.trim().is_empty() {
+            return Err("模型返回了空内容".to_string());
+        }
+        let kind = kind.map(str::to_string);
+        let _ = repo::finish_message(&self.pool, &msg.id, &acc, "done", kind.as_deref()).await;
+        self.emit(EngineEvent::MessageEnd {
+            message_id: msg.id.clone(),
+            kind,
+        })
+        .await;
+        Ok(acc)
+    }
+
     /// 多轮追问：结合历史对话与已产出文件，由主控直接回答（不重跑提问 / 拆解 / 分派流程）。
     async fn stream_follow_up(&self, msg: &Message, history: &str) -> String {
         match &self.backend {
             TextBackend::Llm { client, model } => {
                 let system = format!(
-                    "{}\n\n这是同一会话中的后续追问。请结合历史对话与已产出文件直接回答用户，不要重新执行提问确认、任务拆解、指派或固定的两轮协作流程；如果用户要求修改代码或文档，请给出明确的修改方案或完整改动内容。",
+                    "{}\n\n这是同一会话中的后续追问。请结合历史对话与已产出文件直接回答用户，不要重新执行提问确认、任务拆解、指派或固定的两轮协作流程。\n你可以使用工具完成用户请求：list_files / read_file 查看工作区文件，write_file 创建或修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证，并在最终回复中说明改动与结果。",
                     agents::instruction_for("lead")
                 );
                 match self
-                    .stream_llm_request(client, model, msg, &system, history, Some("normal"))
+                    .stream_llm_with_tools(client, model, msg, &system, history, Some("normal"), "lead", None)
                     .await
                 {
                     Ok(text) => text,
@@ -974,6 +1184,7 @@ async fn finish_follow_up_run(
 }
 
 /// 核心编排逻辑：提问卡片 → 主控拆解 → 分派子 Agent → 子 Agent 执行 → 评审 → 汇总回复。
+#[allow(clippy::too_many_arguments)]
 async fn execute_run(
     pool: SqlitePool,
     session_id: String,
@@ -981,6 +1192,8 @@ async fn execute_run(
     delay_ms: u64,
     backend: TextBackend,
     tx: mpsc::Sender<EngineEvent>,
+    config: Config,
+    runtime: Runtime,
 ) -> Result<(), AppError> {
     repo::set_session_status(&pool, &session_id, "running").await?;
     let _ = tx
@@ -1006,6 +1219,8 @@ async fn execute_run(
         steps: step_defs(&run_id, &session_id),
         tasks: Vec::new(),
         backend,
+        config,
+        runtime,
     };
 
     // 持久化用户消息并广播
@@ -1353,10 +1568,53 @@ async fn execute_run(
         )
         .await?;
     ctx.pause(10).await;
-    ctx.run_tools(&fix_msg.id, "fix", &plans).await;
-    fix_result = ctx
-        .stream_stage(&fix_msg, "coder", "fix", Some("normal"), &review_context)
-        .await;
+    let fix_backend = ctx.backend.clone();
+    match fix_backend {
+        TextBackend::Llm { client, model } => {
+            let fix_task_id = ctx.tasks[fix_idx].id.clone();
+            let system = format!(
+                "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / read_file 查看工作区文件，write_file 修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证，并用简洁中文说明修改内容与验证结果。",
+                agents::instruction_for("coder")
+            );
+            let user_prompt = format!(
+                "用户需求：{}\n\n评审意见：\n{}\n\n前序产出摘要：\n{}\n\n请修复上述问题（必要时修改文件并运行验证）。",
+                ctx.prompt,
+                clip_text(&review_result, 1500),
+                review_context
+            );
+            match ctx
+                .stream_llm_with_tools(
+                    &client,
+                    &model,
+                    &fix_msg,
+                    &system,
+                    &user_prompt,
+                    Some("normal"),
+                    "coder",
+                    Some(&fix_task_id),
+                )
+                .await
+            {
+                Ok(text) => fix_result = text,
+                Err(err) => {
+                    tracing::warn!("真实模型修复阶段失败，回退演示文案：{err}");
+                    let _ = ctx
+                        .emit(EngineEvent::Warning {
+                            message: format!("模型修复阶段失败，已回退演示文案：{err}"),
+                        })
+                        .await;
+                    let fallback = mock::stage_text("coder", "fix", &ctx.prompt, &review_context);
+                    fix_result = ctx.stream_text(&fix_msg, &fallback, Some("normal")).await;
+                }
+            }
+        }
+        TextBackend::Mock => {
+            ctx.run_tools(&fix_msg.id, "fix", &plans).await;
+            fix_result = ctx
+                .stream_stage(&fix_msg, "coder", "fix", Some("normal"), &review_context)
+                .await;
+        }
+    }
     ctx.update_task(fix_idx, "done", Some(fix_result.clone())).await?;
     ctx.close_assignment(&fix_assign).await;
     ctx.pause(6).await;
@@ -1536,6 +1794,7 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
 ///
 /// - `llm = None`：内置演示编排；`llm = Some(client)`：真实模型（adk-rust OpenAI 兼容客户端）。
 /// - 客户端断开后，`tx.send` 失败会被忽略；已生成的内容仍会写入数据库，会话状态也会正常收尾。
+#[allow(clippy::too_many_arguments)]
 pub fn run_session_events(
     pool: SqlitePool,
     session_id: String,
@@ -1543,6 +1802,8 @@ pub fn run_session_events(
     delay_ms: u64,
     llm: Option<Arc<dyn Llm>>,
     model: String,
+    config: Config,
+    runtime: Runtime,
 ) -> impl Stream<Item = EngineEvent> + Send + 'static {
     let (tx, mut rx) = mpsc::channel::<EngineEvent>(64);
     let backend = match llm {
@@ -1554,7 +1815,18 @@ pub fn run_session_events(
     let worker_session = session_id.clone();
     let worker_pool = pool.clone();
     tokio::spawn(async move {
-        if let Err(err) = execute_run(pool, session_id, prompt, delay_ms, backend, worker_tx.clone()).await {
+        if let Err(err) = execute_run(
+            pool,
+            session_id,
+            prompt,
+            delay_ms,
+            backend,
+            worker_tx.clone(),
+            config,
+            runtime,
+        )
+        .await
+        {
             tracing::error!("协作运行失败（会话 {worker_session}）：{err}");
             // 致命错误：先把会话状态从 running 回收，避免后续请求全部 409，再通知客户端终止。
             recover_after_failure(&worker_pool, &worker_session).await;
@@ -1575,6 +1847,7 @@ pub fn run_session_events(
 }
 
 /// 启动一次协作并把内部事件转成旧版 `event:` + JSON 的 SSE 帧（`/api/sessions/{id}/stream`）。
+#[allow(clippy::too_many_arguments)]
 pub fn run_session_stream(
     pool: SqlitePool,
     session_id: String,
@@ -1582,8 +1855,10 @@ pub fn run_session_stream(
     delay_ms: u64,
     llm: Option<Arc<dyn Llm>>,
     model: String,
+    config: Config,
+    runtime: Runtime,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
-    let events = run_session_events(pool, session_id, prompt, delay_ms, llm, model);
+    let events = run_session_events(pool, session_id, prompt, delay_ms, llm, model, config, runtime);
     stream! {
         futures_util::pin_mut!(events);
         while let Some(event) = events.next().await {

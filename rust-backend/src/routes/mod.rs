@@ -83,6 +83,8 @@ fn sse_response(st: &AppState, session_id: String, prompt: String) -> impl IntoR
         st.config.demo_delay_ms,
         st.llm.clone(),
         st.config.llm_model.clone(),
+        st.config.as_ref().clone(),
+        st.runtime,
     ))
     .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
 }
@@ -187,6 +189,8 @@ async fn agui_stream_session(
         st.config.demo_delay_ms,
         st.llm.clone(),
         st.config.llm_model.clone(),
+        st.config.as_ref().clone(),
+        st.runtime,
     );
     let agui_stream = agui::map_stream(events, thread_id, run_id);
     Ok(response.keep_alive(Duration::from_secs(15)).stream(agui_stream))
