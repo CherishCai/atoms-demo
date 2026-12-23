@@ -42,6 +42,15 @@ describe('defaultRunCommand', () => {
     expect(defaultRunCommand(file({ name: '调研报告.md', path: 'docs/调研报告.md' }))).toBe(
       "wc -l 'docs/调研报告.md' && head -n 20 'docs/调研报告.md'",
     );
+    expect(defaultRunCommand(file({ name: 'todo.py', path: 'scripts/todo.py' }))).toBe(
+      "python3 'scripts/todo.py'",
+    );
+    expect(defaultRunCommand(file({ name: 'index.js', path: 'web/index.js' }))).toBe(
+      "node 'web/index.js'",
+    );
+    expect(defaultRunCommand(file({ name: 'tool.mjs', path: '../tools/tool.mjs' }))).toBe(
+      "node 'tools/tool.mjs'",
+    );
     expect(defaultRunCommand(file({ name: 'data.json', path: 'data.json' }))).toBe(
       "cat 'data.json' | head -n 40",
     );

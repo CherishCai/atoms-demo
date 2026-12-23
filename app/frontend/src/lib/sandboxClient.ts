@@ -47,6 +47,8 @@ function sandboxRelPath(path: string): string {
 export function defaultRunCommand(file: FileArtifact): string {
   const rel = sandboxRelPath(file.path || file.name);
   if (rel.endsWith('.rs')) return `rustc --crate-type bin -o /tmp/app '${rel}' && /tmp/app`;
+  if (rel.endsWith('.py')) return `python3 '${rel}'`;
+  if (rel.endsWith('.js') || rel.endsWith('.mjs') || rel.endsWith('.cjs')) return `node '${rel}'`;
   if (rel.endsWith('.md')) return `wc -l '${rel}' && head -n 20 '${rel}'`;
   if (rel.endsWith('.json')) return `cat '${rel}' | head -n 40`;
   return `ls -la && head -n 30 '${rel}'`;
