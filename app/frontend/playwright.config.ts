@@ -15,5 +15,9 @@ export default defineConfig({
     baseURL: process.env.E2E_BASE_URL ?? 'http://localhost:3000',
     viewport: { width: 1720, height: 1040 },
     headless: true,
+    // 本地缺少对应版本浏览器时可通过该环境变量指定 Chromium 可执行文件。
+    launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE }
+      : undefined,
   },
 });
