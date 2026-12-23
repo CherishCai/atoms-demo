@@ -90,15 +90,28 @@
   - 允许命令：`ls`、`cat`、`pwd`、`echo`、`whoami`、`id`、`uname`、`head`、`tail`、`wc`、`grep`、`sed`、`find`、`env`、`date`、`tree`、`file`、`stat`、`df`、`du`、`free`、`ps`、`which`、`rustc`、`cargo`、`node`、`npm`、`pnpm`、`python`、`python3`、`go`、`sqlite3`、`git`（不支持 `sh` / `bash` / `cd`）。
   - 危险模式黑名单：`rm -rf /`、`:(){`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo `。
 
+### 应用预览（路线 A 静态托管）
+
+- 底部停靠区与页头新增「预览」入口：打开后自动读取预览状态，未构建时自动发起构建，就绪后在面板内用同源 iframe 展示应用；支持刷新、新窗口打开、重新构建、停止清理（删除预览产物）与构建日志展开。
+- **产物识别**：会话存在带 `scripts.build` 的 `package.json` + `index.html`（完整 Vite/前端项目）时优先使用项目自身配置构建；否则存在 `.tsx` / `.jsx`（或含 React 标记的 `.js` / `.ts`）时套用内置 Vite 5 + React 18 模板（`base: './'`）构建；否则存在 `.html` 时直接做静态站点托管；均不存在时提示需要前端产物。
+- **构建方式**：React 组件写入 `.preview/app`（缺失 `export default` 自动补齐、缺失 CSS 导入补空文件），在会话容器内执行 `npm install --no-audit --no-fund --prefer-offline && npm run build`；完整项目则复制全部会话文件到 `.preview/app` 并在项目根目录执行同样命令，若 `npm run build` 因类型检查失败但检测到 Vite 工程，自动回退 `./node_modules/.bin/vite build`（跳过类型检查并保留两次日志），输出目录支持 `dist` / `build` / `out`；预览场景强制开启容器默认网络（`atoms.network=default`）以便联网拉取依赖，不受 `SANDBOX_NETWORK_ENABLED=false` 限制；后续普通运行 / 终端检测到网络标签不一致会自动重建回 `--network none`。
+- **共享 npm 缓存**：宿主机 `SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）作为共享卷挂载到所有沙箱容器 `/npm-cache`，并通过容器环境变量 `NPM_CONFIG_CACHE=/npm-cache` 生效；配合 `--prefer-offline`，首个会话下载的依赖元数据与 tarball 会被后续新会话复用，新会话预览无需重复下载（配置变化记入 `atoms.npm_cache` 标签并自动重建容器；留空可禁用共享缓存）。
+- **静态托管**：`/api/sessions/{id}/preview/` 同源托管构建产物，支持 `no-store`、SPA 无扩展名路由回退入口 HTML、入口重定向、路径穿越拒绝与常见静态资源 MIME。
+- **状态与缓存**：`idle | building | ready | failed`；构建日志截断保留末尾 6000 字符；重新构建保留 `app/node_modules` 复用 npm 缓存（二次构建约 2 秒）；最终状态落盘 `.preview/preview.json`，重启后仍可读取。
+- **回退与提示**：模拟沙箱运行时检测到 React 组件 / 前端项目时明确提示无法执行 `npm install / vite build`；静态 HTML 预览在模拟运行时可用；未配置后端时前端展示本地 mock 占位预览页。
+- **真实模型前端纠偏**：纯前端 / React 需求下，planner 自动纠正 coder 交付路径为 `src/App.tsx`，并约束模型输出自包含 React 组件（内联样式或 `<style>`、不引入第三方包与不存在的本地模块），使首轮产物即可直接预览。
+- **Node / 预览 e2e**：`tests/e2e/react-preview.spec.ts` 提供真实后端用例（`E2E_REAL_BACKEND=1` 开启）：固定 2048 产物验证 Node 镜像选择 + Vite 构建 + 方向键合并 / 分数 / 重新开始；真实模型用例按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」走 UI 生成、选择「先交付，下一轮再修」并验证可交互预览。
+
 ### 容器沙箱
 
 - 后端用 `tokio::process::Command` 封装 **podman** 或 **docker** CLI，为每个会话创建隔离容器，把会话产物目录（宿主机绝对路径）挂载到容器内 `/workspace`。
 - 默认镜像 `rust:1-bookworm`：官方 Rust 镜像，自带 Python 3.11 与 rustc / cargo，可直接运行 `.py` / `.rs` 产物。
 - **前端会话镜像选择**：按会话首条用户消息判断需求方向（与演示编排共用 `sandbox::is_frontend_prompt`，关键词含 `前端 / react / vue / angular / svelte / 页面 / 界面 / 组件 / 网页 / 小程序 / node / nodejs / javascript / typescript / html / css / vite / next.js / nuxt`）；命中前端时使用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`，可直接运行 `.js` 产物），其余使用 `SANDBOX_IMAGE`；Node 镜像不存在或启动失败时自动回退默认镜像。
-- **容器与镜像一致性**：容器带 `atoms.image=<镜像>` 与 `atoms.network=<none|default>` 标签；若已有运行中的同名容器镜像或网络模式与当前配置不一致，自动删除并重建（产物挂载在宿主机目录，不丢失）。模拟沙箱模式不创建容器，镜像选择与网络模式逻辑仍可测试。
+- **容器与镜像一致性**：容器带 `atoms.image=<镜像>`、`atoms.network=<none|default>` 与 `atoms.npm_cache=<共享缓存路径>` 标签；若已有运行中的同名容器镜像、网络模式或共享 npm 缓存配置不一致，自动删除并重建（产物挂载在宿主机目录，不丢失）。模拟沙箱模式不创建容器，镜像选择与网络模式逻辑仍可测试。
+- **共享 npm 缓存挂载**：`SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）以 `-v <绝对路径>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到沙箱容器，所有会话与 Node/rust 镜像共用；留空则不挂载。
 - 容器以 `sleep infinity` 保活，默认 `--network none` 无网络并应用内存 / CPU / 进程限制（`SANDBOX_NETWORK_ENABLED=true` 时使用运行时默认网络，可发起出站请求；不发布入站端口）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）。
 - `SANDBOX_ENABLED=false` 或未检测到可用运行时（`SANDBOX_RUNTIME=none`）时自动回退模拟运行 / 模拟终端，接口与事件行为一致。
-- 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`（默认镜像，默认 `rust:1-bookworm`）、`SANDBOX_IMAGE_NODE`（前端会话镜像，默认 `node:24-bookworm`）、`SANDBOX_NETWORK_ENABLED`（默认 `false` 即 `--network none`；`true` 使用运行时默认网络，切换后已有容器下次运行自动重建）、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）。
+- 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`（默认镜像，默认 `rust:1-bookworm`）、`SANDBOX_IMAGE_NODE`（前端会话镜像，默认 `node:24-bookworm`）、`SANDBOX_NETWORK_ENABLED`（默认 `false` 即 `--network none`；`true` 使用运行时默认网络，切换后已有容器下次运行自动重建）、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）、`SANDBOX_NPM_CACHE_DIR`（共享 npm 缓存目录，默认 `data/npm-cache`，挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，留空禁用）。
 
 ### 后端直接托管前端（单服务）
 
@@ -175,14 +188,14 @@ atoms-demo/
 ├── app/frontend/              # 前端（React 18 + Vite 5 + TypeScript + Tailwind + shadcn/ui）
 │   ├── src/
 │   │   ├── pages/             # HomePage / SessionPage / ProjectsPage / SettingsPage / ComingSoonPage
-│   │   ├── components/        # chat（时间线、消息气泡、卡片、输入栏）、panel（信息面板、代码面板、运行 / 终端停靠区）、layout、common、ui
+│   │   ├── components/        # chat（时间线、消息气泡、卡片、输入栏）、panel（信息面板、代码面板、运行 / 终端 / 预览停靠区）、layout、common、ui
 │   │   └── lib/               # types、store、workspace、remoteData、connection、demoEngine、agui、aguiClient、sandboxClient、config、highlight、fileTree、formatter、sessionTitle、sessionExport、sessionSteps、terminalHistory、seed
 │   ├── src/blog-routes.tsx、src/pages/blog/、src/components/blog/、src/lib/blog.ts、prerender/  # 平台模板预留（博客 SEO 预渲染，被 vite.config.ts 引用），当前产品未使用
 │   ├── tests/                 # unit（纯函数 / 数据层）、integration（组件与页面）、e2e（Playwright）
 │   ├── DESIGN.md              # 视觉与交互设计规范
 │   └── README.md              # 前端模板说明
 ├── rust-backend/              # 后端（Rust edition 2024，adk-rust + axum + sqlx/SQLite）
-│   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、questions、agui、title、sandbox、agents、routes、error
+│   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、questions、agui、title、sandbox、preview、agents、routes、error
 │   ├── migrations/            # 0001–0006 SQL 迁移
 │   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 静态托管集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
 │   ├── docs/API.md            # 接口文档（REST、SSE、AG-UI 映射表、前端对接说明）
@@ -201,23 +214,29 @@ cd app/frontend
 pnpm run lint && pnpm run typecheck && pnpm run build
 pnpm exec vitest run tests/unit tests/integration
 pnpm exec playwright test tests/e2e
+
+# 真实后端 Node 沙箱 / React 预览 e2e（前置：后端 + Podman/Docker + Node 镜像；真实模型用例还需 LLM_ENABLED=true）
+E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
+  pnpm exec playwright test tests/e2e/react-preview.spec.ts
 ```
 
-- **单元测试（`tests/unit`）**：格式化、高亮、文件树、标题规则、导出、终端历史 / 补全、步骤中断判定（`sessionSteps`）、AG-UI 编解码与客户端（含远端不可用回退、缺失终止事件补发 `error`、404/409 业务错误）、沙箱客户端（默认命令与 `composeRunCommand`）、演示引擎、工作区归约、远端数据层（`remoteData`：开关 / 基址 / 探测缓存 / 字段映射 / 错误判定 / 提问回答与中断）、连接设置（地址规范化 / 健康检查解析）。
-- **集成测试（`tests/integration`）**：代码面板、运行 / 终端面板（含参数 / 完整命令控件）、聊天卡片、会话页（导出、窄视口、回退提示、运行参数全流程）、远端工作区（启动水合 / 写同步 / 刷新恢复 / 回退）、项目页会话管理（搜索 / 行内重命名 / 删除确认）、连接设置页（状态展示 / 地址校验 / 测试连接 / 保存与恢复默认）。
-- **端到端测试（`tests/e2e`）**：样例会话全流程、首页发送需求全流程、会话标题、会话导出、窄视口布局、连接设置页（基于本地 mock 演示引擎）。
+- **单元测试（`tests/unit`）**：格式化、高亮、文件树、标题规则、导出、终端历史 / 补全、步骤中断判定（`sessionSteps`）、AG-UI 编解码与客户端（含远端不可用回退、缺失终止事件补发 `error`、404/409 业务错误）、沙箱客户端（默认命令、`composeRunCommand` 与预览客户端 mock / 远端 / 错误与 204 处理）、演示引擎、工作区归约、远端数据层（`remoteData`：开关 / 基址 / 探测缓存 / 字段映射 / 错误判定 / 提问回答与中断）、连接设置（地址规范化 / 健康检查解析）。
+- **集成测试（`tests/integration`）**：代码面板、运行 / 终端面板（含参数 / 完整命令控件）、应用预览面板（mock 自动加载、构建失败日志与重试、就绪与停止、iframe 地址）、聊天卡片、会话页（导出、窄视口、回退提示、运行参数全流程）、远端工作区（启动水合 / 写同步 / 刷新恢复 / 回退）、项目页会话管理（搜索 / 行内重命名 / 删除确认）、连接设置页（状态展示 / 地址校验 / 测试连接 / 保存与恢复默认）。
+- **端到端测试（`tests/e2e`）**：样例会话全流程、首页发送需求全流程、会话标题、会话导出、窄视口布局、连接设置页（基于本地 mock 演示引擎）；`react-preview.spec.ts` 在 `E2E_REAL_BACKEND=1` 时针对真实后端验证 Node 沙箱镜像选择、Vite 构建与可交互预览（固定 2048 产物 fixture 与真实模型按指定提示词生成 2048 两个用例）。
 
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.100.1） | 通过 |
-| 后端 `cargo test` | **134 项全部通过**：90 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3 |
+| 后端 `cargo test` | **151 项全部通过**：102 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `preview_api` 5 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3 |
 | 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
 | 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
+| 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`（首次约 34 秒，缓存 `node_modules` 后约 2 秒），浏览器自动化验证 iframe 内 React 组件可交互且无控制台错误；共享 npm 缓存挂载实测：全新会话首次预览从约 64 秒降至命中缓存约 6 秒 |
 | 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 通过：`.py` 运行、`python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **22 个文件 260 项全部通过** |
-| 前端 Playwright e2e | 6/6 通过（本地 mock 演示引擎） |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **23 个文件 268 项全部通过** |
+| 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 3 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
+| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | **3/3 通过**：固定 2048 单组件（18.5 秒）与多文件 Vite 项目（19 秒）验证 Node 镜像选择、Vite 构建、方向键合并 / 计分 / 重新开始；真实模型按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」首轮生成自包含 `src/App.tsx`（选择「先交付，下一轮再修」，约 2.9 分钟），Node 沙箱构建并在 iframe 内完成交互验证 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 通过：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；交互式提问、多轮追问与真实工具调用（`list_files → read_file → run_command → write_file`）均实测通过 |
 
 ### 后端测试命令
@@ -232,22 +251,24 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 ```
 
 - 单元测试内嵌于 `src/*.rs` 的 `#[cfg(test)]` 模块（配置、沙箱命令校验、标题规则、mock 文案、planner 解析 / 清洗、AG-UI 映射等）。
-- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/static_frontend.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导）。
+- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/static_frontend.rs`、`tests/preview_api.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导；`preview_api` 使用临时沙箱工作目录验证静态预览托管、路径穿越、重建清理与 React 模拟运行时提示）。
 
 ## 13. 已知限制
 
 - **真实模型模式的产物形态固定**：固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个）；首轮生成阶段不调用工具；第二轮的「修复复检」通过工具修改 / 新增文件，但不自动重写全部产物文件；各阶段与文件串行调用模型，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
 - **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；模型输出长度与质量受模型与提示词约束，失败时按级别回退演示计划 / 占位内容 / 演示文案并发送 `warning`。
-- **自动化前端 e2e 仍走本地 mock**：真实后端 / 真实模型链路通过后端集成测试与接口级实测验证，尚未接入浏览器自动化 e2e。
+- **自动化前端 e2e 覆盖范围**：默认套件（6 条）仍走本地 mock；真实后端 Node / React 预览链路已有 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，含真实模型 2048 提示词用例），其余真实模型链路（如 Python / Rust 产物运行）仍通过后端集成测试与接口级实测验证。
 - **工具调用范围与限制**：真实工具仅在修复复检轮与多轮追问轮启用；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；沙箱运行时不可用时自动回退模拟执行。
 - **前端本地缓存与远端数据并存**：远端模式下项目 / 会话列表、会话历史在启动与进入会话时从后端恢复，同时仍写入 `localStorage` 作为离线缓存；`user` 消息与运行态由 AG-UI 流式端点统一落库；后端不可用时整条链路回退本地 mock / `localStorage`。
 - **沙箱为演示级隔离**：单会话单容器、无交互式 PTY、命令级白名单，生产使用前需按需加固。
+- **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；同源 iframe 加 `sandbox="allow-scripts allow-same-origin ..."` 以兼容 localStorage 等前端能力，预览由模型生成的代码运行在应用同源下，仅建议在可信环境使用。
 - **无用户体系与鉴权**：单一工作空间；公网暴露前请增加访问控制。
 - **演示阶段不做兼容性**：`edition = "2024"`、依赖均为最新稳定版，不承诺旧版本工具链兼容。
 
 ## 14. 后续可扩展方向
 
 - 前端 e2e 接入真实后端（可用 `FakeLlm` 或受控模型环境），覆盖「发需求 → 模型生成 `.py` → 在容器内运行成功」的浏览器端全链路。
+- 预览路线 B：常驻 Node 服务 / Vite dev server、端口发布与反向代理（含 HMR WebSocket），以及 React 模板自动使用会话自带的 `package.json` 依赖。
 - 真实模型支持每个 Agent 多文件产物，并在修复复检轮自动回写 / 更新产物文件。
 - 引入 `bollard` 等 Rust 原生 Docker API 替换 `sandbox.rs` 中的 CLI 调用，路由与事件协议无需改动。
 - 为 `ag-ui` / `adk-rust` 依赖补充编译期契约测试，接入 CI 执行 `cargo test` 与前端测试。

@@ -10,7 +10,7 @@
 | 文档与实现一致性 | 一致 | 路由路径、AG-UI 事件名、字段命名（snake_case，仅 `AgentRole.personName` 为 camelCase）、迁移 0001–0006 与 `models.rs` 逐项对应；默认沙箱镜像、默认运行命令、真实模型能力、前端静态托管（`FRONTEND_DIST` / 同源端点推导）均已同步到文档 |
 | 前后端契约完整性 | 完整 | REST / SSE 端点、AG-UI SSE、运行 / 终端 SSE、沙箱客户端与回退逻辑均有对应实现；`tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/sandbox_api.rs`、`tests/static_frontend.rs` 覆盖 |
 | 架构合理性与可维护性 | 良好 | `lib.rs` 暴露 `build_app` 便于集成测试，并在托管前端时挂载 `ServeDir`（SPA 回退、API 兜底优先）；`remoteData.ts` 单一数据访问层；`workspace.tsx` 统一归约；`agui.ts` 编解码对称；模型计划与产物生成集中在 `planner.rs` |
-| 真实链路可用性 | 可用 | `cargo test` 134 项全过；Podman + `rust:1-bookworm` 真实容器运行 `.py` 成功；OpenAI 兼容 `deepseek-v4.1-flash` 端到端生成计划与产物并运行；`pnpm run build` 后单服务托管页面与 API 实测通过；前端需求会话选 Node 镜像与沙箱网络开关逻辑已测试 |
+| 真实链路可用性 | 可用 | `cargo test` 151 项全过；Podman + `rust:1-bookworm` 真实容器运行 `.py` 成功；OpenAI 兼容 `deepseek-v4.1-flash` 端到端生成计划与产物并运行；`pnpm run build` 后单服务托管页面与 API 实测通过；前端需求会话选 Node 镜像、沙箱网络开关与路线 A 静态预览（真实 Podman 构建 + 浏览器 iframe 交互验证）已测试 |
 
 ## 2. 关键链路现状
 
@@ -22,13 +22,13 @@
 6. **容器沙箱（`src/sandbox.rs`）**：默认镜像 `rust:1-bookworm`（自带 Python 3.11、rustc、cargo）；按会话首条用户消息识别前端需求（与演示编排共用前端关键词），前端会话改用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），其余使用默认镜像；容器带 `atoms.image` 与 `atoms.network` 标签，镜像或网络模式不一致时自动重建，Node 镜像不可用时回退默认镜像；默认 `--network none` 禁网，`SANDBOX_NETWORK_ENABLED=true` 可选使用运行时默认网络（`/api/health` 返回 `sandbox_network_enabled`）；默认运行命令覆盖 `.py`（`python3 '<path>'`）、`.js/.mjs/.cjs`（`node '<path>'`）、`.rs`（`rustc` 编译运行）、`.md`、`.json` 等；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）；产物挂载目录解析为宿主机绝对路径，兼容中文与空格文件名并剔除路径穿越；运行时不可用时自动回退模拟运行。
 7. **数据契约与前端远端层**：`remoteData.ts` 封装 REST 读写与健康探测，项目 / 会话创建沿用本地生成的 `id`；会话标题规则前后端同口径（≤10 词直接取首条消息，>10 词模型总结，≤9 词 / ≤24 字符，失败回退本地规则）；连接设置页支持覆盖后端地址并即时重连。
 8. **后端直接托管前端（`src/lib.rs` / `src/config.rs` / `src/routes/mod.rs`）**：`FRONTEND_DIST`（默认 `../app/frontend/dist`）存在 `index.html` 时，`build_app` 通过 `ServeDir` 托管静态资源并回退 `index.html`（SPA 路由）；`/api` 路由与未知 `/api/*`、`/api`、`/api/` 的 JSON 404 兜底不受影响；找不到产物时 `GET /` 仍返回服务信息 JSON。`AGUI_ENDPOINT` 显式配置优先；留空且托管前端时，`/api/config` 按 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`。
-9. **测试体系**：后端单元测试内嵌于 `src/*.rs`，集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`（FakeLlm 注入）、`tests/sandbox_api.rs`（含 `ATOMS_REAL_CONTAINER_TESTS=1` 启用的真实容器分支）、`tests/interaction.rs`、`tests/agent_tools.rs` 与 `tests/static_frontend.rs`（临时 `dist` 目录验证静态托管与端点推导）；前端有单元 / 集成（Vitest，22 文件 260 项）与基于本地演示引擎的 Playwright e2e（6/6）。
+9. **测试体系**：后端单元测试内嵌于 `src/*.rs`，集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`（FakeLlm 注入）、`tests/sandbox_api.rs`（含 `ATOMS_REAL_CONTAINER_TESTS=1` 启用的真实容器分支）、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/static_frontend.rs`（临时 `dist` 目录验证静态托管与端点推导）与 `tests/preview_api.rs`（静态预览托管 / 路径穿越 / 清理 / 模拟运行时提示）；前端有单元 / 集成（Vitest，23 文件 268 项）、基于本地演示引擎的 Playwright 默认 e2e（6/6）与真实后端 Node / 预览 e2e（`tests/e2e/react-preview.spec.ts`，`E2E_REAL_BACKEND=1`，3/3）。
 
 ## 3. 当前边界与已知限制
 
 - 真实模型模式首轮固定 4 个交付文件（每个角色 1 个），首轮生成阶段不调用工具；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
 - 真实模型依赖外部 OpenAI 兼容服务（需自备 Key 与可达的 Base URL）；模型输出长度与质量受模型与提示词约束。
-- 前端自动化 Playwright e2e 仍基于本地 mock 演示引擎；真实后端 / 模型链路通过后端集成测试与接口级实测验证。
+- 前端默认 Playwright e2e 仍基于本地 mock 演示引擎；真实后端 Node / React 预览链路已由 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，3/3）覆盖，其余真实模型链路通过后端集成测试与接口级实测验证。
 - 沙箱为演示级隔离：单会话单容器、命令级白名单、无交互式 PTY；多人共享环境需改用命令模板白名单并加固运行时隔离。
 - 后端静态托管读取构建产物目录：前端代码改动后需重新 `pnpm run build` 才会生效；未构建时后端仍只提供 API 与 JSON 服务信息。
 - 无用户体系与鉴权（单一工作空间）；演示期不做历史数据兼容。

@@ -170,6 +170,25 @@
 
 `run_started` / `run_finished` 的 `value`：`{"run": RunRecord}`；`run_output`：`{"runId","stream":"stdout"|"stderr","delta"}`；`terminal_output`：`{"sessionId","stream","delta"}`；`terminal_done`：`{"sessionId","command","exitCode","runtime"}`。
 
+### 应用预览 Preview（路线 A 静态托管）
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/preview` | 读取预览状态（`PreviewStatus`）：`status=idle|building|ready|failed`，`kind=react|static`，`entry`、`out_dir`、`log`、`error`、`runtime`、`updated_at` |
+| POST | `/api/sessions/{id}/preview` | 同步构建预览并返回最终 `PreviewStatus`（构建失败返回 200 + `status=failed` 与 `error` / `log`；并发构建返回 `409`） |
+| DELETE | `/api/sessions/{id}/preview` | 清理预览产物与状态 → `204`（不删除会话文件与容器；构建进行中返回 `409`） |
+| GET | `/api/sessions/{id}/preview/` | 预览入口（iframe 地址）；静态入口非根 `index.html` 时 `302` 重定向到 `entry` |
+| GET | `/api/sessions/{id}/preview/{*path}` | 托管构建后的静态资源（`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、SPA 无扩展名路由回退入口 HTML、缺失资源 404、拒绝 `..` / 反斜杠路径穿越） |
+
+- **产物识别（`src/preview.rs`）**：优先检测完整前端项目——存在带非空 `scripts.build` 的 `package.json` 且同目录有 `index.html`（支持根目录或子目录项目）；否则存在 `.tsx` / `.jsx`（或含 React 标记的 `.js` / `.ts`）时按 React 单组件模板处理，优先选择 `App.tsx` / `App.jsx` 且含 `export default` 的文件；否则存在 `.html` 时按静态站点处理（优先 `index.html`，其次路径字典序首个 HTML）；都没有则返回 `failed` 并提示需要带 build 脚本的项目、`.tsx` / `.jsx` 组件或 `.html` 页面。
+- **完整前端项目构建**：把会话文件按相对路径复制到 `<SANDBOX_WORKDIR>/<session>/.preview/app`，在 `package.json` 所在目录执行 `npm install --no-audit --no-fund --prefer-offline && npm run build`；若 `npm run build` 失败（如生成项目把测试文件纳入 `tsc --noEmit`）且检测到 Vite 依赖 / `vite.config.*`，自动回退执行 `./node_modules/.bin/vite build`（跳过类型检查），两次日志均保留；构建后检查 `dist` / `build` / `out` 下的 `index.html`，并将输出目录（相对 `.preview/`）记录到 `PreviewStatus.out_dir`。
+- **React 模板构建**：内置 Vite 5 + React 18 模板（`package.json`、`vite.config.ts` 使用 `base: './'` 与 `outDir: 'dist'`、`index.html`、`src/main.tsx`、`src/index.css`、`src/App.tsx` 壳），组件写入 `src/GeneratedApp.tsx`（无 `export default` 时自动识别 PascalCase 组件并补默认导出，缺失的相对 CSS 导入补空文件）。工程写入宿主机 `<SANDBOX_WORKDIR>/<session>/.preview/app`，在会话容器内执行 `cd /workspace/.preview/app && npm install --no-audit --no-fund --prefer-offline && npm run build`，产物为 `.preview/app/dist`。
+- **共享 npm 缓存**：宿主机 `SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`，相对路径按后端工作目录解析为绝对路径）以 `-v <dir>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到所有沙箱容器；`--prefer-offline` 让新会话首次预览直接复用已下载的包元数据与 tarball，减少重复下载；留空禁用共享缓存。缓存路径记入容器标签 `atoms.npm_cache`，配置变化时容器自动重建。
+- **预览场景网络**：React 构建会通过 `ensure_preview_container` 强制使用运行时默认网络（`atoms.network=default`，容器带 `--network` 默认网络）以便 `npm install` 拉取依赖，不受全局 `SANDBOX_NETWORK_ENABLED=false` 限制；后续普通运行 / 终端再次使用该容器时若与全局网络配置不一致会自动重建回 `--network none`。构建超时 240 秒，`kill_on_drop` 回收子进程，日志保留末尾 6000 字符。
+- **静态 HTML 预览**：会话文件复制到 `<session>/.preview/static`（保留相对路径并剔除路径穿越），不依赖容器，模拟运行时也可用。
+- **缓存与状态**：重新构建会清理 `static/`、`app/dist`、`app/src` 与模板文件，但保留 `app/node_modules` 复用 npm 缓存（二次构建约 2 秒）；最终状态写入 `.preview/preview.json`，服务重启后 `GET` 回退读取磁盘状态（`building` 降级为 `idle`，产物缺失时 `ready` 降级为 `failed`）。
+- **模拟运行时**：检测到 React 组件但运行时为 `simulated` 时返回 `failed`，错误说明无法执行 `npm install / vite build` 并提示启用 Podman / Docker 或提供静态 HTML 产物。
+
 ### 流式协作 SSE
 
 | 方法 | 路径 | 说明 |
