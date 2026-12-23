@@ -374,17 +374,20 @@ impl RunContext {
         match &self.backend {
             TextBackend::Mock => deliverable.clone(),
             TextBackend::Llm { client, model } => {
-                match planner::generate_deliverable_content(
-                    client,
-                    model,
-                    role_id,
-                    &self.prompt,
-                    plan,
-                    deliverable,
-                    context,
-                )
-                .await
-                {
+                let mut cancel = self.cancel.clone();
+                let generation = tokio::select! {
+                    res = planner::generate_deliverable_content(
+                        client,
+                        model,
+                        role_id,
+                        &self.prompt,
+                        plan,
+                        deliverable,
+                        context,
+                    ) => res,
+                    _ = wait_cancel(&mut cancel) => Err("cancelled".to_string()),
+                };
+                match generation {
                     Ok(content) => {
                         tracing::info!(
                             "模型已生成产物文件：{}（{} 字符）",
@@ -397,6 +400,12 @@ impl RunContext {
                         }
                     }
                     Err(err) => {
+                        if self.is_cancelled() {
+                            return mock::Deliverable {
+                                content: String::new(),
+                                ..deliverable.clone()
+                            };
+                        }
                         tracing::warn!(
                             "真实模型生成文件内容失败（{}），已回退占位内容：{err}",
                             deliverable.path
@@ -725,10 +734,11 @@ impl RunContext {
                 Content::new("user").with_text(user_prompt),
             ],
         );
-        let mut stream = client
-            .generate_content(request, true)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut cancel = self.cancel.clone();
+        let mut stream = tokio::select! {
+            res = client.generate_content(request, true) => res.map_err(|e| e.to_string())?,
+            _ = wait_cancel(&mut cancel) => return Err("cancelled".to_string()),
+        };
 
         let mut acc = String::new();
         let mut chunk_step = 0usize;
@@ -822,11 +832,16 @@ impl RunContext {
             }
             let mut request = LlmRequest::new(model.to_string(), contents.clone());
             request.tools = agent_tools::declarations();
-            let mut stream = match client.generate_content(request, true).await {
+            let mut cancel = self.cancel.clone();
+            let generated = tokio::select! {
+                res = client.generate_content(request, true) => res.map_err(|e| e.to_string()),
+                _ = wait_cancel(&mut cancel) => return Ok(acc),
+            };
+            let mut stream = match generated {
                 Ok(stream) => stream,
                 Err(err) => {
                     if acc.trim().is_empty() && tools_list.is_empty() {
-                        return Err(err.to_string());
+                        return Err(err);
                     }
                     acc.push_str("\n\n（模型调用中断，已保留已生成内容）");
                     break;
@@ -1598,13 +1613,22 @@ async fn execute_run(
         if let Some(d) = &plan.deliverable {
             let file_context = exec_results.join("\n\n");
             let deliverable = ctx.resolve_deliverable(role_id, plan, d, &file_context).await;
+            if ctx.is_cancelled() {
+                return Ok(());
+            }
             ctx.stream_file(&task_id, role_id, &deliverable).await?;
         }
         ctx.pause(10).await;
     }
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     ctx.set_step(2, "done").await?;
 
     // ---------- 4. 评审（指派卡片 + 嵌套回复 + 工具调用）----------
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     ctx.set_step(3, "in_progress").await?;
     let review_idx = plans.len() - 1;
     let review_task_id = ctx.tasks[review_idx].id.clone();
@@ -1654,6 +1678,9 @@ async fn execute_run(
         let deliverable = ctx
             .resolve_deliverable("reviewer", &plans[review_idx], d, &file_context)
             .await;
+        if ctx.is_cancelled() {
+            return Ok(());
+        }
         ctx.stream_file(&review_task_id, "reviewer", &deliverable).await?;
     }
 
