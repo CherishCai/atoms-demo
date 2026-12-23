@@ -34,6 +34,7 @@ import type {
 import { AGENT_MAP, agentDisplayName } from '@/lib/agents';
 import { formatTime } from '@/lib/format';
 import { runKeyOfStep, type DemoResumeState } from '@/lib/demoEngine';
+import { hasUnfinishedSteps } from '@/lib/sessionSteps';
 import { aguiSource, runAgUiSession } from '@/lib/aguiClient';
 import {
   composeRunCommand,
@@ -209,8 +210,8 @@ export default function SessionPage() {
 
   const latestRunKey = steps.length ? runKeyOfStep(steps[0]) : null;
   const running = session?.status === 'running' || runActive;
-  /** A previous round was stopped (or the page reloaded mid-run) and still has unfinished steps. */
-  const unfinishedSteps = !running && steps.length > 0 && steps.some((s) => s.status !== 'done');
+  /** 上一轮被停止仍有未完成步骤；若之后已有完成的主控回复（后续追问轮），旧步骤不再算作当前中断。 */
+  const unfinishedSteps = hasUnfinishedSteps(steps, messages, running);
   const waitingQuestion = messages.find(
     (m) => m.kind === 'question' && m.question?.status === 'waiting',
   );
