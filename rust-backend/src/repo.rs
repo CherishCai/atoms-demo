@@ -256,7 +256,7 @@ pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), AppError>
     let _ = get_session(pool, id).await?;
     let mut tx = pool.begin().await?;
     for table in ["file_artifacts", "process_steps", "tasks", "messages"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE session_id = ?"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE session_id = ?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -764,19 +764,21 @@ pub async fn delete_file(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn language_from_name(name: &str) -> String {
+/// 按文件名推断前端代码面板使用的语言标识。
+pub fn language_from_name(name: &str) -> String {
     match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
-        "md" => "markdown",
+        "md" | "markdown" => "markdown",
         "rs" => "rust",
-        "ts" => "typescript",
-        "tsx" => "typescript",
-        "js" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "py" => "python",
+        "sh" | "bash" | "zsh" => "shell",
         "json" => "json",
         "sql" => "sql",
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
         "css" => "css",
-        "html" => "html",
+        "html" | "htm" => "html",
         _ => "text",
     }
     .to_string()

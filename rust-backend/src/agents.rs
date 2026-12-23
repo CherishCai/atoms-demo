@@ -19,6 +19,7 @@ pub fn agent_roles() -> Vec<AgentRole> {
         AgentRole {
             id: "research".into(),
             name: "调研".into(),
+            person_name: None,
             role: "Researcher".into(),
             description: "收集背景信息、梳理约束与风险，为方案提供依据。".into(),
             accent: "#2563A8".into(),
@@ -27,6 +28,7 @@ pub fn agent_roles() -> Vec<AgentRole> {
         AgentRole {
             id: "writer".into(),
             name: "写作".into(),
+            person_name: None,
             role: "Writer".into(),
             description: "撰写文档、方案与说明，保证结构清晰、表达准确。".into(),
             accent: "#8A5A2B".into(),
@@ -44,6 +46,7 @@ pub fn agent_roles() -> Vec<AgentRole> {
         AgentRole {
             id: "reviewer".into(),
             name: "评审".into(),
+            person_name: None,
             role: "Reviewer".into(),
             description: "检查产出质量、一致性与风险，给出改进意见。".into(),
             accent: "#6B4FA3".into(),
@@ -101,7 +104,7 @@ pub fn build_llm_client(
     model: &str,
     base_url: &str,
     provider_name: &str,
-) -> Result<Arc<dyn Llm>, String> {
+) -> std::result::Result<Arc<dyn Llm>, String> {
     let config = OpenAICompatibleConfig::new(api_key, model)
         .with_provider_name(provider_name)
         .with_base_url(base_url);

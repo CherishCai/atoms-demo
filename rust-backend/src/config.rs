@@ -24,7 +24,7 @@ pub struct Config {
     pub sandbox_enabled: bool,
     /// 容器运行时：`auto`（优先 podman，回退 docker）| `podman` | `docker` | `none`。
     pub sandbox_runtime: String,
-    /// 沙箱镜像（需包含执行命令所需的工具链，如 `rust:latest`）。
+    /// 沙箱镜像（默认 `rust:1-bookworm`：官方 Rust 镜像，自带 python3 与 rustc/cargo）。
     pub sandbox_image: String,
     /// 单条命令超时（毫秒）。
     pub sandbox_timeout_ms: u64,
@@ -76,7 +76,7 @@ impl Config {
                 .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
                 .unwrap_or(true),
             sandbox_runtime: env_or("SANDBOX_RUNTIME", "auto"),
-            sandbox_image: env_or("SANDBOX_IMAGE", "rust:latest"),
+            sandbox_image: env_or("SANDBOX_IMAGE", "rust:1-bookworm"),
             sandbox_timeout_ms: lookup("SANDBOX_TIMEOUT_MS")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(20_000),
@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(cfg.llm_provider_name, "openai-compatible");
         assert!(cfg.sandbox_enabled);
         assert_eq!(cfg.sandbox_runtime, "auto");
-        assert_eq!(cfg.sandbox_image, "rust:latest");
+        assert_eq!(cfg.sandbox_image, "rust:1-bookworm");
         assert_eq!(cfg.sandbox_timeout_ms, 20_000);
         assert_eq!(cfg.sandbox_memory, "512m");
         assert_eq!(cfg.sandbox_cpus, "1");

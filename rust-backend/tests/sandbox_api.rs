@@ -391,3 +391,186 @@ async fn terminal_rejects_invalid_commands_and_unknown_session() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(parse_json(&body)["error"]["message"], "命令过长（最多 400 字符）");
 }
+
+#[tokio::test]
+async fn run_artifact_derives_python_command_in_simulated_runtime() {
+    let t = new_app().await;
+    let sid = setup_session_with_file(
+        &t.app,
+        json!({
+            "name": "todo.py",
+            "path": "scripts/todo.py",
+            "content": "print(\"todo ok\")\n"
+        }),
+    )
+    .await;
+
+    // 文件创建时推断语言为 python。
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let files = parse_json(&body);
+    assert_eq!(files[0]["language"], "python");
+
+    // 未指定命令时按文件类型推导：.py → python3 '<path>'。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(Method::POST, &format!("/api/sessions/{sid}/run"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let names = agui_custom_names(&frames);
+    assert_eq!(names.first().unwrap(), "run_started");
+    assert_eq!(names.last().unwrap(), "run_finished");
+
+    let started = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_started")
+        .expect("run_started frame");
+    assert_eq!(started.data["value"]["run"]["command"], "python3 'scripts/todo.py'");
+    assert_eq!(started.data["value"]["run"]["runtime"], "simulated");
+
+    let output: String = frames
+        .iter()
+        .filter(|f| f.data["name"] == "run_output")
+        .filter_map(|f| f.data["value"]["delta"].as_str())
+        .collect();
+    assert!(output.contains("$ python3 'scripts/todo.py'"), "unexpected output: {output}");
+
+    let finished = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_finished")
+        .expect("run_finished frame");
+    assert_eq!(finished.data["value"]["run"]["status"], "success");
+    assert_eq!(finished.data["value"]["run"]["exit_code"], 0);
+
+    // 运行记录落库的命令与事件一致。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/runs"))).await;
+    let runs = parse_json(&body);
+    assert_eq!(runs[0]["command"], "python3 'scripts/todo.py'");
+    assert_eq!(runs[0]["runtime"], "simulated");
+}
+
+/// 真实容器分支（默认跳过）：设置 `ATOMS_REAL_CONTAINER_TESTS=1` 后，在真实 podman/docker 中
+/// 运行模型风格的 Python 产物并断言输出。镜像默认取 `rust:1-bookworm`
+/// （可通过 `SANDBOX_IMAGE` 覆盖），需包含 python3。
+#[tokio::test]
+async fn run_python_artifact_in_real_container_when_enabled() {
+    use multiagent_backend::build_app;
+    use multiagent_backend::sandbox::{Runtime, detect_runtime};
+    use multiagent_backend::state::AppState;
+
+    if std::env::var("ATOMS_REAL_CONTAINER_TESTS").ok().as_deref() != Some("1") {
+        eprintln!("skip: set ATOMS_REAL_CONTAINER_TESTS=1 to run the real container test");
+        return;
+    }
+
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.sandbox_enabled = true;
+    config.sandbox_runtime = std::env::var("SANDBOX_RUNTIME").unwrap_or_else(|_| "auto".to_string());
+    config.sandbox_image = std::env::var("SANDBOX_IMAGE")
+        .unwrap_or_else(|_| "rust:1-bookworm".to_string());
+    config.sandbox_timeout_ms = 15_000;
+    let unique = format!(
+        "atoms-sandbox-test-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    );
+    config.sandbox_workdir = std::env::temp_dir().join(unique).to_string_lossy().into_owned();
+
+    let runtime = detect_runtime(&config).await;
+    if runtime == Runtime::Simulated {
+        eprintln!("skip: podman/docker not available in PATH");
+        return;
+    }
+    let image_ok = std::process::Command::new(runtime.as_str())
+        .args(["image", "exists", &config.sandbox_image])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !image_ok {
+        eprintln!("skip: sandbox image {} not found locally", config.sandbox_image);
+        return;
+    }
+
+    let state = AppState::new(pool.clone(), config.clone(), None, runtime);
+    let app = build_app(state);
+    let sid = setup_session_with_file(
+        &app,
+        json!({
+            "name": "todo.py",
+            "path": "scripts/todo.py",
+            "content": "print('python sandbox ok')\n"
+        }),
+    )
+    .await;
+
+    let (status, _, body) = send(
+        &app,
+        req_json(Method::POST, &format!("/api/sessions/{sid}/run"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+
+    let started = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_started")
+        .expect("run_started frame");
+    assert_eq!(started.data["value"]["run"]["command"], "python3 'scripts/todo.py'");
+    assert_eq!(started.data["value"]["run"]["runtime"], runtime.as_str());
+
+    let finished = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_finished")
+        .expect("run_finished frame");
+    assert_eq!(
+        finished.data["value"]["run"]["exit_code"], 0,
+        "real container run should succeed: {}",
+        finished.data
+    );
+    assert_eq!(finished.data["value"]["run"]["status"], "success");
+
+    let output: String = frames
+        .iter()
+        .filter(|f| f.data["name"] == "run_output")
+        .filter_map(|f| f.data["value"]["delta"].as_str())
+        .collect();
+    assert!(output.contains("python sandbox ok"), "unexpected output: {output}");
+
+    // 同一镜像里的 rustc 也应可用（验证非登录 shell 保留了镜像 ENV 的 PATH）。
+    let (status, _, body) = send(
+        &app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": "rustc --version && python3 --version" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let term_frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let term_output: String = term_frames
+        .iter()
+        .filter(|f| f.data["name"] == "terminal_output")
+        .filter_map(|f| f.data["value"]["delta"].as_str())
+        .collect();
+    let term_done = term_frames
+        .iter()
+        .find(|f| f.data["name"] == "terminal_done")
+        .expect("terminal_done frame");
+    assert_eq!(
+        term_done.data["value"]["exitCode"], 0,
+        "toolchain check should succeed: output={term_output}"
+    );
+    assert!(term_output.contains("rustc "), "rustc missing in sandbox: {term_output}");
+    assert!(term_output.contains("Python 3"), "python3 missing in sandbox: {term_output}");
+
+    // 删除会话会回收容器并清理运行记录；宿主挂载目录由测试自行清理。
+    let (status, _, _) = send(&app, req_delete(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let _ = std::fs::remove_dir_all(&config.sandbox_workdir);
+}

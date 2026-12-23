@@ -72,8 +72,9 @@ pub fn validate_terminal_command(raw: &str) -> Result<String, String> {
 /// 把产物路径规范化为容器 `/workspace` 下的安全相对路径：
 /// 保留中文、空格等原始文件名（避免同名覆盖），只移除路径穿越（`..`、`.`）与绝对路径前缀。
 pub fn sandbox_rel_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
-    for segment in path.replace('\\', "/").split('/') {
+    for segment in normalized.split('/') {
         let seg = segment.trim();
         if seg.is_empty() || seg == "." || seg == ".." {
             continue;
@@ -92,6 +93,10 @@ pub fn default_command_for(path: &str) -> String {
     let rel = sandbox_rel_path(path);
     if rel.ends_with(".rs") {
         format!("rustc --crate-type bin -o /tmp/app '{}' && /tmp/app", rel)
+    } else if rel.ends_with(".py") {
+        format!("python3 '{}'", rel)
+    } else if rel.ends_with(".js") || rel.ends_with(".mjs") || rel.ends_with(".cjs") {
+        format!("node '{}'", rel)
     } else if rel.ends_with(".md") {
         format!("wc -l '{}' && head -n 20 '{}'", rel, rel)
     } else if rel.ends_with(".json") {
@@ -139,7 +144,16 @@ fn container_name(session_id: &str) -> String {
 }
 
 fn host_workdir(config: &Config, session_id: &str) -> String {
-    format!("{}/{}", config.sandbox_workdir.trim_end_matches('/'), session_id)
+    let base = std::path::Path::new(config.sandbox_workdir.trim_end_matches('/'));
+    // 挂载源必须是宿主机绝对路径，否则 podman/docker 会把相对路径当作命名卷。
+    let abs = if base.is_absolute() {
+        base.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(base))
+            .unwrap_or_else(|_| base.to_path_buf())
+    };
+    abs.join(session_id).to_string_lossy().into_owned()
 }
 
 /// 确保会话容器存在并处于运行状态；返回容器名。模拟模式下返回 None。
@@ -235,8 +249,9 @@ pub async fn exec_stream(
     }
     let bin = runtime.as_str();
     let name = container.unwrap_or_default();
+    // 用非登录 shell：`sh -lc` 会读 /etc/profile 重置 PATH，丢掉镜像 ENV 里的工具链路径（如 rust 镜像的 /usr/local/cargo/bin）。
     let mut child = match Command::new(bin)
-        .args(["exec", name, "sh", "-lc", command])
+        .args(["exec", name, "sh", "-c", command])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -283,8 +298,8 @@ pub async fn exec_stream(
         acc
     });
     let timeout = Duration::from_millis(config.sandbox_timeout_ms.max(1000));
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(s)) => s,
+    let code = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(s)) => s.code().unwrap_or(1) as i64,
         Ok(Err(_)) => {
             let _ = child.kill().await;
             // 回收子进程，避免留下僵尸进程。
@@ -297,12 +312,11 @@ pub async fn exec_stream(
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             let msg = format!("命令超时（超过 {} ms），已终止。\n", timeout.as_millis());
             let _ = send_chunk(&tx, kind, session_id, run_id, "stderr", &msg).await;
-            (msg, 124)
+            return (msg, 124);
         }
     };
     let out = out_task.await.unwrap_or_default();
     let err = err_task.await.unwrap_or_default();
-    let code = status.code().unwrap_or(1) as i64;
     (format!("{out}{err}"), code)
 }
 
@@ -513,6 +527,14 @@ mod tests {
         assert_eq!(
             default_command_for("docs/调研报告.md"),
             "wc -l 'docs/调研报告.md' && head -n 20 'docs/调研报告.md'"
+        );
+        assert_eq!(
+            default_command_for("app/main.py"),
+            "python3 'app/main.py'"
+        );
+        assert_eq!(
+            default_command_for("web/index.js"),
+            "node 'web/index.js'"
         );
         assert_eq!(
             default_command_for("data/config.json"),

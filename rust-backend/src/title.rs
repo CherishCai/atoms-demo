@@ -201,7 +201,7 @@ fn strip_leading_filler(text: &str) -> String {
 fn is_edge_punct(ch: char) -> bool {
     matches!(
         ch,
-        ' ' | '.' | '!' | '！' | '?' | '？' | ',' | '，' | ';' | '；' | ':' | '：' | '、' | '-' | '—'
+        ' ' | '.' | '。' | '!' | '！' | '?' | '？' | ',' | '，' | ';' | '；' | ':' | '：' | '、' | '-' | '—'
     )
 }
 
@@ -513,3 +513,4 @@ mod tests {
         assert!(title.chars().count() <= MAX_TITLE_CHARS);
     }
 }
+

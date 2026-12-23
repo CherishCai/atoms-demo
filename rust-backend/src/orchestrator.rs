@@ -20,6 +20,7 @@ use crate::agents;
 use crate::error::AppError;
 use crate::mock;
 use crate::models::{EngineEvent, FileArtifact, Message, ProcessStep, Task, UpdateTask};
+use crate::planner;
 use crate::repo::{self, byte_len, new_id, now_iso};
 
 /// 将内部事件转为 SSE 帧：`event: <type>` + JSON data。
@@ -230,23 +231,17 @@ impl RunContext {
         agent: &str,
         d: &mock::Deliverable,
     ) -> Result<(), AppError> {
-        let language = if d.path.ends_with(".rs") {
-            "rust"
-        } else if d.path.ends_with(".md") {
-            "markdown"
-        } else {
-            "text"
-        };
+        let language = repo::language_from_name(&d.path);
         let file = FileArtifact {
             id: new_id("fil"),
             session_id: self.session_id.clone(),
             task_id: Some(task_id.to_string()),
             agent_id: Some(agent.to_string()),
-            name: d.name.to_string(),
-            path: d.path.to_string(),
-            language: language.to_string(),
+            name: d.name.clone(),
+            path: d.path.clone(),
+            language,
             size_bytes: 0,
-            summary: d.summary.to_string(),
+            summary: d.summary.clone(),
             content: String::new(),
             status: "streaming".to_string(),
             created_at: now_iso(),
@@ -259,7 +254,9 @@ impl RunContext {
         })
         .await;
         let mut acc = String::new();
-        for (i, chunk) in split_chunks(&d.content, 4).into_iter().enumerate() {
+        // 模型生成的文件通常远长于演示文案：按长度放大分块，避免逐字推送拖慢整轮协作。
+        let chunk_base = (d.content.chars().count() / 160).clamp(4, 48);
+        for (i, chunk) in split_chunks(&d.content, chunk_base).into_iter().enumerate() {
             acc.push_str(&chunk);
             let _ = repo::update_file_content(&self.pool, &file.id, &acc, byte_len(&acc), "streaming").await;
             self.emit(EngineEvent::FileDelta {
@@ -283,6 +280,63 @@ impl RunContext {
         self.emit(EngineEvent::FileUpdate { file: done }).await;
         self.pause(6).await;
         Ok(())
+    }
+
+    /// 生成一个交付文件的最终内容：真实模型模式调用模型按角色产出，失败时回退占位内容并发出 warning；
+    /// 演示模式直接使用内置演示内容。
+    async fn resolve_deliverable(
+        &self,
+        role_id: &str,
+        plan: &mock::TaskPlan,
+        deliverable: &mock::Deliverable,
+        context: &str,
+    ) -> mock::Deliverable {
+        match &self.backend {
+            TextBackend::Mock => deliverable.clone(),
+            TextBackend::Llm { client, model } => {
+                match planner::generate_deliverable_content(
+                    client,
+                    model,
+                    role_id,
+                    &self.prompt,
+                    plan,
+                    deliverable,
+                    context,
+                )
+                .await
+                {
+                    Ok(content) => {
+                        tracing::info!(
+                            "模型已生成产物文件：{}（{} 字符）",
+                            deliverable.path,
+                            content.chars().count()
+                        );
+                        mock::Deliverable {
+                            content,
+                            ..deliverable.clone()
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "真实模型生成文件内容失败（{}），已回退占位内容：{err}",
+                            deliverable.path
+                        );
+                        let _ = self
+                            .emit(EngineEvent::Warning {
+                                message: format!(
+                                    "模型生成文件 {} 失败，已回退占位内容：{err}",
+                                    deliverable.path
+                                ),
+                            })
+                            .await;
+                        mock::Deliverable {
+                            content: planner::placeholder_content(&deliverable.path, &err),
+                            ..deliverable.clone()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 主控 → 子 Agent 指派卡片：先以 pending 广播，短暂停顿后更新为 accepted。
@@ -348,8 +402,10 @@ impl RunContext {
     }
 
     /// 模拟工具调用：每条先广播 running，等待片刻后再广播 done，并同步写入消息的 tools 字段。
-    async fn run_tools(&self, message_id: &str, stage: &str) {
-        let specs = mock::tools_for_stage(stage, &self.prompt);
+    /// 工具目标会按模型生成的任务计划替换为实际的交付文件路径。
+    async fn run_tools(&self, message_id: &str, stage: &str, plans: &[mock::TaskPlan]) {
+        let mut specs = mock::tools_for_stage(stage, &self.prompt);
+        adapt_tool_specs(&mut specs, plans);
         let mut calls: Vec<serde_json::Value> = Vec::new();
         for spec in specs {
             let slot = calls.len();
@@ -602,6 +658,80 @@ impl RunContext {
     }
 }
 
+fn substitute_placeholders(text: &str, replacements: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (from, to) in replacements {
+        if !from.is_empty() && from != to {
+            out = out.replace(from, to);
+        }
+    }
+    out
+}
+
+fn substitute_in_value(value: &mut serde_json::Value, replacements: &[(String, String)]) {
+    match value {
+        serde_json::Value::String(s) => *s = substitute_placeholders(s, replacements),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                substitute_in_value(item, replacements);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                substitute_in_value(item, replacements);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 把演示工具规格里写死的默认产物路径 / 名称替换为任务计划里的实际文件，
+/// 并让检查命令与编码产物的语言匹配（`.py` → py_compile，`.js` → node --check）。
+fn adapt_tool_specs(specs: &mut [mock::ToolSpec], plans: &[mock::TaskPlan]) {
+    const DEFAULTS: [(&str, &str, usize); 5] = [
+        ("调研报告.md", "docs/调研报告.md", 0),
+        ("协作方案说明.md", "docs/协作方案说明.md", 1),
+        ("api-contract.rs", "rust-backend/src/models.rs", 2),
+        ("评审报告.md", "docs/评审报告.md", 3),
+        ("src/lib/types.ts", "src/lib/types.ts", 2),
+    ];
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    let mut coder_path = String::new();
+    for (default_name, default_path, idx) in DEFAULTS {
+        let Some(d) = plans.get(idx).and_then(|p| p.deliverable.as_ref()) else {
+            continue;
+        };
+        if idx == 2 {
+            coder_path = d.path.clone();
+        }
+        replacements.push((default_path.to_string(), d.path.clone()));
+        if default_name != default_path {
+            replacements.push((default_name.to_string(), d.name.clone()));
+        }
+    }
+    let check_command = match coder_path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "py" => Some(format!("python3 -m py_compile '{}'", coder_path)),
+        "js" | "mjs" | "cjs" => Some(format!("node --check '{}'", coder_path)),
+        _ => None,
+    };
+    for spec in specs.iter_mut() {
+        spec.target = substitute_placeholders(&spec.target, &replacements);
+        spec.note = substitute_placeholders(&spec.note, &replacements);
+        spec.output = substitute_placeholders(&spec.output, &replacements);
+        substitute_in_value(&mut spec.input, &replacements);
+        if let Some(cmd) = &check_command {
+            if spec.name == "run_tests" || spec.name == "run_lint" {
+                spec.target = cmd.clone();
+                if let Some(obj) = spec.input.as_object_mut() {
+                    if obj.contains_key("command") {
+                        obj.insert("command".to_string(), serde_json::Value::String(cmd.clone()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 核心编排逻辑：提问卡片 → 主控拆解 → 分派子 Agent → 子 Agent 执行 → 评审 → 汇总回复。
 async fn execute_run(
     pool: SqlitePool,
@@ -704,8 +834,51 @@ async fn execute_run(
         ctx.emit(EngineEvent::StepUpdate { step: step.clone() }).await;
     }
 
-    let plans = mock::plan_from_prompt(&prompt);
+    // 任务计划：真实模型模式由主控模型生成（4 个任务 + 各自的交付文件路径），失败时回退演示计划。
+    let plans = match &ctx.backend {
+        TextBackend::Llm { client, model } => {
+            let fallback = mock::plan_from_prompt(&prompt);
+            match planner::plan_with_llm(client, model, &prompt, fallback).await {
+                Ok(plans) => {
+                    tracing::info!(
+                        "任务计划已由模型生成：{}",
+                        plans
+                            .iter()
+                            .filter_map(|p| p.deliverable.as_ref().map(|d| format!("{}（{}）", d.path, p.agent)))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    );
+                    plans
+                }
+                Err(err) => {
+                    tracing::warn!("真实模型生成任务计划失败，回退演示计划：{err}");
+                    let _ = ctx
+                        .emit(EngineEvent::Warning {
+                            message: format!("模型生成任务计划失败，已回退演示计划：{err}"),
+                        })
+                        .await;
+                    mock::plan_from_prompt(&prompt)
+                }
+            }
+        }
+        TextBackend::Mock => mock::plan_from_prompt(&prompt),
+    };
     let topic = mock::truncate_chars(&prompt, 30);
+    let plan_brief = plans
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            format!(
+                "{}. {}（{}）：{} → {}",
+                i + 1,
+                p.title,
+                agent_label(&p.agent),
+                p.description,
+                p.deliverable.as_ref().map(|d| d.path.as_str()).unwrap_or("无")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
     // ---------- 1. 主控拆解 ----------
     ctx.set_step(0, "in_progress").await?;
@@ -721,7 +894,7 @@ async fn execute_run(
         plans
             .iter()
             .enumerate()
-            .map(|(i, p)| format!("{}. {} → {}\n", i + 1, p.title, agent_label(p.agent)))
+            .map(|(i, p)| format!("{}. {} → {}\n", i + 1, p.title, agent_label(&p.agent)))
             .collect::<String>()
     );
     ctx.stream_text(&lead1, &lead_intro, Some("normal")).await;
@@ -754,7 +927,7 @@ async fn execute_run(
     let lead2 = ctx
         .start_message("agent", Some("lead"), Some("dispatch"), None, Some(&run_id), None, "", "streaming")
         .await?;
-    ctx.stream_stage(&lead2, "lead", "dispatch", Some("dispatch"), "").await;
+    ctx.stream_stage(&lead2, "lead", "dispatch", Some("dispatch"), &plan_brief).await;
     ctx.pause(6).await;
 
     let exec_count = plans.len().saturating_sub(1);
@@ -763,7 +936,7 @@ async fn execute_run(
         let plan = &plans[i];
         let task_id = ctx.tasks[i].id.clone();
         let assignment = ctx
-            .open_assignment(plan.agent, &plan.title, &plan.description, Some(&task_id), &run_id)
+            .open_assignment(&plan.agent, &plan.title, &plan.description, Some(&task_id), &run_id)
             .await?;
         assigns.push(Some(assignment));
     }
@@ -777,13 +950,22 @@ async fn execute_run(
         ctx.update_task(i, "in_progress", None).await?;
         let task_id = ctx.tasks[i].id.clone();
         let plan = &plans[i];
-        let role_id = plan.agent;
+        let role_id = plan.agent.as_str();
         let stage = match role_id {
             "research" => "research",
             "writer" => "writer",
             "coder" => "coder",
             _ => "research",
         };
+        let task_context = format!(
+            "任务：{}\n任务说明：{}\n交付文件：{}",
+            plan.title,
+            plan.description,
+            plan.deliverable
+                .as_ref()
+                .map(|d| format!("{}（{}）", d.path, d.summary))
+                .unwrap_or_else(|| "无".to_string())
+        );
         let parent_id = assigns[i].as_ref().map(|m| m.id.clone());
         let msg = ctx
             .start_message_full(
@@ -800,8 +982,8 @@ async fn execute_run(
             )
             .await?;
         ctx.pause(10).await;
-        ctx.run_tools(&msg.id, stage).await;
-        let result = ctx.stream_stage(&msg, role_id, stage, Some("normal"), "").await;
+        ctx.run_tools(&msg.id, stage, &plans).await;
+        let result = ctx.stream_stage(&msg, role_id, stage, Some("normal"), &task_context).await;
         ctx.update_task(i, "done", Some(result.clone())).await?;
         if let Some(assign) = &assigns[i] {
             ctx.close_assignment(assign).await;
@@ -809,7 +991,9 @@ async fn execute_run(
         exec_results.push(result);
 
         if let Some(d) = &plan.deliverable {
-            ctx.stream_file(&task_id, role_id, d).await?;
+            let file_context = exec_results.join("\n\n");
+            let deliverable = ctx.resolve_deliverable(role_id, plan, d, &file_context).await;
+            ctx.stream_file(&task_id, role_id, &deliverable).await?;
         }
         ctx.pause(10).await;
     }
@@ -849,14 +1033,20 @@ async fn execute_run(
         )
         .await?;
     ctx.pause(10).await;
-    ctx.run_tools(&review_msg.id, "review").await;
+    ctx.run_tools(&review_msg.id, "review", &plans).await;
     let review_result = ctx
         .stream_stage(&review_msg, "reviewer", "review", Some("normal"), &review_context)
         .await;
     ctx.update_task(review_idx, "done", Some(review_result.clone()))
         .await?;
     if let Some(d) = &plans[review_idx].deliverable {
-        ctx.stream_file(&review_task_id, "reviewer", d).await?;
+        let mut file_context = exec_results.join("\n\n");
+        file_context.push_str("\n\n评审结论：\n");
+        file_context.push_str(&review_result);
+        let deliverable = ctx
+            .resolve_deliverable("reviewer", &plans[review_idx], d, &file_context)
+            .await;
+        ctx.stream_file(&review_task_id, "reviewer", &deliverable).await?;
     }
 
     // ---------- 4.1 追问确认：是否立即安排修复 ----------
@@ -915,7 +1105,7 @@ async fn execute_run(
         )
         .await?;
     ctx.pause(10).await;
-    ctx.run_tools(&fix_msg.id, "fix").await;
+    ctx.run_tools(&fix_msg.id, "fix", &plans).await;
     let fix_result = ctx
         .stream_stage(&fix_msg, "coder", "fix", Some("normal"), &review_context)
         .await;
@@ -941,7 +1131,7 @@ async fn execute_run(
         )
         .await?;
     ctx.pause(8).await;
-    ctx.run_tools(&recheck_msg.id, "recheck").await;
+    ctx.run_tools(&recheck_msg.id, "recheck", &plans).await;
     let recheck_result = ctx
         .stream_stage(&recheck_msg, "reviewer", "recheck", Some("normal"), &fix_result)
         .await;
@@ -957,7 +1147,7 @@ async fn execute_run(
         .await?;
     let file_list: Vec<&str> = plans
         .iter()
-        .filter_map(|p| p.deliverable.as_ref().map(|d| d.path))
+        .filter_map(|p| p.deliverable.as_ref().map(|d| d.path.as_str()))
         .collect();
     match &ctx.backend {
         TextBackend::Mock => {

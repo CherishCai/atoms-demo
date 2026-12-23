@@ -1,10 +1,8 @@
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -74,9 +72,7 @@ pub fn api_router() -> Router<AppState> {
 
 // ===================== SSE 流式协作 =====================
 
-type SseEventStream = Sse<impl Stream<Item = Result<axum::response::sse::Event, Infallible>>>;
-
-fn sse_response(st: &AppState, session_id: String, prompt: String) -> SseEventStream {
+fn sse_response(st: &AppState, session_id: String, prompt: String) -> impl IntoResponse {
     Sse::new(orchestrator::run_session_stream(
         st.pool.clone(),
         session_id,

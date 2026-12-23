@@ -346,6 +346,9 @@ async fn agui_stream_supports_forwarded_props_prompt_and_defaults_ids() {
         .header("accept", "text/event-stream")
         .body(Body::from(
             json!({
+                // AG-UI 1.0 要求 threadId / runId 字段存在；传空串表示缺省，由服务端回退补全。
+                "threadId": "",
+                "runId": "",
                 "messages": [],
                 "state": {},
                 "tools": [],
@@ -561,7 +564,7 @@ async fn recover_after_failure_resets_running_session_and_children() {
         assignment: None,
         tools: None,
         parent_ref: None,
-        created_at: now,
+        created_at: now.clone(),
     };
     repo::insert_message(&t.pool, &message)
         .await

@@ -5,17 +5,19 @@
 
 use serde_json::{Value, json};
 
+#[derive(Debug, Clone)]
 pub struct Deliverable {
-    pub name: &'static str,
-    pub path: &'static str,
-    pub summary: &'static str,
+    pub name: String,
+    pub path: String,
+    pub summary: String,
     pub content: String,
 }
 
+#[derive(Debug, Clone)]
 pub struct TaskPlan {
     pub title: String,
     pub description: String,
-    pub agent: &'static str,
+    pub agent: String,
     pub deliverable: Option<Deliverable>,
 }
 
@@ -72,7 +74,7 @@ fn stack_summary(kw: &str) -> String {
 pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
     let kw = prompt.to_lowercase();
     let topic = topic(prompt);
-    let excerpt = excerpt(prompt, 180);
+    let excerpt_text = excerpt(prompt, 180);
     let backend = is_backend(&kw);
     let frontend = is_frontend(&kw);
     let doc = is_doc(&kw);
@@ -96,7 +98,7 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
 
     // 调研报告：每次协作的调研 Agent 都会产出一份基于用户需求的 Markdown 报告。
     let research_content = format!(
-        "# 调研报告\n\n## 调研背景\n{excerpt}\n\n## 目标用户与核心场景\n- 需求提出者：希望把想法交给智能体团队落地的产品与研发人员\n- 核心场景：需求输入 → 主控拆解 → 子 Agent 执行 → 评审 → 汇总交付\n- 初版范围：{}\n\n## 约束与风险\n- 需求边界不清会导致返工，需要先确认优先级\n- 前后端字段命名与事件协议需保持一致\n- 异常路径需要兜底提示，避免静默失败\n\n## 关键发现\n1. 「{topic}」适合拆成调研、写作、编码、评审四个可核对的任务\n2. 每个任务都应产出可查阅的文件（报告 / 文档 / 代码）\n3. 过程与文件需要实时可见，便于中途介入\n\n## 结论与建议\n建议按「调研 → 文档 → 实现 → 评审」四步推进，每步产出可核对的结果，并在评审后安排一次修复复检。\n",
+        "# 调研报告\n\n## 调研背景\n{excerpt_text}\n\n## 目标用户与核心场景\n- 需求提出者：希望把想法交给智能体团队落地的产品与研发人员\n- 核心场景：需求输入 → 主控拆解 → 子 Agent 执行 → 评审 → 汇总交付\n- 初版范围：{}\n\n## 约束与风险\n- 需求边界不清会导致返工，需要先确认优先级\n- 前后端字段命名与事件协议需保持一致\n- 异常路径需要兜底提示，避免静默失败\n\n## 关键发现\n1. 「{topic}」适合拆成调研、写作、编码、评审四个可核对的任务\n2. 每个任务都应产出可查阅的文件（报告 / 文档 / 代码）\n3. 过程与文件需要实时可见，便于中途介入\n\n## 结论与建议\n建议按「调研 → 文档 → 实现 → 评审」四步推进，每步产出可核对的结果，并在评审后安排一次修复复检。\n",
         if frontend || backend { "前端页面 + 后端接口的最小闭环" } else { "围绕核心流程的最小闭环" }
     );
 
@@ -104,7 +106,7 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
     let review_content = "# 评审报告\n\n## 评审结论\n初审通过：五步流程闭环成立，调研报告、方案文档与接口契约均已产出。\n\n## 核对项\n| 检查项 | 结果 |\n| --- | --- |\n| 调研结论是否覆盖目标与约束 | 通过 |\n| 方案文档结构是否完整 | 通过 |\n| 前后端字段命名是否一致 | 待改进 |\n| 异常路径是否有兜底 | 待改进 |\n\n## 待改进项\n1. run_ref 字段命名在前后端转换处不统一\n2. error 事件缺少兜底消息\n\n## 复检结果\n编码 Agent 已统一字段命名并补齐异常路径兜底；复检通过，2 个待改进项均已关闭。\n";
 
     let doc_content = format!(
-        "# 协作方案说明\n\n## 背景\n{excerpt}\n\n## 目标与边界\n{scope_lines}\n\n## 协作流程\n1. 主控拆解：理解需求并拆成可执行任务\n2. 分派子 Agent：按任务类型分派给调研 / 写作 / 编码 / 评审\n3. 子 Agent 执行：并行产出，流式回传进展\n4. 评审：检查一致性、完整性与风险\n5. 汇总回复：主控整合结果并交付\n\n## 初版交付\n- 可运行的最小闭环（{stack}）\n- 结构化的任务、文件与过程记录\n- 明确标注后续扩展点\n\n## 后续扩展\n- 接入真实大模型，替换内置演示文案\n- 对接 rust-backend 的 SSE 接口，实现前后端联调\n- 支持多轮追问与任务重跑\n"
+        "# 协作方案说明\n\n## 背景\n{excerpt_text}\n\n## 目标与边界\n{scope_lines}\n\n## 协作流程\n1. 主控拆解：理解需求并拆成可执行任务\n2. 分派子 Agent：按任务类型分派给调研 / 写作 / 编码 / 评审\n3. 子 Agent 执行：并行产出，流式回传进展\n4. 评审：检查一致性、完整性与风险\n5. 汇总回复：主控整合结果并交付\n\n## 初版交付\n- 可运行的最小闭环（{stack}）\n- 结构化的任务、文件与过程记录\n- 明确标注后续扩展点\n\n## 后续扩展\n- 接入真实大模型，替换内置演示文案\n- 对接 rust-backend 的 SSE 接口，实现前后端联调\n- 支持多轮追问与任务重跑\n"
     );
 
     let code_content = format!(
@@ -116,22 +118,22 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
         TaskPlan {
             title: "调研背景与约束".to_string(),
             description: format!("围绕「{topic}」梳理目标用户、核心场景与约束条件。"),
-            agent: "research",
+            agent: "research".to_string(),
             deliverable: Some(Deliverable {
-                name: "调研报告.md",
-                path: "docs/调研报告.md",
-                summary: "调研背景、目标用户与场景、约束与风险、结论与建议。",
+                name: "调研报告.md".to_string(),
+                path: "docs/调研报告.md".to_string(),
+                summary: "调研背景、目标用户与场景、约束与风险、结论与建议。".to_string(),
                 content: research_content,
             }),
         },
         TaskPlan {
             title: if doc { "撰写方案与交付文档" } else { "整理结构化说明文档" }.to_string(),
             description: "把调研结论整理为结构清晰、可直接查阅的说明文档。".to_string(),
-            agent: "writer",
+            agent: "writer".to_string(),
             deliverable: Some(Deliverable {
-                name: "协作方案说明.md",
-                path: "docs/协作方案说明.md",
-                summary: "目标、五步协作流程与初版交付边界。",
+                name: "协作方案说明.md".to_string(),
+                path: "docs/协作方案说明.md".to_string(),
+                summary: "目标、五步协作流程与初版交付边界。".to_string(),
                 content: doc_content,
             }),
         },
@@ -142,23 +144,23 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
             } else {
                 "按方案实现核心交互与数据持久化。".to_string()
             },
-            agent: "coder",
+            agent: "coder".to_string(),
             deliverable: Some(Deliverable {
-                name: "api-contract.rs",
-                path: "rust-backend/src/models.rs",
-                summary: "核心实体与流式事件定义（节选）。",
+                name: "api-contract.rs".to_string(),
+                path: "rust-backend/src/models.rs".to_string(),
+                summary: "核心实体与流式事件定义（节选）。".to_string(),
                 content: code_content,
             }),
         },
         TaskPlan {
             title: "评审产出与风险".to_string(),
             description: "核对任务闭环、字段一致性与异常处理，给出改进建议。".to_string(),
-            agent: "reviewer",
+            agent: "reviewer".to_string(),
             deliverable: Some(Deliverable {
-                name: "评审报告.md",
-                path: "docs/评审报告.md",
-                summary: "评审结论、核对项、待改进项与复检结果。",
-                content: review_content,
+                name: "评审报告.md".to_string(),
+                path: "docs/评审报告.md".to_string(),
+                summary: "评审结论、核对项、待改进项与复检结果。".to_string(),
+                content: review_content.to_string(),
             }),
         },
     ]
@@ -288,11 +290,12 @@ pub fn build_follow_up_question(auto_continue_at: &str) -> Value {
 pub const DEFAULT_FIX_OPTION_ID: &str = "opt_fix";
 
 /// 一次工具调用的规格（对应前端 `ToolCall`），由编排器补上 id / 时间 / 状态后广播。
+#[derive(Debug, Clone)]
 pub struct ToolSpec {
     pub name: &'static str,
     pub action: &'static str,
     pub target: String,
-    pub note: &'static str,
+    pub note: String,
     pub input: Value,
     pub output: String,
 }
@@ -301,7 +304,7 @@ fn tool(
     name: &'static str,
     action: &'static str,
     target: impl Into<String>,
-    note: &'static str,
+    note: impl Into<String>,
     input: Value,
     output: impl Into<String>,
 ) -> ToolSpec {
@@ -309,7 +312,7 @@ fn tool(
         name,
         action,
         target: target.into(),
-        note,
+        note: note.into(),
         input,
         output: output.into(),
     }
@@ -472,19 +475,19 @@ mod tests {
     fn plan_from_prompt_always_returns_four_tasks_in_order() {
         let plans = plan_from_prompt("帮我做一个多智能体协作工作台");
         assert_eq!(plans.len(), 4);
-        let agents: Vec<&str> = plans.iter().map(|p| p.agent).collect();
+        let agents: Vec<&str> = plans.iter().map(|p| p.agent.as_str()).collect();
         assert_eq!(agents, vec!["research", "writer", "coder", "reviewer"]);
         assert_eq!(plans[0].title, "调研背景与约束");
         assert_eq!(plans[3].title, "评审产出与风险");
         // 每个任务都附带可交付文件，路径与名称对应。
         let names: Vec<&str> = plans
             .iter()
-            .filter_map(|p| p.deliverable.as_ref().map(|d| d.name))
+            .filter_map(|p| p.deliverable.as_ref().map(|d| d.name.as_str()))
             .collect();
         assert_eq!(names, vec!["调研报告.md", "协作方案说明.md", "api-contract.rs", "评审报告.md"]);
         let paths: Vec<&str> = plans
             .iter()
-            .filter_map(|p| p.deliverable.as_ref().map(|d| d.path))
+            .filter_map(|p| p.deliverable.as_ref().map(|d| d.path.as_str()))
             .collect();
         assert_eq!(
             paths,
