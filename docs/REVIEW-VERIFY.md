@@ -2,6 +2,7 @@
 
 - 复核日期：2026-12-23
 - 复核范围：前后端功能实现、真实模型对接、容器沙箱、自动化测试与文档一致性。
+- 说明：本文件为 2026-12-23 的历史复核快照（早于 Agent 独立上下文、追问分派与 `AskUserQuestion` 流程改造）；最新测试数量、e2e 复跑状态与当前能力以 `docs/ACCEPTANCE.md` 为准。
 
 ## 1. 结论
 
@@ -26,7 +27,7 @@
 | 前端单元 + 集成 | `pnpm exec vitest run tests/unit tests/integration` | 23 个文件 268 项全部通过 |
 | 前端 lint / typecheck / build | `pnpm run lint` / `typecheck` / `build` | 通过 |
 | 前端默认 e2e | `E2E_BASE_URL=http://127.0.0.1:3000 pnpm exec playwright test tests/e2e` | 6 passed + 3 skipped（本地 mock 演示引擎） |
-| 真实后端 Node / 预览 e2e | `E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts` | 3/3 通过：2048 单组件、多文件 Vite 项目、真实模型按指定提示词生成并交互预览 |
+| 真实后端 Node / 预览 e2e | `E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts` | 2026-12-23 历史记录：2048 单组件、多文件 Vite 项目、真实模型按指定提示词生成并交互预览均通过（早于 `AskUserQuestion` 流程改造）；本轮 mock LLM 复跑状态见 `docs/ACCEPTANCE.md`（2 passed + 1 skipped） |
 
 ## 3. 自动化覆盖明细
 

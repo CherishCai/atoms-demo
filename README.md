@@ -17,20 +17,21 @@
 ### 1. 多智能体协作与交互式提问
 
 - **主控 + 4 个子 Agent**：主控 Mike 负责理解需求、拆解任务、分派给调研 / 写作 / 编码 / 评审子 Agent 并汇总结果，全程以 AG-UI 事件流实时推送到时间线。
-- **提问卡片**：主控在关键节点发出单选 / 自定义输入 / 全部跳过的追问卡片（60 秒倒计时）；远端模式下编排会真实等待用户作答（`POST /api/messages/{id}/answer`），用户选择直接影响初版方向与是否执行修复复检轮。
-- **协作可视化**：每个 Agent 输出框按时间顺序交错渲染「思考过程（可折叠）→ 消息 → 工具调用卡片」，嵌套子任务回复、活动步骤折叠、指派卡片（待接手 / 已接手 / 已完成）与右侧任务 / 文件 / 步骤面板。
+- **提问卡片**：主控在关键节点发出单选 / 多选 / 自定义输入 / 全部跳过的追问卡片（60 秒倒计时）；远端模式下编排会真实等待用户作答（`POST /api/messages/{id}/answer`），用户选择直接影响初版方向与是否执行修复复检轮。真实模型模式首轮两处固定提问改由主控按需调用 `AskUserQuestion` 发出多问题卡片（1–4 题），演示模式保留固定模板。
+- **协作可视化**：每个 Agent 输出框按时间顺序交错渲染「思考过程（可折叠）→ 消息 → 工具调用卡片」，嵌套子任务回复、活动步骤折叠、指派卡片（待接手 / 已接手 / 已完成 / 已取消）与右侧任务 / 文件 / 步骤面板。
 - **项目与会话**：项目切换、会话历史、标题自动生成、消息复制 / 重新发送与消息队列等完整能力见 [docs/FEATURES.md](docs/FEATURES.md)。
 
 ### 2. 真实大模型：任务计划与动态产物
 
 - 设置 `LLM_ENABLED=true` 后，后端通过 adk-rust 的 `OpenAICompatible` 客户端调用任意 OpenAI 兼容服务（OpenAI、DeepSeek、通义千问、vLLM、Ollama 等）。
 - **真·模型生成产物**：主控模型输出 JSON 任务计划，决定 4 个交付文件的路径与语言；各角色模型直接生成完整正文（代码自动剥离 Markdown 围栏）。例如 Python 需求产出 `scripts/sales_stats.py`、`todo_cli.py` 与 `docs/*.md`。
+- **各角色独立历史上下文**：每个角色模型的请求都注入该角色自身的历史工作轨迹（历次任务、回复、工具调用摘要、产出文件与原始需求；总长 ≤4000 字、最近 6 个任务，子 Agent 之间互不可见）。
 - **联动适配**：工具调用目标与默认运行命令随产物语言切换（`.py` → `python3 ...`，`.rs` → `rustc ...`）。
 - **失败分级回退**：计划 / 单文件 / 对话阶段失败分别回退演示计划、注释占位内容与演示文案，并发送 `warning`；仅致命错误发送终止性 `error` 并回收会话状态。
 
 ### 3. 真实模型 Tools 工具调用
 
-修复复检轮与多轮追问轮通过 OpenAI 兼容 Function Calling 向模型提供 4 个工具，模型可自主读写工作区文件并在沙箱中执行命令验证：
+修复复检轮、多轮追问与追问分派子 Agent 通过 OpenAI 兼容 Function Calling 向模型提供 4 个会话工具，模型可自主读写工作区文件并在沙箱中执行命令验证；主控追问另可调用 `dispatch_agent`（按需分派子 Agent，每次追问最多 3 次，子 Agent 仅具备 4 个会话工具）与 `AskUserQuestion`（按需发多问题卡片，每次工具循环最多 2 次，评审后决策循环最多 1 次）：
 
 | 工具 | 作用 |
 |------|------|
@@ -38,8 +39,10 @@
 | `read_file` | 读取文件内容 |
 | `write_file` | 创建或覆盖文件（路径清洗，落库并刷新代码面板） |
 | `run_command` | 在会话沙箱容器 `/workspace` 执行命令（终端白名单限制，输出与退出码回传模型） |
+| `dispatch_agent` | 仅主控追问可用：把任务分派给指定子 Agent（建任务 / 指派卡片 / 嵌套子 Agent 消息，结果回填主控） |
+| `AskUserQuestion` | 仅主控可用：发布 1–4 题多问题卡片并等待作答（不渲染工具卡片） |
 
-- 每次调用以真实工具卡片（动作 / 目标 / 入参 / 结果 / 状态）实时展示，结果以 `FunctionResponse` 回传模型继续推理。
+- 每次会话工具调用以真实工具卡片（动作 / 目标 / 入参 / 结果 / 状态）实时展示，结果以 `FunctionResponse` 回传模型继续推理。
 - **上限与终止保证**：单轮最多 **256 轮模型调用 / 256 次工具调用**；达到上限立即停止，发送 `warning`（「工具调用已终止：…」）并在回复末尾追加引用块说明原因，前端以专属 toast 提示，随后正常发出 `message_end` / `session_done`，不会无限循环或让页面一直等待。
 
 ![真实模型 Tools 工具调用](docs/assets/screenshots/03-tool-calling.jpg)
@@ -48,7 +51,7 @@
 
 ### 4. 多轮追问与上下文续聊
 
-- 同一会话再次发送消息时，主控结合历史对话、已产出文件摘要与任务列表直接流式回复，**不重跑**提问 / 拆解 / 分派 / 产物生成流程，不新增任务、文件与步骤。
+- 同一会话再次发送消息时，主控结合历史对话（含提问卡片问答摘要）、已产出文件摘要与任务列表回复，**不重跑**提问 / 拆解流程，不新增过程步骤；真实模型模式可按需通过 `dispatch_agent` 分派子 Agent（新增任务 / 指派卡片 / 嵌套子 Agent 消息，主控汇总消息在最后创建）或 `AskUserQuestion` 提问；演示模式按关键词路由（`coder → reviewer → research → writer`）命中时走分派流程，未命中直接回复。
 - 真实模型可在追问中调用工具修改文件并在沙箱运行验证；被中断的旧轮次「已中断」提示会在后续轮次完成回复后自动隐藏。
 
 ![多轮追问与上下文续聊](docs/assets/screenshots/04-follow-up.jpg)
@@ -227,9 +230,9 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 
 **当前验证状态（2026-12-24）**
 
-- 后端：`cargo test` **156 项全部通过**（103 单元 + `agent_tools` 5 + `agui_stream` 7 + `interaction` 6 + `llm_artifacts` 6 + `preview_api` 5 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；共享 npm 缓存挂载后新会话首次预览从首次下载约 64 秒降至命中缓存约 6 秒；真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖。
-- 前端：`lint` / `typecheck` / `build` 通过；Vitest 单元 + 集成 **23 个文件 281 项全部通过**；Playwright 默认 mock 用例 **6/6** 通过（真实后端用例在默认套件中跳过）；真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`）**3/3** 通过：固定 2048 单组件、完整多文件 Vite 项目，以及按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」经 `deepseek-v4.1-flash` 首轮生成 `src/App.tsx`（选择「先交付，下一轮再修」，约 2.9 分钟）并在 Node 沙箱构建、iframe 内方向键合并 / 计分 / 重新开始均验证通过。
-- 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；交互式提问、多轮追问与真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）均已实测。
+- 后端：`cargo test` **200 项全部通过**（117 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 7 + `ask_user` 12 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 5 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；共享 npm 缓存挂载后新会话首次预览从首次下载约 64 秒降至命中缓存约 6 秒；历史实测中真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过，早于本次 `AskUserQuestion` 流程改造）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖；Agent 独立历史、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `agent_history` / `follow_up_dispatch` / `ask_user` / `llm_artifacts` 集成测试覆盖（真实模型 `AskUserQuestion` / `dispatch_agent` 本轮由 FakeLlm 测试覆盖）。
+- 前端：`lint` / `typecheck` / `build` 通过；Vitest 单元 + 集成 **23 个文件 291 项全部通过**；Playwright 默认 mock 用例 **6/6** 通过（`tests/e2e/app.spec.ts`，本地演示引擎；真实后端用例在默认套件中跳过）；真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`）本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **2 passed + 1 skipped**：固定 2048 单组件与完整多文件 Vite 项目两个 fixture 通过，真实模型用例因未启用真实模型跳过（该用例已按按需 `AskUserQuestion` 流程改写，不再假设固定模板卡片；历史真实模型运行早于本次流程改造）。
+- 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 历史实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）为流程改造前实测；交互式 `AskUserQuestion` 与追问 `dispatch_agent` 分派在本轮由 FakeLlm 集成测试覆盖，真实模型端到端复跑待启用 `LLM_API_KEY` 后补测。
 
 更详细的测试覆盖与验收步骤见 [docs/FEATURES.md](docs/FEATURES.md) 与 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
 

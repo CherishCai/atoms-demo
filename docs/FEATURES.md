@@ -17,25 +17,29 @@
 - **时间线**：展示用户消息、主控与子 Agent 回复、嵌套「子任务回复」、活动卡片（「已处理 N 个步骤」折叠 / 展开）、指派卡片与工具调用卡片；每个 Agent 输出框按发生顺序交错渲染 `thinking`（思考过程，可折叠，完成后自动收起）→ `message`（正文）→ `tool`（工具卡片），不再把正文固定压在前部、工具全部堆到末尾。
 - **消息操作**：消息复制、重新发送。
 - **消息队列**：协作进行中继续输入，输入框提示「按 Return 将消息加入队列」，队列显示「队列 (N)」，本轮结束后自动发送。
-- **指派卡片**：主控 → 调研 / 写作 / 编码 / 评审，状态为「待接手 / 已接手 / 已完成」。
+- **指派卡片**：主控 → 调研 / 写作 / 编码 / 评审，状态为「待接手 / 已接手 / 已完成 / 已取消」（`pending | accepted | done | cancelled`；追问分派被取消时标记为 `cancelled`，对应任务回落 `pending` 且 `result = "已取消"`）。
 - **工具调用卡片**：显示动作、目标、入参（可展开）、结果与状态；按时间线出现在对应消息段落之间（单条卡片可展开）；`write_file` 卡片可跳转代码面板查看。单条消息过程超过 3 次工具调用时，仅展示前 3 次及其间过程，其余折叠为「显示 N 个更多 / 收起」，最终回复始终可见。历史消息无分段数据时按「工具在前、正文在后」回退渲染。
 - **继续任务**：本地演示模式下从中断处继续，从首个未完成步骤续跑，已完成的任务 / 文件不重复产出；远端模式下按钮为「重新发起本轮」（发起新一轮，不传续跑参数）。
 
 ## 3. 提问卡片交互
 
-- 主控在关键节点发出提问卡片，支持单选、自定义输入（「其他」）、「全部跳过」。
-- 卡片带 60 秒倒计时：真实后端会等待用户选择（`POST /api/messages/{id}/answer`），倒计时结束或跳过按默认选项继续；提交后通过 `question_update` 事件同步状态与选项。
+- 主控在关键节点发出提问卡片，支持单选、多选（`multiSelect`）、自定义输入（「其他」）、「全部跳过」。
+- **演示模式**保留两张固定单问题模板卡片（首轮规划前确认方向、评审后确认是否修复）；**真实模型模式**改由主控按需调用 `AskUserQuestion` 工具发布**多问题卡片**（1–4 题，每题 2–4 个选项，题 id `q1..`、选项 id `opt_1..`，含 `header`、选项 `description` 与 `multi_select`），信息明确时不提问、不产生卡片。子 Agent 不直接向用户提问。
+- 卡片带 60 秒倒计时：真实后端会等待用户选择（`POST /api/messages/{id}/answer`），倒计时结束按默认选项继续，跳过时多问题卡片 `answers` 为空数组；提交后通过 `question_update` 事件同步状态与 `answers`。
+- 多问题卡片应答：`POST /api/messages/{id}/answer` 请求体 `answers: [{question_id, selected_option_ids, custom_text?}]`（规范字段 `selected_option_ids`，兼容 `option_ids` / `optionIds` / `selectedOptionIds` 别名），`expired > skip > answers > custom_text > option_id` 优先级；逐题校验（每题必答、选项 id 存在、单选最多一个、未选选项需填写自定义文本），非法返回 400 且不唤醒等待方；旧单问题字段 `{option_id}` / `{custom_text}` 继续兼容。
 - 用户选择影响后续编排：
-  - 初版方向（如「先做可运行版本 + 设计文档」）写入主控拆解文案与模型规划提示词；
-  - 第二张追问（评审后是否修复复检）：选择「只记录问题，暂不修复」会跳过第 5 个修复复检任务，并在汇总中说明已跳过。
-- 回答校验：不存在的提问或已过期的提问返回 404，空回答返回 400。
-- `DEMO_DELAY_MS=0` 时演示编排全速自动继续（按默认选项），便于自动化测试与演示。
+  - 初版方向（如「先做可运行版本 + 设计文档」，或 `AskUserQuestion` 逐题答案汇总）写入主控拆解文案与模型规划提示词；
+  - 第二张追问（演示模式）选择「只记录问题，暂不修复」会跳过第 5 个修复复检任务，并在汇总中说明已跳过；真实模型模式由主控在内部工具循环中解析决策 JSON `{"action":"fix"|"skip","note":"..."}`（不创建可见消息 / 不流式输出），非法 JSON 或调用失败发 `warning` 并按默认 `fix` 继续。
+- 回答校验：不存在的提问或已过期的提问返回 404，空回答或 `answers` 校验失败返回 400。
+- `DEMO_DELAY_MS=0` 时演示编排全速自动继续（按默认选项；多问题卡片自动写入每题第一个选项并标记 `answered`），便于自动化测试与演示。
 
 ## 4. 多轮追问细节
 
-- 同一会话再次发送消息时走「后续追问」流程：主控结合历史对话、已产出文件摘要与任务列表（历史上下文 ≤ 6000 字符）直接流式回复。
-- 不重跑提问 / 拆解 / 分派 / 产物生成流程，不新增任务、文件与步骤，会话标题保持不变。
-- 真实模型在追问中可调用工具（`list_files` / `read_file` / `write_file` / `run_command`）读取或修改文件、在沙箱中运行命令验证。
+- 同一会话再次发送消息时走「后续追问」流程：主控结合历史对话（含提问卡片问答摘要）、已产出文件摘要与任务列表（历史上下文 ≤ 6000 字符）回复。
+- 不重跑提问 / 拆解 / 产物生成流程，不新增过程步骤，会话标题保持不变。
+- 真实模型在追问中可调用 4 个会话工具（`list_files` / `read_file` / `write_file` / `run_command`）读取或修改文件、在沙箱中运行命令验证；主控另可调用 `dispatch_agent`（每次追问最多 3 次）按需分派子 Agent（子 Agent 仅具备 4 个会话工具，不可再次分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。
+- **追问分派**：`dispatch_agent` 或演示模式关键词路由（优先级 `coder → reviewer → research → writer`）命中时，复用任务 + 指派卡片 + 子 Agent 嵌套消息流程（`task_update` / `assignment_update` / 嵌套 `parent_ref` 消息），子 Agent 结果以 `FunctionResponse` 回填主控；主控汇总消息在最后一个分派完成后新建，保证时间线顺序为「主控工作消息 → 指派卡片 → 子 Agent 消息 → 主控汇总消息」。未命中 / 未分派时为单条主控回复。取消分派时子 Agent 消息以 `error` 收尾、任务回落 `pending`（`result = "已取消"`）、指派卡片标记 `cancelled`。
+- **各 Agent 独立历史上下文**：真实模型模式下每个角色模型的请求都注入该角色自身的历史工作轨迹（原始需求、历次任务说明、该角色回复、工具调用摘要、产出文件清单；总长 ≤4000 字、最多最近 6 个任务，子 Agent 之间互不可见；见 `rust-backend/src/agent_history.rs`），主控追问使用会话级历史。
 - 「已中断」提示只针对最近一轮未完成步骤：若之后已有来自其它轮次的已完成正式回复（`normal` / `summary` / `dispatch`），提示自动隐藏；同轮消息不参与覆盖判定（前端实现见 `app/frontend/src/lib/sessionSteps.ts`）。
 
 ## 5. 中断、状态回收与终止保障
@@ -47,7 +51,8 @@
   - `streaming` 文件归位为 `done`；
   - `in_progress` 任务 / 步骤恢复 `pending`；
   - `streaming` 消息标记 `error`；
-  - 等待中的提问标记为 `skipped`。
+  - 等待中的提问标记为 `skipped`；
+  - 追问分派被取消时：子 Agent 嵌套消息以 `error` 收尾、任务回落 `pending` 且 `result` 记为「已取消」、指派卡片标记 `cancelled`（不标记 `done`）。
 - **启动回收**：后端启动时执行 `recover_stale_running_sessions`，回收上次进程异常退出残留的 `running` 会话，避免新消息被「会话正在运行」卡住。
 - **工具循环上限**：单轮最多 256 轮模型调用、最多 256 次工具调用；达到任一上限时立即停止，发送 `warning`（以「工具调用已终止：…」开头）并在回复末尾追加引用块说明终止原因，随后正常发出 `message_end` / `session_done`（或进入回退文案）。
 - **前端流式收尾兜底**：远端流若提前结束且未收到 `session_done` / `error`，前端补发带 `session_id` 的 `error` 事件收束运行状态，避免页面一直等待。
@@ -100,7 +105,7 @@
 - **状态与缓存**：`idle | building | ready | failed`；构建日志截断保留末尾 6000 字符；重新构建保留 `app/node_modules` 复用 npm 缓存（二次构建约 2 秒）；最终状态落盘 `.preview/preview.json`，重启后仍可读取。
 - **回退与提示**：模拟沙箱运行时检测到 React 组件 / 前端项目时明确提示无法执行 `npm install / vite build`；静态 HTML 预览在模拟运行时可用；未配置后端时前端展示本地 mock 占位预览页。
 - **真实模型前端纠偏**：纯前端 / React 需求下，planner 自动纠正 coder 交付路径为 `src/App.tsx`，并约束模型输出自包含 React 组件（内联样式或 `<style>`、不引入第三方包与不存在的本地模块），使首轮产物即可直接预览。
-- **Node / 预览 e2e**：`tests/e2e/react-preview.spec.ts` 提供真实后端用例（`E2E_REAL_BACKEND=1` 开启）：固定 2048 产物验证 Node 镜像选择 + Vite 构建 + 方向键合并 / 分数 / 重新开始；真实模型用例按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」走 UI 生成、选择「先交付，下一轮再修」并验证可交互预览。
+- **Node / 预览 e2e**：`tests/e2e/react-preview.spec.ts` 提供真实后端用例（`E2E_REAL_BACKEND=1` 开启）：固定 2048 产物验证 Node 镜像选择 + Vite 构建 + 方向键合并 / 分数 / 重新开始；真实模型用例按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」走 UI 生成（`AskUserQuestion` 卡片按需出现时自动点击「全部跳过」）并验证可交互预览。
 
 ### 容器沙箱
 
@@ -152,13 +157,14 @@
 
 ### Tools 工具调用
 
-- 修复复检轮与多轮追问轮通过 OpenAI 兼容 function calling 提供工具，声明见 `rust-backend/src/agent_tools.rs`：
-  - `list_files`：列出工作区文件（路径、语言、大小、摘要）；
-  - `read_file`：读取文件内容（截断上限 8000 字符）；
-  - `write_file`：创建或覆盖文件（单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）；
-  - `run_command`：在会话沙箱容器 `/workspace` 执行命令（受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）。
-- 每次调用先以 `running` 广播工具卡片，执行后更新为 `done` / `error` 并保存入参、输出与耗时；结果以 `FunctionResponse` 回传模型继续推理。
-- 首轮调研 / 写作 / 编码 / 评审阶段保持一次性文本与文件生成流程，不调用工具。
+- 真实模型通过 OpenAI 兼容 function calling 提供工具，声明见 `rust-backend/src/agent_tools.rs`（多问题卡片校验与格式化见 `src/ask_user.rs`，角色历史见 `src/agent_history.rs`）：
+  - 会话工具（修复复检轮、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）；
+  - `dispatch_agent`（仅主控追问声明）：参数 `agent`（research / writer / coder / reviewer）+ `title` + `description`，建任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅用 4 个会话工具并注入自身历史，结果回填主控；每次追问最多 3 次，非法角色 / 参数 / 超限返回错误结果；
+  - `AskUserQuestion`（仅主控声明，规划前澄清 / 评审后决策 / 追问可用）：1–4 题、每题 2–4 个非空选项，支持 `multiSelect` 与自定义输入；发布多问题提问卡片并回填逐题答案，不渲染工具卡片；每次工具循环最多 2 次（评审后决策循环最多 1 次）。
+- 工具集按阶段与角色收敛：子 Agent 仅 4 个会话工具，主控追问为 6 个工具（4 会话 + `dispatch_agent` + `AskUserQuestion`），规划前澄清与评审后决策仅 `AskUserQuestion`；未声明的工具调用只返回错误 `FunctionResponse`，不执行也不生成工具卡片。
+- 每次会话工具调用先以 `running` 广播工具卡片，执行后更新为 `done` / `error` 并保存入参、输出与耗时；结果以 `FunctionResponse` 回传模型继续推理。（`dispatch_agent` 同样以工具卡片展示，`AskUserQuestion` 只产生提问卡片。）
+- 各 Agent 模型请求注入自身历史工作轨迹（`agent_history`：任务 / 回复 / 工具 / 文件 / 原始需求，≤4000 字、最近 6 任务；子 Agent 互不可见）；主控追问使用会话级历史（≤6000 字，含提问卡片摘要）。
+- 首轮调研 / 写作 / 编码 / 评审阶段保持一次性文本与文件生成流程，不调用会话工具。
 - 工具循环上限 256 轮模型调用 / 256 次工具调用，达到上限后终止并向模型与前端明确说明原因（详见第 5 节）。
 - 前端对包含「工具调用已终止」的 `warning` 使用专属标题 toast（12 秒），其它 `warning` 保持「部分阶段已回退演示文案」提示（6 秒）。
 
@@ -195,9 +201,9 @@ atoms-demo/
 │   ├── DESIGN.md              # 视觉与交互设计规范
 │   └── README.md              # 前端模板说明
 ├── rust-backend/              # 后端（Rust edition 2024，adk-rust + axum + sqlx/SQLite）
-│   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、questions、agui、title、sandbox、preview、agents、routes、error
+│   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、agent_history、ask_user、questions、agui、title、sandbox、preview、agents、routes、error
 │   ├── migrations/            # 0001–0006 SQL 迁移
-│   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 静态托管集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
+│   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 角色历史 / 追问分派 / 多问题卡片 / 静态托管集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
 │   ├── docs/API.md            # 接口文档（REST、SSE、AG-UI 映射表、前端对接说明）
 │   ├── .env.example           # 环境变量示例
 │   └── README.md              # 后端部署与配置说明
@@ -227,17 +233,17 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.100.1） | 通过 |
-| 后端 `cargo test` | **151 项全部通过**：102 单元 + `agent_tools` 4 + `agui_stream` 7 + `interaction` 5 + `llm_artifacts` 4 + `preview_api` 5 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3 |
+| 后端 `cargo test` | **200 项全部通过**：117 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 7 + `ask_user` 12 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 5 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3 |
 | 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
 | 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
 | 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`（首次约 34 秒，缓存 `node_modules` 后约 2 秒），浏览器自动化验证 iframe 内 React 组件可交互且无控制台错误；共享 npm 缓存挂载实测：全新会话首次预览从约 64 秒降至命中缓存约 6 秒 |
 | 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 通过：`.py` 运行、`python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **23 个文件 268 项全部通过** |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **23 个文件 291 项全部通过** |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 3 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
-| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | **3/3 通过**：固定 2048 单组件（18.5 秒）与多文件 Vite 项目（19 秒）验证 Node 镜像选择、Vite 构建、方向键合并 / 计分 / 重新开始；真实模型按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」首轮生成自包含 `src/App.tsx`（选择「先交付，下一轮再修」，约 2.9 分钟），Node 沙箱构建并在 iframe 内完成交互验证 |
-| 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 通过：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；交互式提问、多轮追问与真实工具调用（`list_files → read_file → run_command → write_file`）均实测通过 |
+| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **2 passed + 1 skipped**：固定 2048 单组件与多文件 Vite 项目两个 fixture 通过（Node 镜像选择、Vite 构建、方向键合并 / 计分 / 重新开始）；真实模型用例因未启用真实模型跳过，其历史真实模型结果早于本次 `AskUserQuestion` 按需提问流程改造，待启用真实模型后复跑 |
+| 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。本轮真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
 
 ### 后端测试命令
 
@@ -251,14 +257,14 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 ```
 
 - 单元测试内嵌于 `src/*.rs` 的 `#[cfg(test)]` 模块（配置、沙箱命令校验、标题规则、mock 文案、planner 解析 / 清洗、AG-UI 映射等）。
-- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/static_frontend.rs`、`tests/preview_api.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导；`preview_api` 使用临时沙箱工作目录验证静态预览托管、路径穿越、重建清理与 React 模拟运行时提示）。
+- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/agent_history.rs`、`tests/ask_user.rs`、`tests/follow_up_dispatch.rs`、`tests/static_frontend.rs`、`tests/preview_api.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`agent_history` 验证按角色重建历史；`ask_user` 验证多问题卡片应答接口校验与兼容；`follow_up_dispatch` 验证追问 `dispatch_agent` 分派、消息顺序与取消回收；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导；`preview_api` 使用临时沙箱工作目录验证静态预览托管、路径穿越、重建清理与 React 模拟运行时提示）。
 
 ## 13. 已知限制
 
 - **真实模型模式的产物形态固定**：固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个）；首轮生成阶段不调用工具；第二轮的「修复复检」通过工具修改 / 新增文件，但不自动重写全部产物文件；各阶段与文件串行调用模型，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
 - **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；模型输出长度与质量受模型与提示词约束，失败时按级别回退演示计划 / 占位内容 / 演示文案并发送 `warning`。
 - **自动化前端 e2e 覆盖范围**：默认套件（6 条）仍走本地 mock；真实后端 Node / React 预览链路已有 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，含真实模型 2048 提示词用例），其余真实模型链路（如 Python / Rust 产物运行）仍通过后端集成测试与接口级实测验证。
-- **工具调用范围与限制**：真实工具仅在修复复检轮与多轮追问轮启用；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；沙箱运行时不可用时自动回退模拟执行。
+- **工具调用范围与限制**：会话工具在修复复检轮与多轮追问（含追问分派子 Agent）启用；规划前澄清与评审后决策仅声明 `AskUserQuestion`；`dispatch_agent` 每次追问最多 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；沙箱运行时不可用时自动回退模拟执行。
 - **前端本地缓存与远端数据并存**：远端模式下项目 / 会话列表、会话历史在启动与进入会话时从后端恢复，同时仍写入 `localStorage` 作为离线缓存；`user` 消息与运行态由 AG-UI 流式端点统一落库；后端不可用时整条链路回退本地 mock / `localStorage`。
 - **沙箱为演示级隔离**：单会话单容器、无交互式 PTY、命令级白名单，生产使用前需按需加固。
 - **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；同源 iframe 加 `sandbox="allow-scripts allow-same-origin ..."` 以兼容 localStorage 等前端能力，预览由模型生成的代码运行在应用同源下，仅建议在可信环境使用。

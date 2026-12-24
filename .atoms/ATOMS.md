@@ -1,5 +1,5 @@
 ---
-last_updated: 2026-12-22T00:00:00Z
+last_updated: 2026-12-24T00:00:00Z
 status: active
 ---
 
@@ -21,6 +21,9 @@ AI Agent 多智能体工程：前端 React + Vite + TypeScript（`app/frontend/`
 | 2026-12-22 | 沙箱用 `tokio::process::Command` 封装 podman/docker CLI + 模拟回退 | Alex | 零新依赖，接口稳定 |
 | 2026-12-22 | 第一轮收尾：新增 `GET /api/config`、`AgentRole.personName`、会话导出 | Alex | 前后端契约对齐，补齐导出 |
 | 2026-12-22 | 第二轮：Rust 后端静态编译审查 + 终端历史/补全增强（待完成） | Mike | 无 cargo 环境人工核对，体验增强选 1 项 |
+| 2026-12-24 | Agent 独立上下文：新增 `agent_history` 模块，按角色从既有表重建自身工作轨迹（任务 / 回复 / 工具 / 文件，≤4000 字、最近 6 任务）注入各角色模型请求 | Alex | 子 Agent 只看自身历史，不新增表 / 迁移，旧会话直接生效 |
+| 2026-12-24 | 追问内联工具分派：主控追问声明 `dispatch_agent`（限额 3）按需分派子 Agent，子 Agent 仅 4 个会话工具；演示模式按关键词 `coder → reviewer → research → writer` 路由 | Alex | 沿用任务 + 指派卡片 + 嵌套消息，汇总消息最后创建保证时间线顺序 |
+| 2026-12-24 | `AskUserQuestion` 多问题卡片（1–4 题，单选 / 多选 / 自定义，规范答案字段 `selected_option_ids`）替换真实模型模式首轮两处固定提问 | Alex | 模型按需澄清，演示模式保留固定模板与倒计时行为 |
 
 ## Constraints
 

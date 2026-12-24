@@ -27,7 +27,7 @@
 | `Project` | `id, name, description, created_at, updated_at` |
 | `Session` | `id, project_id, title, status(idle\|running\|done), created_at, updated_at` |
 | `Message` | `id, session_id, seq, role(user\|agent\|system), agent_id?, content, status(streaming\|done\|error), kind?(normal\|summary\|dispatch\|activity\|question\|assignment), task_ref?, run_ref?, question?, assignment?, tools?, parent_ref?, created_at` |
-| `Task` | `id, session_id, seq, title, description, assignee_agent_id, status(pending\|in_progress\|done), result?, created_at, updated_at` |
+| `Task` | `id, session_id, seq, title, description, assignee_agent_id, status(pending\|in_progress\|done), result?, created_at, updated_at`（追问分派被取消时任务回落 `pending` 且 `result` 记为「已取消」，不新增任务状态） |
 | `FileArtifact` | `id, session_id, task_id?, agent_id?, name, path, language, size_bytes, summary, content, status(streaming\|done), created_at` |
 | `ProcessStep` | `id, session_id, seq, key(decompose\|dispatch\|execute\|review\|summarize), title, detail, agent_id, status, created_at, updated_at` |
 | `RunRecord` | `id, session_id, file_id?, command, status(running\|success\|failed), output, exit_code?, container_id?, runtime(podman\|docker\|simulated), created_at, finished_at?` |
@@ -38,7 +38,7 @@
 说明：
 
 - `kind=activity` 的消息是主控在每轮协作开始时发布的「已处理 N 个步骤」活动卡片，`run_ref` 指向该轮次（与步骤 id `stp_<run_ref>_<key>` 对应），`content` 为空字符串。
-- `kind=question` 的消息是主控在生成草案前的提问卡片，`question` 字段为 JSON 对象，结构同前端 `Clarification`：
+- `kind=question` 的消息是主控的提问卡片，`question` 字段为 JSON 对象，结构同前端 `Clarification`。演示模式使用旧单问题结构（同时向后兼容）：
 
 ```json
 {
@@ -56,6 +56,34 @@
 }
 ```
 
+  真实模型模式由 `AskUserQuestion` 工具发布多问题卡片（1–4 题，每题 2–4 个选项，题 id 为 `q1..`、选项 id 为每题内 `opt_1..`）：
+
+```json
+{
+  "questions": [
+    {
+      "id": "q1",
+      "prompt": "初版希望优先交付什么？",
+      "header": "交付重点",
+      "multi_select": false,
+      "options": [
+        { "id": "opt_1", "label": "前端原型", "description": "先出可交互原型" },
+        { "id": "opt_2", "label": "后端接口", "description": "先定义接口契约" }
+      ]
+    }
+  ],
+  "answers": [
+    { "question_id": "q1", "selected_option_ids": ["opt_1"], "custom_text": null }
+  ],
+  "allow_custom": true,
+  "status": "waiting | answered | skipped | expired",
+  "auto_continue_at": "2026-12-22T08:00:00.000Z"
+}
+```
+
+  - `status`: `waiting`（等待中）/ `answered`（已作答，`answers` 填用户选择）/ `skipped`（跳过，`answers` 为空数组）/ `expired`（60 秒超时自动继续，多问题卡片 `answers` 为空数组，与 `skipped` 相同）。`expired` 时按每题第一个选项继续仅体现在回填模型的文本（`回答：超时默认：<第一个选项 label>`）与前端摘要（「已自动继续（默认选项）」），落库的 `answers` 不填入默认选项；仅 `DEMO_DELAY_MS=0` 全速模式会写入每题第一个选项的 `answers` 并标记 `status: answered`；旧单问题卡片 `expired` 仅置 `status`（不写 `selected_option_id`）。
+  - 每题始终允许「其他」自定义输入（`allow_custom: true`，对应 `custom_text`）。
+
 - `kind=assignment` 的消息是主控 → 子 Agent 的指派卡片，`assignment` 字段为 JSON 对象，结构同前端 `Assignment`：
 
 ```json
@@ -65,9 +93,11 @@
   "title": "设计前后端一致的数据模型",
   "detail": "定义项目、会话、消息、任务、文件、过程步骤与流式事件。",
   "task_ref": "tsk_run_xxx_3",
-  "status": "pending | accepted | done"
+  "status": "pending | accepted | done | cancelled"
 }
 ```
+
+  - `status`: `pending`（待接手）→ `accepted`（已接手）→ `done`（已完成）；追问分派被取消时标记为 `cancelled`（已取消），不标记 `done`，对应任务回落 `pending` 且 `result = "已取消"`。运行失败 / 中断回收（`recover_after_failure`）时：等待中的提问置 `skipped`（多问题卡片 `answers = []`，旧单问题保留旧字段仅置状态）、未完成指派卡片（`pending` / `accepted` 且关联任务非 `done` 或缺失）标记 `cancelled`、进行中任务回落 `pending`（追问分派任务 id 含 `_fu` 时 `result = "已取消"`）。
 
 - `tools` 字段是消息携带的工具调用列表（`ToolCall[]` JSON），按执行顺序保存；每个工具调用包含 `id, name, action, target, note?, input?, output?, status(running|done|error), started_at, finished_at?`，其中 `input` 为 JSON 文本（展开时展示入参）。
 - `parent_ref` 指向父消息 id：子 Agent 的执行消息嵌套在对应的指派卡片下，前端据此缩进显示并标注「子任务回复」。
@@ -103,7 +133,7 @@
 | POST | `/api/sessions` | 新建会话 `{project_id, title?, id?}` → 201（`id` 可选：调用方预先分配时沿用该 id，已存在返回 `409`；缺省由后端生成 `ses_*`） |
 | GET | `/api/sessions/{id}` | 会话详情 |
 | PATCH | `/api/sessions/{id}` | 更新 `{title?, status?}` |
-| POST | `/api/sessions/{id}/interrupt` | 取消该会话正在进行的协作并立即回收状态（streaming 消息 `error`、等待提问 `skipped`、会话 `idle`）→ 204；会话不存在返回 404 |
+| POST | `/api/sessions/{id}/interrupt` | 取消该会话正在进行的协作并立即回收状态（streaming 消息 `error`、等待提问 `skipped`（多问题卡片 `answers = []`）、未完成指派卡片 `cancelled`、任务 / 步骤回落 `pending`（追问分派任务 `result = "已取消"`）、会话 `idle`）→ 204；会话不存在返回 404 |
 | DELETE | `/api/sessions/{id}` | 删除会话及消息/任务/文件/步骤 → 204 |
 | POST | `/api/sessions/{id}/title` | 按首条用户消息生成并持久化会话标题：请求体 `{"prompt?":"..."}`（省略时取会话第一条 `user` 消息），响应 `{"session_id","title","source"}`；无可用消息返回 `400` |
 
@@ -121,9 +151,22 @@
 |------|------|------|
 | GET | `/api/sessions/{id}/messages` | 消息列表（按 seq 升序） |
 | POST | `/api/sessions/{id}/messages` | 新增消息 `{role, agent_id?, content, kind?, task_ref?, run_ref?, question?, assignment?, tools?, parent_ref?}` → 201 |
-| POST | `/api/messages/{id}/answer` | 回答等待中的提问卡片：请求体 `{option_id?}` / `{custom_text?}` / `{skip?:true}` / `{expired?:true}`（也接受 `optionId` / `customText`）→ 200 `{"ok":true}`；提问不存在或已处理（超时 / 重复提交）返回 `404`，空回答返回 `400` |
+| POST | `/api/messages/{id}/answer` | 回答等待中的提问卡片：请求体 `{option_id?}` / `{custom_text?}` / `{skip?:true}` / `{expired?:true}` / `{answers?:[{question_id, selected_option_ids, custom_text?}]}`（也接受 `optionId` / `customText` / `questionId` / `option_ids` / `optionIds` / `selectedOptionIds`）→ 200 `{"ok":true}`；提问不存在或已处理（超时 / 重复提交）返回 `404`，空回答或 `answers` 校验失败返回 `400` |
 | PATCH | `/api/messages/{id}` | 更新 `{content?, status?, kind?, question?, assignment?, tools?, parent_ref?}` |
 | DELETE | `/api/messages/{id}` | 删除消息 → 204 |
+
+**`POST /api/messages/{id}/answer` 应答规则**：
+
+- 字段优先级：`expired > skip > answers > custom_text > option_id`；`expired:true` / `skip:true` 对旧单问题与多问题卡片均生效。
+- `answers` 为多问题卡片的规范载荷，条目 `{question_id, selected_option_ids: string[], custom_text?: string}`（兼容 `questionId`、`option_ids`、`optionIds`、`selectedOptionIds`、`customText` 别名；规范输出字段为 `selected_option_ids`）；校验基于该消息已落库的 `question`：
+  - 问题卡片必须为多问题结构（`questions` 数组非空）；
+  - 每条答案的 `question_id` 必须是卡片中的题 id；
+  - 卡片中**每一题**都必须有答案条目；
+  - 所有 `selected_option_ids` 必须是该题已存在的选项 id；
+  - 非 `multi_select` 的题最多选 1 个选项；
+  - 每题至少要选一个选项或填写非空 `custom_text`。
+- 校验失败返回 `400` 且**不唤醒**等待方（仍可重新提交）；提问不存在、已处理（超时 / 重复提交）或消息不是等待中的提问返回 `404`；空回答返回 `400`。
+- 接受后编排器写入 `status` / `answers`（或旧字段 `selected_option_id` / `custom_text`），广播 `question_update`，并把逐题答案格式化后回填给模型（`AskUserQuestion` 的 `FunctionResponse` 或首轮确认方向）。
 
 ### 任务 Tasks
 
@@ -208,11 +251,18 @@
 | 演示编排（默认） | `LLM_ENABLED=false`，或为 `true` 但缺少 `LLM_API_KEY` / 客户端构建失败 | `src/mock.rs` 按用户输入动态生成各阶段文案（不发起外部请求） |
 | 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions`；任务计划（4 个任务及交付文件路径，如按需求生成 `.py` / `.rs` 等）与各产物文件正文也由模型生成（`src/planner.rs`），计划解析失败回退演示计划、单个文件生成失败回退占位内容并发送 `warning` |
 
-交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；第一张提问的方向写入规划提示词，第二张追问选择 `opt_note` / `opt_ship` 时跳过修复复检轮。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话、已产出文件与任务上下文直接回复（不重跑提问 / 拆解 / 分派，不新增任务 / 文件 / 步骤）。
+交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；演示模式保留首轮与评审后两张固定单问题模板卡片（第一张方向写入规划提示词，第二张选择 `opt_note` / `opt_ship` 时跳过修复复检轮）。真实模型模式改用主控按需调用 `AskUserQuestion`（1–4 题多问题卡片，支持多选与自定义；规划前澄清与评审后决策工具循环只声明 `AskUserQuestion`，每次工具循环最多 2 次、评审后决策循环最多 1 次，信息明确时不提问、不产生卡片），评审后在内部工具循环中解析 `{"action":"fix"|"skip","note":"..."}` 决策 JSON 决定是否修复复检（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON 或调用失败发 `warning` 并按 `fix` 默认继续）。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话（含提问卡片问答摘要）、已产出文件与任务上下文回复（不重跑提问 / 拆解），真实模型模式可调用 4 个会话工具 + `dispatch_agent`（每次追问最多 3 次分派）+ `AskUserQuestion`（每次工具循环最多 2 次），演示模式按关键词路由（`coder → reviewer → research → writer`）命中时走任务 + 指派卡片 + 子 Agent 嵌套消息 + 主控汇总流程，未命中直接回复。
 
-真实模型工具调用（`src/agent_tools.rs`）：修复复检轮与多轮追问轮通过 OpenAI 兼容 function calling 声明 `list_files` / `read_file` / `write_file` / `run_command` 四个工具，最多 256 轮模型调用 / 256 次工具调用；达到上限会发送 `warning`（`工具调用已终止：…`）并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 与后续终止事件；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码；结果以 `FunctionResponse` 回传模型继续推理。首轮调研 / 写作 / 编码 / 评审阶段不调用工具。
+真实模型工具调用（`src/agent_tools.rs`、`src/ask_user.rs`、`src/agent_history.rs`）：子 Agent 请求仅声明 `list_files` / `read_file` / `write_file` / `run_command` 四个会话工具；主控追问声明 6 个工具（4 会话 + `dispatch_agent` + `AskUserQuestion`）；规划前澄清与评审后决策只声明 `AskUserQuestion`。工具执行受本次请求声明的工具集约束：未声明的工具调用不执行、不生成工具卡片，只返回错误 `FunctionResponse`；已声明工具（如 `dispatch_agent` / 会话工具）参数非法时仍可能生成一张 `error` 状态的工具卡片（不建任务 / 不发指派卡片）。工具循环最多 256 轮模型调用 / 256 次工具调用；达到上限会发送 `warning`（`工具调用已终止：…`）并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 与后续终止事件；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码；`dispatch_agent` 建任务 + 指派卡片 + 嵌套子 Agent 消息并把结果以 `FunctionResponse` 回填主控；`AskUserQuestion` 发布多问题提问卡片并按题回填答案（不渲染工具卡片）；各角色模型请求注入自身历史工作轨迹（≤4000 字、最近 6 个任务，子 Agent 互不可见）。首轮调研 / 写作 / 编码 / 评审阶段不调用会话工具。
 
-真实模型模式的任务计划与产物（`src/planner.rs`）：主控模型输出 4 个任务及交付文件路径（JSON），`parse_plans` 按固定角色顺序归一化并对路径做去除 `..` / 非法字符清洗；各角色模型直接生成文件正文（`generate_deliverable_content`，代码文件剥离外层代码块围栏），工具调用目标与 `python3 -m py_compile '<path>'` / `node --check '<path>'` 等检查命令随计划替换。计划解析失败回退演示计划、文件生成失败写入对应语言注释的占位内容，均发送非终止 `warning`。
+**追问分派事件与顺序（`dispatch_agent` 或演示模式关键词命中）**：
+
+- 发生分派时依次产生 `message_start(主控工作消息)`（叙述文本与工具卡片，含 `dispatch_agent` 卡片）→ `task_update`（新任务 `in_progress`）→ `message_start(kind=assignment)` + `assignment_update(pending → accepted)` → 子 Agent 嵌套消息 `message_start`（`parent_ref` 指向指派卡片）/ `tool_update` / 文件事件 → `task_update(done)` + `assignment_update(done)` → 主控汇总消息 `message_start(kind=normal)`（**在最后一个分派完成后新建**，保证 `seq` 排在子 Agent 消息之后）→ `session_done`。
+- 演示模式关键词命中时先发 `kind=dispatch` 主控分派说明，再按上述任务 / 指派卡片 / 子 Agent 嵌套消息执行，最后新建主控汇总消息；未命中时为单条主控回复。
+- 追问分派不创建 `process_steps`；取消分派时子 Agent 消息以 `error` 收尾、任务回落 `pending`（`result = "已取消"`）并广播 `task_update`、指派卡片标记 `cancelled` 并广播 `assignment_update`（不会标记为 `done`）。
+- 分派失败（非法角色、缺少参数、超过 3 次）向模型返回 `ok:false` 的 `FunctionResponse`，不建任务、不发指派卡片；主控追问请求已声明 `dispatch_agent`，这类已声明工具的非法调用仍可能生成一张 `error` 状态的工具卡片，而未声明的调用（如子 Agent / 澄清阶段越权调用 `dispatch_agent`）不生成工具卡片。子 Agent 模型调用失败发送 `warning` 并回退演示文案，仍收尾任务并回填结果。
+
+真实模型模式的任务计划与产物（`src/planner.rs`）：主控模型输出 4 个任务及交付文件路径（JSON），`parse_plans` 按固定角色顺序归一化并对路径做去除 `..` / 非法字符清洗；各角色模型直接生成文件正文（`generate_deliverable_content`，注入该角色历史轨迹，代码文件剥离外层代码块围栏），工具调用目标与 `python3 -m py_compile '<path>'` / `node --check '<path>'` 等检查命令随计划替换。计划解析失败回退演示计划、文件生成失败写入对应语言注释的占位内容，均发送非终止 `warning`。
 
 两种模式的编排流程、事件与落库一致。真实模型模式下某个阶段调用失败时，会发送**非终止**的 `warning` 事件（`CUSTOM name="warning"`）并在该阶段回退为演示文案，整轮协作继续完成；只有致命错误才发送终止性的 `error` 事件（`RUN_ERROR`），并先把会话状态从 `running` 回收为 `idle`、进行中的任务/步骤回落为 `pending`、流式消息标记为 `error`、流式文件归位为 `done`。`warning` 由前端以非阻塞 toast 轻提示展示，不改变会话状态。请求示例：
 
@@ -233,8 +283,8 @@ LLM_ENABLED=true LLM_API_KEY=sk-xxx LLM_BASE_URL=https://api.openai.com/v1 LLM_M
 | `message_start` | `{"type":"message_start","message":{...Message}}` |
 | `message_delta` | `{"type":"message_delta","message_id":"msg_x","delta":"收到需求"}` |
 | `message_end` | `{"type":"message_end","message_id":"msg_x","kind":"summary"}` |
-| `question_update` | `{"type":"question_update","message_id":"msg_x","question":{...Clarification}}` |
-| `assignment_update` | `{"type":"assignment_update","message_id":"msg_x","assignment":{...Assignment}}` |
+| `question_update` | `{"type":"question_update","message_id":"msg_x","question":{...Clarification}}`（`status: answered\|skipped\|expired`；多问题卡片同时携带逐题 `answers`） |
+| `assignment_update` | `{"type":"assignment_update","message_id":"msg_x","assignment":{...Assignment}}`（`status: pending→accepted→done`，取消分派为 `cancelled`） |
 | `tool_update` | `{"type":"tool_update","message_id":"msg_x","tool":{...ToolCall}}` |
 | `step_update` | `{"type":"step_update","step":{...ProcessStep}}` |
 | `task_update` | `{"type":"task_update","task":{...Task}}` |
@@ -251,7 +301,9 @@ LLM_ENABLED=true LLM_API_KEY=sk-xxx LLM_BASE_URL=https://api.openai.com/v1 LLM_M
 | `error` | `{"type":"error","message":"...","session_id":"ses_x"}`（仅致命错误，终止事件，之后不再发任何事件；`session_id` 可选，用于前端只收尾出错会话，缺省时按全局收尾） |
 | `warning` | `{"type":"warning","message":"模型调用失败，已回退到演示文案：..."}`（非终止，阶段级失败时下发，运行继续；前端以 toast 轻提示展示） |
 
-事件顺序（两轮协作）：`session_status` → `message_start(user)` → `session_title`（仅首条用户消息）→ 提问卡片 `message_start(kind=question)` → `message_end` → `question_update` → `message_start(activity 卡片)` → `step_update × 5` → 主控拆解消息与 `task_update(pending) × 4` → 分派消息（`kind=dispatch`，含 `@调研 @写作 @编码 @评审`）→ 3 张指派卡片 `message_start(kind=assignment)` + `assignment_update(pending→accepted)` → 子 Agent 消息（`parent_ref` 指向指派卡片）/ `tool_update(running→done)` / 任务状态 / `assignment_update(done)` / 文件流（`file_created(status=streaming)` → `editor_open` → `file_delta` × N → `file_update(status=done)`；文件路径由任务计划决定——演示模式为默认 4 个文件 `docs/调研报告.md` / `docs/协作方案说明.md` / `rust-backend/src/models.rs` / `docs/评审报告.md`，真实模型模式为模型生成的 4 个交付文件，例如 Python 需求生成 `scripts/sales_stats.py` 与 3 个 Markdown 文档）→ 评审指派卡片与评审消息（`parent_ref` + `tool_update`）→ 评审报告文件流 → 第二张追问卡片 `message_start(kind=question)` + `question_update`（默认选项「立即修复并复检」）→ 修复轮（任务「修复评审问题并复检」、编码指派卡片、修复消息 `parent_ref` + `tool_update`）→ 复检轮（评审指派卡片、复检消息 `parent_ref` + `tool_update`）→ 汇总消息 → `session_done`。`message_start(activity)` 的 `message.run_ref` 与同轮 `step_update.step.id` 前缀 `stp_<run_ref>_` 一致，提问卡片与指派卡片消息同样带 `run_ref`。
+事件顺序（两轮协作）：`session_status` → `message_start(user)` → `session_title`（仅首条用户消息）→ 提问卡片 `message_start(kind=question)` → `message_end` → `question_update`（演示模式固定模板；真实模型模式仅在主控调用 `AskUserQuestion` 时出现，不调用则无此卡片）→ `message_start(activity 卡片)` → `step_update × 5` → 主控拆解消息与 `task_update(pending) × 4` → 分派消息（`kind=dispatch`，含 `@调研 @写作 @编码 @评审`）→ 3 张指派卡片 `message_start(kind=assignment)` + `assignment_update(pending→accepted)` → 子 Agent 消息（`parent_ref` 指向指派卡片）/ `tool_update(running→done)` / 任务状态 / `assignment_update(done)` / 文件流（`file_created(status=streaming)` → `editor_open` → `file_delta` × N → `file_update(status=done)`；文件路径由任务计划决定——演示模式为默认 4 个文件 `docs/调研报告.md` / `docs/协作方案说明.md` / `rust-backend/src/models.rs` / `docs/评审报告.md`，真实模型模式为模型生成的 4 个交付文件，例如 Python 需求生成 `scripts/sales_stats.py` 与 3 个 Markdown 文档）→ 评审指派卡片与评审消息（`parent_ref` + `tool_update`）→ 评审报告文件流 → 第二张追问卡片 `message_start(kind=question)` + `question_update`（演示模式默认选项「立即修复并复检」；真实模型模式仅在主控调用 `AskUserQuestion` 时出现，随后主控在内部工具循环中解析 `{"action":"fix"|"skip"}` 决策 JSON（不创建可见消息 / 不流式输出），跳过时后续修复 / 复检事件不出现）→ 修复轮（任务「修复评审问题并复检」、编码指派卡片、修复消息 `parent_ref` + `tool_update`）→ 复检轮（评审指派卡片、复检消息 `parent_ref` + `tool_update`）→ 汇总消息 → `session_done`。`message_start(activity)` 的 `message.run_ref` 与同轮 `step_update.step.id` 前缀 `stp_<run_ref>_` 一致，提问卡片与指派卡片消息同样带 `run_ref`。
+
+追问轮事件顺序（发生分派时）：`session_status` → `message_start(user)` → `message_start(主控工作消息)`（叙述 + `tool_update`，含 `dispatch_agent`）→ `task_update(新任务 in_progress)` → `message_start(kind=assignment)` + `assignment_update(pending→accepted)` → 子 Agent 嵌套消息（`parent_ref`）/ `tool_update` / 文件事件 → `task_update(done)` + `assignment_update(done)` → `message_start(kind=normal 主控汇总消息)`（**最后创建**，`seq` 排在子 Agent 消息之后）→ `session_done`；未分派时为单条主控消息（可含调用卡片），无任务 / 指派 / 嵌套消息，也不产生 `step_update`。
 
 演示模式下的分块节奏：文本按 2–6 字的不等分块输出，分块间隔在 `DEMO_DELAY_MS` 基础上按 50%–130% 浮动，阶段之间穿插 `DEMO_DELAY_MS × 8~20` 的停顿；真实模型模式把模型返回的增量再切成小块按同样节奏推送；真实模型生成的产物文件按内容长度自适应放大分块（4–48 字/块）。
 
@@ -436,8 +488,8 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 | 提问卡片（`kind=question`）/ 指派卡片（`kind=assignment`）/ 活动卡片（`kind=activity`） | 不发文本流 | `message`：`{message}`（含 `question` / `assignment` 字段） | 卡片类消息无正文，直接由 CUSTOM 下发 |
 | `thinking_delta` | — | `thinking_delta`：`{messageId, delta}` | 模型思考过程增量（`Part::Thinking`），与 `message_delta` / `tool_update` 按发生顺序交错下发，不计入消息正文 |
 | `replay_complete`（仅重连流） | — | `replay_complete`：`{}` | 重连流中历史事件重放结束，其后为实时事件；前端据此结束重放的静默模式 |
-| `question_update` | — | `question_update`：`{messageId, question}`（完整 Clarification） | 状态：waiting / answered / skipped / expired |
-| `assignment_update` | — | `assignment_update`：`{messageId, assignment}`（完整 Assignment） | 状态：pending → accepted → done |
+| `question_update` | — | `question_update`：`{messageId, question}`（完整 Clarification） | 状态：waiting / answered / skipped / expired；多问题卡片同时携带逐题 `answers`（`selected_option_ids`） |
+| `assignment_update` | — | `assignment_update`：`{messageId, assignment}`（完整 Assignment） | 状态：pending → accepted → done；追问分派被取消时标记为 `cancelled` |
 | `tool_update`（running） | `TOOL_CALL_START`（`toolCallId`,`toolCallName`,`parentMessageId`）→ `TOOL_CALL_ARGS`（`delta`=入参 JSON） | `tool_update`：`{messageId, tool}`（完整 ToolCall） | 工具调用前先关闭已打开的文本消息（AG-UI 顺序要求）；`parentMessageId` 为所属 Agent 消息 id |
 | `tool_update`（done / error） | `TOOL_CALL_END` → `TOOL_CALL_RESULT`（`messageId`=`{toolId}_result`,`content`=输出） | `tool_update`：`{messageId, tool}` | `CUSTOM` 先于标准事件下发，携带 `status`/`action`/`target`/`note`/`input`/`output` |
 | `step_update`（`in_progress`） | `STEP_STARTED`（`stepName`=`<key>:<title>`） | `step_update`：`{step}`（完整 ProcessStep） | 步骤进行中 |
@@ -458,7 +510,7 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 说明：
 
 - **顺序规则**：一条文本消息只开启一次；`TOOL_CALL_START` 之前必先发 `TEXT_MESSAGE_END`；同一 `toolCallId` 先 `TOOL_CALL_START` → `TOOL_CALL_ARGS` → `TOOL_CALL_END` → `TOOL_CALL_RESULT`；`RUN_FINISHED` / `RUN_ERROR` 前必须关闭所有已开启的消息、工具调用与步骤。
-- **提问卡片**：后端编排发布 `kind=question` 后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；超时或跳过按默认选项继续；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式立即按默认选项继续），随后下发 `question_update`（`status=answered / skipped / expired`）；客户端可自行以 `question_update` 覆盖交互状态（前端 mock 数据源即如此）。
+- **提问卡片**：后端编排发布 `kind=question` 后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；超时或跳过按默认选项继续；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式立即按默认选项继续），随后下发 `question_update`（`status=answered / skipped / expired`；多问题卡片 `question.questions` 为题目数组、`question.answers` 为逐题答案，条目规范字段 `selected_option_ids`）；客户端可自行以 `question_update` 覆盖交互状态（前端 mock 数据源即如此）。
 - **CUSTOM 扩展**：AG-UI 规范允许应用自定义事件（`CUSTOM {name, value}`），通用客户端可忽略；本项目前端适配层（`src/lib/agui.ts`）同时识别标准事件与这些 `CUSTOM` 事件。`Message.segments` 持久化有序的 `thinking` / `message` / `tool` 分段，供前端刷新后保持输出顺序。
 - 旧的 `POST /api/sessions/{id}/stream`（`event: <type>\ndata: <EngineEvent JSON>`）保留兼容，内部逻辑与 AG-UI 端点共用同一编排器。
 
@@ -487,6 +539,6 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 1. 前端 `src/lib/remoteData.ts` 已封装下表全部 REST 读写，远端模式下 `WorkspaceProvider` 启动即探测 `GET /api/health` 并拉取 `GET /api/projects`、`GET /api/sessions` 写入本地状态；
 2. `runAgUiSession` 在远端模式下发送 `POST {endpoint}/sessions/{id}/stream`，`AgUiDecoder` 把事件交给同一个 `applyEngineEvent`（含 `question_update`、`assignment_update`、`tool_update`）；
 3. 进入会话（或刷新）时通过 `GET /api/sessions/{id}/{messages,tasks,files,steps,runs}` 恢复完整历史（`?new=1` 待发起协作的新会话跳过，避免覆盖待发送的用户消息）；
-4. 首轮提问卡片会等待用户作答（前端提交到 `POST /api/messages/{id}/answer`，超时 / 跳过按默认选项继续），用户选择反映到后续规划与修复复检决策中；队列消息由前端在本轮结束后逐条发起新的 run 请求。会话已有用户消息时，新的流式请求进入多轮追问，由主控结合历史对话与已产出文件直接回复。
+4. 提问卡片会等待用户作答（前端提交到 `POST /api/messages/{id}/answer`：单问题卡片提交 `{option_id}` / `{custom_text}` / `{skip}`，多问题卡片提交 `{answers}` 透传每题 `selected_option_ids` 与可选 `custom_text`；超时 / 跳过按默认选项继续），用户选择反映到后续规划与修复复检决策中；队列消息由前端在本轮结束后逐条发起新的 run 请求。会话已有用户消息时，新的流式请求进入多轮追问，由主控结合历史对话与已产出文件直接回复（真实模型模式可按需 `dispatch_agent` 分派子 Agent，产生任务 / 指派卡片 / 嵌套消息，主控汇总消息在最后创建）。
 5. 远端模式下新建项目 / 会话会带上本地生成的 `id` 调用 `POST /api/projects`、`POST /api/sessions`，后端沿用该 id，保证前后端记录一致；`user` 消息与 `running` 状态由流式端点统一落库，前端不重复 `POST /messages` 或提前 `PATCH status`（避免与流式端点的 `409` 校验冲突）。
 6. 远端不可用（探测失败、超时、非 2xx）时前端回退本地 mock / `localStorage`，显示「后端不可用，已回退本地演示」提示条与 toast，TTL 内不再重复请求远端；`VITE_REMOTE_DATA=0` 可强制关闭远端数据层，`VITE_REMOTE_DATA=1` 可在无 `AGUI_ENDPOINT` 时按 `API_BASE_URL` 显式开启。
