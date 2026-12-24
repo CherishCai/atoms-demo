@@ -78,6 +78,101 @@ describe('ClarificationCard', () => {
     expect(onAnswer).toHaveBeenCalledWith({ skip: true, expired: true });
   });
 
+  const multiQuestion: Clarification = {
+    questions: [
+      {
+        id: 'q1', prompt: '初版优先交付什么？', header: '范围', multi_select: false,
+        options: [
+          { id: 'opt_1', label: '可运行版本', description: '含代码与文档' },
+          { id: 'opt_2', label: '仅原型', description: '只做界面' },
+        ],
+      },
+      {
+        id: 'q2', prompt: '需要哪些能力？', header: '能力', multi_select: true,
+        options: [
+          { id: 'opt_1', label: '导出', description: '支持导出文件' },
+          { id: 'opt_2', label: '预览', description: '在线预览' },
+        ],
+      },
+    ],
+    allow_custom: true, status: 'waiting',
+  };
+
+  it('renders multi questions with descriptions and multiSelect checkboxes', () => {
+    render(<ClarificationCard question={multiQuestion} />);
+    expect(screen.getByText('初版优先交付什么？')).toBeInTheDocument();
+    expect(screen.getByText('含代码与文档')).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /可运行版本/ })).toBeInTheDocument();
+    expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+    expect(screen.getByRole('button', { name: '提交' })).toBeDisabled();
+  });
+
+  it('submits multi answers with single, multiSelect and custom text', () => {
+    const onAnswer = vi.fn();
+    render(<ClarificationCard question={multiQuestion} onAnswer={onAnswer} />);
+    fireEvent.click(screen.getByRole('radio', { name: /可运行版本/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /导出/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /预览/ }));
+    fireEvent.click(screen.getByRole('button', { name: '提交' }));
+    expect(onAnswer).toHaveBeenCalledWith({
+      answers: [
+        { question_id: 'q1', selected_option_ids: ['opt_1'], custom_text: null },
+        { question_id: 'q2', selected_option_ids: ['opt_1', 'opt_2'], custom_text: null },
+      ],
+    });
+  });
+
+  it('submits multi answers with per-question custom text', () => {
+    const onAnswer = vi.fn();
+    render(<ClarificationCard question={multiQuestion} onAnswer={onAnswer} />);
+    fireEvent.click(screen.getByRole('radio', { name: /仅原型/ }));
+    fireEvent.change(screen.getByLabelText('其他答案-q1'), { target: { value: '  先出文档  ' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /导出/ }));
+    fireEvent.click(screen.getByRole('button', { name: '提交' }));
+    expect(onAnswer).toHaveBeenCalledWith({
+      answers: [
+        { question_id: 'q1', selected_option_ids: [], custom_text: '先出文档' },
+        { question_id: 'q2', selected_option_ids: ['opt_1'], custom_text: null },
+      ],
+    });
+  });
+
+  it('summarizes answered multi questions per item', () => {
+    render(<ClarificationCard question={{
+      ...multiQuestion, status: 'answered',
+      answers: [
+        { question_id: 'q1', selected_option_ids: ['opt_1'], custom_text: null },
+        { question_id: 'q2', selected_option_ids: ['opt_2'], custom_text: null },
+      ],
+    }} />);
+    expect(screen.getByText(/可运行版本/)).toBeInTheDocument();
+    expect(screen.getByText(/预览/)).toBeInTheDocument();
+  });
+
+  it('summarizes custom, expired and skipped multi questions', () => {
+    const { rerender } = render(<ClarificationCard question={{
+      ...multiQuestion, status: 'answered',
+      answers: [
+        { question_id: 'q1', selected_option_ids: [], custom_text: '自定义方案' },
+        { question_id: 'q2', selected_option_ids: ['opt_1'], custom_text: null },
+      ],
+    }} />);
+    expect(screen.getByText(/其他：自定义方案/)).toBeInTheDocument();
+
+    rerender(<ClarificationCard question={{ ...multiQuestion, status: 'expired' }} />);
+    expect(screen.getAllByText(/已自动继续（默认选项）/)).toHaveLength(2);
+
+    rerender(<ClarificationCard question={{ ...multiQuestion, status: 'skipped' }} />);
+    expect(screen.getAllByText(/已跳过/)).toHaveLength(2);
+  });
+
+  it('skips multi questions via 全部跳过', () => {
+    const onAnswer = vi.fn();
+    render(<ClarificationCard question={multiQuestion} onAnswer={onAnswer} />);
+    fireEvent.click(screen.getByRole('button', { name: /全部跳过/ }));
+    expect(onAnswer).toHaveBeenCalledWith({ skip: true });
+  });
+
   it('collapses into a summary once answered, skipped or expired', () => {
     const { rerender } = render(
       <ClarificationCard question={{ ...question, status: 'answered', selected_option_id: 'opt_runnable' }} />,
@@ -97,7 +192,7 @@ describe('ClarificationCard', () => {
 });
 
 describe('AssignmentCard', () => {
-  it('renders status labels for pending, accepted and done', () => {
+  it('renders status labels for pending, accepted, done and cancelled', () => {
     const { rerender } = render(
       <AssignmentCard
         assignment={{ from: 'lead', to: 'research', title: '调研背景', detail: '梳理目标与约束', status: 'pending' }}
@@ -122,6 +217,14 @@ describe('AssignmentCard', () => {
       />,
     );
     expect(screen.getByText('已完成')).toBeInTheDocument();
+
+    rerender(
+      <AssignmentCard
+        assignment={{ from: 'lead', to: 'coder', title: '实现模块', status: 'cancelled' }}
+      />,
+    );
+    expect(screen.getByTestId('assignment-card')).toHaveAttribute('data-assignment-status', 'cancelled');
+    expect(screen.getByText('已取消')).toBeInTheDocument();
   });
 
   it('shows the related task button and invokes onOpenTask', () => {

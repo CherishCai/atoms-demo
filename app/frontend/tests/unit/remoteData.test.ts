@@ -245,6 +245,17 @@ describe('remoteData REST mapping', () => {
     expect(JSON.parse(String(calls[2].init?.body))).toEqual({ skip: true });
   });
 
+  it('sends multi-question answers array', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ ok: true }));
+    await answerQuestion('msg_q_multi', {
+      answers: [{ question_id: 'q1', selected_option_ids: ['opt_1'], custom_text: null }],
+    });
+    const calls = fetchCalls(fetchSpy);
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({
+      answers: [{ question_id: 'q1', selected_option_ids: ['opt_1'], custom_text: null }],
+    });
+  });
+
   it('sends PATCH and DELETE for projects and sessions', async () => {
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')

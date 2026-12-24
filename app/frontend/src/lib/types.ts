@@ -19,12 +19,41 @@ export type RunStatus = 'streaming' | 'done' | 'error';
 export interface ClarificationOption {
   id: string;
   label: string;
+  /** Secondary explanatory text shown under the option label. */
+  description?: string;
 }
 
-/** Interactive single-choice question the lead posts before starting a run. */
-export interface Clarification {
+export interface ClarificationQuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface ClarificationQuestion {
+  id: string;
   prompt: string;
-  options: ClarificationOption[];
+  /** Short chip label shown above the prompt, e.g. `范围`. */
+  header?: string;
+  multi_select?: boolean;
+  options: ClarificationQuestionOption[];
+}
+
+export interface ClarificationAnswerItem {
+  question_id: string;
+  selected_option_ids?: string[];
+  custom_text?: string | null;
+}
+
+/** Interactive question the lead posts before starting a run. */
+export interface Clarification {
+  /** Legacy single-question prompt (mock templates / local demo). */
+  prompt?: string;
+  /** Legacy single-question options. */
+  options?: ClarificationOption[];
+  /** Multi-question payload; when non-empty the card renders per-question controls. */
+  questions?: ClarificationQuestion[];
+  /** Answers for multi-question cards, keyed by `question_id`. */
+  answers?: ClarificationAnswerItem[];
   /** Allow the user to type a free-form answer instead of picking an option. */
   allow_custom?: boolean;
   selected_option_id?: string;
@@ -39,6 +68,8 @@ export interface QuestionAnswer {
   optionId?: string;
   customText?: string;
   skip?: boolean;
+  /** Multi-question answers (one item per question in the card). */
+  answers?: ClarificationAnswerItem[];
   /** True when the countdown ran out and the card auto-continued. */
   expired?: boolean;
 }
@@ -65,7 +96,7 @@ export interface ToolCall {
   finished_at?: string;
 }
 
-export type AssignmentStatus = 'pending' | 'accepted' | 'done';
+export type AssignmentStatus = 'pending' | 'accepted' | 'done' | 'cancelled';
 
 /** One chronological block inside an agent output (thinking → message → tool → …). */
 export interface MessageSegment {

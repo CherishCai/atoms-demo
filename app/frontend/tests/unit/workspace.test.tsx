@@ -303,6 +303,41 @@ describe('workspace applyEngineEvent', () => {
     ).toBe('accepted');
   });
 
+  it('preserves multi-question structure and answers on question_update', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const questions = [
+      {
+        id: 'q1',
+        prompt: '范围？',
+        options: [{ id: 'opt_1', label: '最小实现' }],
+      },
+      {
+        id: 'q2',
+        prompt: '还要做哪些？',
+        multi_select: true,
+        options: [
+          { id: 'opt_2', label: '测试' },
+          { id: 'opt_3', label: '文档' },
+        ],
+      },
+    ];
+    const answers = [
+      { question_id: 'q1', selected_option_ids: ['opt_1'], custom_text: null },
+      { question_id: 'q2', selected_option_ids: ['opt_2'], custom_text: '补充说明' },
+    ];
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'question_update',
+        message_id: 'msg_demo_question_fix',
+        question: { questions, answers, status: 'answered' },
+      });
+    });
+    const question = result.current.state.messages.find((m) => m.id === 'msg_demo_question_fix')
+      ?.question;
+    expect(question?.questions).toEqual(questions);
+    expect(question?.answers).toEqual(answers);
+  });
+
   it('streams file content and opens the editor tab', () => {
     const { result } = renderHook(() => useWorkspace(), { wrapper });
     const file: FileArtifact = {

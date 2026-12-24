@@ -87,6 +87,141 @@ describe('sessionExport markdown', () => {
     expect(md).toContain('`cargo run` · 成功 · 退出码 0 · podman');
   });
 
+  it('renders multi-question cards with per-question selections, custom text and status', () => {
+    const base = seedExportData();
+    const messages = [
+      {
+        id: 'msg_q_multi',
+        session_id: base.session.id,
+        seq: 1,
+        role: 'agent' as const,
+        agent_id: 'lead' as const,
+        content: '',
+        status: 'done' as const,
+        kind: 'question' as const,
+        question: {
+          questions: [
+            {
+              id: 'q1',
+              prompt: '初版希望优先交付什么？',
+              header: '交付重点',
+              multi_select: false,
+              options: [
+                { id: 'opt_1', label: '前端原型', description: '先出可交互原型' },
+                { id: 'opt_2', label: '后端接口', description: '先定义接口契约' },
+              ],
+            },
+            {
+              id: 'q2',
+              prompt: '需要哪些配套产出？',
+              header: '配套产出',
+              multi_select: true,
+              options: [
+                { id: 'opt_1', label: '设计文档', description: '架构与接口说明' },
+                { id: 'opt_2', label: '测试用例', description: '核心流程测试' },
+              ],
+            },
+            {
+              id: 'q3',
+              prompt: '还有补充说明吗？',
+              header: '补充',
+              multi_select: false,
+              options: [
+                { id: 'opt_1', label: '没有' },
+                { id: 'opt_2', label: '有' },
+              ],
+            },
+          ],
+          answers: [
+            { question_id: 'q1', selected_option_ids: ['opt_1'], custom_text: null },
+            { question_id: 'q2', selected_option_ids: ['opt_1', 'opt_2'], custom_text: null },
+            { question_id: 'q3', selected_option_ids: [], custom_text: '希望兼容旧数据' },
+          ],
+          allow_custom: true,
+          status: 'answered' as const,
+        },
+        created_at: '2026-12-22T07:00:00.000Z',
+      },
+      {
+        id: 'msg_q_expired',
+        session_id: base.session.id,
+        seq: 2,
+        role: 'agent' as const,
+        agent_id: 'lead' as const,
+        content: '',
+        status: 'done' as const,
+        kind: 'question' as const,
+        question: {
+          questions: [
+            {
+              id: 'q1',
+              prompt: '评审发现的问题是否立即修复？',
+              header: '修复确认',
+              multi_select: false,
+              options: [
+                { id: 'opt_1', label: '立即修复' },
+                { id: 'opt_2', label: '暂不修复' },
+              ],
+            },
+          ],
+          answers: [],
+          allow_custom: true,
+          status: 'expired' as const,
+        },
+        created_at: '2026-12-22T07:01:00.000Z',
+      },
+    ];
+    const md = buildSessionMarkdown({ ...base, messages });
+
+    expect(md).toContain('[交付重点] 初版希望优先交付什么？');
+    expect(md).toContain('- [x] 前端原型 — 先出可交互原型');
+    expect(md).toContain('- [ ] 后端接口 — 先定义接口契约');
+    expect(md).toContain('[配套产出] 需要哪些配套产出？');
+    expect(md).toContain('- [x] 设计文档 — 架构与接口说明');
+    expect(md).toContain('- [x] 测试用例 — 核心流程测试');
+    expect(md).toContain('自定义回答：希望兼容旧数据');
+    expect(md).toContain('- 状态：已确认');
+
+    expect(md).toContain('[修复确认] 评审发现的问题是否立即修复？');
+    expect(md).toContain('- [ ] 立即修复');
+    expect(md).toContain('- [ ] 暂不修复');
+    expect(md).toContain('- 状态：已超时');
+  });
+
+  it('renders legacy single-question cards with custom answers', () => {
+    const base = seedExportData();
+    const md = buildSessionMarkdown({
+      ...base,
+      messages: [
+        {
+          id: 'msg_q_legacy',
+          session_id: base.session.id,
+          seq: 1,
+          role: 'agent',
+          agent_id: 'lead',
+          content: '',
+          status: 'done',
+          kind: 'question',
+          question: {
+            prompt: '初版希望优先交付什么？',
+            options: [
+              { id: 'opt_1', label: '前端原型' },
+              { id: 'opt_2', label: '后端接口' },
+            ],
+            custom_text: '先做命令行版本',
+            status: 'skipped',
+          },
+          created_at: '2026-12-22T07:00:00.000Z',
+        },
+      ],
+    });
+    expect(md).toContain('初版希望优先交付什么？');
+    expect(md).toContain('- [ ] 前端原型');
+    expect(md).toContain('- [ ] 后端接口');
+    expect(md).toContain('- 自定义回答：先做命令行版本');
+    expect(md).toContain('- 状态：已跳过');
+  });
+
   it('uses a longer fence when the file content already contains a triple-backtick block', () => {
     const base = seedExportData();
     const content = '# 嵌套\n\n```js\nconsole.log(1);\n```\n';

@@ -121,19 +121,48 @@ function renderAssignment(assignment: Assignment): string[] {
   ];
   if (assignment.detail) lines.push(`- 说明：${assignment.detail}`);
   if (assignment.task_ref) lines.push(`- 关联任务：${assignment.task_ref}`);
-  lines.push(`- 状态：${assignment.status === 'done' ? '已完成' : assignment.status === 'accepted' ? '已接受' : '待处理'}`);
+  const statusLabel =
+    assignment.status === 'done'
+      ? '已完成'
+      : assignment.status === 'accepted'
+        ? '已接受'
+        : assignment.status === 'cancelled'
+          ? '已取消'
+          : '待处理';
+  lines.push(`- 状态：${statusLabel}`);
   return lines;
 }
 
 function renderQuestion(question: Clarification): string[] {
-  const lines: string[] = [question.prompt, ''];
-  const chosen = question.options.find((o) => o.id === question.selected_option_id);
-  for (const option of question.options) {
+  const status = QUESTION_STATUS_LABEL[question.status] ?? question.status;
+  if (question.questions?.length) {
+    const answers = question.answers ?? [];
+    const lines: string[] = [];
+    question.questions.forEach((item, index) => {
+      const header = item.header ? `[${item.header}] ` : '';
+      lines.push(`${index + 1}. ${header}${item.prompt ?? ''}`);
+      const answer = answers.find((a) => a.question_id === item.id);
+      const selected = new Set(answer?.selected_option_ids ?? []);
+      for (const option of item.options ?? []) {
+        const mark = selected.has(option.id) ? '[x]' : '[ ]';
+        const description = option.description ? ` — ${option.description}` : '';
+        lines.push(`- ${mark} ${option.label}${description}`);
+      }
+      if (answer?.custom_text) lines.push(`- 自定义回答：${answer.custom_text}`);
+      if (index < question.questions!.length - 1) lines.push('');
+    });
+    lines.push('', `- 状态：${status}`);
+    return lines;
+  }
+  const lines: string[] = [question.prompt ?? '', ''];
+  const options = question.options ?? [];
+  const chosen = options.find((o) => o.id === question.selected_option_id);
+  for (const option of options) {
     lines.push(`- ${option.id === question.selected_option_id ? '[x]' : '[ ]'} ${option.label}`);
   }
   if (chosen) lines.push('', `- 选择：${chosen.label}`);
   else if (question.custom_text) lines.push('', `- 自定义回答：${question.custom_text}`);
-  lines.push(`- 状态：${QUESTION_STATUS_LABEL[question.status] ?? question.status}`);
+  lines.push(`- 状态：${status}`);
   return lines;
 }
 

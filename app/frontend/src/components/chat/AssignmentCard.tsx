@@ -1,4 +1,4 @@
-import { ArrowRight, CircleAlert, Check, Loader2, UserCheck } from 'lucide-react';
+import { ArrowRight, CircleAlert, Check, Loader2, UserCheck, X } from 'lucide-react';
 import type { Assignment } from '@/lib/types';
 import { AGENT_MAP, agentDisplayName } from '@/lib/agents';
 import { cn } from '@/lib/utils';
@@ -13,6 +13,7 @@ const STATUS_LABEL: Record<Assignment['status'], string> = {
   pending: '待接手',
   accepted: '已接手',
   done: '已完成',
+  cancelled: '已取消',
 };
 
 /** Lead → sub-agent handoff card: who assigned what to whom, and whether it was picked up. */
@@ -43,11 +44,13 @@ export function AssignmentCard({ assignment, onOpenTask }: AssignmentCardProps) 
             status === 'pending' && 'bg-run/10 text-run',
             status === 'accepted' && 'bg-brand-soft text-brand',
             status === 'done' && 'bg-ok/10 text-ok',
+            status === 'cancelled' && 'bg-ink-muted/10 text-ink-muted',
           )}
         >
           {status === 'pending' && <Loader2 className="h-3 w-3 animate-spin" aria-hidden />}
           {status === 'accepted' && <UserCheck className="h-3 w-3" aria-hidden />}
           {status === 'done' && <Check className="h-3 w-3" aria-hidden />}
+          {status === 'cancelled' && <X className="h-3 w-3" aria-hidden />}
           {STATUS_LABEL[status]}
         </span>
       </div>

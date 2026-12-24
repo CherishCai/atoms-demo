@@ -338,6 +338,7 @@ export async function answerQuestion(
   const payload: Record<string, unknown> = {};
   if (answer.optionId) payload.option_id = answer.optionId;
   if (answer.customText) payload.custom_text = answer.customText;
+  if (answer.answers) payload.answers = answer.answers;
   if (answer.skip) payload.skip = true;
   if (answer.expired) payload.expired = true;
   await request(`/messages/${encodeURIComponent(messageId)}/answer`, {

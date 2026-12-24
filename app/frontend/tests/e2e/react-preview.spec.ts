@@ -353,11 +353,8 @@ test.describe('Node 沙箱与 React 应用预览（真实后端）', () => {
     expect(sessionId).not.toBe('');
 
     try {
-      // 第一张提问卡片（初版方向）跳过；第二张（是否修复复检）选择「先交付，下一轮再修」，缩短耗时并验证首轮产物即可预览。
-      const skip = page.getByRole('button', { name: '全部跳过' });
-      await skip.first().waitFor({ state: 'visible', timeout: 120_000 });
-      await skip.first().click();
-
+      // 真实模型模式下 AskUserQuestion 为按需触发（0..2 张多问题卡片），没有固定首张模板卡片：
+      // 不等待任何预设卡片，在轮询完成状态的同时随时跳过当前可见的全部提问卡片，尽快结束首轮并验证预览产物。
       const header = page.locator('main section header').first();
       const doneBadge = header.getByText('已完成', { exact: true });
       const stopping = page.getByRole('button', { name: '停止本轮协作' });
@@ -372,13 +369,13 @@ test.describe('Node 沙箱与 React 应用预览（真实后端）', () => {
           completed = true;
           break;
         }
-        // 提问卡片选项是 role=radio：选择「先交付，下一轮再修」并提交，跳过漫长的修复复检轮。
-        const ship = page.getByRole('radio', { name: '先交付，下一轮再修' });
-        if (await ship.first().isVisible().catch(() => false)) {
-          await ship.first().click().catch(() => {});
-          const submit = page.getByRole('button', { name: '下一个' });
-          if (await submit.isVisible().catch(() => false)) {
-            await submit.click().catch(() => {});
+        // 按需出现的提问卡片（多问题卡片同样提供「全部跳过」）：从后往前逐个跳过，直到当前没有可见的跳过按钮。
+        const skips = page.getByRole('button', { name: '全部跳过' });
+        const skipCount = await skips.count();
+        for (let i = skipCount - 1; i >= 0; i -= 1) {
+          const skip = skips.nth(i);
+          if (await skip.isVisible().catch(() => false)) {
+            await skip.click().catch(() => {});
           }
         }
         await page.waitForTimeout(1_000);
