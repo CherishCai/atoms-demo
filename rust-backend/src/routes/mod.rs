@@ -255,10 +255,16 @@ struct AnswerQuestionRequest {
     skip: Option<bool>,
     #[serde(default)]
     expired: Option<bool>,
+    #[serde(default)]
+    answers: Option<Vec<crate::ask_user::AnswerItem>>,
 }
 
 /// `POST /api/messages/{id}/answer`：回答等待中的提问卡片，唤醒对应的流式协作请求。
+///
+/// 优先级：`expired > skip > answers > custom_text > option_id`。
+/// `answers` 分支先按消息已落库的 `question` 载荷校验，不合法返回 400 且不唤醒等待方。
 async fn answer_question(
+    State(st): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<AnswerQuestionRequest>,
 ) -> Result<Json<Value>, AppError> {
@@ -266,6 +272,19 @@ async fn answer_question(
         AnswerKind::Expired
     } else if body.skip == Some(true) {
         AnswerKind::Skip
+    } else if let Some(answers) = body.answers {
+        // 非等待中的提问沿用旧行为直接返回 404（不校验载荷）。
+        if !questions::is_waiting(&id) {
+            return Err(AppError::NotFound(format!(
+                "question {id} is not waiting for an answer"
+            )));
+        }
+        let message = repo::get_message(&st.pool, &id).await?;
+        let question = message.question.as_ref().ok_or_else(|| {
+            AppError::BadRequest(format!("message {id} has no question payload"))
+        })?;
+        crate::ask_user::validate_answers(question, &answers).map_err(AppError::BadRequest)?;
+        AnswerKind::Answers(answers)
     } else if let Some(text) = body
         .custom_text
         .as_deref()
@@ -282,7 +301,7 @@ async fn answer_question(
         AnswerKind::Option(option_id.to_string())
     } else {
         return Err(AppError::BadRequest(
-            "answer must include option_id, custom_text, skip or expired".into(),
+            "answer must include answers, option_id, custom_text, skip or expired".into(),
         ));
     };
     if questions::answer(&id, Answer { kind }) {

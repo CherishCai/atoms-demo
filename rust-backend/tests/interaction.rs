@@ -230,8 +230,8 @@ async fn follow_up_turn_replies_without_rerunning_pipeline() {
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
     let title_after_first = str_field(&parse_json(&body), "title");
 
-    // 后续追问：同一会话再发一条消息。
-    let follow_up = "能详细说说评审里的主要风险吗？";
+    // 后续追问：同一会话再发一条消息（不命中演示模式关键词，走主控直接回复）。
+    let follow_up = "能再讲讲刚才的整体思路吗？";
     let (status, _, body) = send(
         &t.app,
         req_json(
@@ -286,6 +286,104 @@ async fn follow_up_turn_replies_without_rerunning_pipeline() {
     let session = parse_json(&body);
     assert_eq!(session["title"], title_after_first);
     assert_eq!(session["status"], "done");
+}
+
+#[tokio::test]
+async fn follow_up_keyword_routes_to_coder_in_demo_mode() {
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+
+    // 首轮：完整协作流程（demo_delay_ms = 0 全速自动继续），默认选项会完成修复轮 → 共 5 个任务。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "帮我做一个多智能体协作工作台" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let first_frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    assert_eq!(
+        first_frames.last().and_then(|f| f.event.as_deref()),
+        Some("session_done")
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    let tasks_before = parse_json(&body).as_array().unwrap().len();
+
+    // 后续追问命中 coder 关键词：任务 + 指派卡片 + 子 Agent + 主控汇总。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "请修改代码并运行验证" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let names: Vec<String> = frames
+        .iter()
+        .map(|f| f.event.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+
+    // 产生指向 coder 的 assignment_update。
+    assert!(
+        frames.iter().any(|f| {
+            f.event.as_deref() == Some("assignment_update")
+                && f.data["assignment"]["to"] == "coder"
+        }),
+        "follow-up keyword should emit assignment_update to coder: {names:?}"
+    );
+
+    // 新任务 assignee=coder。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    let tasks_json = parse_json(&body);
+    let tasks = tasks_json.as_array().unwrap();
+    assert_eq!(tasks.len(), tasks_before + 1, "tasks: {tasks_json}");
+    let dispatched = tasks
+        .iter()
+        .find(|task| task["assignee_agent_id"] == "coder" && task["title"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("处理追问："))
+        .expect("dispatched coder task created");
+    assert_eq!(dispatched["status"], "done");
+
+    // 嵌套 agent_id=coder 消息，以及主控汇总消息。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let list = messages.as_array().unwrap();
+    let sub = list
+        .iter()
+        .find(|m| {
+            m["role"] == "agent"
+                && m["agent_id"] == "coder"
+                && m["kind"] == "normal"
+                && m["task_ref"] == dispatched["id"]
+        })
+        .expect("nested coder message persisted");
+    assert_eq!(sub["status"], "done");
+    let summary = list
+        .iter()
+        .find(|m| {
+            m["role"] == "agent"
+                && m["agent_id"] == "lead"
+                && m["kind"] == "normal"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("已完成追问分派的处理")
+        })
+        .expect("lead summary message persisted");
+    assert_eq!(summary["status"], "done");
+    assert!(
+        summary["seq"].as_i64().unwrap() > sub["seq"].as_i64().unwrap(),
+        "summary message must come after sub-agent message"
+    );
 }
 
 #[tokio::test]

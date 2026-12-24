@@ -17,6 +17,10 @@ use crate::sandbox::{self, Runtime};
 pub const MAX_TOOL_ROUNDS: usize = 256;
 /// 单次对话中实际执行的工具调用总次数上限（超出部分不执行并直接终止工具循环）。
 pub const MAX_TOOL_CALLS: usize = 256;
+/// 单次追问中主控分派子 Agent 的最大次数。
+pub const MAX_DISPATCHES: usize = 3;
+/// 每次工具循环中主控向用户提问（AskUserQuestion）的最大次数（评审后决策循环单独收紧为 1 次）。
+pub const MAX_ASK_USER: usize = 2;
 
 /// 单个文件允许写入的最大字符数。
 const MAX_FILE_CHARS: usize = 500_000;
@@ -81,6 +85,79 @@ pub fn declarations() -> ToolDeclarations {
     tools
 }
 
+/// 主控在追问分派阶段可用的工具声明：4 个会话工具 + `dispatch_agent` + `AskUserQuestion`。
+pub fn follow_up_lead_declarations() -> ToolDeclarations {
+    let mut tools = declarations();
+    tools.insert("dispatch_agent".into(), dispatch_tool());
+    tools.insert("AskUserQuestion".into(), ask_user_tool());
+    tools
+}
+
+/// 主控在澄清阶段可用的工具声明：仅 `AskUserQuestion`。
+pub fn clarify_lead_declarations() -> ToolDeclarations {
+    let mut tools = ToolDeclarations::new();
+    tools.insert("AskUserQuestion".into(), ask_user_tool());
+    tools
+}
+
+/// `dispatch_agent` 工具声明：主控将需要子 Agent 实际处理的追问任务分派出去。
+pub fn dispatch_tool() -> serde_json::Value {
+    json!({
+        "name": "dispatch_agent",
+        "description": "追问需要某个子 Agent 实际处理（写代码/文档/调研/评审）时，把任务分派给它。子 Agent 完成后会返回结果；最多分派 3 次。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "agent": { "type": "string", "enum": ["research", "writer", "coder", "reviewer"] },
+                "title": { "type": "string", "description": "任务标题（简短）" },
+                "description": { "type": "string", "description": "具体要子 Agent 做什么，含约束与期望输出" }
+            },
+            "required": ["agent", "title", "description"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// `AskUserQuestion` 工具声明：主控向用户发一张单选/多选问题卡片。
+pub fn ask_user_tool() -> serde_json::Value {
+    json!({
+        "name": "AskUserQuestion",
+        "description": "需求存在确实影响下一步的关键歧义时，向用户发一张单选/多选问题卡片（1-4 个问题）。用户回答后会返回结果；不要为了确认而确认。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array", "minItems": 1, "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string" },
+                            "header": { "type": "string", "description": "不超过 12 字的短标签" },
+                            "multiSelect": { "type": "boolean" },
+                            "options": {
+                                "type": "array", "minItems": 2, "maxItems": 4,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string" },
+                                        "description": { "type": "string" }
+                                    },
+                                    "required": ["label"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        },
+                        "required": ["question", "options"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["questions"],
+            "additionalProperties": false
+        }
+    })
+}
+
 /// 工具在 UI 卡片上的动作名。
 pub fn action_label(name: &str) -> &'static str {
     match name {
@@ -88,6 +165,8 @@ pub fn action_label(name: &str) -> &'static str {
         "read_file" => "读取文件",
         "write_file" => "写入文件",
         "run_command" => "运行命令",
+        "dispatch_agent" => "分派任务",
+        "AskUserQuestion" => "询问用户",
         _ => "调用工具",
     }
 }
@@ -106,17 +185,45 @@ pub fn target_for(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(clip_text)
             .unwrap_or_else(|| "(empty)".to_string()),
+        "dispatch_agent" => format!(
+            "{} · {}",
+            args.get("agent")
+                .and_then(Value::as_str)
+                .map(|a| match a {
+                    "research" => "调研 Agent",
+                    "writer" => "写作 Agent",
+                    "coder" => "编码 Agent",
+                    "reviewer" => "评审 Agent",
+                    _ => "Agent",
+                })
+                .unwrap_or("Agent"),
+            args.get("title").and_then(Value::as_str).unwrap_or("")
+        ),
+        "AskUserQuestion" => args
+            .get("questions")
+            .and_then(Value::as_array)
+            .map(|q| format!("{} 个问题", q.len()))
+            .unwrap_or_else(|| "提问".into()),
         _ => name.to_string(),
     }
 }
 
-/// 工具入参预览（用于卡片「入参」展开；大段文件内容只保留前 600 字符）。
+/// 工具入参预览（用于卡片「入参」展开；大段文件内容只保留前 600 字符，分派描述只保留前 200 字符）。
 pub fn input_preview(name: &str, args: &Value) -> String {
     let mut shown = args.clone();
     if name == "write_file" {
         if let Some(obj) = shown.as_object_mut() {
             if let Some(content) = obj.get("content").and_then(Value::as_str).map(str::to_string) {
                 obj.insert("content".to_string(), json!(clip_chars(&content, 600)));
+            }
+        }
+    }
+    if name == "dispatch_agent" {
+        if let Some(obj) = shown.as_object_mut() {
+            if let Some(description) =
+                obj.get("description").and_then(Value::as_str).map(str::to_string)
+            {
+                obj.insert("description".to_string(), json!(clip_chars(&description, 200)));
             }
         }
     }
@@ -376,5 +483,40 @@ async fn run_command(
         ok: code == 0,
         output,
         events: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_sets_are_scoped_by_role_and_stage() {
+        let session = declarations();
+        assert_eq!(session.len(), 4);
+        let lead = follow_up_lead_declarations();
+        assert!(lead.contains_key("dispatch_agent"));
+        assert!(lead.contains_key("AskUserQuestion"));
+        let clarify = clarify_lead_declarations();
+        assert_eq!(clarify.len(), 1);
+        assert!(clarify.contains_key("AskUserQuestion"));
+        assert_eq!(action_label("dispatch_agent"), "分派任务");
+        assert_eq!(action_label("AskUserQuestion"), "询问用户");
+    }
+
+    #[test]
+    fn dispatch_and_ask_labels_targets_and_previews() {
+        let dispatch_args = json!({
+            "agent": "coder",
+            "title": "实现登录接口",
+            "description": "长描述".repeat(100)
+        });
+        assert_eq!(target_for("dispatch_agent", &dispatch_args), "编码 Agent · 实现登录接口");
+        let preview: Value = serde_json::from_str(&input_preview("dispatch_agent", &dispatch_args)).unwrap();
+        assert_eq!(preview["description"].as_str().unwrap().chars().count(), 201);
+
+        let ask_args = json!({ "questions": [ { "question": "选哪个？", "options": [] }, { "question": "继续吗？", "options": [] } ] });
+        assert_eq!(target_for("AskUserQuestion", &ask_args), "2 个问题");
+        assert_eq!(target_for("AskUserQuestion", &json!({})), "提问");
     }
 }

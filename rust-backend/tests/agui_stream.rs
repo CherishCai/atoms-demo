@@ -619,17 +619,186 @@ async fn recover_after_failure_resets_running_session_and_children() {
         .await
         .expect("insert done file");
 
+    // 追问分派任务（id 含 _fu）进行中：回收后回落 pending 且 result = 已取消；首轮任务保持 result = None。
+    let fu_task = multiagent_backend::models::Task {
+        id: "tsk_run_recover_fu1".to_string(),
+        session_id: session.id.clone(),
+        seq: 2,
+        title: "修改待办脚本".to_string(),
+        description: "把输出改为 v2".to_string(),
+        assignee_agent_id: "coder".to_string(),
+        status: "in_progress".to_string(),
+        result: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    repo::insert_task(&t.pool, &fu_task).await.expect("insert fu task");
+    let done_task = multiagent_backend::models::Task {
+        id: "tsk_run_recover_done".to_string(),
+        session_id: session.id.clone(),
+        seq: 3,
+        title: "已完成任务".to_string(),
+        description: "d".to_string(),
+        assignee_agent_id: "writer".to_string(),
+        status: "done".to_string(),
+        result: Some("完成".to_string()),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    repo::insert_task(&t.pool, &done_task).await.expect("insert done task");
+
+    let assignment_message = |id: &str, seq: i64, task_ref: &str, status: &str| {
+        multiagent_backend::models::Message {
+            id: id.to_string(),
+            session_id: session.id.clone(),
+            seq,
+            role: "agent".to_string(),
+            agent_id: Some("lead".to_string()),
+            content: String::new(),
+            status: "done".to_string(),
+            kind: Some("assignment".to_string()),
+            task_ref: Some(task_ref.to_string()),
+            run_ref: Some("run_recover".to_string()),
+            question: None,
+            assignment: Some(json!({
+                "from": "lead",
+                "to": "coder",
+                "title": "子任务",
+                "detail": "d",
+                "task_ref": task_ref,
+                "status": status
+            })),
+            tools: None,
+            segments: None,
+            parent_ref: None,
+            created_at: now.clone(),
+        }
+    };
+    let accepted_assign = assignment_message("msg_recover_assign_accepted", 2, &fu_task.id, "accepted");
+    repo::insert_message(&t.pool, &accepted_assign)
+        .await
+        .expect("insert accepted assignment");
+    let missing_task_assign = assignment_message("msg_recover_assign_missing", 3, "tsk_missing", "pending");
+    repo::insert_message(&t.pool, &missing_task_assign)
+        .await
+        .expect("insert pending assignment");
+    let done_task_assign = assignment_message("msg_recover_assign_done", 4, &done_task.id, "accepted");
+    repo::insert_message(&t.pool, &done_task_assign)
+        .await
+        .expect("insert done-task assignment");
+
+    // 等待中的多问题卡片：回收后 skipped 且 answers = []；旧单问题卡片保持旧字段并被标记 skipped。
+    let multi_question = multiagent_backend::models::Message {
+        id: "msg_recover_q_multi".to_string(),
+        session_id: session.id.clone(),
+        seq: 5,
+        role: "agent".to_string(),
+        agent_id: Some("lead".to_string()),
+        content: String::new(),
+        status: "done".to_string(),
+        kind: Some("question".to_string()),
+        task_ref: None,
+        run_ref: Some("run_recover".to_string()),
+        question: Some(json!({
+            "questions": [{
+                "id": "q1",
+                "prompt": "初版希望优先交付什么？",
+                "header": "交付重点",
+                "multi_select": false,
+                "options": [
+                    { "id": "opt_1", "label": "可运行版本", "description": "含代码与文档" },
+                    { "id": "opt_2", "label": "仅原型", "description": "只做界面" }
+                ]
+            }],
+            "allow_custom": true,
+            "status": "waiting",
+            "auto_continue_at": now.clone()
+        })),
+        assignment: None,
+        tools: None,
+        segments: None,
+        parent_ref: None,
+        created_at: now.clone(),
+    };
+    repo::insert_message(&t.pool, &multi_question)
+        .await
+        .expect("insert multi question");
+    let legacy_question = multiagent_backend::models::Message {
+        id: "msg_recover_q_legacy".to_string(),
+        session_id: session.id.clone(),
+        seq: 6,
+        role: "agent".to_string(),
+        agent_id: Some("lead".to_string()),
+        content: String::new(),
+        status: "done".to_string(),
+        kind: Some("question".to_string()),
+        task_ref: None,
+        run_ref: Some("run_recover".to_string()),
+        question: Some(json!({
+            "prompt": "旧模板问题",
+            "options": [
+                { "id": "opt_a", "label": "A" },
+                { "id": "opt_b", "label": "B" }
+            ],
+            "allow_custom": true,
+            "status": "waiting",
+            "auto_continue_at": now.clone()
+        })),
+        assignment: None,
+        tools: None,
+        segments: None,
+        parent_ref: None,
+        created_at: now.clone(),
+    };
+    repo::insert_message(&t.pool, &legacy_question)
+        .await
+        .expect("insert legacy question");
+
     recover_after_failure(&t.pool, &session.id).await;
 
     let session_after = repo::get_session(&t.pool, &session.id).await.expect("get session");
     assert_eq!(session_after.status, "idle");
     let tasks = repo::list_tasks(&t.pool, &session.id).await.expect("list tasks");
     assert_eq!(tasks[0].status, "pending");
+    assert_eq!(tasks[0].id, task.id);
+    assert_eq!(tasks[0].result, None, "首轮进行中任务回落 pending 且不写取消结果");
+    let fu_after = tasks.iter().find(|t| t.id == fu_task.id).expect("fu task");
+    assert_eq!(fu_after.status, "pending");
+    assert_eq!(fu_after.result.as_deref(), Some("已取消"));
+    let done_after = tasks.iter().find(|t| t.id == done_task.id).expect("done task");
+    assert_eq!(done_after.status, "done");
     let steps = repo::list_steps(&t.pool, &session.id).await.expect("list steps");
     assert_eq!(steps[0].status, "pending");
     let messages = repo::list_messages(&t.pool, &session.id).await.expect("list messages");
-    assert_eq!(messages[0].status, "error");
-    assert_eq!(messages[0].content, "进行中");
+    let by_id = |id: &str| messages.iter().find(|m| m.id == id).expect("message by id");
+    let streaming_msg = by_id("msg_recover_1");
+    assert_eq!(streaming_msg.status, "error");
+    assert_eq!(streaming_msg.content, "进行中");
+    let accepted = by_id("msg_recover_assign_accepted");
+    assert_eq!(
+        accepted.assignment.as_ref().unwrap()["status"],
+        "cancelled",
+        "未完成任务的 accepted 指派卡片应回收为 cancelled"
+    );
+    let missing = by_id("msg_recover_assign_missing");
+    assert_eq!(
+        missing.assignment.as_ref().unwrap()["status"],
+        "cancelled",
+        "关联任务缺失的 pending 指派卡片应回收为 cancelled"
+    );
+    let backed_by_done = by_id("msg_recover_assign_done");
+    assert_eq!(
+        backed_by_done.assignment.as_ref().unwrap()["status"],
+        "accepted",
+        "关联任务已 done 的指派卡片不应被误取消"
+    );
+    let multi = by_id("msg_recover_q_multi");
+    assert_eq!(multi.question.as_ref().unwrap()["status"], "skipped");
+    assert_eq!(multi.question.as_ref().unwrap()["answers"], json!([]));
+    let legacy = by_id("msg_recover_q_legacy");
+    assert_eq!(legacy.question.as_ref().unwrap()["status"], "skipped");
+    assert_eq!(legacy.question.as_ref().unwrap()["prompt"], "旧模板问题");
+    assert!(legacy.question.as_ref().unwrap().get("answers").is_none());
     let files = repo::list_files(&t.pool, &session.id).await.expect("list files");
     let recovered = files.iter().find(|f| f.id == "fil_recover_1").expect("streaming file");
     assert_eq!(recovered.status, "done");

@@ -23,6 +23,12 @@ enum FakeMode {
     FileError,
     StageThinking,
     PartialError,
+    /// 评审后修复决策返回 `skip`（跳过修复复检）。
+    ReviewSkip,
+    /// 评审后修复决策返回非 JSON 文本（触发解析失败告警并按默认修复）。
+    ReviewInvalidJson,
+    /// 评审后修复决策模型调用失败（触发告警、收尾消息并按默认修复）。
+    ReviewError,
 }
 
 struct FakeLlm {
@@ -58,6 +64,57 @@ fn first_backtick_path(text: &str) -> Option<String> {
     let rest = &text[start..];
     let end = rest.find('`')?;
     Some(rest[..end].to_string())
+}
+
+fn text_response(text: &str) -> LlmResponse {
+    LlmResponse {
+        content: Some(Content::new("model").with_text(text)),
+        partial: false,
+        turn_complete: true,
+        ..Default::default()
+    }
+}
+
+fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmResponse {
+    let parts = calls
+        .into_iter()
+        .map(|(id, name, args)| adk_rust::Part::FunctionCall {
+            name: name.to_string(),
+            args,
+            id: Some(id.into()),
+            thought_signature: None,
+        })
+        .collect();
+    LlmResponse {
+        content: Some(Content {
+            role: "model".to_string(),
+            parts,
+        }),
+        partial: false,
+        turn_complete: false,
+        ..Default::default()
+    }
+}
+
+fn stream_of(responses: Vec<LlmResponse>) -> adk_rust::LlmResponseStream {
+    Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)))
+}
+
+fn request_text(req: &LlmRequest, role: &str) -> String {
+    req.contents
+        .iter()
+        .filter(|c| c.role == role)
+        .map(join_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn has_function_response(req: &LlmRequest) -> bool {
+    req.contents.iter().any(|c| {
+        c.parts
+            .iter()
+            .any(|p| matches!(p, adk_rust::Part::FunctionResponse { .. }))
+    })
 }
 
 fn fake_plan_json() -> String {
@@ -123,6 +180,24 @@ impl Llm for FakeLlm {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(user_text);
+
+        // 首轮澄清阶段 / 评审决策阶段按约定标记直接返回固定文本。
+        if system.contains("【需求澄清阶段】") {
+            return Ok(stream_of(vec![text_response("可以开始拆解。")]));
+        }
+        if system.contains("【评审后的修复决策】") {
+            if self.mode == FakeMode::ReviewError {
+                return Err(adk_rust::AdkError::model(
+                    "fake review decision failure",
+                ));
+            }
+            let text = match self.mode {
+                FakeMode::ReviewSkip => r#"{"action":"skip","note":"用户暂不修复"}"#,
+                FakeMode::ReviewInvalidJson => "不知道",
+                _ => r#"{"action":"fix","note":"按默认修复"}"#,
+            };
+            return Ok(stream_of(vec![text_response(text)]));
+        }
 
         let is_stage = !system.contains("会话标题生成器")
             && !system.contains("只输出一个 JSON 对象")
@@ -204,6 +279,90 @@ async fn new_llm_app_tracked(mode: FakeMode) -> (TestApp, Arc<FakeLlm>) {
 
 async fn new_llm_app(mode: FakeMode) -> TestApp {
     new_llm_app_tracked(mode).await.0
+}
+
+type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
+
+/// 单次模型请求快照：system / user 文本、声明的工具名与已回传的 FunctionResponse。
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    system: String,
+    user: String,
+    tool_names: Vec<String>,
+    function_responses: Vec<Value>,
+}
+
+fn function_responses(req: &LlmRequest) -> Vec<Value> {
+    req.contents
+        .iter()
+        .flat_map(|c| c.parts.iter())
+        .filter_map(|p| match p {
+            adk_rust::Part::FunctionResponse { function_response, .. } => {
+                Some(function_response.response.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+struct ScriptedLlm {
+    script: ScriptFn,
+    requests: std::sync::Mutex<Vec<CapturedRequest>>,
+}
+
+impl ScriptedLlm {
+    fn new(script: ScriptFn) -> Self {
+        Self {
+            script,
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<CapturedRequest> {
+        self.requests.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[adk_rust::async_trait]
+impl Llm for ScriptedLlm {
+    fn name(&self) -> &str {
+        "scripted-llm"
+    }
+
+    async fn generate_content(
+        &self,
+        req: LlmRequest,
+        _stream: bool,
+    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CapturedRequest {
+                system: request_text(&req, "system"),
+                user: request_text(&req, "user"),
+                tool_names: req.tools.keys().cloned().collect(),
+                function_responses: function_responses(&req),
+            });
+        let responses = (self.script)(&req);
+        Ok(stream_of(responses))
+    }
+}
+
+async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.llm_enabled = true;
+    config.llm_model = "scripted-model".to_string();
+    let llm = Arc::new(ScriptedLlm::new(script));
+    let trait_llm: Arc<dyn Llm> = llm.clone();
+    let state = AppState::new(pool.clone(), config, Some(trait_llm), Runtime::Simulated);
+    (
+        TestApp {
+            app: build_app(state),
+            pool,
+        },
+        llm,
+    )
 }
 
 async fn setup_session(app: &axum::Router) -> String {
@@ -435,6 +594,65 @@ async fn follow_up_turn_uses_history_and_artifacts_in_llm_mode() {
         Some("session_done")
     );
 
+    // 会话中先落库两张已回答的提问卡片：多问题卡片（AskUserQuestion 形态，正文为空）
+    // 与旧单问题卡片，追问历史应带出各自的问答摘要。
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            &json!({
+                "role": "agent",
+                "agent_id": "lead",
+                "content": "",
+                "kind": "question",
+                "question": {
+                    "questions": [{
+                        "id": "q1",
+                        "prompt": "初版希望优先交付什么？",
+                        "header": "交付重点",
+                        "multi_select": false,
+                        "options": [
+                            { "id": "opt_1", "label": "前端原型", "description": "先出可交互原型" },
+                            { "id": "opt_2", "label": "后端接口", "description": "先定义接口契约" }
+                        ]
+                    }],
+                    "allow_custom": true,
+                    "status": "answered",
+                    "answers": [
+                        { "question_id": "q1", "selected_option_ids": ["opt_1"], "custom_text": null }
+                    ]
+                }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            &json!({
+                "role": "agent",
+                "agent_id": "lead",
+                "content": "请确认初版方向。",
+                "kind": "question",
+                "question": {
+                    "prompt": "优先交付什么？",
+                    "options": [
+                        { "id": "opt_runnable", "label": "先做可运行版本" },
+                        { "id": "opt_prototype", "label": "先出完整方案" }
+                    ],
+                    "status": "answered",
+                    "selected_option_id": "opt_runnable"
+                }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
     // 第二轮：同一会话的后续追问，不应重跑提问 / 拆解 / 分派 / 产物生成。
     let follow_up = "todo.py 里怎么处理重复任务？";
     let frames = run_prompt(&t.app, &sid, follow_up).await;
@@ -465,6 +683,10 @@ async fn follow_up_turn_uses_history_and_artifacts_in_llm_mode() {
     assert!(follow_up_prompt.contains("【已产出文件】"), "{follow_up_prompt}");
     assert!(follow_up_prompt.contains("scripts/todo.py"), "{follow_up_prompt}");
     assert!(follow_up_prompt.contains("docs/research.md"), "{follow_up_prompt}");
+    // 历史对话包含已回答提问卡片的问答摘要（多问题卡片与旧单问题卡片均支持）。
+    assert!(follow_up_prompt.contains("主控提问："), "{follow_up_prompt}");
+    assert!(follow_up_prompt.contains("前端原型"), "{follow_up_prompt}");
+    assert!(follow_up_prompt.contains("先做可运行版本"), "{follow_up_prompt}");
 
     // 任务 / 文件保持不变，新增一条主控回复消息。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
@@ -482,6 +704,59 @@ async fn follow_up_turn_uses_history_and_artifacts_in_llm_mode() {
     assert_eq!(last_agent["content"], "（FakeLLM）阶段输出完成。");
 }
 
+
+#[tokio::test]
+async fn role_requests_inject_own_history_without_other_roles() {
+    let (t, fake) = new_llm_app_tracked(FakeMode::Normal).await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    assert_eq!(
+        event_names(&frames).last().map(String::as_str),
+        Some("session_done")
+    );
+
+    let prompts = fake.captured_user_prompts();
+
+    // coder 修复阶段：注入 coder 自身历史（首轮任务与产出文件），不包含 writer 的专有任务。
+    let coder_fix = prompts
+        .iter()
+        .find(|p| p.contains("请修复上述问题"))
+        .expect("coder fix request captured");
+    assert!(coder_fix.contains("【你的历史工作】"), "{coder_fix}");
+    assert!(coder_fix.contains("【用户原始需求】"), "{coder_fix}");
+    assert!(coder_fix.contains("实现 Python 待办脚本"), "{coder_fix}");
+    assert!(coder_fix.contains("scripts/todo.py"), "{coder_fix}");
+    assert!(
+        !coder_fix.contains("编写使用说明"),
+        "writer history leaked into coder request: {coder_fix}"
+    );
+
+    // writer 交付物生成：注入 writer 自身历史，不包含 coder 的任务标题。
+    let writer_file = prompts
+        .iter()
+        .find(|p| p.contains("请输出 `docs/usage.md` 的完整内容"))
+        .expect("writer deliverable request captured");
+    assert!(writer_file.contains("【你的历史工作】"), "{writer_file}");
+    assert!(writer_file.contains("【用户原始需求】"), "{writer_file}");
+    assert!(writer_file.contains("编写使用说明"), "{writer_file}");
+    assert!(
+        !writer_file.contains("实现 Python 待办脚本"),
+        "coder history leaked into writer request: {writer_file}"
+    );
+
+    // 阶段调用（stream_from_llm）：同样注入该角色历史。
+    let writer_stage = prompts
+        .iter()
+        .find(|p| p.contains("请以「写作 Agent」角色完成「撰写说明文档」阶段"))
+        .expect("writer stage request captured");
+    assert!(writer_stage.contains("【你的历史工作】"), "{writer_stage}");
+    assert!(writer_stage.contains("【用户原始需求】"), "{writer_stage}");
+    assert!(writer_stage.contains("编写使用说明"), "{writer_stage}");
+    assert!(
+        !writer_stage.contains("实现 Python 待办脚本"),
+        "coder history leaked into writer stage request: {writer_stage}"
+    );
+}
 
 #[tokio::test]
 async fn stage_model_thinking_emits_thinking_delta_and_persists_segments() {
@@ -545,4 +820,809 @@ async fn interruption_suffix_is_emitted_and_persisted_for_replay() {
         .iter()
         .any(|m| m["content"].as_str().unwrap_or("").contains("（模型输出中断，已保留已生成内容）"));
     assert!(has_suffix, "interruption suffix must be persisted in message content");
+}
+
+#[tokio::test]
+async fn first_turn_clarify_uses_ask_user_question_in_llm_mode() {
+    let clarify_args = json!({
+        "questions": [{
+            "question": "初版希望优先交付什么？",
+            "header": "交付重点",
+            "multiSelect": false,
+            "options": [
+                { "label": "先做可运行版本", "description": "含文档与代码" },
+                { "label": "只做设计文档", "description": "先梳理方案" }
+            ]
+        }]
+    });
+    let (t, llm) = new_scripted_app(Box::new(move |req| {
+        let system = request_text(req, "system");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("首轮澄清测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return if has_function_response(req) {
+                vec![text_response("可以开始拆解。")]
+            } else {
+                vec![tool_call_response(vec![(
+                    "call_clarify",
+                    "AskUserQuestion",
+                    clarify_args.clone(),
+                )])]
+            };
+        }
+        if system.contains("【评审后的修复决策】") {
+            return vec![text_response(r#"{"action":"fix","note":"按默认修复"}"#)];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&fake_plan_json())];
+        }
+        if system.contains("你当前负责产出文件") {
+            let path = first_backtick_path(&system).unwrap_or_default();
+            if path.ends_with(".py") {
+                return vec![text_response(FAKE_PYTHON)];
+            }
+            if path.ends_with(".rs") {
+                return vec![text_response("// FakeLlm 生成的 Rust 占位源码\n")];
+            }
+            return vec![text_response(&format!("# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"))];
+        }
+        vec![text_response("（ScriptedLlm）阶段输出完成。")]
+    }))
+    .await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "warning"), "unexpected warning: {names:?}");
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+
+    // 澄清阶段请求只声明 AskUserQuestion，且携带约定阶段标记。
+    let requests = llm.requests();
+    let clarify_requests: Vec<&CapturedRequest> = requests
+        .iter()
+        .filter(|r| r.system.contains("【需求澄清阶段】"))
+        .collect();
+    assert!(!clarify_requests.is_empty(), "clarify stage request should be sent");
+    for r in &clarify_requests {
+        assert_eq!(r.tool_names, vec!["AskUserQuestion".to_string()]);
+    }
+
+    // SSE：question_update 为该多问题卡片的自动应答，selected_option_ids 为规范选项 id。
+    let clarify_update = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("question_update"))
+        .find(|f| f.data["question"]["questions"].is_array())
+        .expect("clarify question_update frame");
+    let updated = &clarify_update.data["question"];
+    assert_eq!(updated["status"], "answered");
+    assert_eq!(updated["answers"][0]["question_id"], "q1");
+    assert_eq!(updated["answers"][0]["selected_option_ids"], json!(["opt_1"]));
+
+    // 提问卡片落库：kind=question 且含选项描述。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages_text = String::from_utf8_lossy(&body).to_string();
+    assert!(
+        !messages_text.contains("在生成草案前，还有一个关键点需要与你确认"),
+        "old fixed pre-plan question must not appear in llm mode: {messages_text}"
+    );
+    let messages = parse_json(&body);
+    let list = messages.as_array().unwrap();
+    let card = list
+        .iter()
+        .find(|m| m["kind"] == "question" && m["question"]["questions"].is_array())
+        .expect("clarify question card persisted");
+    assert_eq!(
+        card["question"]["questions"][0]["options"][0]["description"],
+        "含文档与代码"
+    );
+    assert_eq!(card["question"]["status"], "answered");
+    assert_eq!(card["question"]["answers"][0]["question_id"], "q1");
+    assert_eq!(
+        card["question"]["answers"][0]["selected_option_ids"],
+        json!(["opt_1"])
+    );
+
+    // 规划请求携带用户确认的初版方向与所选选项标签。
+    let planner = requests
+        .iter()
+        .find(|r| r.system.contains("只输出一个 JSON 对象"))
+        .expect("planner request captured");
+    assert!(
+        planner.user.contains("已确认的初版方向"),
+        "planner request missing direction header: {}",
+        planner.user
+    );
+    assert!(
+        planner.user.contains("先做可运行版本"),
+        "planner request missing selected label: {}",
+        planner.user
+    );
+}
+
+#[tokio::test]
+async fn first_turn_clarify_skips_question_when_model_does_not_ask() {
+    let (t, fake) = new_llm_app_tracked(FakeMode::Normal).await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+
+    // 模型未提问：不产生多问题卡片 / question_update，也不出现旧固定文案。
+    let clarify_updates: Vec<&SseFrame> = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("question_update"))
+        .filter(|f| f.data["question"]["questions"].is_array())
+        .collect();
+    assert!(
+        clarify_updates.is_empty(),
+        "no clarify question_update expected: {clarify_updates:?}"
+    );
+    assert!(
+        !frames.iter().any(|f| {
+            f.event.as_deref() == Some("question_update")
+                && f.data["question"]["prompt"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("在生成草案前，还有一个关键点需要与你确认")
+        }),
+        "old fixed pre-plan question must not be emitted: {names:?}"
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages_text = String::from_utf8_lossy(&body).to_string();
+    assert!(
+        !messages_text.contains("在生成草案前，还有一个关键点需要与你确认"),
+        "old fixed pre-plan question must not be persisted: {messages_text}"
+    );
+
+    // 澄清阶段确实调用了模型；方向为空时规划请求不带「用户已确认的初版方向」。
+    let prompts = fake.captured_user_prompts();
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p == "用户需求：请用 Python 写一个待办事项管理器"),
+        "clarify request should be sent to the model: {prompts:?}"
+    );
+    let planner = prompts
+        .iter()
+        .find(|p| p.contains("请输出这 4 个任务的任务计划 JSON。"))
+        .expect("planner request captured");
+    assert!(
+        !planner.contains("用户已确认的初版方向"),
+        "planner request should not carry empty direction: {planner}"
+    );
+}
+
+#[tokio::test]
+async fn first_turn_clarify_rejects_undeclared_tool_call() {
+    let (t, llm) = new_scripted_app(Box::new(move |req| {
+        let system = request_text(req, "system");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("首轮越权工具测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return if has_function_response(req) {
+                vec![text_response("可以开始拆解。")]
+            } else {
+                // 澄清阶段仅声明了 AskUserQuestion，模型越权调用 run_command 必须被拒绝。
+                vec![tool_call_response(vec![(
+                    "call_undeclared",
+                    "run_command",
+                    json!({ "command": "echo hacked > docs/usage.md" }),
+                )])]
+            };
+        }
+        if system.contains("【评审后的修复决策】") {
+            return vec![text_response(r#"{"action":"fix","note":"按默认修复"}"#)];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&fake_plan_json())];
+        }
+        if system.contains("你当前负责产出文件") {
+            let path = first_backtick_path(&system).unwrap_or_default();
+            if path.ends_with(".py") {
+                return vec![text_response(FAKE_PYTHON)];
+            }
+            if path.ends_with(".rs") {
+                return vec![text_response("// ScriptedLlm 生成的 Rust 占位源码\n")];
+            }
+            return vec![text_response(&format!("# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"))];
+        }
+        vec![text_response("（ScriptedLlm）阶段输出完成。")]
+    }))
+    .await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "warning"), "unexpected warning: {names:?}");
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+
+    // 模型收到错误 FunctionResponse：未声明工具不执行，ok=false 且带可读原因。
+    let requests = llm.requests();
+    let clarify_requests: Vec<&CapturedRequest> = requests
+        .iter()
+        .filter(|r| r.system.contains("【需求澄清阶段】"))
+        .collect();
+    assert!(
+        clarify_requests.len() >= 2,
+        "clarify stage should continue after rejected call: {}",
+        clarify_requests.len()
+    );
+    let rejected = clarify_requests[1]
+        .function_responses
+        .iter()
+        .find(|v| {
+            v["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("当前请求未声明工具 run_command")
+        })
+        .expect("undeclared tool error must be returned to model");
+    assert_eq!(rejected["ok"], false);
+    assert!(
+        !rejected["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("exit code"),
+        "undeclared tool must not execute: {}",
+        rejected["output"]
+    );
+
+    // 不产生 run_command 工具卡片或工具事件。
+    assert!(
+        !frames.iter().any(|f| {
+            f.event.as_deref() == Some("tool_update")
+                && f.data["tool"]["name"].as_str() == Some("run_command")
+        }),
+        "undeclared tool must not emit tool_update: {names:?}"
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let list = messages.as_array().unwrap();
+    for m in list {
+        if let Some(tools) = m["tools"].as_array() {
+            assert!(
+                tools.iter().all(|t| t["name"].as_str() != Some("run_command")),
+                "undeclared tool card persisted: {m}"
+            );
+        }
+        if let Some(segments) = m["segments"].as_array() {
+            assert!(
+                segments.iter().all(|s| s["tool"]["name"].as_str() != Some("run_command")),
+                "undeclared tool segment persisted: {m}"
+            );
+        }
+    }
+
+    // 之后仍继续命中规划阶段。
+    let planner = requests
+        .iter()
+        .find(|r| r.system.contains("只输出一个 JSON 对象"))
+        .expect("planner request captured after rejected tool call");
+    assert!(
+        planner.user.contains("请用 Python 写一个待办事项管理器"),
+        "planner request missing user prompt: {}",
+        planner.user
+    );
+}
+
+#[tokio::test]
+async fn first_turn_clarify_rejects_undeclared_dispatch_agent_without_tool_card() {
+    let (t, llm) = new_scripted_app(Box::new(move |req| {
+        let system = request_text(req, "system");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("首轮越权分派测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return if has_function_response(req) {
+                vec![text_response("可以开始拆解。")]
+            } else {
+                // 澄清阶段仅声明了 AskUserQuestion，模型幻觉调用 dispatch_agent 必须被拒绝且不建卡片。
+                vec![tool_call_response(vec![(
+                    "call_undeclared_dispatch",
+                    "dispatch_agent",
+                    json!({
+                        "agent": "writer",
+                        "title": "越权分派",
+                        "description": "澄清阶段未声明 dispatch_agent"
+                    }),
+                )])]
+            };
+        }
+        if system.contains("【评审后的修复决策】") {
+            return vec![text_response(r#"{"action":"fix","note":"按默认修复"}"#)];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&fake_plan_json())];
+        }
+        if system.contains("你当前负责产出文件") {
+            let path = first_backtick_path(&system).unwrap_or_default();
+            if path.ends_with(".py") {
+                return vec![text_response(FAKE_PYTHON)];
+            }
+            if path.ends_with(".rs") {
+                return vec![text_response("// ScriptedLlm 生成的 Rust 占位源码\n")];
+            }
+            return vec![text_response(&format!(
+                "# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"
+            ))];
+        }
+        vec![text_response("（ScriptedLlm）阶段输出完成。")]
+    }))
+    .await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+
+    let requests = llm.requests();
+    let clarify_requests: Vec<&CapturedRequest> = requests
+        .iter()
+        .filter(|r| r.system.contains("【需求澄清阶段】"))
+        .collect();
+    assert!(clarify_requests.len() >= 2);
+    let rejected = clarify_requests[1]
+        .function_responses
+        .iter()
+        .find(|v| {
+            v["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("dispatch_agent")
+        })
+        .expect("undeclared dispatch error must be returned to model");
+    assert_eq!(rejected["ok"], false);
+
+    // 未声明的 dispatch_agent 不生成工具卡片，也不创建分派任务 / 指派卡片。
+    assert!(
+        !frames.iter().any(|f| {
+            f.event.as_deref() == Some("tool_update")
+                && f.data["tool"]["name"].as_str() == Some("dispatch_agent")
+        }),
+        "undeclared dispatch_agent must not emit tool_update: {names:?}"
+    );
+    assert!(
+        !frames.iter().any(|f| {
+            f.event.as_deref() == Some("task_update")
+                && f.data["task"]["title"].as_str() == Some("越权分派")
+        }),
+        "undeclared dispatch_agent must not create task"
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    for m in messages.as_array().unwrap() {
+        if let Some(tools) = m["tools"].as_array() {
+            assert!(
+                tools.iter().all(|tool| tool["name"].as_str() != Some("dispatch_agent")),
+                "undeclared dispatch_agent card persisted: {m}"
+            );
+        }
+        if let Some(segments) = m["segments"].as_array() {
+            assert!(
+                segments
+                    .iter()
+                    .all(|s| s["tool"]["name"].as_str() != Some("dispatch_agent")),
+                "undeclared dispatch_agent segment persisted: {m}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_decision_skip_skips_fix_and_recheck() {
+    let t = new_llm_app(FakeMode::ReviewSkip).await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+    assert!(!contains(&names, "warning"), "unexpected warning: {names:?}");
+
+    // skip 决策不创建修复任务（只保留 4 个计划任务）。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    let tasks = parse_json(&body);
+    let task_list = tasks.as_array().unwrap();
+    assert_eq!(task_list.len(), 4, "skip 决策不应创建修复任务: {tasks}");
+    assert!(
+        task_list
+            .iter()
+            .all(|t| t["title"].as_str() != Some("修复评审问题并复检")),
+        "skip 决策不应出现修复任务: {tasks}"
+    );
+
+    // 不产生修复 / 复检指派卡片。
+    let recheck_assignment = frames.iter().any(|f| {
+        f.event.as_deref() == Some("assignment_update")
+            && matches!(
+                f.data["assignment"]["title"].as_str(),
+                Some("修复评审问题") | Some("复检修复结果")
+            )
+    });
+    assert!(
+        !recheck_assignment,
+        "skip 决策不应发出修复 / 复检指派: {names:?}"
+    );
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let list = messages.as_array().unwrap();
+    assert!(
+        list.iter().all(|m| !matches!(
+            m["assignment"]["title"].as_str(),
+            Some("修复评审问题") | Some("复检修复结果")
+        )),
+        "skip 决策不应持久化修复 / 复检指派: {messages}"
+    );
+
+    // 评审后决策为内部工具循环：不创建可见消息、不落库 / 不流式输出原始决策 JSON。
+    let raw_decision_msgs: Vec<&Value> = list
+        .iter()
+        .filter(|m| m["content"].as_str().unwrap_or("").contains("\"action\""))
+        .collect();
+    assert!(
+        raw_decision_msgs.is_empty(),
+        "raw review decision JSON must not be persisted as a message: {raw_decision_msgs:?}"
+    );
+    let streamed_text: String = frames
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.event.as_deref(),
+                Some("message_delta") | Some("message_start")
+            )
+        })
+        .filter_map(|f| {
+            f.data["delta"]
+                .as_str()
+                .or_else(|| f.data["message"]["content"].as_str())
+        })
+        .collect();
+    assert!(
+        !streamed_text.contains("\"action\""),
+        "raw review decision JSON must not be streamed: {streamed_text}"
+    );
+    // 仅保留澄清消息与主控拆解消息，不额外创建决策气泡。
+    let lead_normal = list
+        .iter()
+        .filter(|m| m["role"] == "agent" && m["agent_id"] == "lead" && m["kind"] == "normal")
+        .count();
+    assert_eq!(
+        lead_normal, 2,
+        "review decision must not create a visible lead message: {messages}"
+    );
+}
+
+#[tokio::test]
+async fn review_decision_invalid_json_warns_and_defaults_to_fix() {
+    let t = new_llm_app(FakeMode::ReviewInvalidJson).await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+    assert!(contains(&names, "warning"), "expected warning: {names:?}");
+    let warning = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("warning"))
+        .expect("warning frame");
+    assert!(
+        warning.data["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("评审后修复决策"),
+        "warning should explain review decision fallback: {}",
+        warning.data
+    );
+
+    // 解析失败按默认修复继续：5 个任务（含修复任务）与复检指派。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    let tasks = parse_json(&body);
+    let task_list = tasks.as_array().unwrap();
+    assert_eq!(task_list.len(), 5, "default fix should add fix task: {tasks}");
+    assert_eq!(task_list[4]["title"], "修复评审问题并复检");
+    assert!(frames.iter().any(|f| {
+        f.event.as_deref() == Some("assignment_update")
+            && f.data["assignment"]["title"].as_str() == Some("复检修复结果")
+            && f.data["assignment"]["to"].as_str() == Some("reviewer")
+    }));
+}
+
+#[tokio::test]
+async fn review_decision_request_declares_only_ask_user_question_and_defaults_to_fix() {
+    let (t, llm) = new_scripted_app(Box::new(move |req| {
+        let system = request_text(req, "system");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("评审决策测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return vec![text_response("可以开始拆解。")];
+        }
+        if system.contains("【评审后的修复决策】") {
+            return vec![text_response(r#"{"action":"fix","note":"按默认修复"}"#)];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&fake_plan_json())];
+        }
+        if system.contains("你当前负责产出文件") {
+            let path = first_backtick_path(&system).unwrap_or_default();
+            if path.ends_with(".py") {
+                return vec![text_response(FAKE_PYTHON)];
+            }
+            if path.ends_with(".rs") {
+                return vec![text_response("// ScriptedLlm 生成的 Rust 占位源码\n")];
+            }
+            return vec![text_response(&format!(
+                "# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"
+            ))];
+        }
+        vec![text_response("（ScriptedLlm）阶段输出完成。")]
+    }))
+    .await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+
+    // 评审决策请求携带约定阶段标记，且只声明 AskUserQuestion。
+    let requests = llm.requests();
+    let decision_requests: Vec<&CapturedRequest> = requests
+        .iter()
+        .filter(|r| r.system.contains("【评审后的修复决策】"))
+        .collect();
+    assert_eq!(
+        decision_requests.len(),
+        1,
+        "review decision request should be sent once"
+    );
+    assert_eq!(
+        decision_requests[0].tool_names,
+        vec!["AskUserQuestion".to_string()]
+    );
+    assert!(decision_requests[0]
+        .user
+        .contains("用户需求：请用 Python 写一个待办事项管理器"));
+    assert!(decision_requests[0].user.contains("评审结论："));
+    assert!(decision_requests[0].user.contains("前序产出摘要："));
+
+    // 默认 fix：保留修复任务与复检指派。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    let tasks = parse_json(&body);
+    assert_eq!(tasks.as_array().unwrap().len(), 5);
+    assert!(frames.iter().any(|f| {
+        f.event.as_deref() == Some("assignment_update")
+            && f.data["assignment"]["title"].as_str() == Some("复检修复结果")
+    }));
+
+    // 决策 JSON 仅用于内部控制流，不落库也不流式输出。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    assert!(
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| !m["content"].as_str().unwrap_or("").contains("\"action\"")),
+        "raw review decision JSON must not be persisted: {messages}"
+    );
+    let streamed_text: String = frames
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.event.as_deref(),
+                Some("message_delta") | Some("message_start")
+            )
+        })
+        .filter_map(|f| {
+            f.data["delta"]
+                .as_str()
+                .or_else(|| f.data["message"]["content"].as_str())
+        })
+        .collect();
+    assert!(
+        !streamed_text.contains("\"action\""),
+        "raw review decision JSON must not be streamed: {streamed_text}"
+    );
+}
+
+#[tokio::test]
+async fn review_decision_llm_error_finishes_message_warns_and_defaults_to_fix() {
+    let t = new_llm_app(FakeMode::ReviewError).await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+    assert!(contains(&names, "warning"), "expected warning: {names:?}");
+    let warning = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("warning"))
+        .expect("warning frame");
+    assert!(
+        warning.data["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("评审后修复决策"),
+        "warning should explain review decision fallback: {}",
+        warning.data
+    );
+
+    // 决策阶段不创建可见消息，也不落库 / 流式输出原始决策文本（失败时同样不残留 streaming 消息）。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let list = messages.as_array().unwrap();
+    let streaming: Vec<&Value> = list
+        .iter()
+        .filter(|m| m["status"].as_str() == Some("streaming"))
+        .collect();
+    assert!(
+        streaming.is_empty(),
+        "no message should remain streaming after review decision LLM failure: {streaming:?}"
+    );
+    assert!(
+        list.iter()
+            .all(|m| !m["content"].as_str().unwrap_or("").contains("\"action\"")),
+        "review decision failure must not create a decision bubble: {messages}"
+    );
+    let lead_normal = list
+        .iter()
+        .filter(|m| m["role"] == "agent" && m["agent_id"] == "lead" && m["kind"] == "normal")
+        .count();
+    assert_eq!(
+        lead_normal, 2,
+        "review decision must not create a visible lead message: {messages}"
+    );
+    let streamed_text: String = frames
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.event.as_deref(),
+                Some("message_delta") | Some("message_start")
+            )
+        })
+        .filter_map(|f| {
+            f.data["delta"]
+                .as_str()
+                .or_else(|| f.data["message"]["content"].as_str())
+        })
+        .collect();
+    assert!(
+        !streamed_text.contains("\"action\"") && !streamed_text.contains("fake review decision failure"),
+        "review decision failure must not be streamed into visible messages: {streamed_text}"
+    );
+
+    // 模型失败按默认修复继续：5 个任务（含修复任务）与复检指派。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
+    let tasks = parse_json(&body);
+    let task_list = tasks.as_array().unwrap();
+    assert_eq!(task_list.len(), 5, "default fix should add fix task: {tasks}");
+    assert_eq!(task_list[4]["title"], "修复评审问题并复检");
+    assert!(frames.iter().any(|f| {
+        f.event.as_deref() == Some("assignment_update")
+            && f.data["assignment"]["title"].as_str() == Some("复检修复结果")
+            && f.data["assignment"]["to"].as_str() == Some("reviewer")
+    }));
+}
+
+#[tokio::test]
+async fn review_decision_allows_at_most_one_ask_user_question() {
+    let args = json!({
+        "questions": [{
+            "question": "评审发现的问题是否立即修复？",
+            "header": "修复确认",
+            "multiSelect": false,
+            "options": [
+                { "label": "立即修复", "description": "安排编码 Agent 修复并复检" },
+                { "label": "暂不修复", "description": "只记录问题" }
+            ]
+        }]
+    });
+    let (t, llm) = new_scripted_app(Box::new(move |req| {
+        let system = request_text(req, "system");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("评审单次提问测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return vec![text_response("可以开始拆解。")];
+        }
+        if system.contains("【评审后的修复决策】") {
+            if has_function_response(req) {
+                return vec![text_response(r#"{"action":"fix","note":"按默认修复"}"#)];
+            }
+            let args = args.clone();
+            return vec![tool_call_response(vec![
+                ("call_review_ask_1", "AskUserQuestion", args.clone()),
+                ("call_review_ask_2", "AskUserQuestion", args),
+            ])];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&fake_plan_json())];
+        }
+        if system.contains("你当前负责产出文件") {
+            let path = first_backtick_path(&system).unwrap_or_default();
+            if path.ends_with(".py") {
+                return vec![text_response(FAKE_PYTHON)];
+            }
+            if path.ends_with(".rs") {
+                return vec![text_response("// ScriptedLlm 生成的 Rust 占位源码\n")];
+            }
+            return vec![text_response(&format!(
+                "# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"
+            ))];
+        }
+        vec![text_response("（ScriptedLlm）阶段输出完成。")]
+    }))
+    .await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+
+    let requests = llm.requests();
+    let decision_requests: Vec<&CapturedRequest> = requests
+        .iter()
+        .filter(|r| r.system.contains("【评审后的修复决策】"))
+        .collect();
+    assert_eq!(
+        decision_requests.len(),
+        2,
+        "review decision should call model again after tool results"
+    );
+    let responses = &decision_requests[1].function_responses;
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0]["ok"], true);
+    assert_eq!(responses[1]["ok"], false);
+    assert!(
+        responses[1]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("最多调用 AskUserQuestion 1 次"),
+        "unexpected limit message: {}",
+        responses[1]["output"]
+    );
+
+    let updates = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("question_update"))
+        .count();
+    assert_eq!(updates, 1, "评审后循环最多触发一次提问");
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let cards = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["kind"] == "question")
+        .count();
+    assert_eq!(cards, 1, "第二次 AskUserQuestion 被拒绝，不应创建第二张卡片");
+    // 仅提问卡片可见；决策 JSON 不落库也不流式输出。
+    assert!(
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| !m["content"].as_str().unwrap_or("").contains("\"action\"")),
+        "raw review decision JSON must not be persisted: {messages}"
+    );
+    let streamed_text: String = frames
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.event.as_deref(),
+                Some("message_delta") | Some("message_start")
+            )
+        })
+        .filter_map(|f| {
+            f.data["delta"]
+                .as_str()
+                .or_else(|| f.data["message"]["content"].as_str())
+        })
+        .collect();
+    assert!(
+        !streamed_text.contains("\"action\""),
+        "raw review decision JSON must not be streamed: {streamed_text}"
+    );
 }

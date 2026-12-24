@@ -248,6 +248,14 @@ pub fn stage_text(role_id: &str, stage: &str, prompt: &str, context: &str) -> St
             "复检通过：2 个待改进项均已关闭，本轮协作可以进入汇总（对应需求「{topic}」）。{}",
             if context.trim().is_empty() { String::new() } else { String::from("复检时重新跑了一遍 lint 并核对修复点。") }
         ),
+        "follow_up_dispatch" => format!(
+            "收到追问，这个问题由对应的子 Agent 来处理：{}",
+            excerpt(prompt, 60)
+        ),
+        "follow_up_summary" => format!(
+            "已完成追问分派的处理：{}",
+            excerpt(context, 160)
+        ),
         _ => format!("已处理「{topic}」相关任务（角色：{role_id}）。"),
     }
 }
@@ -450,6 +458,29 @@ pub fn tools_for_stage(stage: &str, prompt: &str) -> Vec<ToolSpec> {
 /// 修复轮任务的标题与说明（演示编排按默认选项「立即修复并复检」继续）。
 pub const FIX_TASK_TITLE: &str = "修复评审问题并复检";
 pub const FIX_TASK_DESCRIPTION: &str = "按评审意见统一字段命名并补充异常路径兜底，再由评审复检关闭问题。";
+
+/// 演示模式下按追问关键词推断要分派给的角色。
+///
+/// 匹配大小写不敏感，优先级为 coder → reviewer → research → writer
+/// （`方案` 同时可能出现在「调研类似方案的比较」这类追问里，故 research 先于 writer 判定）；
+/// 未命中任何关键词时返回 `None`，由调用方决定兜底策略。
+pub fn route_follow_up(prompt: &str) -> Option<&'static str> {
+    let kw = prompt.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| kw.contains(w));
+    if has(&["修改", "代码", "脚本", "运行", "测试", "报错", "bug", "实现", "修复"]) {
+        return Some("coder");
+    }
+    if has(&["评审", "风险", "检查", "改进", "复检"]) {
+        return Some("reviewer");
+    }
+    if has(&["调研", "分析", "比较", "研究"]) {
+        return Some("research");
+    }
+    if has(&["文档", "说明", "方案", "readme", "总结"]) {
+        return Some("writer");
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {
@@ -678,5 +709,19 @@ mod tests {
     fn fix_task_constants_are_non_empty() {
         assert!(!FIX_TASK_TITLE.is_empty());
         assert!(FIX_TASK_DESCRIPTION.contains("评审"));
+    }
+
+    #[test]
+    fn route_follow_up_matches_keywords_with_priority() {
+        assert_eq!(route_follow_up("请修改 scripts/todo.py 并运行测试"), Some("coder"));
+        assert_eq!(route_follow_up("帮我看看评审里的主要风险"), Some("reviewer"));
+        assert_eq!(route_follow_up("补一份 README 文档说明"), Some("writer"));
+        assert_eq!(route_follow_up("调研一下类似方案的比较"), Some("research"));
+        assert_eq!(route_follow_up("你好，继续聊聊刚才的思路"), None);
+    }
+
+    #[test]
+    fn route_follow_up_coder_wins_when_multiple_keywords_match() {
+        assert_eq!(route_follow_up("修改代码里的评审报错并测试"), Some("coder"));
     }
 }

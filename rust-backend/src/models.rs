@@ -24,8 +24,10 @@ pub struct Session {
 
 /// 与前端 `Message` 对齐。role: user | agent | system；status: streaming | done | error
 /// kind: normal | summary | dispatch | activity | question | assignment；`run_ref` 标记活动卡片所属轮次；
-/// `question` 为提问卡片（kind=question）的结构化内容，与前端 `Clarification` 一致；
-/// `assignment` 为指派卡片（kind=assignment）内容，与前端 `Assignment` 一致；
+/// `question` 为提问卡片（kind=question）的结构化内容，与前端 `Clarification` 一致
+/// （`AskUserQuestion` 多问题卡片含 `questions` / `answers`，旧单问题卡片保留 `prompt` / `options` / `selected_option_id`）；
+/// `assignment` 为指派卡片（kind=assignment）内容，与前端 `Assignment` 一致
+/// （`status`: pending | accepted | done | cancelled，追问分派被取消时标记为 `cancelled`）；
 /// `tools` 为工具调用列表（JSON 数组），与前端 `ToolCall[]` 一致；`parent_ref` 指向父消息（嵌套回复）。
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct Message {
@@ -52,7 +54,8 @@ pub struct Message {
     pub created_at: String,
 }
 
-/// 与前端 `Task` 对齐。status: pending | in_progress | done
+/// 与前端 `Task` 对齐。status: pending | in_progress | done；
+/// 追问分派被取消时任务回落为 `pending` 且 `result` 记为「已取消」（不新增 `cancelled` 任务状态）。
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct Task {
     pub id: String,
@@ -145,9 +148,11 @@ pub enum EngineEvent {
     /// 重连流中的历史事件重放结束标记（其后为实时事件）。
     ReplayComplete,
     MessageEnd { message_id: String, kind: Option<String> },
-    /// 提问卡片状态更新（已回答 / 跳过 / 自动继续），`question` 为更新后的完整 Clarification 对象。
+    /// 提问卡片状态更新（已回答 / 跳过 / 自动继续），`question` 为更新后的完整 Clarification 对象
+    /// （多问题卡片同时写入逐题 `answers`）。
     QuestionUpdate { message_id: String, question: serde_json::Value },
-    /// 指派卡片状态更新（pending → accepted → done），`assignment` 为更新后的完整 Assignment 对象。
+    /// 指派卡片状态更新（pending → accepted → done，追问分派被取消时标记为 cancelled），
+    /// `assignment` 为更新后的完整 Assignment 对象。
     AssignmentUpdate { message_id: String, assignment: serde_json::Value },
     /// 工具调用新增或状态更新（running → done / error），`tool` 为更新后的完整 ToolCall 对象。
     ToolUpdate { message_id: String, tool: serde_json::Value },

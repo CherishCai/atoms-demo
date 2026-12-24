@@ -9,17 +9,21 @@ use std::sync::{Mutex, OnceLock};
 
 use tokio::sync::oneshot;
 
+use crate::ask_user::AnswerItem;
+
 /// 用户对提问卡片的回答类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerKind {
-    /// 选择预设选项。
+    /// 选择预设选项（旧单问题卡片）。
     Option(String),
-    /// 自定义文本。
+    /// 自定义文本（旧单问题卡片）。
     Custom(String),
     /// 主动跳过。
     Skip,
     /// 倒计时结束（自动继续默认选项）。
     Expired,
+    /// 多问题卡片逐题答案。
+    Answers(Vec<AnswerItem>),
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +44,12 @@ pub fn register(question_id: &str) -> oneshot::Receiver<Answer> {
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
     map.insert(question_id.to_string(), tx);
     rx
+}
+
+/// 判断某条提问是否仍在等待作答。
+pub fn is_waiting(question_id: &str) -> bool {
+    let map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    map.contains_key(question_id)
 }
 
 /// 提交回答；返回 `false` 表示该提问不存在或已处理（超时 / 重复提交）。

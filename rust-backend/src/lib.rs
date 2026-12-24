@@ -4,9 +4,11 @@
 //! 编排（`orchestrator` / `mock` / `agents`）、协议适配（`agui`）、
 //! 沙箱（`sandbox`）、HTTP 路由（`routes`）与共享状态（`state`）。
 
+pub mod agent_history;
 pub mod agent_tools;
 pub mod agents;
 pub mod agui;
+pub mod ask_user;
 pub mod config;
 pub mod db;
 pub mod error;

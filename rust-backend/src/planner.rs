@@ -86,7 +86,7 @@ pub fn clean_file_content(raw: &str, language: &str) -> String {
 }
 
 /// 去除 JSON 外层可能存在的 ```json 围栏或前后说明文字。
-fn extract_json_object(raw: &str) -> Option<&str> {
+pub fn extract_json_object(raw: &str) -> Option<&str> {
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
     if end <= start {
@@ -324,6 +324,7 @@ pub async fn generate_deliverable_content(
     plan: &TaskPlan,
     deliverable: &Deliverable,
     context: &str,
+    agent_history: &str,
 ) -> Result<String, String> {
     let language = language_from_name(&deliverable.path);
     let is_markdown = matches!(language.as_str(), "markdown" | "text");
@@ -347,9 +348,14 @@ pub async fn generate_deliverable_content(
     } else {
         crate::mock::truncate_chars(context, 2000)
     };
+    let history_block = if agent_history.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n【你的历史工作】\n{agent_history}")
+    };
     let user = format!(
-        "用户需求：{prompt}\n\n任务标题：{}\n任务说明：{}\n文件路径：{}\n文件摘要：{}\n前序产出摘要：\n{context_block}\n\n请输出 `{}` 的完整内容。",
-        plan.title, plan.description, deliverable.path, deliverable.summary, deliverable.path
+        "用户需求：{prompt}\n\n任务标题：{}\n任务说明：{}\n文件路径：{}\n文件摘要：{}\n前序产出摘要：\n{context_block}\n\n请输出 `{}` 的完整内容。{}",
+        plan.title, plan.description, deliverable.path, deliverable.summary, deliverable.path, history_block
     );
     let request = LlmRequest::new(
         model.to_string(),
