@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 use crate::config::Config;
 use crate::error::AppError;
@@ -11,15 +11,14 @@ pub async fn init_pool(config: &Config) -> Result<SqlitePool, AppError> {
     let url = &config.database_url;
 
     // 本地文件库：确保父目录存在（sqlite::memory: 不需要）。
-    if let Some(path) = url.strip_prefix("sqlite://") {
-        if path != ":memory:" && !path.starts_with("file:") {
-            if let Some(parent) = std::path::Path::new(path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| AppError::internal(format!("create data dir: {e}")))?;
-                }
-            }
-        }
+    if let Some(path) = url.strip_prefix("sqlite://")
+        && path != ":memory:"
+        && !path.starts_with("file:")
+        && let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| AppError::internal(format!("create data dir: {e}")))?;
     }
 
     let options = SqliteConnectOptions::from_str(url)

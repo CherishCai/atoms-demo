@@ -11,7 +11,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use adk_rust::prelude::{Content, Llm, LlmRequest};
-use futures_util::StreamExt;
 
 /// 首条消息 ≤ 该词数时直接作为标题。
 pub const MAX_DIRECT_WORDS: usize = 10;
@@ -51,7 +50,9 @@ const LEADING_FILLERS: [&str; 15] = [
 const MULTI_STOPWORDS: [&str; 4] = ["一个", "一份", "这个", "那个"];
 
 /// 单字功能词：按 token 过滤。
-const STOPWORDS: [&str; 12] = ["的", "了", "和", "与", "及", "把", "被", "在", "是", "我", "你", "请"];
+const STOPWORDS: [&str; 12] = [
+    "的", "了", "和", "与", "及", "把", "被", "在", "是", "我", "你", "请",
+];
 
 const QUOTE_PAIRS: [(char, char); 12] = [
     ('「', '」'),
@@ -134,9 +135,7 @@ pub fn count_words(text: &str) -> usize {
 fn join_tokens(tokens: &[Token]) -> String {
     let mut out = String::new();
     for (i, tk) in tokens.iter().enumerate() {
-        if i == 0 {
-            out.push_str(&tk.text);
-        } else if tokens[i - 1].cjk && tk.cjk {
+        if i == 0 || (tokens[i - 1].cjk && tk.cjk) {
             out.push_str(&tk.text);
         } else {
             out.push(' ');
@@ -148,9 +147,8 @@ fn join_tokens(tokens: &[Token]) -> String {
 
 fn limit_with(text: &str, max_words: usize, max_chars: usize) -> String {
     let mut kept: Vec<Token> = Vec::new();
-    let mut words = 0usize;
     let mut len = 0usize;
-    for tk in tokenize(text) {
+    for (words, tk) in tokenize(text).into_iter().enumerate() {
         if words >= max_words {
             break;
         }
@@ -164,7 +162,6 @@ fn limit_with(text: &str, max_words: usize, max_chars: usize) -> String {
             break;
         }
         kept.push(tk);
-        words += 1;
         len += sep + tk_len;
     }
     join_tokens(&kept)
@@ -201,7 +198,21 @@ fn strip_leading_filler(text: &str) -> String {
 fn is_edge_punct(ch: char) -> bool {
     matches!(
         ch,
-        ' ' | '.' | '。' | '!' | '！' | '?' | '？' | ',' | '，' | ';' | '；' | ':' | '：' | '、' | '-' | '—'
+        ' ' | '.'
+            | '。'
+            | '!'
+            | '！'
+            | '?'
+            | '？'
+            | ','
+            | '，'
+            | ';'
+            | '；'
+            | ':'
+            | '：'
+            | '、'
+            | '-'
+            | '—'
     )
 }
 
@@ -242,7 +253,14 @@ pub fn clean_title(raw: &str) -> String {
         let before = text.clone();
         text = strip_edges(&text);
         for prefix in [
-            "标题:", "标题：", "title:", "title：", "Title:", "Title：", "TITLE:", "TITLE：",
+            "标题:",
+            "标题：",
+            "title:",
+            "title：",
+            "Title:",
+            "Title：",
+            "TITLE:",
+            "TITLE：",
         ] {
             if let Some(rest) = text.strip_prefix(prefix) {
                 text = rest.trim_start().to_string();
@@ -353,21 +371,7 @@ pub async fn summarize_with_llm(
             Content::new("user").with_text(user),
         ],
     );
-    let mut stream = client
-        .generate_content(request, false)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut acc = String::new();
-    while let Some(item) = stream.next().await {
-        let response = item.map_err(|e| e.to_string())?;
-        if let Some(content) = response.content {
-            for part in content.parts.iter() {
-                if let Some(text) = part.text() {
-                    acc.push_str(text);
-                }
-            }
-        }
-    }
+    let acc = crate::agents::collect_text_with_retry(client, request).await?;
     if acc.trim().is_empty() {
         Err("模型返回了空标题".to_string())
     } else {
@@ -390,13 +394,7 @@ pub async fn generate_title(prompt: &str, llm: Option<&Arc<dyn Llm>>, model: &st
             }
             result
         }
-        None => {
-            let result = generate_title_with(prompt, |_| async {
-                Err("LLM 未启用".to_string())
-            })
-            .await;
-            result
-        }
+        None => generate_title_with(prompt, |_| async { Err("LLM 未启用".to_string()) }).await,
     }
 }
 
@@ -408,7 +406,10 @@ mod tests {
     async fn counts_cjk_chars_and_english_words() {
         assert_eq!(count_words("帮我做一个协作工作台"), 10);
         assert_eq!(count_words("hello world from rust"), 4);
-        assert_eq!(count_words("  帮我做一个  Rust + React 的协作工作台！ "), 13);
+        assert_eq!(
+            count_words("  帮我做一个  Rust + React 的协作工作台！ "),
+            13
+        );
         assert_eq!(count_words("，。！？"), 0);
     }
 
@@ -417,13 +418,19 @@ mod tests {
         let prompt = "帮我做一个协作工作台";
         assert_eq!(count_words(prompt), 10);
         assert!(!should_summarize(prompt));
-        let result = generate_title_with(prompt, |_| async { Err::<String, String>("不应调用总结".to_string()) }).await;
+        let result = generate_title_with(prompt, |_| async {
+            Err::<String, String>("不应调用总结".to_string())
+        })
+        .await;
         assert_eq!(result.source, SOURCE_MESSAGE);
         assert_eq!(result.title, prompt);
 
         // 首尾空白与换行被规范化。
         let multiline = "  帮我做\n一个工作台  ";
-        let result = generate_title_with(multiline, |_| async { Err::<String, String>(String::new()) }).await;
+        let result = generate_title_with(multiline, |_| async {
+            Err::<String, String>(String::new())
+        })
+        .await;
         assert_eq!(result.title, "帮我做 一个工作台");
         assert_eq!(result.source, SOURCE_MESSAGE);
     }
@@ -467,7 +474,10 @@ mod tests {
         let prompt = "帮我做一个 Rust + React 的多智能体协作工作台";
         assert!(should_summarize(prompt));
 
-        let failed = generate_title_with(prompt, |_| async { Err::<String, String>("network down".to_string()) }).await;
+        let failed = generate_title_with(prompt, |_| async {
+            Err::<String, String>("network down".to_string())
+        })
+        .await;
         assert_eq!(failed.source, SOURCE_FALLBACK);
         assert_eq!(failed.title, "Rust React 多智能体协作工");
 
@@ -480,7 +490,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_prompt_yields_placeholder() {
-        let result = generate_title_with("   ", |_| async { Err::<String, String>(String::new()) }).await;
+        let result =
+            generate_title_with("   ", |_| async { Err::<String, String>(String::new()) }).await;
         assert_eq!(result.title, TITLE_PLACEHOLDER);
         assert_eq!(result.source, SOURCE_MESSAGE);
     }
@@ -504,7 +515,10 @@ mod tests {
 
     #[test]
     fn local_title_drops_fillers_and_stopwords() {
-        assert_eq!(local_title("请帮我设计一个多智能体协作工作台"), "多智能体协作工作台");
+        assert_eq!(
+            local_title("请帮我设计一个多智能体协作工作台"),
+            "多智能体协作工作台"
+        );
         assert_eq!(local_title("帮我写一个 API 文档"), "API 文档");
         // 截断不带省略号，并保持词数 / 字符数约束。
         let title = local_title("帮我做一个 Rust + React 的多智能体协作工作台");
@@ -513,4 +527,3 @@ mod tests {
         assert!(title.chars().count() <= MAX_TITLE_CHARS);
     }
 }
-

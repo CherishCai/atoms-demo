@@ -21,7 +21,14 @@ async fn insert_task(pool: &SqlitePool, id: &str, seq: i64, role: &str, title: &
         .execute(pool).await.unwrap();
 }
 
-async fn insert_reply(pool: &SqlitePool, id: &str, seq: i64, role: &str, task_id: &str, text: &str) {
+async fn insert_reply(
+    pool: &SqlitePool,
+    id: &str,
+    seq: i64,
+    role: &str,
+    task_id: &str,
+    text: &str,
+) {
     sqlx::query("INSERT INTO messages (id, session_id, seq, role, agent_id, content, status, kind, task_ref, created_at) VALUES (?, 'ses_1', ?, 'agent', ?, ?, 'done', 'normal', ?, ?)")
         .bind(id).bind(seq).bind(role).bind(text).bind(task_id).bind(TS)
         .execute(pool).await.unwrap();
@@ -56,11 +63,56 @@ async fn history_contains_only_target_role_tasks_and_messages() {
     insert_task(&pool, "tsk_c", 3, "coder", "实现脚本").await;
     insert_reply(&pool, "m_c", 4, "coder", "tsk_c", "实现 add/done").await;
     // 取消 / 中断产生的 error / streaming 部分回复以及未完成回复不注入历史。
-    insert_reply_with_status(&pool, "m_c_err", 5, "coder", Some("tsk_c"), "取消前的半截回复", "error").await;
-    insert_reply_with_status(&pool, "m_c_stream", 6, "coder", Some("tsk_c"), "仍在流式中的半截回复", "streaming").await;
-    insert_reply_with_status(&pool, "m_c_loose_err", 7, "coder", None, "未关联任务的错误回复", "error").await;
-    insert_reply_with_status(&pool, "m_c_loose_stream", 8, "coder", None, "未关联任务的流式回复", "streaming").await;
-    insert_reply_with_status(&pool, "m_c_loose_done", 9, "coder", None, "未关联任务的完成回复", "done").await;
+    insert_reply_with_status(
+        &pool,
+        "m_c_err",
+        5,
+        "coder",
+        Some("tsk_c"),
+        "取消前的半截回复",
+        "error",
+    )
+    .await;
+    insert_reply_with_status(
+        &pool,
+        "m_c_stream",
+        6,
+        "coder",
+        Some("tsk_c"),
+        "仍在流式中的半截回复",
+        "streaming",
+    )
+    .await;
+    insert_reply_with_status(
+        &pool,
+        "m_c_loose_err",
+        7,
+        "coder",
+        None,
+        "未关联任务的错误回复",
+        "error",
+    )
+    .await;
+    insert_reply_with_status(
+        &pool,
+        "m_c_loose_stream",
+        8,
+        "coder",
+        None,
+        "未关联任务的流式回复",
+        "streaming",
+    )
+    .await;
+    insert_reply_with_status(
+        &pool,
+        "m_c_loose_done",
+        9,
+        "coder",
+        None,
+        "未关联任务的完成回复",
+        "done",
+    )
+    .await;
     insert_file(&pool, "fil_c", "tsk_c", "scripts/todo.py").await;
 
     let coder = build_agent_history(&pool, &sid, "coder").await;

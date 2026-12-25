@@ -9,7 +9,7 @@
 | 模块 | 技术栈 | 位置 |
 |------|--------|------|
 | 前端 | React 18 + Vite 5 + TypeScript + Tailwind + shadcn/ui | `app/frontend/` |
-| 后端 | Rust edition 2024，adk-rust 3.0 + axum 0.8 + sqlx 0.9 / SQLite + AG-UI 1.0 | `rust-backend/` |
+| 后端 | Rust edition 2024，adk-rust 3.1 + axum 0.8 + sqlx 0.9 / SQLite + AG-UI 1.0 | `rust-backend/` |
 | 文档 | 功能详解、验收指南、评审记录、截图 | `docs/` |
 
 ## 核心功能
@@ -86,7 +86,7 @@
 
 ### 前置要求
 
-- **Rust 1.95+**（`edition = "2024"`，`adk-rust 3.0.0` 要求 `rust-version = "1.95"`）；SQLite 由 `sqlx` 捆绑编译，无需单独安装。
+- **Rust 1.95+**（`edition = "2024"`，`adk-rust 3.1.0` 要求 `rust-version = "1.95"`）；SQLite 由 `sqlx` 捆绑编译，无需单独安装。
 - **Node.js 20+** 与 **pnpm**。
 - 可选：**podman** 或 **docker**，并提前拉取镜像 `rust:1-bookworm` 与 `node:24-bookworm`（真实容器运行与终端需要；前端需求会话使用后者，未拉取时回退默认镜像）。
 
@@ -100,7 +100,7 @@ cargo run                 # 首次会拉取依赖并编译
 
 - 默认监听 `http://127.0.0.1:8080`；健康检查：`curl http://127.0.0.1:8080/api/health`（返回 `llm_mode: "mock" | "llm"`、`sandbox_runtime` 等）。
 - **直接托管前端**：前端执行 `pnpm run build` 后，若 `../app/frontend/dist/index.html` 存在，后端会自动托管前端构建产物：`GET /` 返回页面、前端路由回退 `index.html`、`/api/*` 保持 REST / SSE，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可指定其他目录（默认 `../app/frontend/dist`，从仓库根目录启动时也兼容 `app/frontend/dist`）；找不到 `index.html` 时 `GET /` 退回服务信息 JSON。
-- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0006`）。
+- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0008`）。
 - 生产构建：`cargo build --release && ./target/release/multiagent-backend`。
 - 完整环境变量见 `rust-backend/.env.example` 与 `rust-backend/README.md`。
 

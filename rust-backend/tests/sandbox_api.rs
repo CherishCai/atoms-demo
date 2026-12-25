@@ -15,7 +15,11 @@ use serde_json::json;
 async fn setup_session_with_file(app: &axum::Router, file_body: serde_json::Value) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "沙箱项目" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "沙箱项目" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -23,7 +27,11 @@ async fn setup_session_with_file(app: &axum::Router, file_body: serde_json::Valu
 
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/sessions", &json!({ "project_id": pid, "title": "沙箱测试" })),
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": pid, "title": "沙箱测试" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -32,7 +40,11 @@ async fn setup_session_with_file(app: &axum::Router, file_body: serde_json::Valu
     if !file_body.is_null() {
         let (status, _, body) = send(
             app,
-            req_json(Method::POST, &format!("/api/sessions/{sid}/files"), &file_body),
+            req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/files"),
+                &file_body,
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
@@ -44,14 +56,22 @@ async fn setup_session_with_file(app: &axum::Router, file_body: serde_json::Valu
 async fn setup_session(app: &axum::Router) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "沙箱项目" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "沙箱项目" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let pid = str_field(&parse_json(&body), "id");
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/sessions", &json!({ "project_id": pid, "title": "终端测试" })),
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": pid, "title": "终端测试" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -74,7 +94,11 @@ async fn run_artifact_streams_simulated_output_and_records_run() {
     // 缺省命令按文件类型推导（.rs → rustc …），运行后落到 run_records。
     let (status, headers, body) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/run"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -86,7 +110,7 @@ async fn run_artifact_streams_simulated_output_and_records_run() {
             .contains("text/event-stream")
     );
 
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     assert!(!frames.is_empty());
     let names = agui_custom_names(&frames);
     assert_eq!(names.first().unwrap(), "run_started");
@@ -134,7 +158,12 @@ async fn run_artifact_streams_simulated_output_and_records_run() {
     assert_eq!(list[0]["status"], "success");
     assert_eq!(list[0]["runtime"], "simulated");
     assert_eq!(list[0]["exit_code"], 0);
-    assert!(list[0]["output"].as_str().unwrap().contains("sandbox check ok"));
+    assert!(
+        list[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("sandbox check ok")
+    );
     assert!(list[0]["file_id"].as_str().unwrap().starts_with("fil_"));
 }
 
@@ -158,7 +187,7 @@ async fn run_artifact_honors_custom_command_and_reports_failure() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let finished = frames
         .iter()
         .find(|f| f.data["name"] == "run_finished")
@@ -180,11 +209,15 @@ async fn run_artifact_honors_custom_command_and_reports_failure() {
     // 非 .rs 文件缺省命令：md → wc -l / head
     let (status, _, body) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/run"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let started = frames
         .iter()
         .find(|f| f.data["name"] == "run_started")
@@ -214,11 +247,18 @@ async fn run_artifact_validation_errors() {
     let empty_sid = setup_session(&t.app).await;
     let (status, _, body) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{empty_sid}/run"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{empty_sid}/run"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(parse_json(&body)["error"]["message"], "session has no deliverable file to run");
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "session has no deliverable file to run"
+    );
 
     // file_id 不属于该会话 → 404
     let sid = setup_session_with_file(
@@ -236,7 +276,12 @@ async fn run_artifact_validation_errors() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(parse_json(&body)["error"]["message"].as_str().unwrap().contains("fil_missing"));
+    assert!(
+        parse_json(&body)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fil_missing")
+    );
 
     // 命令过长（> 400 字符）→ 400
     let long = "echo ".to_string() + &"x".repeat(401);
@@ -280,7 +325,7 @@ async fn terminal_streams_output_and_done_frame() {
             .contains("text/event-stream")
     );
 
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let names = agui_custom_names(&frames);
     assert!(contains(&names, "terminal_output"));
     assert_eq!(names.last().unwrap(), "terminal_done");
@@ -316,7 +361,7 @@ async fn terminal_streams_output_and_done_frame() {
         ),
     )
     .await;
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let done = frames.last().unwrap();
     assert_eq!(done.data["name"], "terminal_done");
     assert_eq!(done.data["value"]["exitCode"], 1);
@@ -339,7 +384,7 @@ async fn terminal_accepts_quoted_regex_pipes_and_env_prefix() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let done = frames
         .iter()
         .find(|f| f.data["name"] == "terminal_done")
@@ -358,10 +403,12 @@ async fn terminal_accepts_quoted_regex_pipes_and_env_prefix() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
-    assert!(frames
-        .iter()
-        .any(|f| f.data["name"] == "terminal_done" && f.data["value"]["exitCode"] == 0));
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.data["name"] == "terminal_done" && f.data["value"]["exitCode"] == 0)
+    );
 }
 
 #[tokio::test]
@@ -406,7 +453,10 @@ async fn terminal_rejects_invalid_commands_and_unknown_session() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(parse_json(&body)["error"]["message"], "该命令被沙箱安全策略禁止");
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "该命令被沙箱安全策略禁止"
+    );
 
     // 不在白名单 → 400（含命令名）
     let (status, _, body) = send(
@@ -419,7 +469,10 @@ async fn terminal_rejects_invalid_commands_and_unknown_session() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let msg = parse_json(&body)["error"]["message"].as_str().unwrap().to_string();
+    let msg = parse_json(&body)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(msg.contains("`curl`"), "unexpected message: {msg}");
     assert!(msg.contains("不在白名单内"));
 
@@ -434,7 +487,10 @@ async fn terminal_rejects_invalid_commands_and_unknown_session() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(parse_json(&body)["error"]["message"], "命令过长（最多 400 字符）");
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "命令过长（最多 400 字符）"
+    );
 }
 
 #[tokio::test]
@@ -459,11 +515,15 @@ async fn run_artifact_derives_python_command_in_simulated_runtime() {
     // 未指定命令时按文件类型推导：.py → python3 '<path>'。
     let (status, _, body) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/run"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let names = agui_custom_names(&frames);
     assert_eq!(names.first().unwrap(), "run_started");
     assert_eq!(names.last().unwrap(), "run_finished");
@@ -472,7 +532,10 @@ async fn run_artifact_derives_python_command_in_simulated_runtime() {
         .iter()
         .find(|f| f.data["name"] == "run_started")
         .expect("run_started frame");
-    assert_eq!(started.data["value"]["run"]["command"], "python3 'scripts/todo.py'");
+    assert_eq!(
+        started.data["value"]["run"]["command"],
+        "python3 'scripts/todo.py'"
+    );
     assert_eq!(started.data["value"]["run"]["runtime"], "simulated");
 
     let output: String = frames
@@ -480,7 +543,10 @@ async fn run_artifact_derives_python_command_in_simulated_runtime() {
         .filter(|f| f.data["name"] == "run_output")
         .filter_map(|f| f.data["value"]["delta"].as_str())
         .collect();
-    assert!(output.contains("$ python3 'scripts/todo.py'"), "unexpected output: {output}");
+    assert!(
+        output.contains("$ python3 'scripts/todo.py'"),
+        "unexpected output: {output}"
+    );
 
     let finished = frames
         .iter()
@@ -513,16 +579,20 @@ async fn run_python_artifact_in_real_container_when_enabled() {
     let pool = test_pool().await;
     let mut config = test_config();
     config.sandbox_enabled = true;
-    config.sandbox_runtime = std::env::var("SANDBOX_RUNTIME").unwrap_or_else(|_| "auto".to_string());
-    config.sandbox_image = std::env::var("SANDBOX_IMAGE")
-        .unwrap_or_else(|_| "rust:1-bookworm".to_string());
+    config.sandbox_runtime =
+        std::env::var("SANDBOX_RUNTIME").unwrap_or_else(|_| "auto".to_string());
+    config.sandbox_image =
+        std::env::var("SANDBOX_IMAGE").unwrap_or_else(|_| "rust:1-bookworm".to_string());
     config.sandbox_timeout_ms = 15_000;
     let unique = format!(
         "atoms-sandbox-test-{}-{}",
         std::process::id(),
         chrono::Utc::now().timestamp_millis()
     );
-    config.sandbox_workdir = std::env::temp_dir().join(unique).to_string_lossy().into_owned();
+    config.sandbox_workdir = std::env::temp_dir()
+        .join(unique)
+        .to_string_lossy()
+        .into_owned();
 
     let runtime = detect_runtime(&config).await;
     if runtime == Runtime::Simulated {
@@ -537,7 +607,10 @@ async fn run_python_artifact_in_real_container_when_enabled() {
         .map(|s| s.success())
         .unwrap_or(false);
     if !image_ok {
-        eprintln!("skip: sandbox image {} not found locally", config.sandbox_image);
+        eprintln!(
+            "skip: sandbox image {} not found locally",
+            config.sandbox_image
+        );
         return;
     }
 
@@ -555,17 +628,24 @@ async fn run_python_artifact_in_real_container_when_enabled() {
 
     let (status, _, body) = send(
         &app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/run"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
 
     let started = frames
         .iter()
         .find(|f| f.data["name"] == "run_started")
         .expect("run_started frame");
-    assert_eq!(started.data["value"]["run"]["command"], "python3 'scripts/todo.py'");
+    assert_eq!(
+        started.data["value"]["run"]["command"],
+        "python3 'scripts/todo.py'"
+    );
     assert_eq!(started.data["value"]["run"]["runtime"], runtime.as_str());
 
     let finished = frames
@@ -584,7 +664,10 @@ async fn run_python_artifact_in_real_container_when_enabled() {
         .filter(|f| f.data["name"] == "run_output")
         .filter_map(|f| f.data["value"]["delta"].as_str())
         .collect();
-    assert!(output.contains("python sandbox ok"), "unexpected output: {output}");
+    assert!(
+        output.contains("python sandbox ok"),
+        "unexpected output: {output}"
+    );
 
     // 同一镜像里的 rustc 也应可用（验证非登录 shell 保留了镜像 ENV 的 PATH）。
     let (status, _, body) = send(
@@ -597,7 +680,7 @@ async fn run_python_artifact_in_real_container_when_enabled() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let term_frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let term_frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let term_output: String = term_frames
         .iter()
         .filter(|f| f.data["name"] == "terminal_output")
@@ -611,8 +694,14 @@ async fn run_python_artifact_in_real_container_when_enabled() {
         term_done.data["value"]["exitCode"], 0,
         "toolchain check should succeed: output={term_output}"
     );
-    assert!(term_output.contains("rustc "), "rustc missing in sandbox: {term_output}");
-    assert!(term_output.contains("Python 3"), "python3 missing in sandbox: {term_output}");
+    assert!(
+        term_output.contains("rustc "),
+        "rustc missing in sandbox: {term_output}"
+    );
+    assert!(
+        term_output.contains("Python 3"),
+        "python3 missing in sandbox: {term_output}"
+    );
 
     // 删除会话会回收容器并清理运行记录；宿主挂载目录由测试自行清理。
     let (status, _, _) = send(&app, req_delete(&format!("/api/sessions/{sid}"))).await;
@@ -623,14 +712,22 @@ async fn run_python_artifact_in_real_container_when_enabled() {
 async fn create_session_with_user_message(app: &axum::Router, prompt: Option<&str>) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "镜像选择测试" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "镜像选择测试" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let pid = str_field(&parse_json(&body), "id");
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/sessions", &json!({ "project_id": pid, "title": "镜像选择" })),
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": pid, "title": "镜像选择" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -660,13 +757,15 @@ async fn session_image_selects_node_for_frontend_requirement_and_default_otherwi
     let app = build_app(state);
 
     // 前端需求（首条用户消息命中前端关键词）→ Node 镜像。
-    let frontend_sid = create_session_with_user_message(&app, Some("帮我写一个 React 前端页面")).await;
+    let frontend_sid =
+        create_session_with_user_message(&app, Some("帮我写一个 React 前端页面")).await;
     assert_eq!(
         sandbox::resolve_session_image(&pool, &config, &frontend_sid).await,
         "node:24-bookworm"
     );
     // 其它需求 → 默认镜像。
-    let python_sid = create_session_with_user_message(&app, Some("写一个 Python 数据分析脚本")).await;
+    let python_sid =
+        create_session_with_user_message(&app, Some("写一个 Python 数据分析脚本")).await;
     assert_eq!(
         sandbox::resolve_session_image(&pool, &config, &python_sid).await,
         "rust:1-bookworm"

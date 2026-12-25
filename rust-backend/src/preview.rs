@@ -155,10 +155,18 @@ fn finish(config: &Config, session_id: &str, status: PreviewStatus) -> PreviewSt
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewPlan {
     /// 会话包含带 `build` 脚本的 `package.json` 与 `index.html`，按项目自身配置构建。
-    Project { root: String, package_path: String },
+    Project {
+        root: String,
+        package_path: String,
+    },
     /// 单个 React 组件文件，套用内置 Vite + React 模板构建。
-    React { source_path: String, source_content: String },
-    Static { entry: String },
+    React {
+        source_path: String,
+        source_content: String,
+    },
+    Static {
+        entry: String,
+    },
 }
 
 fn ext_is(path: &str, ext: &str) -> bool {
@@ -171,7 +179,10 @@ fn ext_is(path: &str, ext: &str) -> bool {
 
 fn looks_like_react(content: &str) -> bool {
     let lower = content.to_lowercase();
-    lower.contains("react") || lower.contains("jsx") || lower.contains("createroot") || lower.contains("reactdom")
+    lower.contains("react")
+        || lower.contains("jsx")
+        || lower.contains("createroot")
+        || lower.contains("reactdom")
 }
 
 fn pick_component(files: &[(String, String)]) -> Option<(String, String)> {
@@ -272,8 +283,10 @@ pub fn choose_plan(files: &[(String, String)]) -> Option<PreviewPlan> {
             source_content,
         });
     }
-    let mut htmls: Vec<&(String, String)> =
-        normalized.iter().filter(|(p, _)| ext_is(p, "html")).collect();
+    let mut htmls: Vec<&(String, String)> = normalized
+        .iter()
+        .filter(|(p, _)| ext_is(p, "html"))
+        .collect();
     if htmls.is_empty() {
         return None;
     }
@@ -358,14 +371,22 @@ fn find_component_name(content: &str) -> Option<String> {
     let mut candidate = None;
     for line in content.lines() {
         let line = line.trim_start();
-        let rest = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let rest = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
         for keyword in ["function ", "const ", "class "] {
             if let Some(after) = rest.strip_prefix(keyword) {
                 let name: String = after
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
                     .collect();
-                if name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                if name
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false)
+                {
                     candidate = Some(name);
                 }
             }
@@ -438,7 +459,10 @@ pub fn react_project_files(source_content: &str) -> HashMap<String, String> {
     files.insert("src/main.tsx".to_string(), MAIN_TSX.to_string());
     files.insert("src/index.css".to_string(), BASE_CSS.to_string());
     files.insert("src/App.tsx".to_string(), APP_SHIM.to_string());
-    files.insert("src/GeneratedApp.tsx".to_string(), ensure_default_export(source_content));
+    files.insert(
+        "src/GeneratedApp.tsx".to_string(),
+        ensure_default_export(source_content),
+    );
     for spec in css_imports(source_content) {
         if let Some(rel) = normalize_rel("src", &spec) {
             files.entry(rel).or_insert_with(String::new);
@@ -470,10 +494,7 @@ fn truncate_log(log: &str) -> String {
     if count <= LOG_TAIL_CHARS {
         return log.to_string();
     }
-    let tail: String = log
-        .chars()
-        .skip(count - LOG_TAIL_CHARS)
-        .collect();
+    let tail: String = log.chars().skip(count - LOG_TAIL_CHARS).collect();
     format!("…（日志已截断，仅显示末尾 {LOG_TAIL_CHARS} 字符）\n{tail}")
 }
 
@@ -582,20 +603,19 @@ fn is_vite_project(files: &[(String, String)], root: &str, package_path: &str) -
     if let Some((_, content)) = files
         .iter()
         .find(|(path, _)| sandbox::sandbox_rel_path(path) == package_path)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(content)
     {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(content) {
-            let has_dep = ["dependencies", "devDependencies"].iter().any(|key| {
-                value.get(*key).and_then(|deps| deps.get("vite")).is_some()
-            });
-            let has_script = value
-                .get("scripts")
-                .and_then(|scripts| scripts.get("build"))
-                .and_then(|build| build.as_str())
-                .map(|build| build.contains("vite"))
-                .unwrap_or(false);
-            if has_dep || has_script {
-                return true;
-            }
+        let has_dep = ["dependencies", "devDependencies"]
+            .iter()
+            .any(|key| value.get(*key).and_then(|deps| deps.get("vite")).is_some());
+        let has_script = value
+            .get("scripts")
+            .and_then(|scripts| scripts.get("build"))
+            .and_then(|build| build.as_str())
+            .map(|build| build.contains("vite"))
+            .unwrap_or(false);
+        if has_dep || has_script {
+            return true;
         }
     }
     let prefix = if root.is_empty() {
@@ -649,7 +669,8 @@ pub async fn build_preview(
                         std::fs::create_dir_all(parent)
                             .map_err(|e| format!("创建预览文件目录失败：{e}"))?;
                     }
-                    std::fs::write(&target, content).map_err(|e| format!("写入预览文件失败：{e}"))?;
+                    std::fs::write(&target, content)
+                        .map_err(|e| format!("写入预览文件失败：{e}"))?;
                 }
                 if !dir.join(&entry).is_file() {
                     return Err(format!("入口文件不存在：{entry}"));
@@ -703,19 +724,20 @@ pub async fn build_preview(
                 "cd {} && npm install --no-audit --no-fund --prefer-offline && npm run build",
                 shell_quote(&container_dir)
             );
-            let (mut log, mut exit_code) =
-                match build_in_preview_container(config, runtime, session_id, files, image, &command)
-                    .await
-                {
-                    Ok(value) => value,
-                    Err(err) => {
-                        return finish(
-                            config,
-                            session_id,
-                            PreviewStatus::failed(session_id, rt, err, String::new()),
-                        );
-                    }
-                };
+            let (mut log, mut exit_code) = match build_in_preview_container(
+                config, runtime, session_id, files, image, &command,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    return finish(
+                        config,
+                        session_id,
+                        PreviewStatus::failed(session_id, rt, err, String::new()),
+                    );
+                }
+            };
             // 生成项目的 build 脚本常包含 tsc --noEmit；类型检查失败但 Vite 可正常打包时回退到直接 vite build。
             if exit_code != 0 && is_vite_project(files, &root, &package_path) {
                 let retry = format!(
@@ -799,19 +821,20 @@ pub async fn build_preview(
             }
             // 容器内 NPM_CONFIG_CACHE 指向共享挂载 /npm-cache；prefer-offline 优先命中缓存，减少重复下载。
             let command = "cd '/workspace/.preview/app' && npm install --no-audit --no-fund --prefer-offline && npm run build";
-            let (log, exit_code) =
-                match build_in_preview_container(config, runtime, session_id, files, image, command)
-                    .await
-                {
-                    Ok(value) => value,
-                    Err(err) => {
-                        return finish(
-                            config,
-                            session_id,
-                            PreviewStatus::failed(session_id, rt, err, String::new()),
-                        );
-                    }
-                };
+            let (log, exit_code) = match build_in_preview_container(
+                config, runtime, session_id, files, image, command,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    return finish(
+                        config,
+                        session_id,
+                        PreviewStatus::failed(session_id, rt, err, String::new()),
+                    );
+                }
+            };
             let log = truncate_log(&log);
             if exit_code != 0 {
                 let error = format!("预览构建失败（退出码 {exit_code}）");
@@ -835,9 +858,7 @@ pub async fn build_preview(
                 );
             }
             let entry = "index.html";
-            let log = format!(
-                "[preview] {source_path} → React 模板（vite build 完成）\n{log}"
-            );
+            let log = format!("[preview] {source_path} → React 模板（vite build 完成）\n{log}");
             let mut status = PreviewStatus::ready(session_id, rt, "react", entry, log);
             status.out_dir = Some("app/dist".to_string());
             finish(config, session_id, status)
@@ -864,10 +885,9 @@ fn find_html_entry(dir: &Path) -> Option<String> {
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("html"))
                 .unwrap_or(false)
+                && let Ok(rel) = path.strip_prefix(root)
             {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    found.push(rel.to_string_lossy().replace('\\', "/"));
-                }
+                found.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }
@@ -889,15 +909,13 @@ pub fn asset_for(config: &Config, session_id: &str) -> Option<PreviewAsset> {
         .as_ref()
         .and_then(|meta| meta.out_dir.as_deref())
         .filter(|out_dir| !out_dir.is_empty())
+        && let Some(dir) = resolve_relative_path(&root_dir, out_dir)
+        && dir.join("index.html").is_file()
     {
-        if let Some(dir) = resolve_relative_path(&root_dir, out_dir) {
-            if dir.join("index.html").is_file() {
-                return Some(PreviewAsset {
-                    root: dir,
-                    entry: "index.html".to_string(),
-                });
-            }
-        }
+        return Some(PreviewAsset {
+            root: dir,
+            entry: "index.html".to_string(),
+        });
     }
     let dist = react_dist_dir(config, session_id);
     if dist.join("index.html").is_file() {
@@ -1026,7 +1044,10 @@ mod tests {
         let files = pairs(&[
             ("docs/设计.md", "# 设计"),
             ("web/index.html", "<!doctype html><div id=root></div>"),
-            ("app/App.tsx", "export default function App() { return <div>hi</div>; }"),
+            (
+                "app/App.tsx",
+                "export default function App() { return <div>hi</div>; }",
+            ),
         ]);
         match choose_plan(&files).expect("plan") {
             PreviewPlan::React { source_path, .. } => assert_eq!(source_path, "app/App.tsx"),
@@ -1049,7 +1070,10 @@ mod tests {
         let root_project = pairs(&[
             ("package.json", r#"{"scripts":{"build":"vite build"}}"#),
             ("index.html", "<!doctype html><div id=\"root\"></div>"),
-            ("src/App.tsx", "export default function App() { return <div/>; }"),
+            (
+                "src/App.tsx",
+                "export default function App() { return <div/>; }",
+            ),
         ]);
         assert_eq!(
             choose_plan(&root_project),
@@ -1061,7 +1085,10 @@ mod tests {
         let nested_project = pairs(&[
             ("web/package.json", r#"{"scripts":{"build":"vite build"}}"#),
             ("web/index.html", "<!doctype html>"),
-            ("src/App.tsx", "export default function App() { return <div/>; }"),
+            (
+                "src/App.tsx",
+                "export default function App() { return <div/>; }",
+            ),
         ]);
         assert_eq!(
             choose_plan(&nested_project),
@@ -1073,14 +1100,26 @@ mod tests {
         // 没有 build 脚本或缺少 index.html 时退回单组件模板。
         let no_build = pairs(&[
             ("package.json", r#"{"name":"no-build"}"#),
-            ("src/App.tsx", "export default function App() { return <div/>; }"),
+            (
+                "src/App.tsx",
+                "export default function App() { return <div/>; }",
+            ),
         ]);
-        assert!(matches!(choose_plan(&no_build), Some(PreviewPlan::React { .. })));
+        assert!(matches!(
+            choose_plan(&no_build),
+            Some(PreviewPlan::React { .. })
+        ));
         let no_index = pairs(&[
             ("package.json", r#"{"scripts":{"build":"vite build"}}"#),
-            ("src/App.tsx", "export default function App() { return <div/>; }"),
+            (
+                "src/App.tsx",
+                "export default function App() { return <div/>; }",
+            ),
         ]);
-        assert!(matches!(choose_plan(&no_index), Some(PreviewPlan::React { .. })));
+        assert!(matches!(
+            choose_plan(&no_index),
+            Some(PreviewPlan::React { .. })
+        ));
     }
 
     #[test]
@@ -1089,10 +1128,7 @@ mod tests {
         assert!(is_vite_project(&dep, "", "package.json"));
         let config = pairs(&[("web/vite.config.ts", "export default {};")]);
         assert!(is_vite_project(&config, "web", "web/package.json"));
-        let plain = pairs(&[(
-            "package.json",
-            r#"{"scripts":{"build":"node build.js"}}"#,
-        )]);
+        let plain = pairs(&[("package.json", r#"{"scripts":{"build":"node build.js"}}"#)]);
         assert!(!is_vite_project(&plain, "", "package.json"));
     }
 
@@ -1100,7 +1136,10 @@ mod tests {
     fn choose_plan_prefers_app_and_default_export_and_detects_js_react() {
         let files = pairs(&[
             ("src/Todo.tsx", "function Todo() { return <ul/>; }"),
-            ("src/App.tsx", "export default function App() { return <main/>; }"),
+            (
+                "src/App.tsx",
+                "export default function App() { return <main/>; }",
+            ),
         ]);
         match choose_plan(&files).expect("plan") {
             PreviewPlan::React { source_path, .. } => assert_eq!(source_path, "src/App.tsx"),
@@ -1116,7 +1155,10 @@ mod tests {
 
     #[test]
     fn ensure_default_export_handles_missing_default_and_named_components() {
-        assert!(ensure_default_export("export default function App() { return <div/>; }").contains("export default"));
+        assert!(
+            ensure_default_export("export default function App() { return <div/>; }")
+                .contains("export default")
+        );
         let named = ensure_default_export("export function Widget() { return <div/>; }");
         assert!(named.contains("export default Widget;"));
         let fallback = ensure_default_export("console.log('not a component');");

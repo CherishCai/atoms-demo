@@ -71,14 +71,18 @@ async fn main() {
         None
     };
     if llm.is_none() {
-        tracing::info!("多智能体编排：内置演示编排（5 个角色：主控调度 / 调研 / 写作 / 编码 / 评审）");
+        tracing::info!(
+            "多智能体编排：内置演示编排（5 个角色：主控调度 / 调研 / 写作 / 编码 / 评审）"
+        );
     }
 
     // 容器沙箱运行时检测：优先 podman，回退 docker；都不可用时回退「模拟运行」。
     let sandbox_runtime = sandbox::detect_runtime(&config).await;
     match sandbox_runtime {
         sandbox::Runtime::Simulated => {
-            tracing::warn!("沙箱运行时不可用（podman / docker 均未检测到），运行与终端将使用模拟模式");
+            tracing::warn!(
+                "沙箱运行时不可用（podman / docker 均未检测到），运行与终端将使用模拟模式"
+            );
         }
         rt => {
             tracing::info!(

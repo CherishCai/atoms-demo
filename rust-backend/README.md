@@ -10,7 +10,7 @@
 
 | 项目 | 要求 |
 |------|------|
-| Rust | **1.95+**（`edition = "2024"` 本身要求 1.85+，但 `adk-rust 3.0.0` 声明 `rust-version = "1.95"`，因此整体以 1.95 为准）；未安装可用 `rustup update stable` |
+| Rust | **1.95+**（`edition = "2024"` 本身要求 1.85+，但 `adk-rust 3.1.0` 声明 `rust-version = "1.95"`，因此整体以 1.95 为准）；未安装可用 `rustup update stable` |
 | SQLite | 无需单独安装，`sqlx` 的 `sqlite` 特性默认捆绑编译 SQLite |
 | 网络 | 仅真实模型模式需要访问 `LLM_BASE_URL` |
 
@@ -18,7 +18,7 @@
 
 | 依赖 | `Cargo.toml` 约束 | 选用版本 | 说明 |
 |------|------------------|----------|------|
-| `adk-rust` | `3.0.0`，`features = ["openai"]` | 3.0.0 | 启用 `openai` 特性使用 `OpenAICompatible` 客户端 |
+| `adk-rust` | `3.1.0`，`features = ["openai"]` | 3.1.0 | 启用 `openai` 特性使用 `OpenAICompatible` 客户端 |
 | `axum` | `0.8` | 0.8.9 | 路由路径参数改为 `/{id}` 语法（axum 0.8 起不再使用 `:id`） |
 | `sqlx` | `0.9` | 0.9.1 | `runtime-tokio` + `sqlite`（含 bundled）+ `migrate` + `chrono` + `json`（`Message` 的 `question/assignment/tools` 使用 `#[sqlx(json(nullable))]`） |
 | `tokio` | `1` | 1.55.0 | `features = ["full"]` |
@@ -29,7 +29,7 @@
 | `chrono` | `0.4` | 0.4.46 | `serde` |
 | `async-stream` | `0.3` | 0.3.6 | SSE 事件流 |
 | `futures-util` | `0.3` | 0.3.34 | 流遍历 |
-| `ag-ui` | `1.0`，`features = ["axum"]` | 1.0.0 | AG-UI 1.0 协议 SDK（`ag_ui::Event`、`SseFormatter`、`ag_ui::axum::SseResponse`，自带 axum 0.8 集成）；`adk-rust 3.0.0` 无 AG-UI 能力，故协议层使用此独立 crate |
+| `ag-ui` | `1.0`，`features = ["axum"]` | 1.0.0 | AG-UI 1.0 协议 SDK（`ag_ui::Event`、`SseFormatter`、`ag_ui::axum::SseResponse`，自带 axum 0.8 集成）；`adk-rust 3.1.0` 无 AG-UI 能力，故协议层使用此独立 crate |
 | `dotenvy` | `0.15` | 0.15.7 | 读取 `.env` |
 | `tracing` | `0.1` | 0.1.45 | |
 | `tracing-subscriber` | `0.3` | 0.3.24 | `env-filter` |
@@ -48,7 +48,9 @@ rust-backend/
 │   ├── 0003_message_question.sql  # messages.question（提问卡片 JSON）
 │   ├── 0004_message_nested.sql    # messages.assignment / tools / parent_ref（指派卡片、工具调用、嵌套回复）
 │   ├── 0005_file_streaming.sql    # file_artifacts.agent_id / status（文件流式产出）
-│   └── 0006_run_records.sql       # run_records（沙箱运行记录：命令、状态、输出、退出码、容器 id）
+│   ├── 0006_run_records.sql       # run_records（沙箱运行记录：命令、状态、输出、退出码、容器 id）
+│   ├── 0007_message_segments.sql  # messages.segments（思考 / 消息 / 工具的有序过程分段）
+│   └── 0008_message_seq_unique.sql # messages(session_id, seq) 唯一索引
 ├── docs/API.md                    # 接口清单与 curl 示例
 └── src/
     ├── main.rs                    # 入口：配置、CORS、路由、优雅退出、模式切换、沙箱运行时检测
@@ -215,7 +217,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 ### 切换到真实模型（adk-rust OpenAI 兼容接口）
 
-`src/agents.rs` 使用 adk-rust 3.0.0 的 `OpenAICompatible`（`openai` 特性）：
+`src/agents.rs` 使用 adk-rust 3.1.0 的 `OpenAICompatible`（`openai` 特性）：
 
 ```rust
 use adk_rust::prelude::{Content, Llm, LlmRequest, OpenAICompatible, OpenAICompatibleConfig};
@@ -260,7 +262,7 @@ LLM_PROVIDER_NAME=openai-compatible
 - **联动**：`stream_file` 按路径扩展名推断语言（`python` / `rust` / `typescript` / `markdown` 等）；`adapt_tool_specs` 把工具调用中的读写目标替换为计划里的实际路径，检查命令按语言切换（`.py` → `python3 -m py_compile '<path>'`，`.js` → `node --check '<path>'`）。
 - **实测**：`deepseek-v4.1-flash` 对接下，Python 需求生成 `todo_cli.py`、`scripts/sales_stats.py` 与 `docs/*.md` 并在 Podman 容器内运行通过。
 
-已验证的 API 用法（来自 adk-rust 3.0.0 源码）：`OpenAICompatibleConfig::new(api_key, model)` 为 builder 风格，提供 `.with_provider_name` / `.with_base_url` / `.with_organization` 等；`OpenAICompatible::new(config) -> Result<Self, AdkError>`；`Llm::generate_content(&self, LlmRequest, stream: bool) -> Result<LlmResponseStream>`；请求体为 `LlmRequest::new(model, Vec<Content>)`，消息内容用 `Content::new("system" | "user").with_text(...)` 构造；流式响应为 `LlmResponse { content: Option<Content>, partial, turn_complete, .. }`，文本通过 `Part::text()` 读取。
+已验证的 API 用法（来自 adk-rust 3.1.0 源码）：`OpenAICompatibleConfig::new(api_key, model)` 为 builder 风格，提供 `.with_provider_name` / `.with_base_url` / `.with_organization` 等；`OpenAICompatible::new(config) -> Result<Self, AdkError>`；`Llm::generate_content(&self, LlmRequest, stream: bool) -> Result<LlmResponseStream>`；请求体为 `LlmRequest::new(model, Vec<Content>)`，消息内容用 `Content::new("system" | "user").with_text(...)` 构造；流式响应为 `LlmResponse { content: Option<Content>, partial, turn_complete, .. }`，文本通过 `Part::text()` 读取。
 
 ## AG-UI 协议对接
 
@@ -287,7 +289,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 顺序保证：每个 run 以 `RUN_STARTED` 开场、以 `RUN_FINISHED` / `RUN_ERROR` 结束；`TOOL_CALL_START` 前先关闭已打开的文本消息；结束前补发所有未关闭项的 `*_END` / `STEP_FINISHED`。
 
-**关于 `adk-rust`**：已核对本地 `adk-rust 3.0.0` 源码与 crates.io 特性列表（`adk-rust` / `adk-server` / `adk-core`），**均未发现 AG-UI 特性或模块**（只有 A2A、MCP、webhook 等；crates.io 上的 `adk-ui` 是 Agent 绘制 UI 的图表目录，不是 AG-UI 协议）。因此协议层采用 crates.io 上独立的 Rust SDK `ag-ui 1.0.0`（lib 名 `ag_ui`），其 `axum` 特性恰好依赖 axum 0.8。集成方式：`AgUiInput` 提取 `RunAgentInput`（内置 `400/413/415/406` 校验），`SseResponse::negotiate` 协商后 `stream(事件流)` 输出（axum 自带 `Sse` 帧封装 + 15 秒 keep-alive）。完整映射表、`RunAgentInput` 示例与 curl 输出见 [`docs/API.md`](docs/API.md) 的「AG-UI 协议端点」章节。旧的 `POST /api/sessions/{id}/stream`（`event:` + `EngineEvent`）保留兼容。
+**关于 `adk-rust`**：已核对本地 `adk-rust 3.1.0` 源码与 crates.io 特性列表（`adk-rust` / `adk-server` / `adk-core`），**均未发现 AG-UI 特性或模块**（只有 A2A、MCP、webhook 等；crates.io 上的 `adk-ui` 是 Agent 绘制 UI 的图表目录，不是 AG-UI 协议）。因此协议层采用 crates.io 上独立的 Rust SDK `ag-ui 1.0.0`（lib 名 `ag_ui`），其 `axum` 特性恰好依赖 axum 0.8。集成方式：`AgUiInput` 提取 `RunAgentInput`（内置 `400/413/415/406` 校验），`SseResponse::negotiate` 协商后 `stream(事件流)` 输出（axum 自带 `Sse` 帧封装 + 15 秒 keep-alive）。完整映射表、`RunAgentInput` 示例与 curl 输出见 [`docs/API.md`](docs/API.md) 的「AG-UI 协议端点」章节。旧的 `POST /api/sessions/{id}/stream`（`event:` + `EngineEvent`）保留兼容。
 
 ## 容器沙箱（运行 / 终端）
 
@@ -302,7 +304,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 **adk-rust 能力核实**
 
-- `adk-rust 3.0.0` 的 `full` 特性档包含 `sandbox` / `code` / `code-tools`，其中 `adk-code 3.0.0` 的 `docker` 特性依赖 `bollard ^0.18`（另有 `embedded-js` / `embedded-python` / `vertex-sandbox`）；没有独立的 `terminal` feature，终端能力属于 `harness` / `harness-kernel` 的 sandboxed shell。
+- `adk-rust 3.1.0` 的 `full` 特性档包含 `sandbox` / `code` / `code-tools`，其中 `adk-code 3.0.0` 的 `docker` 特性依赖 `bollard ^0.18`（另有 `embedded-js` / `embedded-python` / `vertex-sandbox`）；没有独立的 `terminal` feature，终端能力属于 `harness` / `harness-kernel` 的 sandboxed shell。
 - 当前工程只启用 `openai` 特性，该层没有面向「会话级容器 + 交互式终端」的稳定 API 文档，因此 `src/sandbox.rs` 直接用 `tokio::process::Command` 封装 podman / docker CLI，**零新依赖**。后续若想改用 Rust 原生 Docker API，可引入 `bollard`（最新 `0.22.0`）替换 CLI 调用，路由与事件协议不变。
 
 **隔离与限制**
@@ -326,8 +328,8 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 ## 数据表
 
-见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`：
-`projects`、`sessions`、`messages`（含 `kind`、`task_ref`、`run_ref`、`question`、`assignment`、`tools`、`parent_ref`）、`tasks`、`file_artifacts`（含 `agent_id`、`status`：streaming / done）、`process_steps`、`run_records`（沙箱运行记录）。
+见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`、`0007_message_segments.sql`、`0008_message_seq_unique.sql`：
+`projects`、`sessions`、`messages`（含 `kind`、`task_ref`、`run_ref`、`question`、`assignment`、`tools`、`parent_ref`）、`tasks`、`file_artifacts`（含 `agent_id`、`status`：streaming / done）、`process_steps`、`run_records`（沙箱运行记录）；`messages.segments` 存储思考 / 消息 / 工具的有序过程分段（JSON）。
 外键均为 `ON DELETE CASCADE`（文件到任务、运行记录到文件为 `SET NULL`），删除项目/会话会级联清理子表并回收容器。
 
 ## 接口文档

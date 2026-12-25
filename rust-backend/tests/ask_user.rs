@@ -369,7 +369,10 @@ impl ScriptedLlm {
     }
 
     fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn calls(&self) -> usize {
@@ -491,7 +494,11 @@ async fn new_scripted_app_with_delay(
 async fn setup_session_with_prior_user(app: &axum::Router) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "提问工具测试项目" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "提问工具测试项目" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -531,7 +538,7 @@ async fn stream_follow_up(app: &axum::Router, sid: &str, prompt: &str) -> Vec<Ss
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    parse_sse(&String::from_utf8(body.to_vec()).unwrap())
+    parse_sse(core::str::from_utf8(&body).unwrap())
 }
 
 fn two_question_args() -> Value {
@@ -581,7 +588,10 @@ async fn tool_loop_ask_user_question_creates_multi_question_card_and_auto_answer
     let requests = llm.requests();
     assert_eq!(requests.len(), 2);
     assert!(
-        requests[0].tool_names.iter().any(|n| n == "AskUserQuestion"),
+        requests[0]
+            .tool_names
+            .iter()
+            .any(|n| n == "AskUserQuestion"),
         "lead request must declare AskUserQuestion: {:?}",
         requests[0].tool_names
     );
@@ -593,9 +603,18 @@ async fn tool_loop_ask_user_question_creates_multi_question_card_and_auto_answer
     assert_eq!(responses[0].1["ok"], true);
     let output = responses[0].1["output"].as_str().expect("tool output text");
     assert!(output.contains("前端原型"), "missing first label: {output}");
-    assert!(output.contains("先出可交互原型"), "missing first description: {output}");
-    assert!(output.contains("设计文档"), "missing second label: {output}");
-    assert!(output.contains("架构与接口说明"), "missing second description: {output}");
+    assert!(
+        output.contains("先出可交互原型"),
+        "missing first description: {output}"
+    );
+    assert!(
+        output.contains("设计文档"),
+        "missing second label: {output}"
+    );
+    assert!(
+        output.contains("架构与接口说明"),
+        "missing second description: {output}"
+    );
 
     // SSE：question_update 携带自动按首选项回答的结果；不产生工具卡片事件。
     let names: Vec<String> = frames
@@ -839,7 +858,7 @@ async fn ask_user_question_waits_for_answers_and_feeds_them_back_to_model() {
 
     let (status, _, body) = handle.await.expect("stream task join");
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let names: Vec<String> = frames
         .iter()
         .map(|f| f.event.clone().unwrap_or_default())
@@ -1009,5 +1028,8 @@ async fn ask_user_question_is_gated_to_requests_declaring_the_tool() {
         .iter()
         .filter(|m| m["kind"] == "question")
         .count();
-    assert_eq!(cards, 0, "gated AskUserQuestion must not create question cards");
+    assert_eq!(
+        cards, 0,
+        "gated AskUserQuestion must not create question cards"
+    );
 }

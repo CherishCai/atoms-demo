@@ -138,46 +138,107 @@ pub struct AgentRole {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
-    SessionStatus { session_id: String, status: String },
+    SessionStatus {
+        session_id: String,
+        status: String,
+    },
     /// 会话标题（首条用户消息生成：≤10 词直接取消息 / 模型总结 / 本地回退）。
-    SessionTitle { session_id: String, title: String, source: String },
-    MessageStart { message: Message },
-    MessageDelta { message_id: String, delta: String },
+    SessionTitle {
+        session_id: String,
+        title: String,
+        source: String,
+    },
+    MessageStart {
+        message: Message,
+    },
+    MessageDelta {
+        message_id: String,
+        delta: String,
+    },
     /// 模型思考过程增量（思考、正文与工具卡片按事件顺序渲染）。
-    ThinkingDelta { message_id: String, delta: String },
+    ThinkingDelta {
+        message_id: String,
+        delta: String,
+    },
     /// 重连流中的历史事件重放结束标记（其后为实时事件）。
     ReplayComplete,
-    MessageEnd { message_id: String, kind: Option<String> },
+    MessageEnd {
+        message_id: String,
+        kind: Option<String>,
+    },
     /// 提问卡片状态更新（已回答 / 跳过 / 自动继续），`question` 为更新后的完整 Clarification 对象
     /// （多问题卡片同时写入逐题 `answers`）。
-    QuestionUpdate { message_id: String, question: serde_json::Value },
+    QuestionUpdate {
+        message_id: String,
+        question: serde_json::Value,
+    },
     /// 指派卡片状态更新（pending → accepted → done，追问分派被取消时标记为 cancelled），
     /// `assignment` 为更新后的完整 Assignment 对象。
-    AssignmentUpdate { message_id: String, assignment: serde_json::Value },
+    AssignmentUpdate {
+        message_id: String,
+        assignment: serde_json::Value,
+    },
     /// 工具调用新增或状态更新（running → done / error），`tool` 为更新后的完整 ToolCall 对象。
-    ToolUpdate { message_id: String, tool: serde_json::Value },
-    StepUpdate { step: ProcessStep },
-    TaskUpdate { task: Task },
-    FileCreated { file: FileArtifact },
+    ToolUpdate {
+        message_id: String,
+        tool: serde_json::Value,
+    },
+    StepUpdate {
+        step: ProcessStep,
+    },
+    TaskUpdate {
+        task: Task,
+    },
+    FileCreated {
+        file: FileArtifact,
+    },
     /// 文件内容流式增量（代码面板实时刷新正在生成的报告 / 代码）。
-    FileDelta { file_id: String, delta: String },
+    FileDelta {
+        file_id: String,
+        delta: String,
+    },
     /// 文件状态或完整内容更新（流式生成结束）。
-    FileUpdate { file: FileArtifact },
+    FileUpdate {
+        file: FileArtifact,
+    },
     /// 打开代码面板并聚焦到指定文件。
-    EditorOpen { session_id: String, file_id: String },
+    EditorOpen {
+        session_id: String,
+        file_id: String,
+    },
     /// 沙箱运行开始（容器已就绪或进入模拟模式）。
-    RunStarted { run: RunRecord },
+    RunStarted {
+        run: RunRecord,
+    },
     /// 运行输出增量（stdout / stderr）。
-    RunOutput { run_id: String, stream: String, delta: String },
+    RunOutput {
+        run_id: String,
+        stream: String,
+        delta: String,
+    },
     /// 沙箱运行结束（含退出码与完整输出）。
-    RunFinished { run: RunRecord },
+    RunFinished {
+        run: RunRecord,
+    },
     /// 终端输出增量。
-    TerminalOutput { session_id: String, stream: String, delta: String },
+    TerminalOutput {
+        session_id: String,
+        stream: String,
+        delta: String,
+    },
     /// 终端命令结束（退出码）。
-    TerminalDone { session_id: String, command: String, exit_code: i64 },
-    SessionDone { session_id: String },
+    TerminalDone {
+        session_id: String,
+        command: String,
+        exit_code: i64,
+    },
+    SessionDone {
+        session_id: String,
+    },
     /// 非终止告警（例如真实模型某阶段失败后回退演示文案），不影响本轮继续输出。
-    Warning { message: String },
+    Warning {
+        message: String,
+    },
     /// 致命错误（终止本轮）；`session_id` 用于前端只收尾出错的那个会话（旧版本缺省为 None 时按全局收尾）。
     Error {
         message: String,

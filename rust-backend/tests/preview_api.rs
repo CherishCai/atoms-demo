@@ -14,7 +14,7 @@ use common::*;
 use multiagent_backend::build_app;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> &'a str {
     headers
@@ -44,7 +44,11 @@ async fn app_with_workdir(label: &str) -> (TestApp, PathBuf) {
 async fn create_session_with_file(app: &axum::Router, path: &str, content: &str) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "预览测试" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "预览测试" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -90,7 +94,9 @@ fn status_of(body: &axum::body::Bytes) -> Value {
 #[tokio::test]
 async fn static_html_preview_builds_serves_and_cleans_up() {
     let (t, workdir) = app_with_workdir("static").await;
-    let sid = create_session_with_file(&t.app, "web/index.html", "<!doctype html><h1>静态预览</h1>").await;
+    let sid =
+        create_session_with_file(&t.app, "web/index.html", "<!doctype html><h1>静态预览</h1>")
+            .await;
     let (status, _, body) = send(
         &t.app,
         req_json(
@@ -100,7 +106,12 @@ async fn static_html_preview_builds_serves_and_cleans_up() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "add asset: {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "add asset: {}",
+        String::from_utf8_lossy(&body)
+    );
 
     // 初始状态 idle，未构建时静态资源返回 404。
     let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/preview"))).await;
@@ -123,9 +134,13 @@ async fn static_html_preview_builds_serves_and_cleans_up() {
     assert_eq!(status_of(&body)["status"], "ready");
 
     // 空路径重定向到入口；直接访问入口返回 HTML。
-    let (status, headers, _) = send(&t.app, req_get(&format!("/api/sessions/{sid}/preview/"))).await;
+    let (status, headers, _) =
+        send(&t.app, req_get(&format!("/api/sessions/{sid}/preview/"))).await;
     assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(header_str(&headers, "location"), format!("/api/sessions/{sid}/preview/web/index.html"));
+    assert_eq!(
+        header_str(&headers, "location"),
+        format!("/api/sessions/{sid}/preview/web/index.html")
+    );
 
     let (status, headers, body) = send(
         &t.app,
@@ -176,7 +191,9 @@ async fn static_html_preview_builds_serves_and_cleans_up() {
     }
 
     // 产物更新后重新构建会刷新托管内容（no-store 让 iframe 立即生效）。
-    let files = multiagent_backend::repo::list_files(&t.pool, &sid).await.expect("list files");
+    let files = multiagent_backend::repo::list_files(&t.pool, &sid)
+        .await
+        .expect("list files");
     let html_id = files
         .iter()
         .find(|f| f.path == "web/index.html")
@@ -243,7 +260,8 @@ async fn root_index_html_serves_at_preview_root_and_assets() {
     // 根目录下最近的 index.html 被选为入口（dist/index.html），因此空路径重定向到该入口。
     assert_eq!(preview["entry"], "dist/index.html");
 
-    let (status, headers, _) = send(&t.app, req_get(&format!("/api/sessions/{sid}/preview/"))).await;
+    let (status, headers, _) =
+        send(&t.app, req_get(&format!("/api/sessions/{sid}/preview/"))).await;
     assert_eq!(status, StatusCode::FOUND);
     assert!(header_str(&headers, "location").ends_with("/dist/index.html"));
 
@@ -265,8 +283,14 @@ async fn react_component_in_simulated_runtime_reports_actionable_failure() {
     let preview = status_of(&body);
     assert_eq!(preview["status"], "failed");
     let error = preview["error"].as_str().unwrap_or_default();
-    assert!(error.contains("React 组件"), "error should name detected component: {error}");
-    assert!(error.contains("模拟沙箱"), "error should explain simulated runtime: {error}");
+    assert!(
+        error.contains("React 组件"),
+        "error should name detected component: {error}"
+    );
+    assert!(
+        error.contains("模拟沙箱"),
+        "error should explain simulated runtime: {error}"
+    );
 
     // 失败状态同样持久化，后续 GET 返回 failed 与错误原因。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/preview"))).await;
@@ -276,7 +300,8 @@ async fn react_component_in_simulated_runtime_reports_actionable_failure() {
 }
 
 #[tokio::test]
-async fn project_preview_in_simulated_runtime_explains_missing_container_and_delete_cleans_workdir() {
+async fn project_preview_in_simulated_runtime_explains_missing_container_and_delete_cleans_workdir()
+{
     let (t, workdir) = app_with_workdir("project").await;
     let sid = create_session_with_file(
         &t.app,
@@ -286,7 +311,10 @@ async fn project_preview_in_simulated_runtime_explains_missing_container_and_del
     .await;
     for (path, content) in [
         ("index.html", "<!doctype html><div id=\"root\"></div>"),
-        ("src/App.tsx", "export default function App() { return <div/>; }"),
+        (
+            "src/App.tsx",
+            "export default function App() { return <div/>; }",
+        ),
     ] {
         let name = path.rsplit('/').next().unwrap_or(path);
         let (status, _, body) = send(
@@ -298,7 +326,12 @@ async fn project_preview_in_simulated_runtime_explains_missing_container_and_del
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
     }
 
     let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
@@ -311,10 +344,16 @@ async fn project_preview_in_simulated_runtime_explains_missing_container_and_del
 
     // 删除会话应同时清理宿主机沙箱 / 预览目录。
     let session_dir = workdir.join(&sid);
-    assert!(session_dir.exists(), "sandbox workdir should exist before delete");
+    assert!(
+        session_dir.exists(),
+        "sandbox workdir should exist before delete"
+    );
     let (status, _, _) = send(&t.app, req_delete(&format!("/api/sessions/{sid}"))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(!session_dir.exists(), "sandbox workdir should be removed with the session");
+    assert!(
+        !session_dir.exists(),
+        "sandbox workdir should be removed with the session"
+    );
 
     let _ = fs::remove_dir_all(&workdir);
 }
@@ -329,7 +368,10 @@ async fn session_without_previewable_files_fails_with_clear_reason() {
     let preview = status_of(&body);
     assert_eq!(preview["status"], "failed");
     let error = preview["error"].as_str().unwrap_or_default();
-    assert!(error.contains("未找到可预览的前端产物"), "unexpected error: {error}");
+    assert!(
+        error.contains("未找到可预览的前端产物"),
+        "unexpected error: {error}"
+    );
     assert!(error.contains(".tsx"), "unexpected error: {error}");
 
     // 不存在的会话返回统一 JSON 404。

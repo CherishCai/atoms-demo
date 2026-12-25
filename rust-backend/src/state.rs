@@ -22,7 +22,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(pool: SqlitePool, config: Config, llm: Option<Arc<dyn Llm>>, runtime: Runtime) -> Self {
+    pub fn new(
+        pool: SqlitePool,
+        config: Config,
+        llm: Option<Arc<dyn Llm>>,
+        runtime: Runtime,
+    ) -> Self {
         Self {
             pool,
             config: Arc::new(config),

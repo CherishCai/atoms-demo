@@ -16,7 +16,7 @@ use common::*;
 use multiagent_backend::build_app;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
 
@@ -36,7 +36,10 @@ impl ScriptedLlm {
     }
 
     fn seen_tools(&self) -> Vec<String> {
-        self.seen_tool_names.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.seen_tool_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn calls(&self) -> usize {
@@ -130,7 +133,11 @@ async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
 async fn setup_session_with_prior_user(app: &axum::Router) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "工具测试项目" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "工具测试项目" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -170,14 +177,16 @@ async fn stream_follow_up(app: &axum::Router, sid: &str, prompt: &str) -> Vec<Ss
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    parse_sse(&String::from_utf8(body.to_vec()).unwrap())
+    parse_sse(core::str::from_utf8(&body).unwrap())
 }
 
 #[tokio::test]
 async fn follow_up_model_uses_sandbox_tools_to_modify_read_and_run_files() {
     let (t, llm) = new_scripted_app(Box::new(|req| {
         if has_function_response(req) {
-            return vec![text_response("已更新 scripts/todo.py 并在沙箱中运行验证通过。")];
+            return vec![text_response(
+                "已更新 scripts/todo.py 并在沙箱中运行验证通过。",
+            )];
         }
         vec![tool_call_response(vec![
             (
@@ -189,7 +198,11 @@ async fn follow_up_model_uses_sandbox_tools_to_modify_read_and_run_files() {
                     "summary": "更新后的待办脚本"
                 }),
             ),
-            ("call_read", "read_file", json!({ "path": "scripts/todo.py" })),
+            (
+                "call_read",
+                "read_file",
+                json!({ "path": "scripts/todo.py" }),
+            ),
             (
                 "call_run",
                 "run_command",
@@ -208,7 +221,10 @@ async fn follow_up_model_uses_sandbox_tools_to_modify_read_and_run_files() {
     assert!(!seen.is_empty(), "tools must be declared on model requests");
     let first = seen[0].split(',').collect::<Vec<_>>();
     for expected in ["list_files", "read_file", "write_file", "run_command"] {
-        assert!(first.contains(&expected), "missing tool `{expected}` in {first:?}");
+        assert!(
+            first.contains(&expected),
+            "missing tool `{expected}` in {first:?}"
+        );
     }
     // 两轮模型调用：第一轮发起工具调用，第二轮返回最终答复。
     assert_eq!(llm.calls(), 2);
@@ -226,13 +242,17 @@ async fn follow_up_model_uses_sandbox_tools_to_modify_read_and_run_files() {
         .collect();
     assert_eq!(tool_events.len(), 8, "4 tools × running/done");
     // 文件事件：write_file 新建文件并打开代码面板。
-    assert!(frames
-        .iter()
-        .any(|f| f.event.as_deref() == Some("file_created")
-            && f.data["file"]["path"] == "scripts/todo.py"));
-    assert!(frames
-        .iter()
-        .any(|f| f.event.as_deref() == Some("editor_open")));
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.event.as_deref() == Some("file_created")
+                && f.data["file"]["path"] == "scripts/todo.py")
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.event.as_deref() == Some("editor_open"))
+    );
 
     // 文件已落库为 Python 产物。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
@@ -259,7 +279,10 @@ async fn follow_up_model_uses_sandbox_tools_to_modify_read_and_run_files() {
         .clone();
     assert_eq!(reply["role"], "agent");
     assert_eq!(reply["agent_id"], "lead");
-    assert_eq!(reply["content"], "已更新 scripts/todo.py 并在沙箱中运行验证通过。");
+    assert_eq!(
+        reply["content"],
+        "已更新 scripts/todo.py 并在沙箱中运行验证通过。"
+    );
 
     let tools = reply["tools"].as_array().expect("tool cards persisted");
     assert_eq!(tools.len(), 4);
@@ -275,7 +298,12 @@ async fn follow_up_model_uses_sandbox_tools_to_modify_read_and_run_files() {
     assert_eq!(write["action"], "写入文件");
     assert_eq!(write["target"], "scripts/todo.py");
     assert_eq!(write["status"], "done");
-    assert!(write["output"].as_str().unwrap().contains("已创建文件 scripts/todo.py"));
+    assert!(
+        write["output"]
+            .as_str()
+            .unwrap()
+            .contains("已创建文件 scripts/todo.py")
+    );
     assert!(write["finished_at"].is_string());
 
     let read = by_name("read_file");
@@ -288,7 +316,10 @@ async fn follow_up_model_uses_sandbox_tools_to_modify_read_and_run_files() {
     assert_eq!(run["target"], "python3 'scripts/todo.py'");
     assert_eq!(run["status"], "done");
     let run_output = run["output"].as_str().unwrap();
-    assert!(run_output.contains("$ python3 'scripts/todo.py'"), "{run_output}");
+    assert!(
+        run_output.contains("$ python3 'scripts/todo.py'"),
+        "{run_output}"
+    );
     assert!(run_output.contains("[exit code: 0]"), "{run_output}");
 
     let list = by_name("list_files");
@@ -307,20 +338,34 @@ async fn tool_errors_are_reported_to_the_model_without_aborting_the_loop() {
                 .iter()
                 .flat_map(|c| c.parts.iter())
                 .filter_map(|p| match p {
-                    adk_rust::Part::FunctionResponse { function_response, .. } => {
-                        Some(function_response.response.to_string())
-                    }
+                    adk_rust::Part::FunctionResponse {
+                        function_response, ..
+                    } => Some(function_response.response.to_string()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert!(text.contains("命令被拒绝"), "tool error not returned to model: {text}");
-            assert!(text.contains("文件不存在"), "read error not returned to model: {text}");
+            assert!(
+                text.contains("命令被拒绝"),
+                "tool error not returned to model: {text}"
+            );
+            assert!(
+                text.contains("文件不存在"),
+                "read error not returned to model: {text}"
+            );
             return vec![text_response("命令被拒绝且文件不存在，已向用户说明。")];
         }
         vec![tool_call_response(vec![
-            ("call_bad_cmd", "run_command", json!({ "command": "curl http://example.com" })),
-            ("call_missing", "read_file", json!({ "path": "docs/missing.md" })),
+            (
+                "call_bad_cmd",
+                "run_command",
+                json!({ "command": "curl http://example.com" }),
+            ),
+            (
+                "call_missing",
+                "read_file",
+                json!({ "path": "docs/missing.md" }),
+            ),
             (
                 "call_traversal",
                 "write_file",
@@ -370,27 +415,41 @@ async fn tool_errors_are_reported_to_the_model_without_aborting_the_loop() {
 async fn tool_loop_stops_with_warning_and_completion_after_tool_call_limit() {
     let (t, llm) = new_scripted_app(Box::new(|_req| {
         // 每轮都请求工具，模拟模型不主动收尾；后端必须在达到上限后明确终止。
-        vec![tool_call_response(vec![("call_list", "list_files", json!({}))])]
+        vec![tool_call_response(vec![(
+            "call_list",
+            "list_files",
+            json!({}),
+        )])]
     }))
     .await;
     let sid = setup_session_with_prior_user(&t.app).await;
     let frames = stream_follow_up(&t.app, &sid, "一直查文件").await;
 
     // 每轮 1 次工具调用：达到 256 次调用上限后不再发起下一次模型调用。
-    assert_eq!(llm.calls(), 256, "model should not be called after the tool call cap is reached");
+    assert_eq!(
+        llm.calls(),
+        256,
+        "model should not be called after the tool call cap is reached"
+    );
     let names: Vec<String> = frames
         .iter()
         .map(|f| f.event.clone().unwrap_or_default())
         .collect();
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
-    assert!(contains(&names, "message_end"), "message_end must be emitted: {names:?}");
+    assert!(
+        contains(&names, "message_end"),
+        "message_end must be emitted: {names:?}"
+    );
     let warning = frames
         .iter()
         .find(|f| f.event.as_deref() == Some("warning"))
         .expect("limit reached warning");
     let warning_msg = warning.data["message"].as_str().unwrap_or("");
     assert!(warning_msg.contains("工具调用已终止"), "{warning_msg}");
-    assert!(warning_msg.contains("工具调用次数上限（256 次）"), "{warning_msg}");
+    assert!(
+        warning_msg.contains("工具调用次数上限（256 次）"),
+        "{warning_msg}"
+    );
 
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
     let messages = parse_json(&body);
@@ -430,7 +489,10 @@ async fn tool_loop_caps_total_calls_and_terminates_with_warning() {
         .expect("limit reached warning");
     let warning_msg = warning.data["message"].as_str().unwrap_or("");
     assert!(warning_msg.contains("工具调用已终止"), "{warning_msg}");
-    assert!(warning_msg.contains("工具调用次数上限（256 次）"), "{warning_msg}");
+    assert!(
+        warning_msg.contains("工具调用次数上限（256 次）"),
+        "{warning_msg}"
+    );
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
     let messages = parse_json(&body);
     let reply = messages.as_array().unwrap().last().unwrap().clone();
@@ -478,11 +540,26 @@ async fn thinking_message_and_tools_are_ordered_and_persisted_as_segments() {
         .iter()
         .map(|f| f.event.clone().unwrap_or_default())
         .collect();
-    let i_think = names.iter().position(|n| n == "thinking_delta").expect("thinking_delta event");
-    let i_tool = names.iter().position(|n| n == "tool_update").expect("tool_update event");
-    let i_text = names.iter().position(|n| n == "message_delta").expect("message_delta event");
-    assert!(i_think < i_tool, "thinking must precede tool calls: {names:?}");
-    assert!(i_tool < i_text, "tool calls must precede the final text: {names:?}");
+    let i_think = names
+        .iter()
+        .position(|n| n == "thinking_delta")
+        .expect("thinking_delta event");
+    let i_tool = names
+        .iter()
+        .position(|n| n == "tool_update")
+        .expect("tool_update event");
+    let i_text = names
+        .iter()
+        .position(|n| n == "message_delta")
+        .expect("message_delta event");
+    assert!(
+        i_think < i_tool,
+        "thinking must precede tool calls: {names:?}"
+    );
+    assert!(
+        i_tool < i_text,
+        "tool calls must precede the final text: {names:?}"
+    );
     let thinking: String = frames
         .iter()
         .filter(|f| f.event.as_deref() == Some("thinking_delta"))
@@ -496,10 +573,18 @@ async fn thinking_message_and_tools_are_ordered_and_persisted_as_segments() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["content"].as_str().unwrap_or("").contains("已完成文件写入"))
+        .find(|m| {
+            m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("已完成文件写入")
+        })
         .expect("final agent message");
     let content = msg["content"].as_str().unwrap();
-    assert!(!content.contains("先写文件再回复"), "thinking must not pollute content");
+    assert!(
+        !content.contains("先写文件再回复"),
+        "thinking must not pollute content"
+    );
     let segments = msg["segments"].as_array().expect("segments persisted");
     let kinds: Vec<&str> = segments
         .iter()

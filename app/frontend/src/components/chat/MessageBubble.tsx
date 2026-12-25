@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Check,
@@ -391,7 +391,7 @@ function MessageOutput({
 }
 
 /** Renders one timeline entry: user request, agent reply, activity card, question, assignment, or summary. */
-export function MessageBubble({
+function MessageBubbleComponent({
   message,
   runSteps = [],
   runActive = false,
@@ -639,3 +639,5 @@ export function MessageBubble({
     </div>
   );
 }
+
+export const MessageBubble = memo(MessageBubbleComponent);

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearState, loadState, saveState, STORAGE_KEY } from '@/lib/store';
 import type { WorkspaceState } from '@/lib/types';
 
@@ -195,5 +195,16 @@ describe('store', () => {
 
     clearState();
     expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
+  });
+
+  it('reports quota failures from saveState instead of silently throwing', () => {
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota exceeded', 'QuotaExceededError');
+    });
+    try {
+      expect(saveState(rawState())).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

@@ -153,7 +153,11 @@ async fn sessions_crud_filtering_and_status_validation() {
     // Default title when omitted/blank
     let (status, _, body) = send(
         &t.app,
-        req_json(Method::POST, "/api/sessions", &json!({ "project_id": other_pid })),
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": other_pid }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -162,7 +166,11 @@ async fn sessions_crud_filtering_and_status_validation() {
     // Unknown project → 404
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::POST, "/api/sessions", &json!({ "project_id": "prj_missing" })),
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": "prj_missing" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -222,7 +230,11 @@ async fn session_title_endpoint_generates_direct_and_fallback_titles() {
     // 没有 prompt 且没有用户消息 → 400
     let (status, _, body) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/title"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/title"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -293,7 +305,11 @@ async fn session_title_endpoint_generates_direct_and_fallback_titles() {
     assert_eq!(status, StatusCode::CREATED);
     let (status, _, body) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/title"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/title"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -363,7 +379,10 @@ async fn messages_crud_roles_and_status_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(parse_json(&body)["error"]["message"], "role must be user | agent | system");
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "role must be user | agent | system"
+    );
 
     // List in seq order
     let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
@@ -391,7 +410,11 @@ async fn messages_crud_roles_and_status_validation() {
     // Invalid status → 400
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::PATCH, &format!("/api/messages/{mid}"), &json!({ "status": "weird" })),
+        req_json(
+            Method::PATCH,
+            &format!("/api/messages/{mid}"),
+            &json!({ "status": "weird" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -469,7 +492,11 @@ async fn tasks_crud_defaults_and_status_validation() {
     // Invalid status → 400
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::PATCH, &format!("/api/tasks/{tid}"), &json!({ "status": "finished" })),
+        req_json(
+            Method::PATCH,
+            &format!("/api/tasks/{tid}"),
+            &json!({ "status": "finished" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -697,4 +724,89 @@ async fn create_session(app: &axum::Router, project_id: &str, title: &str) -> St
     .await;
     assert_eq!(status, StatusCode::CREATED);
     str_field(&parse_json(&body), "id")
+}
+
+#[tokio::test]
+async fn custom_ids_are_validated_and_message_seq_is_unique() {
+    let t = new_app().await;
+
+    // 自定义项目 / 会话 id 只允许字母、数字、下划线与连字符。
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "id": "../evil", "name": "非法项目" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let pid = create_project(&t.app, "ID 校验项目").await;
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "id": "../evil", "project_id": pid }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "id": "a/b", "project_id": pid }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "id": "ses_custom-1", "project_id": pid }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = str_field(&parse_json(&body), "id");
+    assert_eq!(sid, "ses_custom-1");
+
+    // 顺序分配 seq：两条消息分别获得 1、2。
+    for content in ["第一条", "第二条"] {
+        let (status, _, body) = send(
+            &t.app,
+            req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                &json!({ "role": "user", "content": content }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let _ = body;
+    }
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
+    let messages = parse_json(&body);
+    let seqs: Vec<i64> = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![1, 2]);
+
+    // 唯一索引阻止重复 seq。
+    let dup = sqlx::query(
+        "INSERT INTO messages (id, session_id, seq, role, content, status, created_at) VALUES ('msg_dup', ?, 1, 'user', '重复', 'done', '2026-01-01T00:00:00Z')",
+    )
+    .bind(&sid)
+    .execute(&t.pool)
+    .await;
+    assert!(dup.is_err(), "同一会话重复 seq 应被唯一索引拒绝");
 }

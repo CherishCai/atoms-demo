@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use adk_rust::prelude::{Content, Llm, LlmRequest};
-use futures_util::StreamExt;
 use serde::Deserialize;
 
 use crate::agents;
@@ -73,14 +72,12 @@ pub fn clean_file_content(raw: &str, language: &str) -> String {
     if let Some(inner) = unwrap_fence(trimmed) {
         return inner.trim().to_string();
     }
-    if !matches!(language, "markdown" | "text") {
-        if let (Some(start), Some(end)) = (trimmed.find("```"), trimmed.rfind("```")) {
-            if end > start {
-                if let Some(inner) = unwrap_fence(&trimmed[start..end + 3]) {
-                    return inner.trim().to_string();
-                }
-            }
-        }
+    if !matches!(language, "markdown" | "text")
+        && let (Some(start), Some(end)) = (trimmed.find("```"), trimmed.rfind("```"))
+        && end > start
+        && let Some(inner) = unwrap_fence(&trimmed[start..end + 3])
+    {
+        return inner.trim().to_string();
     }
     trimmed.to_string()
 }
@@ -122,14 +119,17 @@ struct RawDeliverable {
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
-    value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// 解析模型返回的计划 JSON，并按固定角色顺序归一化为 4 个 `TaskPlan`；
 /// 缺失字段沿用 `fallback` 中的默认值。
 pub fn parse_plans(raw: &str, fallback: Vec<TaskPlan>) -> Result<Vec<TaskPlan>, String> {
     let json = extract_json_object(raw).ok_or_else(|| "模型未返回 JSON 对象".to_string())?;
-    let parsed: RawPlan = serde_json::from_str(json).map_err(|e| format!("计划 JSON 解析失败：{e}"))?;
+    let parsed: RawPlan =
+        serde_json::from_str(json).map_err(|e| format!("计划 JSON 解析失败：{e}"))?;
     if parsed.tasks.is_empty() {
         return Err("计划 JSON 中没有任何任务".to_string());
     }
@@ -160,7 +160,11 @@ pub fn parse_plans(raw: &str, fallback: Vec<TaskPlan>) -> Result<Vec<TaskPlan>, 
         // 模型没有写 agent 字段且任务数一致时按顺序兜底匹配。
         if chosen.is_none() && parsed.tasks.len() == ROLE_ORDER.len() && !used.contains(&idx) {
             let task = &parsed.tasks[idx];
-            let blank_agent = task.agent.as_deref().map(|a| a.trim().is_empty()).unwrap_or(true);
+            let blank_agent = task
+                .agent
+                .as_deref()
+                .map(|a| a.trim().is_empty())
+                .unwrap_or(true);
             if blank_agent {
                 chosen = Some(idx);
             }
@@ -177,9 +181,10 @@ pub fn parse_plans(raw: &str, fallback: Vec<TaskPlan>) -> Result<Vec<TaskPlan>, 
             .and_then(|t| non_empty(t.description.clone()))
             .unwrap_or_else(|| default.description.clone());
 
-        let base_deliverable = default.deliverable.clone().ok_or_else(|| {
-            format!("内置回退计划缺少角色 {role} 的交付物")
-        })?;
+        let base_deliverable = default
+            .deliverable
+            .clone()
+            .ok_or_else(|| format!("内置回退计划缺少角色 {role} 的交付物"))?;
         let raw_deliverable = raw_task.and_then(|t| t.deliverable.as_ref());
         let path = raw_deliverable
             .and_then(|d| non_empty(d.path.clone()))
@@ -206,19 +211,7 @@ pub fn parse_plans(raw: &str, fallback: Vec<TaskPlan>) -> Result<Vec<TaskPlan>, 
 }
 
 async fn collect_text(client: &Arc<dyn Llm>, request: LlmRequest) -> Result<String, String> {
-    let mut stream = client.generate_content(request, false).await.map_err(|e| e.to_string())?;
-    let mut acc = String::new();
-    while let Some(item) = stream.next().await {
-        let response = item.map_err(|e| e.to_string())?;
-        if let Some(content) = response.content {
-            for part in content.parts.iter() {
-                if let Some(text) = part.text() {
-                    acc.push_str(text);
-                }
-            }
-        }
-    }
-    Ok(acc)
+    crate::agents::collect_text_with_retry(client, request).await
 }
 
 /// 纯前端（尤其 React）需求：确保 coder 交付单文件 React 组件（`src/App.tsx`），避免误用 `.rs` / `.py` 路径导致无法直接预览。
@@ -227,9 +220,18 @@ pub fn ensure_frontend_deliverable(plans: &mut [TaskPlan], prompt: &str) {
         return;
     }
     let lower = prompt.to_lowercase();
-    let mixed_backend = ["rust", "后端", "axum", "服务端", "sqlite", "数据库", "前后端", "接口"]
-        .iter()
-        .any(|keyword| lower.contains(keyword));
+    let mixed_backend = [
+        "rust",
+        "后端",
+        "axum",
+        "服务端",
+        "sqlite",
+        "数据库",
+        "前后端",
+        "接口",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword));
     if mixed_backend {
         return;
     }
@@ -246,7 +248,11 @@ pub fn ensure_frontend_deliverable(plans: &mut [TaskPlan], prompt: &str) {
         if let Some(deliverable) = plan.deliverable.as_mut() {
             let path = deliverable.path.to_lowercase();
             if !allowed.iter().any(|ext| path.ends_with(ext)) {
-                let fallback_path = if wants_react { "src/App.tsx" } else { "src/App.jsx" };
+                let fallback_path = if wants_react {
+                    "src/App.tsx"
+                } else {
+                    "src/App.jsx"
+                };
                 deliverable.path = fallback_path.to_string();
                 deliverable.name = file_name_from_path(fallback_path);
             }
@@ -355,7 +361,12 @@ pub async fn generate_deliverable_content(
     };
     let user = format!(
         "用户需求：{prompt}\n\n任务标题：{}\n任务说明：{}\n文件路径：{}\n文件摘要：{}\n前序产出摘要：\n{context_block}\n\n请输出 `{}` 的完整内容。{}",
-        plan.title, plan.description, deliverable.path, deliverable.summary, deliverable.path, history_block
+        plan.title,
+        plan.description,
+        deliverable.path,
+        deliverable.summary,
+        deliverable.path,
+        history_block
     );
     let request = LlmRequest::new(
         model.to_string(),
@@ -401,17 +412,32 @@ mod tests {
 
     #[test]
     fn sanitize_rel_path_rejects_traversal_and_unsafe_chars() {
-        assert_eq!(sanitize_rel_path("app/main.py").as_deref(), Some("app/main.py"));
-        assert_eq!(sanitize_rel_path("../../etc/passwd").as_deref(), Some("etc/passwd"));
-        assert_eq!(sanitize_rel_path("  docs\\报告 1.md ").as_deref(), Some("docs/报告 1.md"));
-        assert_eq!(sanitize_rel_path("a;rm -rf '.py").as_deref(), Some("a_rm -rf _.py"));
+        assert_eq!(
+            sanitize_rel_path("app/main.py").as_deref(),
+            Some("app/main.py")
+        );
+        assert_eq!(
+            sanitize_rel_path("../../etc/passwd").as_deref(),
+            Some("etc/passwd")
+        );
+        assert_eq!(
+            sanitize_rel_path("  docs\\报告 1.md ").as_deref(),
+            Some("docs/报告 1.md")
+        );
+        assert_eq!(
+            sanitize_rel_path("a;rm -rf '.py").as_deref(),
+            Some("a_rm -rf _.py")
+        );
         assert_eq!(sanitize_rel_path(" / ./ "), None);
     }
 
     #[test]
     fn clean_file_content_unwraps_fences_for_code_and_keeps_markdown_untouched() {
         let fenced = "```python\ndef main():\n    print('hi')\n```";
-        assert_eq!(clean_file_content(fenced, "python"), "def main():\n    print('hi')");
+        assert_eq!(
+            clean_file_content(fenced, "python"),
+            "def main():\n    print('hi')"
+        );
 
         let with_preamble = "以下是文件内容：\n```python\nprint(1)\n```";
         assert_eq!(clean_file_content(with_preamble, "python"), "print(1)");
@@ -458,7 +484,10 @@ mod tests {
         assert_eq!(plans[2].deliverable.as_ref().unwrap().path, "main.py");
         // 未提供的角色沿用回退计划。
         assert_eq!(plans[0].title, "调研背景与约束");
-        assert_eq!(plans[0].deliverable.as_ref().unwrap().path, "docs/调研报告.md");
+        assert_eq!(
+            plans[0].deliverable.as_ref().unwrap().path,
+            "docs/调研报告.md"
+        );
     }
 
     #[test]
@@ -490,7 +519,10 @@ mod tests {
 
     #[test]
     fn react_hint_only_applies_to_react_or_jsx_deliverables() {
-        assert!(ui_react_hint("请使用 React 生成 2048 小游戏", "src/App.tsx"));
+        assert!(ui_react_hint(
+            "请使用 React 生成 2048 小游戏",
+            "src/App.tsx"
+        ));
         assert!(ui_react_hint("做一个前端页面", "src/App.jsx"));
         assert!(!ui_react_hint("写一个 HTML + JS 计算器", "scripts/calc.js"));
         assert!(!ui_react_hint("写一个 Node 脚本", "scripts/cli.js"));

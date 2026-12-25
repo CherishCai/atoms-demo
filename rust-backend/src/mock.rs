@@ -53,11 +53,15 @@ fn is_frontend(kw: &str) -> bool {
 }
 
 fn is_doc(kw: &str) -> bool {
-    ["文档", "方案", "说明", "prd", "设计"].iter().any(|k| kw.contains(k))
+    ["文档", "方案", "说明", "prd", "设计"]
+        .iter()
+        .any(|k| kw.contains(k))
 }
 
 fn is_data(kw: &str) -> bool {
-    ["数据", "报表", "统计", "分析", "看板"].iter().any(|k| kw.contains(k))
+    ["数据", "报表", "统计", "分析", "看板"]
+        .iter()
+        .any(|k| kw.contains(k))
 }
 
 fn stack_summary(kw: &str) -> String {
@@ -98,7 +102,11 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
     // 调研报告：每次协作的调研 Agent 都会产出一份基于用户需求的 Markdown 报告。
     let research_content = format!(
         "# 调研报告\n\n## 调研背景\n{excerpt_text}\n\n## 目标用户与核心场景\n- 需求提出者：希望把想法交给智能体团队落地的产品与研发人员\n- 核心场景：需求输入 → 主控拆解 → 子 Agent 执行 → 评审 → 汇总交付\n- 初版范围：{}\n\n## 约束与风险\n- 需求边界不清会导致返工，需要先确认优先级\n- 前后端字段命名与事件协议需保持一致\n- 异常路径需要兜底提示，避免静默失败\n\n## 关键发现\n1. 「{topic}」适合拆成调研、写作、编码、评审四个可核对的任务\n2. 每个任务都应产出可查阅的文件（报告 / 文档 / 代码）\n3. 过程与文件需要实时可见，便于中途介入\n\n## 结论与建议\n建议按「调研 → 文档 → 实现 → 评审」四步推进，每步产出可核对的结果，并在评审后安排一次修复复检。\n",
-        if frontend || backend { "前端页面 + 后端接口的最小闭环" } else { "围绕核心流程的最小闭环" }
+        if frontend || backend {
+            "前端页面 + 后端接口的最小闭环"
+        } else {
+            "围绕核心流程的最小闭环"
+        }
     );
 
     // 评审报告：核对项、待改进项与复检结果。
@@ -126,7 +134,12 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
             }),
         },
         TaskPlan {
-            title: if doc { "撰写方案与交付文档" } else { "整理结构化说明文档" }.to_string(),
+            title: if doc {
+                "撰写方案与交付文档"
+            } else {
+                "整理结构化说明文档"
+            }
+            .to_string(),
             description: "把调研结论整理为结构清晰、可直接查阅的说明文档。".to_string(),
             agent: "writer".to_string(),
             deliverable: Some(Deliverable {
@@ -137,7 +150,12 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
             }),
         },
         TaskPlan {
-            title: if backend || frontend { "实现前后端核心模块" } else { "实现核心功能模块" }.to_string(),
+            title: if backend || frontend {
+                "实现前后端核心模块"
+            } else {
+                "实现核心功能模块"
+            }
+            .to_string(),
             description: if backend {
                 "搭建接口层与存储层，保证数据模型与前端一致。".to_string()
             } else {
@@ -176,9 +194,9 @@ pub fn stage_text(role_id: &str, stage: &str, prompt: &str, context: &str) -> St
     let doc = is_doc(&kw);
 
     match stage {
-        "decompose" => format!(
-            "收到需求。我先将「{topic}」拆解为 4 个任务，再分派给对应的子 Agent："
-        ),
+        "decompose" => {
+            format!("收到需求。我先将「{topic}」拆解为 4 个任务，再分派给对应的子 Agent：")
+        }
         "dispatch" => {
             let focus = if data {
                 "数据口径与统计维度"
@@ -196,17 +214,25 @@ pub fn stage_text(role_id: &str, stage: &str, prompt: &str, context: &str) -> St
         "research" => {
             let mut out = format!("围绕「{topic}」，我梳理了目标与边界：\n");
             out.push_str(&format!("- 核心场景：{}\n", excerpt(prompt, 90)));
-            out.push_str(&format!("- 技术范围：{stack}，初版优先保证主流程可完整体验\n"));
+            out.push_str(&format!(
+                "- 技术范围：{stack}，初版优先保证主流程可完整体验\n"
+            ));
             if data {
                 out.push_str("- 数据要点：明确指标口径、统计周期与展示维度，避免口径歧义\n");
             }
             out.push_str("- 主要风险：需求边界模糊、字段命名不一致、异常路径缺少兜底\n");
-            out.push_str("结论：建议按「调研 → 文档 → 实现 → 评审」四步推进，每步产出可核对的结果。");
+            out.push_str(
+                "结论：建议按「调研 → 文档 → 实现 → 评审」四步推进，每步产出可核对的结果。",
+            );
             out
         }
         "writer" => format!(
             "文档已完成，包含背景、目标与边界、五步协作流程、初版交付与后续扩展建议，已输出到 docs/协作方案说明.md（对应需求「{topic}」{}）。",
-            if doc { "，并按交付文档要求补充了目录与边界说明" } else { "" }
+            if doc {
+                "，并按交付文档要求补充了目录与边界说明"
+            } else {
+                ""
+            }
         ),
         "coder" => {
             let detail = if backend && frontend {
@@ -218,7 +244,9 @@ pub fn stage_text(role_id: &str, stage: &str, prompt: &str, context: &str) -> St
             } else {
                 "核心流程模块与状态管理，关键路径均带异常兜底"
             };
-            format!("核心模块已实现：{detail}。关键取舍：先保证主流程闭环，再补齐扩展点（对应需求「{topic}」）。")
+            format!(
+                "核心模块已实现：{detail}。关键取舍：先保证主流程闭环，再补齐扩展点（对应需求「{topic}」）。"
+            )
         }
         "review" => {
             let extra = if backend || frontend {
@@ -230,7 +258,11 @@ pub fn stage_text(role_id: &str, stage: &str, prompt: &str, context: &str) -> St
             };
             format!(
                 "评审结论：五步流程闭环成立，{extra}。发现 2 个待改进项：run_ref 字段命名不统一、error 事件缺少兜底消息；建议安排编码 Agent 修复后复检（对应需求「{topic}」）。{}",
-                if context.trim().is_empty() { String::new() } else { String::from("已结合任务产出逐项核对。") }
+                if context.trim().is_empty() {
+                    String::new()
+                } else {
+                    String::from("已结合任务产出逐项核对。")
+                }
             )
         }
         "fix" => {
@@ -241,21 +273,26 @@ pub fn stage_text(role_id: &str, stage: &str, prompt: &str, context: &str) -> St
             };
             format!(
                 "修复完成：{detail}；本地检查与 lint 均通过，可以请评审复检（对应需求「{topic}」）。{}",
-                if context.trim().is_empty() { String::new() } else { String::from("修改前已对照评审意见逐项确认。") }
+                if context.trim().is_empty() {
+                    String::new()
+                } else {
+                    String::from("修改前已对照评审意见逐项确认。")
+                }
             )
         }
         "recheck" => format!(
             "复检通过：2 个待改进项均已关闭，本轮协作可以进入汇总（对应需求「{topic}」）。{}",
-            if context.trim().is_empty() { String::new() } else { String::from("复检时重新跑了一遍 lint 并核对修复点。") }
+            if context.trim().is_empty() {
+                String::new()
+            } else {
+                String::from("复检时重新跑了一遍 lint 并核对修复点。")
+            }
         ),
         "follow_up_dispatch" => format!(
             "收到追问，这个问题由对应的子 Agent 来处理：{}",
             excerpt(prompt, 60)
         ),
-        "follow_up_summary" => format!(
-            "已完成追问分派的处理：{}",
-            excerpt(context, 160)
-        ),
+        "follow_up_summary" => format!("已完成追问分派的处理：{}", excerpt(context, 160)),
         _ => format!("已处理「{topic}」相关任务（角色：{role_id}）。"),
     }
 }
@@ -457,7 +494,8 @@ pub fn tools_for_stage(stage: &str, prompt: &str) -> Vec<ToolSpec> {
 
 /// 修复轮任务的标题与说明（演示编排按默认选项「立即修复并复检」继续）。
 pub const FIX_TASK_TITLE: &str = "修复评审问题并复检";
-pub const FIX_TASK_DESCRIPTION: &str = "按评审意见统一字段命名并补充异常路径兜底，再由评审复检关闭问题。";
+pub const FIX_TASK_DESCRIPTION: &str =
+    "按评审意见统一字段命名并补充异常路径兜底，再由评审复检关闭问题。";
 
 /// 演示模式下按追问关键词推断要分派给的角色。
 ///
@@ -467,7 +505,9 @@ pub const FIX_TASK_DESCRIPTION: &str = "按评审意见统一字段命名并补�
 pub fn route_follow_up(prompt: &str) -> Option<&'static str> {
     let kw = prompt.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| kw.contains(w));
-    if has(&["修改", "代码", "脚本", "运行", "测试", "报错", "bug", "实现", "修复"]) {
+    if has(&[
+        "修改", "代码", "脚本", "运行", "测试", "报错", "bug", "实现", "修复",
+    ]) {
         return Some("coder");
     }
     if has(&["评审", "风险", "检查", "改进", "复检"]) {
@@ -514,14 +554,27 @@ mod tests {
             .iter()
             .filter_map(|p| p.deliverable.as_ref().map(|d| d.name.as_str()))
             .collect();
-        assert_eq!(names, vec!["调研报告.md", "协作方案说明.md", "api-contract.rs", "评审报告.md"]);
+        assert_eq!(
+            names,
+            vec![
+                "调研报告.md",
+                "协作方案说明.md",
+                "api-contract.rs",
+                "评审报告.md"
+            ]
+        );
         let paths: Vec<&str> = plans
             .iter()
             .filter_map(|p| p.deliverable.as_ref().map(|d| d.path.as_str()))
             .collect();
         assert_eq!(
             paths,
-            vec!["docs/调研报告.md", "docs/协作方案说明.md", "rust-backend/src/models.rs", "docs/评审报告.md"]
+            vec![
+                "docs/调研报告.md",
+                "docs/协作方案说明.md",
+                "rust-backend/src/models.rs",
+                "docs/评审报告.md"
+            ]
         );
     }
 
@@ -548,7 +601,14 @@ mod tests {
         assert!(research.starts_with("# 调研报告"));
         assert!(research.contains(prompt));
         assert!(research.contains("调研背景"));
-        assert!(plans[1].deliverable.as_ref().unwrap().content.contains("数据分析看板"));
+        assert!(
+            plans[1]
+                .deliverable
+                .as_ref()
+                .unwrap()
+                .content
+                .contains("数据分析看板")
+        );
     }
 
     #[test]
@@ -624,7 +684,12 @@ mod tests {
     #[test]
     fn build_question_has_expected_shape() {
         let q = build_question("帮我做一个多智能体协作工作台", "2026-01-01T00:00:00.000Z");
-        assert!(q["prompt"].as_str().unwrap().contains("初版希望优先交付什么？"));
+        assert!(
+            q["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("初版希望优先交付什么？")
+        );
         assert!(q["prompt"].as_str().unwrap().contains("多智能体协作工作台"));
         assert_eq!(q["allow_custom"], true);
         assert_eq!(q["status"], "waiting");
@@ -649,7 +714,12 @@ mod tests {
     #[test]
     fn build_follow_up_question_has_expected_shape() {
         let q = build_follow_up_question("2026-01-01T00:00:00.000Z");
-        assert!(q["prompt"].as_str().unwrap().contains("是否立即安排编码 Agent 修复并复检"));
+        assert!(
+            q["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("是否立即安排编码 Agent 修复并复检")
+        );
         let options = q["options"].as_array().unwrap();
         assert_eq!(options.len(), 3);
         assert_eq!(options[0]["id"], DEFAULT_FIX_OPTION_ID);
@@ -713,8 +783,14 @@ mod tests {
 
     #[test]
     fn route_follow_up_matches_keywords_with_priority() {
-        assert_eq!(route_follow_up("请修改 scripts/todo.py 并运行测试"), Some("coder"));
-        assert_eq!(route_follow_up("帮我看看评审里的主要风险"), Some("reviewer"));
+        assert_eq!(
+            route_follow_up("请修改 scripts/todo.py 并运行测试"),
+            Some("coder")
+        );
+        assert_eq!(
+            route_follow_up("帮我看看评审里的主要风险"),
+            Some("reviewer")
+        );
         assert_eq!(route_follow_up("补一份 README 文档说明"), Some("writer"));
         assert_eq!(route_follow_up("调研一下类似方案的比较"), Some("research"));
         assert_eq!(route_follow_up("你好，继续聊聊刚才的思路"), None);

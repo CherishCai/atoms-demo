@@ -138,7 +138,7 @@ export function ClarificationCard({ question, onAnswer }: ClarificationCardProps
                 role={q.multi_select ? 'group' : 'radiogroup'}
                 aria-label={q.prompt}
               >
-                {q.options.map((opt) => {
+                {q.options.map((opt, index) => {
                   const active = selectedMap[q.id]?.includes(opt.id) ?? false;
                   return (
                     <button
@@ -146,7 +146,21 @@ export function ClarificationCard({ question, onAnswer }: ClarificationCardProps
                       type="button"
                       role={q.multi_select ? 'checkbox' : 'radio'}
                       aria-checked={active}
+                      data-option-id={opt.id}
                       onClick={() => toggleOption(q, opt.id)}
+                      onKeyDown={(e) => {
+                        if (q.multi_select) return;
+                        if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+                          return;
+                        }
+                        e.preventDefault();
+                        const delta = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1;
+                        const next = q.options[(index + delta + q.options.length) % q.options.length];
+                        toggleOption(q, next.id);
+                        e.currentTarget.parentElement
+                          ?.querySelector<HTMLButtonElement>(`[data-option-id="${CSS.escape(next.id)}"]`)
+                          ?.focus();
+                      }}
                       className={cn(
                         'flex w-full items-start gap-2 rounded-lg border px-2.5 py-2 text-left text-[13px] transition-colors',
                         active

@@ -61,6 +61,8 @@ import {
   type SessionExportFormat,
 } from '@/lib/sessionExport';
 
+const MAX_ATTACH_ATTEMPTS = 5;
+
 /** A non-file tab in the code panel (tool-call detail or process-step detail); derived live from state. */
 type DetailRef =
   | { id: string; kind: 'tool'; messageId: string; toolId: string }
@@ -155,6 +157,7 @@ export default function SessionPage() {
   const reattachTokenRef = useRef(0);
   const reattachNextTokenRef = useRef(0);
   const pendingLocalRunRef = useRef(false);
+  const pendingSendTimerRef = useRef<number | null>(null);
   const messagesRef = useRef(state.messages);
   messagesRef.current = state.messages;
   const answerRef = useRef<{ question: Clarification; resolve: (a: QuestionAnswer) => void } | null>(
@@ -341,6 +344,11 @@ export default function SessionPage() {
         answerRef.current.resolve({ skip: true });
         answerRef.current = null;
       }
+      if (pendingSendTimerRef.current !== null) {
+        window.clearTimeout(pendingSendTimerRef.current);
+        pendingSendTimerRef.current = null;
+        pendingLocalRunRef.current = false;
+      }
       if (signalRef.current) {
         signalRef.current.cancelled = true;
         signalRef.current = null;
@@ -373,21 +381,24 @@ export default function SessionPage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [dockFullscreen]);
 
+  const sessionStatus = session?.status;
+  const sessionRecordId = session?.id;
+
   // Settle a local mock session that got stuck in "running" without an active loop (e.g. restored data).
   useEffect(() => {
     if (aguiSource() === 'remote') return;
-    if (!session || session.status !== 'running' || signalRef.current) return;
+    if (sessionStatus !== 'running' || signalRef.current) return;
     const isNew = new URLSearchParams(location.search).get('new') === '1';
     if (isNew) return;
     const t = window.setTimeout(() => {
       if (!signalRef.current) interruptSession(sessionId);
     }, 400);
     return () => window.clearTimeout(t);
-  }, [session, sessionId, location.search, interruptSession]);
+  }, [sessionStatus, sessionId, location.search, interruptSession]);
 
   // Remote refresh / revisit: reattach to the still-running backend loop instead of interrupting it.
   useEffect(() => {
-    if (!session || session.status !== 'running' || session.id !== sessionId) return;
+    if (sessionStatus !== 'running' || sessionRecordId !== sessionId) return;
     if (signalRef.current || reattachTokenRef.current !== 0 || pendingLocalRunRef.current) return;
     if (aguiSource() !== 'remote') return;
     const isNew = new URLSearchParams(location.search).get('new') === '1';
@@ -465,6 +476,17 @@ export default function SessionPage() {
           }
         }
         attempt += 1;
+        if (attempt >= MAX_ATTACH_ATTEMPTS) {
+          toast('输出连接中断，已停止自动重连', {
+            description: '请刷新页面或重新发送消息以恢复。',
+          });
+          applyEngineEvent({
+            type: 'error',
+            message: '输出连接中断，已停止自动重连',
+            session_id: sessionId,
+          });
+          return;
+        }
         const delay = Math.min(400 * 2 ** Math.min(attempt - 1, 4), 4000);
         await waitRetry(delay);
       }
@@ -487,8 +509,8 @@ export default function SessionPage() {
       if (owns()) reattachTokenRef.current = 0;
     };
   }, [
-    session?.id,
-    session?.status,
+    sessionRecordId,
+    sessionStatus,
     sessionId,
     location.search,
     applyEngineEvent,
@@ -506,8 +528,12 @@ export default function SessionPage() {
       );
       pendingLocalRunRef.current = true;
       addUserMessage(sessionId, clean);
+      if (pendingSendTimerRef.current !== null) {
+        window.clearTimeout(pendingSendTimerRef.current);
+      }
       // Wait for the user message to land in the store before measuring offsets.
-      window.setTimeout(() => {
+      pendingSendTimerRef.current = window.setTimeout(() => {
+        pendingSendTimerRef.current = null;
         const existingMessages =
           state.messages.filter((m) => m.session_id === sessionId).length + 1;
         const existingTasks = state.tasks.filter((t) => t.session_id === sessionId).length;

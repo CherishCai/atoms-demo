@@ -196,13 +196,12 @@ atoms-demo/
 │   │   ├── pages/             # HomePage / SessionPage / ProjectsPage / SettingsPage / ComingSoonPage
 │   │   ├── components/        # chat（时间线、消息气泡、卡片、输入栏）、panel（信息面板、代码面板、运行 / 终端 / 预览停靠区）、layout、common、ui
 │   │   └── lib/               # types、store、workspace、remoteData、connection、demoEngine、agui、aguiClient、sandboxClient、config、highlight、fileTree、formatter、sessionTitle、sessionExport、sessionSteps、terminalHistory、seed
-│   ├── src/blog-routes.tsx、src/pages/blog/、src/components/blog/、src/lib/blog.ts、prerender/  # 平台模板预留（博客 SEO 预渲染，被 vite.config.ts 引用），当前产品未使用
 │   ├── tests/                 # unit（纯函数 / 数据层）、integration（组件与页面）、e2e（Playwright）
 │   ├── DESIGN.md              # 视觉与交互设计规范
-│   └── README.md              # 前端模板说明
+│   └── README.md              # 前端目录与命令说明
 ├── rust-backend/              # 后端（Rust edition 2024，adk-rust + axum + sqlx/SQLite）
 │   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、agent_history、ask_user、questions、agui、title、sandbox、preview、agents、routes、error
-│   ├── migrations/            # 0001–0006 SQL 迁移
+│   ├── migrations/            # 0001–0008 SQL 迁移
 │   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 角色历史 / 追问分派 / 多问题卡片 / 静态托管集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
 │   ├── docs/API.md            # 接口文档（REST、SSE、AG-UI 映射表、前端对接说明）
 │   ├── .env.example           # 环境变量示例

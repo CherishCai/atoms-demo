@@ -3,6 +3,8 @@ import type { Message, ProcessStep, QuestionAnswer, ToolCall } from '@/lib/types
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { MessageBubble } from './MessageBubble';
 
+const EMPTY_STEPS: ProcessStep[] = [];
+
 interface ChatTimelineProps {
   messages: Message[];
   /** All process steps of the session, grouped by run for the activity cards. */
@@ -76,6 +78,25 @@ export function ChatTimeline({
     [messages],
   );
 
+  const visibleIds = useMemo(() => new Set(visibleMessages.map((m) => m.id)), [visibleMessages]);
+
+  // 仅播报最终完成的回复，避免流式 token 触发屏幕阅读器反复朗读。
+  const announcement = useMemo(() => {
+    if (running) return '';
+    const last = [...visibleMessages]
+      .reverse()
+      .find(
+        (m) =>
+          m.role === 'agent' &&
+          m.status === 'done' &&
+          m.content.trim() &&
+          m.kind !== 'activity' &&
+          m.kind !== 'question' &&
+          m.kind !== 'assignment',
+      );
+    return last ? `最新回复已完成（第 ${last.seq} 条）` : '';
+  }, [visibleMessages, running]);
+
   if (visibleMessages.length === 0) {
     return (
       <div className="flex h-full min-h-[240px] flex-col items-center justify-center px-6 text-center">
@@ -99,28 +120,33 @@ export function ChatTimeline({
   }
 
   return (
-    <div
-      ref={scrollRef}
-      className="scroll-thin h-full overflow-y-auto px-4 py-5 sm:px-6"
-      aria-live="polite"
-      aria-label="会话消息时间线"
-    >
-      <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
-        {visibleMessages.map((m) => (
-          <MessageBubble
-            key={m.id}
-            message={m}
-            runSteps={m.run_ref ? stepsByRun.get(m.run_ref) ?? [] : []}
-            runActive={running && !!m.run_ref && m.run_ref === activeRunKey}
-            nested={!!m.parent_ref && visibleMessages.some((p) => p.id === m.parent_ref)}
-            onOpenTask={onOpenTask}
-            onResend={onResend}
-            onOpenTool={onOpenTool}
-            onAnswerQuestion={onAnswerQuestion}
-          />
-        ))}
-        <div ref={endRef} aria-hidden />
+    <>
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {announcement}
       </div>
-    </div>
+      <div
+        ref={scrollRef}
+        className="scroll-thin h-full overflow-y-auto px-4 py-5 sm:px-6"
+        aria-label="会话消息时间线"
+      >
+        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+          {visibleMessages.map((m) => (
+            <div key={m.id} className="timeline-item">
+              <MessageBubble
+                message={m}
+                runSteps={m.run_ref ? stepsByRun.get(m.run_ref) ?? EMPTY_STEPS : EMPTY_STEPS}
+                runActive={running && !!m.run_ref && m.run_ref === activeRunKey}
+                nested={!!m.parent_ref && visibleIds.has(m.parent_ref)}
+                onOpenTask={onOpenTask}
+                onResend={onResend}
+                onOpenTool={onOpenTool}
+                onAnswerQuestion={onAnswerQuestion}
+              />
+            </div>
+          ))}
+          <div ref={endRef} aria-hidden />
+        </div>
+      </div>
+    </>
   );
 }

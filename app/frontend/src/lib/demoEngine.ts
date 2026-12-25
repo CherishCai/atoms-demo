@@ -469,7 +469,7 @@ export async function runDemoSession(opts: DemoRunOptions): Promise<void> {
     };
     emit({ type: 'question_update', message_id: qMsg.id, question: answered });
     if (status !== 'answered') return null;
-    return question.options.find((o) => o.id === answer.optionId)?.label ?? answer.customText?.trim() ?? null;
+    return question.options?.find((o) => o.id === answer.optionId)?.label ?? answer.customText?.trim() ?? null;
   };
 
   const steps: Record<StepKey, ProcessStep> = {

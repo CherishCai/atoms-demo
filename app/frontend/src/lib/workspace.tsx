@@ -10,7 +10,6 @@ import {
   type ReactNode,
 } from 'react';
 import type {
-  Clarification,
   EditorState,
   EngineEvent,
   FileArtifact,
@@ -630,6 +629,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [remoteFallback, setRemoteFallback] = useState<string | null>(null);
   const [remoteLoading, setRemoteLoading] = useState<boolean>(() => isRemoteDataEnabled());
   const hydratedRef = useRef(false);
+  const storageWarnedRef = useRef(false);
   /** 远端写操作串行队列：保证先创建项目再创建会话等依赖顺序。 */
   const remoteChainRef = useRef<Promise<void>>(Promise.resolve());
 
@@ -662,12 +662,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   // Debounced persistence: streaming deltas arrive every ~30ms, so batch writes.
   useEffect(() => {
-    const timer = window.setTimeout(() => saveState(state), 300);
+    const timer = window.setTimeout(() => {
+      if (!saveState(state) && !storageWarnedRef.current) {
+        storageWarnedRef.current = true;
+        toast('本地存储空间不足', {
+          description: '最新会话数据未写入浏览器缓存，请导出或删除旧会话；刷新页面可能丢失未保存改动。',
+          duration: 8000,
+        });
+      }
+    }, 300);
     return () => window.clearTimeout(timer);
   }, [state]);
 
   useEffect(() => {
-    const flush = () => saveState(stateRef.current);
+    const flush = () => {
+      saveState(stateRef.current);
+    };
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', flush);
     return () => {
@@ -716,7 +726,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       markBackendDegraded(reason);
       notifyRemoteFallback(reason);
     }
-  }, [loadSessionIntoStore, notifyRemoteFallback]);
+  }, [notifyRemoteFallback]);
 
   // Remote hydration: on mount, probe the backend and pull projects + sessions into the store.
   useEffect(() => {

@@ -1,8 +1,66 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use adk_rust::prelude::*;
+use futures_util::StreamExt;
 
 use crate::models::AgentRole;
+
+/// 单次模型调用超时（含流式读取总时长）；超时后按阶段回退或重试，避免上游挂起长期占用运行。
+pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub fn llm_timeout_message() -> String {
+    format!("模型调用超时（超过 {} 秒）", LLM_REQUEST_TIMEOUT.as_secs())
+}
+
+/// 非流式模型调用：单次超时 + 失败时最多重试一次（仅在尚未取得内容时）。
+pub async fn collect_text_with_retry(
+    client: &Arc<dyn Llm>,
+    request: LlmRequest,
+) -> std::result::Result<String, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let call = tokio::time::timeout(
+            LLM_REQUEST_TIMEOUT,
+            client.generate_content(request.clone(), false),
+        )
+        .await;
+        match call {
+            Ok(Ok(mut stream)) => {
+                let mut acc = String::new();
+                let mut stream_err: Option<String> = None;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(response) => {
+                            if let Some(content) = response.content {
+                                for part in content.parts.iter() {
+                                    if let Some(text) = part.text() {
+                                        acc.push_str(text);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            stream_err = Some(err.to_string());
+                            break;
+                        }
+                    }
+                }
+                match stream_err {
+                    None => return Ok(acc),
+                    Some(_) if !acc.trim().is_empty() => return Ok(acc),
+                    Some(err) => last_err = err,
+                }
+            }
+            Ok(Err(err)) => last_err = err.to_string(),
+            Err(_) => last_err = llm_timeout_message(),
+        }
+        if attempt == 0 {
+            tracing::warn!("模型调用失败，重试一次：{last_err}");
+        }
+    }
+    Err(last_err)
+}
 
 /// 预置的 5 个 Agent 角色，与前端 `src/lib/agents.ts` 保持一致。
 pub fn agent_roles() -> Vec<AgentRole> {

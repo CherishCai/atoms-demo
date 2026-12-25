@@ -137,12 +137,8 @@ pub async fn build_agent_history(pool: &SqlitePool, session_id: &str, role_id: &
     let messages = repo::list_messages(pool, session_id)
         .await
         .unwrap_or_default();
-    let tasks = repo::list_tasks(pool, session_id)
-        .await
-        .unwrap_or_default();
-    let files = repo::list_files(pool, session_id)
-        .await
-        .unwrap_or_default();
+    let tasks = repo::list_tasks(pool, session_id).await.unwrap_or_default();
+    let files = repo::list_files(pool, session_id).await.unwrap_or_default();
     let requirement = messages
         .iter()
         .find(|m| m.role == "user")
@@ -192,13 +188,13 @@ pub async fn build_agent_history(pool: &SqlitePool, session_id: &str, role_id: &
             });
         }
         // 兼容历史数据：没有关联回复消息时回退到任务结果字段。
-        if replies.is_empty() {
-            if let Some(result) = task.result.as_ref().filter(|r| !r.trim().is_empty()) {
-                replies.push(HistoryReply {
-                    content: result.clone(),
-                    tools: Vec::new(),
-                });
-            }
+        if replies.is_empty()
+            && let Some(result) = task.result.as_ref().filter(|r| !r.trim().is_empty())
+        {
+            replies.push(HistoryReply {
+                content: result.clone(),
+                tools: Vec::new(),
+            });
         }
         let task_files: Vec<String> = files
             .iter()
@@ -255,7 +251,11 @@ mod tests {
             description: format!("{title} 说明"),
             replies: vec![HistoryReply {
                 content: reply.into(),
-                tools: vec![HistoryTool { name: "write_file".into(), target: file.into(), status: "done".into() }],
+                tools: vec![HistoryTool {
+                    name: "write_file".into(),
+                    target: file.into(),
+                    status: "done".into(),
+                }],
             }],
             files: vec![file.into()],
         }
@@ -264,12 +264,17 @@ mod tests {
     #[test]
     fn render_empty_when_no_tasks() {
         assert!(render_agent_history("做一个工具", &[]).is_empty());
-        assert!(render_agent_history("", &[task("实现脚本", "完成", "scripts/todo.py")]).is_empty() == false);
+        assert!(
+            !render_agent_history("", &[task("实现脚本", "完成", "scripts/todo.py")]).is_empty()
+        );
     }
 
     #[test]
     fn render_includes_requirement_tasks_tools_files_in_order() {
-        let out = render_agent_history("做一个待办工具", &[task("实现脚本", "已实现 add/done", "scripts/todo.py")]);
+        let out = render_agent_history(
+            "做一个待办工具",
+            &[task("实现脚本", "已实现 add/done", "scripts/todo.py")],
+        );
         assert!(out.contains("【用户原始需求】"));
         assert!(out.contains("实现脚本"));
         assert!(out.contains("已实现 add/done"));
@@ -281,7 +286,13 @@ mod tests {
     #[test]
     fn render_keeps_newest_tasks_and_marks_truncation() {
         let tasks: Vec<HistoryTask> = (0..8)
-            .map(|i| task(&format!("任务{i}"), &"回复内容".repeat(120), &format!("docs/f{i}.md")))
+            .map(|i| {
+                task(
+                    &format!("任务{i}"),
+                    &"回复内容".repeat(120),
+                    &format!("docs/f{i}.md"),
+                )
+            })
             .collect();
         let out = render_agent_history("需求", &tasks);
         assert!(out.chars().count() <= MAX_AGENT_HISTORY_CHARS + 40);

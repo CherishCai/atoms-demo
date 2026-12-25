@@ -7,16 +7,16 @@
 
 use std::str::FromStr;
 
+use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use axum::Router;
 use multiagent_backend::build_app;
 use multiagent_backend::config::Config;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
 use serde_json::Value;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tower::ServiceExt;
 
 /// 测试用应用：Router 持有连接池的克隆，`pool` 供断言数据库状态使用。
@@ -163,7 +163,13 @@ pub fn parse_sse(text: &str) -> Vec<SseFrame> {
 pub fn agui_types(frames: &[SseFrame]) -> Vec<String> {
     frames
         .iter()
-        .map(|f| f.data.get("type").and_then(Value::as_str).unwrap_or("").to_string())
+        .map(|f| {
+            f.data
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        })
         .collect()
 }
 
@@ -172,7 +178,13 @@ pub fn agui_custom_names(frames: &[SseFrame]) -> Vec<String> {
     frames
         .iter()
         .filter(|f| f.data.get("type").and_then(Value::as_str) == Some("CUSTOM"))
-        .map(|f| f.data.get("name").and_then(Value::as_str).unwrap_or("").to_string())
+        .map(|f| {
+            f.data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        })
         .collect()
 }
 

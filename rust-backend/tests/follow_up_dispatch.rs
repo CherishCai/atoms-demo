@@ -20,7 +20,7 @@ use multiagent_backend::build_app;
 use multiagent_backend::orchestrator;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
@@ -50,7 +50,10 @@ impl ScriptedLlm {
     }
 
     fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn calls(&self) -> usize {
@@ -84,9 +87,9 @@ fn function_responses(req: &LlmRequest) -> Vec<Value> {
         .iter()
         .flat_map(|c| c.parts.iter())
         .filter_map(|p| match p {
-            adk_rust::Part::FunctionResponse { function_response, .. } => {
-                Some(function_response.response.clone())
-            }
+            adk_rust::Part::FunctionResponse {
+                function_response, ..
+            } => Some(function_response.response.clone()),
             _ => None,
         })
         .collect()
@@ -182,7 +185,11 @@ async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
 async fn setup_session_with_prior_user(app: &axum::Router) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "追问分派测试项目" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "追问分派测试项目" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -222,7 +229,7 @@ async fn stream_follow_up(app: &axum::Router, sid: &str, prompt: &str) -> Vec<Ss
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    parse_sse(&String::from_utf8(body.to_vec()).unwrap())
+    parse_sse(core::str::from_utf8(&body).unwrap())
 }
 
 fn event_names(frames: &[SseFrame]) -> Vec<String> {
@@ -296,13 +303,18 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
                 && f.data["message"]["assignment"]["to"] == "coder"
         })
         .expect("assignment message_start");
-    assert_eq!(assign_start.data["message"]["assignment"]["status"], "pending");
-    let assign_id = assign_start.data["message"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        assign_start.data["message"]["assignment"]["status"],
+        "pending"
+    );
+    let assign_id = assign_start.data["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let updates: Vec<Value> = frames
         .iter()
         .filter(|f| {
-            f.event.as_deref() == Some("assignment_update")
-                && f.data["message_id"] == assign_id
+            f.event.as_deref() == Some("assignment_update") && f.data["message_id"] == assign_id
         })
         .map(|f| f.data["assignment"].clone())
         .collect();
@@ -327,9 +339,7 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
     // 子 Agent 的 write_file 工具卡片挂在子 Agent 消息下。
     let sub_tools: Vec<&SseFrame> = frames
         .iter()
-        .filter(|f| {
-            f.event.as_deref() == Some("tool_update") && f.data["message_id"] == sub_msg_id
-        })
+        .filter(|f| f.event.as_deref() == Some("tool_update") && f.data["message_id"] == sub_msg_id)
         .collect();
     assert!(
         sub_tools
@@ -337,13 +347,17 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
             .any(|f| f.data["tool"]["name"] == "write_file" && f.data["tool"]["status"] == "done"),
         "write_file tool update under sub agent message"
     );
-    assert!(sub_tools
-        .iter()
-        .all(|f| f.data["tool"]["name"] != "dispatch_agent"));
-    assert!(frames
-        .iter()
-        .any(|f| f.event.as_deref() == Some("file_created")
-            && f.data["file"]["path"] == "scripts/todo.py"));
+    assert!(
+        sub_tools
+            .iter()
+            .all(|f| f.data["tool"]["name"] != "dispatch_agent")
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.event.as_deref() == Some("file_created")
+                && f.data["file"]["path"] == "scripts/todo.py")
+    );
 
     // 模型请求断言：主控声明 dispatch_agent；子 Agent 请求恰好 4 个会话工具。
     let requests = llm.requests();
@@ -356,14 +370,18 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
         .filter(|r| !r.system.contains("主控调度"))
         .collect();
     assert_eq!(lead_reqs.len(), 2, "lead calls: {}", llm.calls());
-    assert!(lead_reqs[0]
-        .tool_names
-        .iter()
-        .any(|n| n == "dispatch_agent"));
-    assert!(lead_reqs[0]
-        .tool_names
-        .iter()
-        .any(|n| n == "AskUserQuestion"));
+    assert!(
+        lead_reqs[0]
+            .tool_names
+            .iter()
+            .any(|n| n == "dispatch_agent")
+    );
+    assert!(
+        lead_reqs[0]
+            .tool_names
+            .iter()
+            .any(|n| n == "AskUserQuestion")
+    );
     assert!(sub_reqs.len() >= 2, "coder writes file then replies");
     let mut expected_sub_tools = vec!["list_files", "read_file", "run_command", "write_file"];
     expected_sub_tools.sort();
@@ -384,7 +402,10 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
         "{sub_user}"
     );
     assert!(sub_user.contains("【你的历史工作】"), "{sub_user}");
-    assert!(sub_user.contains("请用 Python 写一个待办脚本"), "{sub_user}");
+    assert!(
+        sub_user.contains("请用 Python 写一个待办脚本"),
+        "{sub_user}"
+    );
 
     // 主控最后一次请求的 FunctionResponse 含子 Agent 结果文本。
     let last_lead = lead_reqs.last().unwrap();
@@ -485,7 +506,10 @@ async fn invalid_agent_role_returns_error_to_model() {
         "error should mention invalid role: {fr}"
     );
     // 子 Agent 从未被调用。
-    assert!(requests.iter().all(|r| r.system.contains("主控调度")), "no sub agent call");
+    assert!(
+        requests.iter().all(|r| r.system.contains("主控调度")),
+        "no sub agent call"
+    );
 
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
     let messages = parse_json(&body);
@@ -501,10 +525,12 @@ async fn invalid_agent_role_returns_error_to_model() {
         .and_then(|t| t.iter().find(|t| t["name"] == "dispatch_agent"))
         .expect("dispatch_agent tool card persisted");
     assert_eq!(tool["status"], "error");
-    assert!(tool["output"]
-        .as_str()
-        .unwrap()
-        .contains("未知子 Agent 角色"));
+    assert!(
+        tool["output"]
+            .as_str()
+            .unwrap()
+            .contains("未知子 Agent 角色")
+    );
 }
 
 #[tokio::test]
@@ -538,12 +564,13 @@ async fn dispatch_limit_returns_error_after_three_calls() {
     let tasks_json = parse_json(&body);
     let tasks = tasks_json.as_array().unwrap();
     assert_eq!(tasks.len(), 3, "tasks: {tasks_json}");
-    let titles: Vec<&str> = tasks
-        .iter()
-        .filter_map(|t| t["title"].as_str())
-        .collect();
+    let titles: Vec<&str> = tasks.iter().filter_map(|t| t["title"].as_str()).collect();
     assert_eq!(titles, vec!["子任务 1", "子任务 2", "子任务 3"]);
-    assert!(tasks.iter().all(|t| t["status"] == "done" && t["assignee_agent_id"] == "writer"));
+    assert!(
+        tasks
+            .iter()
+            .all(|t| t["status"] == "done" && t["assignee_agent_id"] == "writer")
+    );
 
     // 主控共调用 5 次模型；最后一次请求收到 4 个 FunctionResponse，其中第 4 个为上限错误。
     let requests = llm.requests();
@@ -610,7 +637,12 @@ async fn sub_agent_dispatch_attempt_returns_error_and_creates_no_nested_task() {
     }))
     .await;
     let sid = setup_session_with_prior_user(&t.app).await;
-    let frames = stream_follow_up(&t.app, &sid, "请把 scripts/todo.py 的输出改为 v2 并运行验证").await;
+    let frames = stream_follow_up(
+        &t.app,
+        &sid,
+        "请把 scripts/todo.py 的输出改为 v2 并运行验证",
+    )
+    .await;
     let names = event_names(&frames);
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
 
@@ -618,7 +650,11 @@ async fn sub_agent_dispatch_attempt_returns_error_and_creates_no_nested_task() {
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
     let tasks_json = parse_json(&body);
     let tasks = tasks_json.as_array().unwrap();
-    assert_eq!(tasks.len(), 1, "nested dispatch must not create task: {tasks_json}");
+    assert_eq!(
+        tasks.len(),
+        1,
+        "nested dispatch must not create task: {tasks_json}"
+    );
     assert_eq!(tasks[0]["title"], "修改待办脚本");
     assert_eq!(tasks[0]["assignee_agent_id"], "coder");
     assert_eq!(tasks[0]["status"], "done");
@@ -645,12 +681,7 @@ async fn sub_agent_dispatch_attempt_returns_error_and_creates_no_nested_task() {
     let rejected = sub_reqs[1]
         .function_responses
         .iter()
-        .find(|v| {
-            v["output"]
-                .as_str()
-                .unwrap_or("")
-                .contains("不能再次分派")
-        })
+        .find(|v| v["output"].as_str().unwrap_or("").contains("不能再次分派"))
         .expect("nested dispatch error returned to sub agent");
     assert_eq!(rejected["ok"], false);
 
@@ -682,7 +713,9 @@ async fn sub_agent_dispatch_attempt_returns_error_and_creates_no_nested_task() {
         .expect("persisted sub agent message");
     if let Some(tools) = persisted_sub["tools"].as_array() {
         assert!(
-            tools.iter().all(|tool| tool["name"].as_str() != Some("dispatch_agent")),
+            tools
+                .iter()
+                .all(|tool| tool["name"].as_str() != Some("dispatch_agent")),
             "undeclared nested dispatch must not persist tool card: {persisted_sub}"
         );
     }
@@ -796,7 +829,7 @@ async fn cancelled_dispatch_does_not_mark_task_or_assignment_done() {
         .expect("follow-up stream should terminate promptly after cancel")
         .expect("stream task join");
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let names = event_names(&frames);
     assert!(
         !contains(&names, "session_done"),
@@ -812,7 +845,8 @@ async fn cancelled_dispatch_does_not_mark_task_or_assignment_done() {
     );
     assert!(
         !frames.iter().any(|f| {
-            f.event.as_deref() == Some("assignment_update") && f.data["assignment"]["status"] == "done"
+            f.event.as_deref() == Some("assignment_update")
+                && f.data["assignment"]["status"] == "done"
         }),
         "cancelled dispatch must not close assignment as done"
     );
@@ -840,7 +874,10 @@ async fn cancelled_dispatch_does_not_mark_task_or_assignment_done() {
     let tasks = tasks_json.as_array().unwrap();
     assert_eq!(tasks.len(), 1, "tasks: {tasks_json}");
     assert_eq!(tasks[0]["title"], "修改待办脚本");
-    assert_eq!(tasks[0]["status"], "pending", "cancelled task: {tasks_json}");
+    assert_eq!(
+        tasks[0]["status"], "pending",
+        "cancelled task: {tasks_json}"
+    );
     assert_eq!(tasks[0]["result"], "已取消", "cancelled task: {tasks_json}");
 
     // 子 Agent 消息不再停留在 streaming（以 error 收尾）；指派卡片标为 cancelled。
@@ -900,7 +937,11 @@ async fn cancelled_dispatch_does_not_mark_task_or_assignment_done() {
         .expect("sub agent model call should start (interrupt route)");
     let (status, _, _) = send(
         &app2,
-        req_json(Method::POST, &format!("/api/sessions/{sid2}/interrupt"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid2}/interrupt"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -909,7 +950,7 @@ async fn cancelled_dispatch_does_not_mark_task_or_assignment_done() {
         .expect("follow-up stream should terminate promptly after interrupt")
         .expect("stream task join");
     assert_eq!(status, StatusCode::OK);
-    let frames2 = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames2 = parse_sse(core::str::from_utf8(&body).unwrap());
     let names2 = event_names(&frames2);
     assert!(
         !contains(&names2, "session_done"),
@@ -920,8 +961,14 @@ async fn cancelled_dispatch_does_not_mark_task_or_assignment_done() {
     let tasks2_json = parse_json(&body);
     let tasks2 = tasks2_json.as_array().unwrap();
     assert_eq!(tasks2.len(), 1, "tasks: {tasks2_json}");
-    assert_eq!(tasks2[0]["status"], "pending", "interrupted task: {tasks2_json}");
-    assert_eq!(tasks2[0]["result"], "已取消", "interrupted task: {tasks2_json}");
+    assert_eq!(
+        tasks2[0]["status"], "pending",
+        "interrupted task: {tasks2_json}"
+    );
+    assert_eq!(
+        tasks2[0]["result"], "已取消",
+        "interrupted task: {tasks2_json}"
+    );
     let (_, _, body) = send(&app2, req_get(&format!("/api/sessions/{sid2}/messages"))).await;
     let messages2 = parse_json(&body);
     let list2 = messages2.as_array().unwrap();
@@ -937,14 +984,18 @@ async fn cancelled_dispatch_does_not_mark_task_or_assignment_done() {
         .iter()
         .find(|m| m["role"] == "agent" && m["agent_id"] == "coder" && m["kind"] == "normal")
         .expect("sub agent message persisted");
-    assert_eq!(sub2["status"], "error", "interrupted sub agent message: {sub2}");
+    assert_eq!(
+        sub2["status"], "error",
+        "interrupted sub agent message: {sub2}"
+    );
     assert!(
         list2.iter().all(|m| m["status"] != "streaming"),
         "no streaming message left after interrupt: {messages2}"
     );
     let (_, _, body) = send(&app2, req_get(&format!("/api/sessions/{sid2}"))).await;
     assert_eq!(
-        parse_json(&body)["status"], "idle",
+        parse_json(&body)["status"],
+        "idle",
         "session should be recovered to idle after interrupt"
     );
 }
@@ -978,8 +1029,16 @@ async fn follow_up_dispatch_orders_messages_chronologically() {
     }))
     .await;
     let sid = setup_session_with_prior_user(&t.app).await;
-    let frames = stream_follow_up(&t.app, &sid, "请把 scripts/todo.py 的输出改为 v2 并运行验证").await;
-    assert_eq!(event_names(&frames).last().map(String::as_str), Some("session_done"));
+    let frames = stream_follow_up(
+        &t.app,
+        &sid,
+        "请把 scripts/todo.py 的输出改为 v2 并运行验证",
+    )
+    .await;
+    assert_eq!(
+        event_names(&frames).last().map(String::as_str),
+        Some("session_done")
+    );
 
     // 消息时间线：主控工作消息 → 指派卡片 → 子 Agent 消息 → 主控汇总消息。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
@@ -987,9 +1046,7 @@ async fn follow_up_dispatch_orders_messages_chronologically() {
     let list = messages.as_array().unwrap();
     let lead_msgs: Vec<&Value> = list
         .iter()
-        .filter(|m| {
-            m["role"] == "agent" && m["agent_id"] == "lead" && m["kind"] == "normal"
-        })
+        .filter(|m| m["role"] == "agent" && m["agent_id"] == "lead" && m["kind"] == "normal")
         .collect();
     assert_eq!(
         lead_msgs.len(),
@@ -1018,9 +1075,7 @@ async fn follow_up_dispatch_orders_messages_chronologically() {
         .expect("assignment message persisted");
     let sub = list
         .iter()
-        .find(|m| {
-            m["role"] == "agent" && m["agent_id"] == "coder" && m["kind"] == "normal"
-        })
+        .find(|m| m["role"] == "agent" && m["agent_id"] == "coder" && m["kind"] == "normal")
         .expect("sub agent message persisted");
     let working_seq = working["seq"].as_i64().unwrap();
     let assignment_seq = assignment["seq"].as_i64().unwrap();

@@ -16,7 +16,7 @@ use multiagent_backend::orchestrator;
 use multiagent_backend::repo;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 async fn new_delay_app(delay_ms: u64) -> TestApp {
     let pool = test_pool().await;
@@ -32,7 +32,11 @@ async fn new_delay_app(delay_ms: u64) -> TestApp {
 async fn setup_session(app: &axum::Router) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "交互测试项目" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "交互测试项目" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -50,10 +54,14 @@ async fn setup_session(app: &axum::Router) -> String {
     str_field(&parse_json(&body), "id")
 }
 
-async fn wait_waiting_question(pool: &sqlx::SqlitePool, sid: &str, exclude: Option<&str>) -> String {
+async fn wait_waiting_question(
+    pool: &sqlx::SqlitePool,
+    sid: &str,
+    exclude: Option<&str>,
+) -> String {
     for _ in 0..300 {
-        if let Ok(messages) = repo::list_messages(pool, sid).await {
-            if let Some(msg) = messages.iter().rev().find(|m| {
+        if let Ok(messages) = repo::list_messages(pool, sid).await
+            && let Some(msg) = messages.iter().rev().find(|m| {
                 m.kind.as_deref() == Some("question")
                     && m.question
                         .as_ref()
@@ -61,9 +69,9 @@ async fn wait_waiting_question(pool: &sqlx::SqlitePool, sid: &str, exclude: Opti
                         .and_then(Value::as_str)
                         == Some("waiting")
                     && exclude.map(|ex| ex != m.id).unwrap_or(true)
-            }) {
-                return msg.id.clone();
-            }
+            })
+        {
+            return msg.id.clone();
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -132,7 +140,7 @@ async fn interactive_questions_wait_for_user_choice_and_skip_fix_round() {
             .unwrap_or("")
             .contains("text/event-stream")
     );
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let names: Vec<String> = frames
         .iter()
         .map(|f| f.event.clone().unwrap_or_default())
@@ -145,10 +153,16 @@ async fn interactive_questions_wait_for_user_choice_and_skip_fix_round() {
         .filter(|f| f.event.as_deref() == Some("question_update"))
         .collect();
     assert_eq!(updates.len(), 2);
-    let u1 = updates.iter().find(|f| f.data["message_id"] == q1).expect("q1 update");
+    let u1 = updates
+        .iter()
+        .find(|f| f.data["message_id"] == q1)
+        .expect("q1 update");
     assert_eq!(u1.data["question"]["status"], "answered");
     assert_eq!(u1.data["question"]["selected_option_id"], "opt_prototype");
-    let u2 = updates.iter().find(|f| f.data["message_id"] == q2).expect("q2 update");
+    let u2 = updates
+        .iter()
+        .find(|f| f.data["message_id"] == q2)
+        .expect("q2 update");
     assert_eq!(u2.data["question"]["status"], "answered");
     assert_eq!(u2.data["question"]["selected_option_id"], "opt_note");
 
@@ -172,11 +186,13 @@ async fn interactive_questions_wait_for_user_choice_and_skip_fix_round() {
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/steps"))).await;
     let steps = parse_json(&body);
     assert_eq!(steps.as_array().unwrap().len(), 5);
-    assert!(steps
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|s| s["status"] == "done"));
+    assert!(
+        steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["status"] == "done")
+    );
 }
 
 #[tokio::test]
@@ -186,7 +202,12 @@ async fn answer_question_validation_errors() {
 
     // 不存在的提问 → 404
     assert_eq!(
-        answer(&t.app, "msg_missing", json!({ "option_id": "opt_runnable" })).await,
+        answer(
+            &t.app,
+            "msg_missing",
+            json!({ "option_id": "opt_runnable" })
+        )
+        .await,
         StatusCode::NOT_FOUND
     );
     // 空回答 → 400
@@ -201,7 +222,10 @@ async fn answer_question_validation_errors() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let message_id = str_field(&parse_json(&body), "id");
-    assert_eq!(answer(&t.app, &message_id, json!({})).await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        answer(&t.app, &message_id, json!({})).await,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -220,7 +244,7 @@ async fn follow_up_turn_replies_without_rerunning_pipeline() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let first_frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let first_frames = parse_sse(core::str::from_utf8(&body).unwrap());
     assert_eq!(
         first_frames.last().and_then(|f| f.event.as_deref()),
         Some("session_done")
@@ -242,7 +266,7 @@ async fn follow_up_turn_replies_without_rerunning_pipeline() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let names: Vec<String> = frames
         .iter()
         .map(|f| f.event.clone().unwrap_or_default())
@@ -304,7 +328,7 @@ async fn follow_up_keyword_routes_to_coder_in_demo_mode() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let first_frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let first_frames = parse_sse(core::str::from_utf8(&body).unwrap());
     assert_eq!(
         first_frames.last().and_then(|f| f.event.as_deref()),
         Some("session_done")
@@ -323,7 +347,7 @@ async fn follow_up_keyword_routes_to_coder_in_demo_mode() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let names: Vec<String> = frames
         .iter()
         .map(|f| f.event.clone().unwrap_or_default())
@@ -333,8 +357,7 @@ async fn follow_up_keyword_routes_to_coder_in_demo_mode() {
     // 产生指向 coder 的 assignment_update。
     assert!(
         frames.iter().any(|f| {
-            f.event.as_deref() == Some("assignment_update")
-                && f.data["assignment"]["to"] == "coder"
+            f.event.as_deref() == Some("assignment_update") && f.data["assignment"]["to"] == "coder"
         }),
         "follow-up keyword should emit assignment_update to coder: {names:?}"
     );
@@ -346,10 +369,13 @@ async fn follow_up_keyword_routes_to_coder_in_demo_mode() {
     assert_eq!(tasks.len(), tasks_before + 1, "tasks: {tasks_json}");
     let dispatched = tasks
         .iter()
-        .find(|task| task["assignee_agent_id"] == "coder" && task["title"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("处理追问："))
+        .find(|task| {
+            task["assignee_agent_id"] == "coder"
+                && task["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("处理追问：")
+        })
         .expect("dispatched coder task created");
     assert_eq!(dispatched["status"], "done");
 
@@ -410,7 +436,11 @@ async fn interrupt_endpoint_cancels_waiting_run_and_resets_session() {
     // 中断接口：立即回收状态并唤醒等待中的编排，流迅速结束而不是等 60 秒倒计时。
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/interrupt"), &json!({})),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/interrupt"),
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -432,12 +462,19 @@ async fn interrupt_endpoint_cancels_waiting_run_and_resets_session() {
         .filter_map(|m| m["question"]["status"].as_str())
         .filter(|s| *s == "waiting")
         .count();
-    assert_eq!(waiting, 0, "waiting question should be settled after interrupt");
+    assert_eq!(
+        waiting, 0,
+        "waiting question should be settled after interrupt"
+    );
 
     // 不存在的会话 → 404。
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::POST, "/api/sessions/ses_missing/interrupt", &json!({})),
+        req_json(
+            Method::POST,
+            "/api/sessions/ses_missing/interrupt",
+            &json!({}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -449,7 +486,11 @@ async fn startup_recovery_resets_sessions_left_running() {
     let sid = setup_session(&t.app).await;
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::PATCH, &format!("/api/sessions/{sid}"), &json!({ "status": "running" })),
+        req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            &json!({ "status": "running" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -459,7 +500,10 @@ async fn startup_recovery_resets_sessions_left_running() {
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
     assert_eq!(parse_json(&body)["status"], "idle");
     // 没有残留时不重复回收。
-    assert_eq!(orchestrator::recover_stale_running_sessions(&t.pool).await, 0);
+    assert_eq!(
+        orchestrator::recover_stale_running_sessions(&t.pool).await,
+        0
+    );
 }
 
 fn agui_request(session_id: &str, prompt: &str) -> axum::http::Request<axum::body::Body> {
@@ -500,7 +544,11 @@ async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
     let app_for_stream = t.app.clone();
     let sid_for_stream = sid.clone();
     let handle = tokio::spawn(async move {
-        send(&app_for_stream, agui_request(&sid_for_stream, "帮我做一个数据分析看板")).await
+        send(
+            &app_for_stream,
+            agui_request(&sid_for_stream, "帮我做一个数据分析看板"),
+        )
+        .await
     });
     let q1 = wait_waiting_question(&t.pool, &sid, None).await;
 
@@ -509,21 +557,27 @@ async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
     let _ = handle.await;
     tokio::time::sleep(Duration::from_millis(30)).await;
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
-    assert_eq!(parse_json(&body)["status"], "running", "disconnect must not cancel the run");
+    assert_eq!(
+        parse_json(&body)["status"],
+        "running",
+        "disconnect must not cancel the run"
+    );
 
     // 刷新后重新连接：GET AG-UI 流重放历史并继续监听，直到本轮结束。
     let attach_app = t.app.clone();
     let attach_sid = sid.clone();
-    let attach_handle = tokio::spawn(async move {
-        send(&attach_app, agui_attach_request(&attach_sid)).await
-    });
+    let attach_handle =
+        tokio::spawn(async move { send(&attach_app, agui_attach_request(&attach_sid)).await });
 
     assert_eq!(
         answer(&t.app, &q1, json!({ "option_id": "opt_note" })).await,
         StatusCode::OK
     );
     let q2 = wait_waiting_question(&t.pool, &sid, Some(&q1)).await;
-    assert!(!attach_handle.is_finished(), "reattached stream should stay open");
+    assert!(
+        !attach_handle.is_finished(),
+        "reattached stream should stay open"
+    );
     assert_eq!(
         answer(&t.app, &q2, json!({ "option_id": "opt_note" })).await,
         StatusCode::OK
@@ -541,18 +595,30 @@ async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
             .unwrap_or("")
             .contains("text/event-stream")
     );
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let types = agui_types(&frames);
     assert_eq!(types.first().unwrap(), "RUN_STARTED");
     assert_eq!(types.last().unwrap(), "RUN_FINISHED");
     let custom = agui_custom_names(&frames);
-    assert!(contains(&custom, "message"), "history must be replayed: {custom:?}");
-    assert!(contains(&custom, "question_update"), "history must include updates: {custom:?}");
-    assert!(contains(&custom, "replay_complete"), "replay boundary marker missing: {custom:?}");
+    assert!(
+        contains(&custom, "message"),
+        "history must be replayed: {custom:?}"
+    );
+    assert!(
+        contains(&custom, "question_update"),
+        "history must include updates: {custom:?}"
+    );
+    assert!(
+        contains(&custom, "replay_complete"),
+        "replay boundary marker missing: {custom:?}"
+    );
     assert!(contains(&custom, "session_done"));
     let marker_idx = custom.iter().position(|c| c == "replay_complete").unwrap();
     let done_idx = custom.iter().position(|c| c == "session_done").unwrap();
-    assert!(marker_idx < done_idx, "replay marker must precede live events");
+    assert!(
+        marker_idx < done_idx,
+        "replay marker must precede live events"
+    );
 
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
     assert_eq!(parse_json(&body)["status"], "done");

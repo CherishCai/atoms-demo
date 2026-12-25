@@ -1,6 +1,6 @@
+use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde_json::json;
 
 /// 统一错误类型：所有失败响应都是 `{"error": {"code", "message"}}`。
@@ -43,7 +43,15 @@ impl IntoResponse for AppError {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
-            AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", msg),
+            AppError::Internal(msg) => {
+                // 内部错误（数据库 / 文件系统细节）只写日志，不向客户端泄露实现细节。
+                tracing::error!("internal error: {msg}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "服务器内部错误".to_string(),
+                )
+            }
         };
         (
             status,

@@ -2,14 +2,14 @@
 
 > 说明：本文件为历史评审快照（早于 Agent 独立上下文、追问分派与 `AskUserQuestion` 流程改造）；最新测试数量、e2e 复跑状态与当前能力以 `docs/ACCEPTANCE.md` 为准。
 
-- 评审对象：`app/frontend`（React 18 + Vite 5 + TS）、`rust-backend`（Rust edition 2024 / axum 0.8 / sqlx 0.9 / adk-rust 3.0 / ag-ui 1.0）、根目录 `README.md`、`docs/FEATURES.md`、`docs/ACCEPTANCE.md`、`app/frontend/DESIGN.md`、`rust-backend/README.md`、`rust-backend/docs/API.md`
+- 评审对象：`app/frontend`（React 18 + Vite 5 + TS）、`rust-backend`（Rust edition 2024 / axum 0.8 / sqlx 0.9 / adk-rust 3.1 / ag-ui 1.0）、根目录 `README.md`、`docs/FEATURES.md`、`docs/ACCEPTANCE.md`、`app/frontend/DESIGN.md`、`rust-backend/README.md`、`rust-backend/docs/API.md`
 - 结论：前后端契约一致；后端已完成编译与全量测试；真实 Podman 容器与真实 OpenAI 兼容大模型（模型生成 `.py` 产物并在容器内运行）均已联调通过；后端可直接托管前端构建产物（单服务）并自动推导同源 AG-UI 端点。
 
 ## 1. 总体评价
 
 | 维度 | 评价 | 说明 |
 |---|---|---|
-| 文档与实现一致性 | 一致 | 路由路径、AG-UI 事件名、字段命名（snake_case，仅 `AgentRole.personName` 为 camelCase）、迁移 0001–0006 与 `models.rs` 逐项对应；默认沙箱镜像、默认运行命令、真实模型能力、前端静态托管（`FRONTEND_DIST` / 同源端点推导）均已同步到文档 |
+| 文档与实现一致性 | 一致 | 路由路径、AG-UI 事件名、字段命名（snake_case，仅 `AgentRole.personName` 为 camelCase）、迁移 0001–0008 与 `models.rs` 逐项对应；默认沙箱镜像、默认运行命令、真实模型能力、前端静态托管（`FRONTEND_DIST` / 同源端点推导）均已同步到文档 |
 | 前后端契约完整性 | 完整 | REST / SSE 端点、AG-UI SSE、运行 / 终端 SSE、沙箱客户端与回退逻辑均有对应实现；`tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/sandbox_api.rs`、`tests/static_frontend.rs` 覆盖 |
 | 架构合理性与可维护性 | 良好 | `lib.rs` 暴露 `build_app` 便于集成测试，并在托管前端时挂载 `ServeDir`（SPA 回退、API 兜底优先）；`remoteData.ts` 单一数据访问层；`workspace.tsx` 统一归约；`agui.ts` 编解码对称；模型计划与产物生成集中在 `planner.rs` |
 | 真实链路可用性 | 可用 | `cargo test` 151 项全过；Podman + `rust:1-bookworm` 真实容器运行 `.py` 成功；OpenAI 兼容 `deepseek-v4.1-flash` 端到端生成计划与产物并运行；`pnpm run build` 后单服务托管页面与 API 实测通过；前端需求会话选 Node 镜像、沙箱网络开关与路线 A 静态预览（真实 Podman 构建 + 浏览器 iframe 交互验证）已测试 |

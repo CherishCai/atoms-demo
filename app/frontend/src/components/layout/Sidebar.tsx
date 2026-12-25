@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Bell,
@@ -60,6 +60,46 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.pathname]);
 
+  const asideRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const el = asideRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusables = () =>
+      el
+        ? Array.from(
+            el.querySelectorAll<HTMLElement>(
+              'a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          )
+        : [];
+    el?.querySelector<HTMLElement>('[data-sidebar-close]')?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseMobile();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const items = focusables();
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      previous?.focus();
+    };
+  }, [mobileOpen, onCloseMobile]);
+
   const activeProject = state.projects.find((p) => p.id === state.active_project_id) ?? state.projects[0];
   const projectSessions = activeProject
     ? state.sessions.filter((s) => s.project_id === activeProject.id)
@@ -83,9 +123,10 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
         />
       )}
       <aside
+        ref={asideRef}
         className={cn(
-          'fixed inset-y-0 left-0 z-50 flex w-[264px] shrink-0 flex-col border-r border-line bg-sidebar transition-transform duration-200 ease-out lg:static lg:z-auto lg:translate-x-0',
-          mobileOpen ? 'translate-x-0' : '-translate-x-full',
+          'fixed inset-y-0 left-0 z-50 flex w-[264px] shrink-0 flex-col border-r border-line bg-sidebar transition-transform duration-200 ease-out lg:static lg:z-auto lg:visible lg:translate-x-0',
+          mobileOpen ? 'translate-x-0' : '-translate-x-full invisible',
           collapsed ? 'lg:w-[68px]' : 'lg:w-[264px]',
         )}
         aria-label="侧边导航"
@@ -125,6 +166,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
             </button>
             <button
               type="button"
+              data-sidebar-close
               className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-sidebar-accent hover:text-ink lg:hidden"
               onClick={onCloseMobile}
               aria-label="关闭侧边栏"

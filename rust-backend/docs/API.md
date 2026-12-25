@@ -516,13 +516,13 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 
 ### 关于 `adk-rust` 与 `ag-ui`
 
-- 核对结论：**`adk-rust 3.0.0`（含 `adk-server` / `adk-core`）没有 AG-UI 特性或模块**——本地源码与 crates.io 特性列表都只有 A2A / MCP / webhook 等，未发现 ag-ui 相关 Cargo feature 或类型；`adk-ui` 是 Agent 绘制 UI 的图表目录，也不是 AG-UI 协议。
+- 核对结论：**`adk-rust 3.1.0`（含 `adk-server` / `adk-core`）没有 AG-UI 特性或模块**——本地源码与 crates.io 特性列表都只有 A2A / MCP / webhook 等，未发现 ag-ui 相关 Cargo feature 或类型；`adk-ui` 是 Agent 绘制 UI 的图表目录，也不是 AG-UI 协议。
 - 因此协议层改用 crates.io 上的独立 Rust SDK **`ag-ui 1.0.0`**（crate 名 `ag-ui`，lib 名 `ag_ui`，edition 2024，MIT）：`Cargo.toml` 中 `ag-ui = { version = "1.0", features = ["axum"] }`。
 - axum 0.8 集成方式：`ag_ui::axum::{SseResponse, AgUiInput}`。本端点采用「手写 handler + `SseResponse::stream(impl Stream<Item = ag_ui::Event>)`」——先用 `AgUiInput` 提取 `RunAgentInput`（自动做 Content-Type / JSON 校验与 `400/413/415/406` 拒绝），再调用 `SseResponse::negotiate(accept)` 协商 `text/event-stream`，最后 `keep_alive(Duration::from_secs(15)).stream(事件流)` 输出 SSE。`SseResponse` 内部用 axum 自己的 `Sse` 做帧封装，事件 JSON 由 `SseFormatter` 生成单行 `data: {...}`。没有使用 `RouterExt::route_agui`（它要求 `impl ag_ui::server::Agent` 且没有 axum `State` 注入，本项目的会话校验、数据库与 LLM 客户端在 `AppState` 中，因此手写 handler 更直接）。
 
 ### 关于容器沙箱（adk-rust 能力核实）
 
-- 核实结论：`adk-rust 3.0.0` 的 `full` 特性档包含 `sandbox` / `code` / `code-tools`，其中 `adk-code 3.0.0` 的 `docker` 特性依赖 `bollard ^0.18`（另有 `embedded-js` / `embedded-python` / `vertex-sandbox`）；**没有独立的 `terminal` feature**，终端能力属于 `harness` / `harness-kernel` 的 sandboxed shell（`enterprise` / `full` 档）。当前工程只启用 `openai` 特性，且这一层没有面向「会话级容器 + 交互式终端」的稳定 API 文档，因此直接封装 `podman` / `docker` CLI（`tokio::process::Command`），**零新依赖**；容器运行时不可用时回退「模拟运行」，接口与事件保持一致。
+- 核实结论：`adk-rust 3.1.0` 的 `full` 特性档包含 `sandbox` / `code` / `code-tools`，其中 `adk-code 3.0.0` 的 `docker` 特性依赖 `bollard ^0.18`（另有 `embedded-js` / `embedded-python` / `vertex-sandbox`）；**没有独立的 `terminal` feature**，终端能力属于 `harness` / `harness-kernel` 的 sandboxed shell（`enterprise` / `full` 档）。当前工程只启用 `openai` 特性，且这一层没有面向「会话级容器 + 交互式终端」的稳定 API 文档，因此直接封装 `podman` / `docker` CLI（`tokio::process::Command`），**零新依赖**；容器运行时不可用时回退「模拟运行」，接口与事件保持一致。
 - 如果后续希望改用 Rust 原生 Docker API，可引入 `bollard`（最新 `0.22.0`）替换 `rust-backend/src/sandbox.rs` 里的 CLI 调用，路由层与事件协议无需改动。
 
 ## 4. 前端对接说明

@@ -9,7 +9,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn agui_request(session_id: &str, prompt: &str) -> Request<Body> {
     Request::builder()
@@ -35,7 +35,11 @@ fn agui_request(session_id: &str, prompt: &str) -> Request<Body> {
 async fn setup_session(app: &axum::Router) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "AG-UI 项目" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "AG-UI 项目" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -59,7 +63,11 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
     let t = new_app().await;
     let sid = setup_session(&t.app).await;
 
-    let (status, headers, body) = send(&t.app, agui_request(&sid, "帮我做一个 Rust + React 的多智能体协作工作台")).await;
+    let (status, headers, body) = send(
+        &t.app,
+        agui_request(&sid, "帮我做一个 Rust + React 的多智能体协作工作台"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         headers
@@ -72,7 +80,11 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
 
     let text = String::from_utf8(body.to_vec()).expect("utf8 sse");
     let frames = parse_sse(&text);
-    assert!(frames.len() > 30, "expected a rich event stream, got {} frames", frames.len());
+    assert!(
+        frames.len() > 30,
+        "expected a rich event stream, got {} frames",
+        frames.len()
+    );
 
     // 1) 首帧 RUN_STARTED，末帧 RUN_FINISHED；每个 data 帧都是合法 JSON。
     let types = agui_types(&frames);
@@ -98,7 +110,10 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
         "file_update",
         "session_done",
     ] {
-        assert!(contains(&custom, name), "missing CUSTOM event `{name}`; got {custom:?}");
+        assert!(
+            contains(&custom, name),
+            "missing CUSTOM event `{name}`; got {custom:?}"
+        );
     }
     // 第一个 CUSTOM 应为 session_status(running)
     let first_custom = frames
@@ -140,7 +155,9 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
     let mut ends: Vec<String> = Vec::new();
     for f in &frames {
         match f.data["type"].as_str().unwrap_or("") {
-            "TEXT_MESSAGE_START" => starts.push(f.data["messageId"].as_str().unwrap_or("").to_string()),
+            "TEXT_MESSAGE_START" => {
+                starts.push(f.data["messageId"].as_str().unwrap_or("").to_string())
+            }
             "TEXT_MESSAGE_CONTENT" => {
                 contents.push(f.data["messageId"].as_str().unwrap_or("").to_string())
             }
@@ -150,11 +167,19 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
     }
     assert!(!starts.is_empty(), "expected TEXT_MESSAGE_START frames");
     assert!(!contents.is_empty(), "expected TEXT_MESSAGE_CONTENT frames");
-    assert_eq!(starts.len(), ends.len(), "every started message must be ended");
+    assert_eq!(
+        starts.len(),
+        ends.len(),
+        "every started message must be ended"
+    );
     let mut unique = starts.clone();
     unique.sort();
     unique.dedup();
-    assert_eq!(unique.len(), starts.len(), "a message must not be opened twice");
+    assert_eq!(
+        unique.len(),
+        starts.len(),
+        "a message must not be opened twice"
+    );
     for id in &ends {
         assert!(starts.contains(id), "ended message {id} was never started");
     }
@@ -175,15 +200,24 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
     let mut tool_result_seen: Vec<String> = Vec::new();
     for f in &frames {
         match f.data["type"].as_str().unwrap_or("") {
-            "TOOL_CALL_START" => tool_start_order.push(f.data["toolCallId"].as_str().unwrap_or("").to_string()),
+            "TOOL_CALL_START" => {
+                tool_start_order.push(f.data["toolCallId"].as_str().unwrap_or("").to_string())
+            }
             "TOOL_CALL_ARGS" => {
                 tool_args_seen.push(f.data["toolCallId"].as_str().unwrap_or("").to_string());
                 assert!(f.data["delta"].as_str().is_some());
             }
-            "TOOL_CALL_END" => tool_end_order.push(f.data["toolCallId"].as_str().unwrap_or("").to_string()),
+            "TOOL_CALL_END" => {
+                tool_end_order.push(f.data["toolCallId"].as_str().unwrap_or("").to_string())
+            }
             "TOOL_CALL_RESULT" => {
                 tool_result_seen.push(f.data["toolCallId"].as_str().unwrap_or("").to_string());
-                assert!(f.data["messageId"].as_str().unwrap_or("").ends_with("_result"));
+                assert!(
+                    f.data["messageId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .ends_with("_result")
+                );
             }
             _ => {}
         }
@@ -235,9 +269,16 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
     let messages = parse_json(&body);
     let msgs = messages.as_array().unwrap();
-    assert!(msgs.len() > 10, "expected persisted messages, got {}", msgs.len());
+    assert!(
+        msgs.len() > 10,
+        "expected persisted messages, got {}",
+        msgs.len()
+    );
     assert!(msgs.iter().any(|m| m["role"] == "user"));
-    assert!(msgs.iter().any(|m| m["kind"] == "question" && m["question"]["status"] == "answered"));
+    assert!(
+        msgs.iter()
+            .any(|m| m["kind"] == "question" && m["question"]["status"] == "answered")
+    );
     assert!(msgs.iter().any(|m| m["kind"] == "assignment"));
     assert!(msgs.iter().any(|m| m["kind"] == "summary"));
     assert!(msgs.iter().all(|m| m["status"] != "streaming"));
@@ -247,14 +288,21 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
     let task_list = tasks.as_array().unwrap();
     assert_eq!(task_list.len(), 5, "4 planned tasks + 1 fix task");
     assert!(task_list.iter().all(|t| t["status"] == "done"));
-    assert!(task_list.iter().all(|t| t["result"].as_str().map(|r| !r.is_empty()).unwrap_or(false)));
+    assert!(
+        task_list
+            .iter()
+            .all(|t| t["result"].as_str().map(|r| !r.is_empty()).unwrap_or(false))
+    );
 
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
     let files = parse_json(&body);
     let file_list = files.as_array().unwrap();
     assert_eq!(file_list.len(), 4);
     assert!(file_list.iter().all(|f| f["status"] == "done"));
-    let paths: Vec<&str> = file_list.iter().map(|f| f["path"].as_str().unwrap()).collect();
+    let paths: Vec<&str> = file_list
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
     assert!(paths.contains(&"docs/调研报告.md"));
     assert!(paths.contains(&"rust-backend/src/models.rs"));
 
@@ -266,21 +314,33 @@ async fn agui_stream_emits_ordered_events_and_persists_run_results() {
 
     // 工具调用写入消息的 tools 字段，同时按发生顺序持久化过程分段（工具在前、正文在后）
     assert!(
-        msgs.iter().any(|m| m["tools"].as_array().map(|a| !a.is_empty()).unwrap_or(false)),
+        msgs.iter().any(|m| m["tools"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)),
         "expected persisted tool calls on some agent message"
     );
     let segmented = msgs.iter().find(|m| {
         m["segments"]
             .as_array()
-            .map(|segs| segs.iter().any(|s| s["type"] == "tool") && segs.iter().any(|s| s["type"] == "message"))
+            .map(|segs| {
+                segs.iter().any(|s| s["type"] == "tool")
+                    && segs.iter().any(|s| s["type"] == "message")
+            })
             .unwrap_or(false)
     });
     let segments = segmented
         .and_then(|m| m["segments"].as_array())
         .expect("expected persisted message segments");
     let first_tool = segments.iter().position(|s| s["type"] == "tool").unwrap();
-    let last_message = segments.iter().rposition(|s| s["type"] == "message").unwrap();
-    assert!(first_tool < last_message, "tool segments should precede the reply: {segments:?}");
+    let last_message = segments
+        .iter()
+        .rposition(|s| s["type"] == "message")
+        .unwrap();
+    assert!(
+        first_tool < last_message,
+        "tool segments should precede the reply: {segments:?}"
+    );
 }
 
 #[tokio::test]
@@ -301,7 +361,11 @@ async fn agui_stream_rejects_missing_session_empty_prompt_and_running_session() 
     // Running session → 409
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::PATCH, &format!("/api/sessions/{sid}"), &json!({ "status": "running" })),
+        req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            &json!({ "status": "running" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -318,7 +382,7 @@ async fn session_title_is_generated_only_for_the_first_user_message() {
     // 首条消息 ≤ 10 个词：规范化后直接作为标题，来源 message。
     let (status, _, body) = send(&t.app, agui_request(&sid, "  做一个\n工作台  ")).await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let title_frame = frames
         .iter()
         .find(|f| f.data["type"] == "CUSTOM" && f.data["name"] == "session_title")
@@ -336,7 +400,7 @@ async fn session_title_is_generated_only_for_the_first_user_message() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let custom = agui_custom_names(&frames);
     assert!(
         !contains(&custom, "session_title"),
@@ -372,13 +436,18 @@ async fn agui_stream_supports_forwarded_props_prompt_and_defaults_ids() {
         .expect("build request");
     let (status, _, body) = send(&t.app, req).await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     let types = agui_types(&frames);
     assert_eq!(types.first().unwrap(), "RUN_STARTED");
     assert_eq!(types.last().unwrap(), "RUN_FINISHED");
     // threadId 缺省时回退为路径中的会话 id，runId 缺省时由服务端生成。
     assert_eq!(frames[0].data["threadId"], sid);
-    assert!(frames[0].data["runId"].as_str().map(|s| s.starts_with("run_")).unwrap_or(false));
+    assert!(
+        frames[0].data["runId"]
+            .as_str()
+            .map(|s| s.starts_with("run_"))
+            .unwrap_or(false)
+    );
 
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
     let messages = parse_json(&body);
@@ -414,7 +483,7 @@ async fn legacy_stream_post_emits_event_frames_and_persists() {
             .contains("text/event-stream")
     );
 
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
     assert!(!frames.is_empty());
     let event_names: Vec<String> = frames
         .iter()
@@ -422,8 +491,19 @@ async fn legacy_stream_post_emits_event_frames_and_persists() {
         .collect();
     assert_eq!(event_names.first().unwrap(), "session_status");
     assert_eq!(event_names.last().unwrap(), "session_done");
-    for expected in ["message_start", "message_delta", "message_end", "step_update", "task_update", "file_created", "question_update"] {
-        assert!(contains(&event_names, expected), "missing event `{expected}` in {event_names:?}");
+    for expected in [
+        "message_start",
+        "message_delta",
+        "message_end",
+        "step_update",
+        "task_update",
+        "file_created",
+        "question_update",
+    ] {
+        assert!(
+            contains(&event_names, expected),
+            "missing event `{expected}` in {event_names:?}"
+        );
     }
     // event 名与 data.type 一致
     for f in &frames {
@@ -446,22 +526,35 @@ async fn legacy_stream_get_and_error_branches() {
     // GET with ?prompt=
     let (status, _, body) = send(
         &t.app,
-        req_get(&format!("/api/sessions/{sid}/stream?prompt=React%20%E5%89%8D%E7%AB%AF%E9%A1%B5%E9%9D%A2")),
+        req_get(&format!(
+            "/api/sessions/{sid}/stream?prompt=React%20%E5%89%8D%E7%AB%AF%E9%A1%B5%E9%9D%A2"
+        )),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let frames = parse_sse(&String::from_utf8(body.to_vec()).unwrap());
-    assert_eq!(frames.last().unwrap().event.as_deref(), Some("session_done"));
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
+    assert_eq!(
+        frames.last().unwrap().event.as_deref(),
+        Some("session_done")
+    );
 
     // GET with blank prompt → 400
-    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/stream?prompt=%20%20"))).await;
+    let (status, _, body) = send(
+        &t.app,
+        req_get(&format!("/api/sessions/{sid}/stream?prompt=%20%20")),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(parse_json(&body)["error"]["message"], "prompt is required");
 
     // POST blank prompt → 400
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/stream"), &json!({ "prompt": "  " })),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "  " }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -469,7 +562,11 @@ async fn legacy_stream_get_and_error_branches() {
     // Unknown session → 404
     let (status, _, _) = send(
         &t.app,
-        req_json(Method::POST, "/api/sessions/ses_missing/stream", &json!({ "prompt": "x" })),
+        req_json(
+            Method::POST,
+            "/api/sessions/ses_missing/stream",
+            &json!({ "prompt": "x" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -477,21 +574,34 @@ async fn legacy_stream_get_and_error_branches() {
     // Running session → 409
     let (_, _, _) = send(
         &t.app,
-        req_json(Method::PATCH, &format!("/api/sessions/{sid}"), &json!({ "status": "running" })),
+        req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            &json!({ "status": "running" }),
+        ),
     )
     .await;
     let (status, _, body) = send(
         &t.app,
-        req_json(Method::POST, &format!("/api/sessions/{sid}/stream"), &json!({ "prompt": "再来一轮" })),
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "再来一轮" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(parse_json(&body)["error"]["message"], "session is already running");
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "session is already running"
+    );
 }
 
 #[tokio::test]
 async fn recover_after_failure_resets_running_session_and_children() {
-    use multiagent_backend::models::{CreateProject, CreateSession, CreateTask, ProcessStep, UpdateTask};
+    use multiagent_backend::models::{
+        CreateProject, CreateSession, CreateTask, ProcessStep, UpdateTask,
+    };
     use multiagent_backend::orchestrator::recover_after_failure;
     use multiagent_backend::repo;
 
@@ -559,7 +669,9 @@ async fn recover_after_failure_resets_running_session_and_children() {
         created_at: now.clone(),
         updated_at: now.clone(),
     };
-    repo::insert_step(&t.pool, &step).await.expect("insert step");
+    repo::insert_step(&t.pool, &step)
+        .await
+        .expect("insert step");
 
     let message = multiagent_backend::models::Message {
         id: "msg_recover_1".to_string(),
@@ -632,7 +744,9 @@ async fn recover_after_failure_resets_running_session_and_children() {
         created_at: now.clone(),
         updated_at: now.clone(),
     };
-    repo::insert_task(&t.pool, &fu_task).await.expect("insert fu task");
+    repo::insert_task(&t.pool, &fu_task)
+        .await
+        .expect("insert fu task");
     let done_task = multiagent_backend::models::Task {
         id: "tsk_run_recover_done".to_string(),
         session_id: session.id.clone(),
@@ -645,10 +759,12 @@ async fn recover_after_failure_resets_running_session_and_children() {
         created_at: now.clone(),
         updated_at: now.clone(),
     };
-    repo::insert_task(&t.pool, &done_task).await.expect("insert done task");
+    repo::insert_task(&t.pool, &done_task)
+        .await
+        .expect("insert done task");
 
-    let assignment_message = |id: &str, seq: i64, task_ref: &str, status: &str| {
-        multiagent_backend::models::Message {
+    let assignment_message =
+        |id: &str, seq: i64, task_ref: &str, status: &str| multiagent_backend::models::Message {
             id: id.to_string(),
             session_id: session.id.clone(),
             seq,
@@ -672,17 +788,19 @@ async fn recover_after_failure_resets_running_session_and_children() {
             segments: None,
             parent_ref: None,
             created_at: now.clone(),
-        }
-    };
-    let accepted_assign = assignment_message("msg_recover_assign_accepted", 2, &fu_task.id, "accepted");
+        };
+    let accepted_assign =
+        assignment_message("msg_recover_assign_accepted", 2, &fu_task.id, "accepted");
     repo::insert_message(&t.pool, &accepted_assign)
         .await
         .expect("insert accepted assignment");
-    let missing_task_assign = assignment_message("msg_recover_assign_missing", 3, "tsk_missing", "pending");
+    let missing_task_assign =
+        assignment_message("msg_recover_assign_missing", 3, "tsk_missing", "pending");
     repo::insert_message(&t.pool, &missing_task_assign)
         .await
         .expect("insert pending assignment");
-    let done_task_assign = assignment_message("msg_recover_assign_done", 4, &done_task.id, "accepted");
+    let done_task_assign =
+        assignment_message("msg_recover_assign_done", 4, &done_task.id, "accepted");
     repo::insert_message(&t.pool, &done_task_assign)
         .await
         .expect("insert done-task assignment");
@@ -756,20 +874,34 @@ async fn recover_after_failure_resets_running_session_and_children() {
 
     recover_after_failure(&t.pool, &session.id).await;
 
-    let session_after = repo::get_session(&t.pool, &session.id).await.expect("get session");
+    let session_after = repo::get_session(&t.pool, &session.id)
+        .await
+        .expect("get session");
     assert_eq!(session_after.status, "idle");
-    let tasks = repo::list_tasks(&t.pool, &session.id).await.expect("list tasks");
+    let tasks = repo::list_tasks(&t.pool, &session.id)
+        .await
+        .expect("list tasks");
     assert_eq!(tasks[0].status, "pending");
     assert_eq!(tasks[0].id, task.id);
-    assert_eq!(tasks[0].result, None, "首轮进行中任务回落 pending 且不写取消结果");
+    assert_eq!(
+        tasks[0].result, None,
+        "首轮进行中任务回落 pending 且不写取消结果"
+    );
     let fu_after = tasks.iter().find(|t| t.id == fu_task.id).expect("fu task");
     assert_eq!(fu_after.status, "pending");
     assert_eq!(fu_after.result.as_deref(), Some("已取消"));
-    let done_after = tasks.iter().find(|t| t.id == done_task.id).expect("done task");
+    let done_after = tasks
+        .iter()
+        .find(|t| t.id == done_task.id)
+        .expect("done task");
     assert_eq!(done_after.status, "done");
-    let steps = repo::list_steps(&t.pool, &session.id).await.expect("list steps");
+    let steps = repo::list_steps(&t.pool, &session.id)
+        .await
+        .expect("list steps");
     assert_eq!(steps[0].status, "pending");
-    let messages = repo::list_messages(&t.pool, &session.id).await.expect("list messages");
+    let messages = repo::list_messages(&t.pool, &session.id)
+        .await
+        .expect("list messages");
     let by_id = |id: &str| messages.iter().find(|m| m.id == id).expect("message by id");
     let streaming_msg = by_id("msg_recover_1");
     assert_eq!(streaming_msg.status, "error");
@@ -799,10 +931,72 @@ async fn recover_after_failure_resets_running_session_and_children() {
     assert_eq!(legacy.question.as_ref().unwrap()["status"], "skipped");
     assert_eq!(legacy.question.as_ref().unwrap()["prompt"], "旧模板问题");
     assert!(legacy.question.as_ref().unwrap().get("answers").is_none());
-    let files = repo::list_files(&t.pool, &session.id).await.expect("list files");
-    let recovered = files.iter().find(|f| f.id == "fil_recover_1").expect("streaming file");
+    let files = repo::list_files(&t.pool, &session.id)
+        .await
+        .expect("list files");
+    let recovered = files
+        .iter()
+        .find(|f| f.id == "fil_recover_1")
+        .expect("streaming file");
     assert_eq!(recovered.status, "done");
     assert_eq!(recovered.content, "# 调研报告\n");
-    let untouched = files.iter().find(|f| f.id == "fil_recover_2").expect("done file");
+    let untouched = files
+        .iter()
+        .find(|f| f.id == "fil_recover_2")
+        .expect("done file");
     assert_eq!(untouched.status, "done");
+}
+
+#[tokio::test]
+async fn rejecting_concurrent_start_until_cancelled_or_finished() {
+    use multiagent_backend::orchestrator;
+    use multiagent_backend::sandbox::Runtime;
+
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+    let config = test_config();
+    // 用较长分块间隔确保首个运行在断言期间保持活动。
+    let first = orchestrator::run_session_events(
+        t.pool.clone(),
+        sid.clone(),
+        "请做一个待办应用".to_string(),
+        5_000,
+        None,
+        String::new(),
+        config.clone(),
+        Runtime::Simulated,
+    )
+    .await;
+    assert!(first.is_ok(), "首次启动应当成功");
+
+    let second = orchestrator::run_session_events(
+        t.pool.clone(),
+        sid.clone(),
+        "请重复启动".to_string(),
+        5_000,
+        None,
+        String::new(),
+        config.clone(),
+        Runtime::Simulated,
+    )
+    .await;
+    assert!(
+        matches!(second, Err(orchestrator::RunAlreadyActive)),
+        "活动运行未取消时重复启动必须被拒绝"
+    );
+
+    assert!(orchestrator::request_cancel(&sid), "应能取消活动运行");
+    let third = orchestrator::run_session_events(
+        t.pool.clone(),
+        sid.clone(),
+        "取消后重新开始".to_string(),
+        5_000,
+        None,
+        String::new(),
+        config,
+        Runtime::Simulated,
+    )
+    .await;
+    assert!(third.is_ok(), "取消后应允许立即启动新运行");
+    orchestrator::request_cancel(&sid);
 }

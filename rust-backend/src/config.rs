@@ -62,7 +62,9 @@ impl Config {
         if raw == DEFAULT_FRONTEND_DIST {
             candidates.push(PathBuf::from("app/frontend/dist"));
         }
-        candidates.into_iter().find(|dir| dir.join("index.html").is_file())
+        candidates
+            .into_iter()
+            .find(|dir| dir.join("index.html").is_file())
     }
 }
 
@@ -92,7 +94,12 @@ impl Config {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(30),
             llm_enabled: lookup("LLM_ENABLED")
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
                 .unwrap_or(false),
             llm_api_key: lookup("LLM_API_KEY")
                 .map(|v| v.trim().to_string())
@@ -101,13 +108,23 @@ impl Config {
             llm_model: env_or("LLM_MODEL", "gpt-4o-mini"),
             llm_provider_name: env_or("LLM_PROVIDER_NAME", "openai-compatible"),
             sandbox_enabled: lookup("SANDBOX_ENABLED")
-                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off"
+                    )
+                })
                 .unwrap_or(true),
             sandbox_runtime: env_or("SANDBOX_RUNTIME", "auto"),
             sandbox_image: env_or("SANDBOX_IMAGE", "rust:1-bookworm"),
             sandbox_image_node: env_or("SANDBOX_IMAGE_NODE", "node:24-bookworm"),
             sandbox_network_enabled: lookup("SANDBOX_NETWORK_ENABLED")
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
                 .unwrap_or(false),
             sandbox_timeout_ms: lookup("SANDBOX_TIMEOUT_MS")
                 .and_then(|v| v.trim().parse().ok())
@@ -234,20 +251,32 @@ mod tests {
     #[test]
     fn llm_enabled_accepts_truthy_tokens_only() {
         for token in ["1", "true", "TRUE", "yes", "On", " on "] {
-            assert!(config_from(&[("LLM_ENABLED", token)]).llm_enabled, "token={token}");
+            assert!(
+                config_from(&[("LLM_ENABLED", token)]).llm_enabled,
+                "token={token}"
+            );
         }
         for token in ["0", "false", "no", "off", "maybe", ""] {
-            assert!(!config_from(&[("LLM_ENABLED", token)]).llm_enabled, "token={token}");
+            assert!(
+                !config_from(&[("LLM_ENABLED", token)]).llm_enabled,
+                "token={token}"
+            );
         }
     }
 
     #[test]
     fn sandbox_enabled_defaults_true_and_accepts_false_tokens() {
         for token in ["0", "false", "FALSE", "no", "Off", " off "] {
-            assert!(!config_from(&[("SANDBOX_ENABLED", token)]).sandbox_enabled, "token={token}");
+            assert!(
+                !config_from(&[("SANDBOX_ENABLED", token)]).sandbox_enabled,
+                "token={token}"
+            );
         }
         for token in ["1", "true", "yes", "on", "anything"] {
-            assert!(config_from(&[("SANDBOX_ENABLED", token)]).sandbox_enabled, "token={token}");
+            assert!(
+                config_from(&[("SANDBOX_ENABLED", token)]).sandbox_enabled,
+                "token={token}"
+            );
         }
     }
 
@@ -269,7 +298,11 @@ mod tests {
 
     #[test]
     fn invalid_numbers_fall_back_to_defaults() {
-        let cfg = config_from(&[("PORT", "not-a-number"), ("DEMO_DELAY_MS", "fast"), ("SANDBOX_TIMEOUT_MS", "-1")]);
+        let cfg = config_from(&[
+            ("PORT", "not-a-number"),
+            ("DEMO_DELAY_MS", "fast"),
+            ("SANDBOX_TIMEOUT_MS", "-1"),
+        ]);
         assert_eq!(cfg.port, 8080);
         assert_eq!(cfg.demo_delay_ms, 30);
         assert_eq!(cfg.sandbox_timeout_ms, 20_000);

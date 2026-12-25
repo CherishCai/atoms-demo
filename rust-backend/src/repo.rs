@@ -15,6 +15,22 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
 
+const MAX_ID_LEN: usize = 64;
+
+fn validate_custom_id(id: &str, kind: &str) -> Result<(), AppError> {
+    if id.is_empty()
+        || id.len() > MAX_ID_LEN
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(AppError::BadRequest(format!(
+            "{kind} id 只能包含字母、数字、下划线和连字符，且长度不超过 {MAX_ID_LEN}"
+        )));
+    }
+    Ok(())
+}
+
 /// 按 UTF-8 字节长度估算文件体积，与前端 `byteLength` 一致。
 pub fn byte_len(text: &str) -> i64 {
     text.len() as i64
@@ -51,8 +67,11 @@ pub async fn create_project(pool: &SqlitePool, input: CreateProject) -> Result<P
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if let Some(ref custom) = custom_id {
+        validate_custom_id(custom, "project")?;
         if get_project(pool, custom).await.is_ok() {
-            return Err(AppError::Conflict(format!("project {custom} already exists")));
+            return Err(AppError::Conflict(format!(
+                "project {custom} already exists"
+            )));
         }
     }
     let now = now_iso();
@@ -108,10 +127,11 @@ pub async fn update_project(
 pub async fn delete_project(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
     let _ = get_project(pool, id).await?;
     let mut tx = pool.begin().await?;
-    let session_ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM sessions WHERE project_id = ?")
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
+    let session_ids: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM sessions WHERE project_id = ?")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
     for (sid,) in &session_ids {
         sqlx::query("DELETE FROM file_artifacts WHERE session_id = ?")
             .bind(sid)
@@ -178,18 +198,18 @@ pub async fn get_session(pool: &SqlitePool, id: &str) -> Result<Session, AppErro
     .ok_or_else(|| AppError::NotFound(format!("session {id} not found")))
 }
 
-pub async fn create_session(
-    pool: &SqlitePool,
-    input: CreateSession,
-) -> Result<Session, AppError> {
+pub async fn create_session(pool: &SqlitePool, input: CreateSession) -> Result<Session, AppError> {
     let _ = get_project(pool, &input.project_id).await?;
     let custom_id = input
         .id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if let Some(ref custom) = custom_id {
+        validate_custom_id(custom, "session")?;
         if get_session(pool, custom).await.is_ok() {
-            return Err(AppError::Conflict(format!("session {custom} already exists")));
+            return Err(AppError::Conflict(format!(
+                "session {custom} already exists"
+            )));
         }
     }
     let now = now_iso();
@@ -256,10 +276,12 @@ pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), AppError>
     let _ = get_session(pool, id).await?;
     let mut tx = pool.begin().await?;
     for table in ["file_artifacts", "process_steps", "tasks", "messages"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE session_id = ?")))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE session_id = ?"
+        )))
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     }
     sqlx::query("DELETE FROM sessions WHERE id = ?")
         .bind(id)
@@ -293,15 +315,6 @@ pub async fn get_message(pool: &SqlitePool, id: &str) -> Result<Message, AppErro
     .ok_or_else(|| AppError::NotFound(format!("message {id} not found")))
 }
 
-pub async fn next_message_seq(pool: &SqlitePool, session_id: &str) -> Result<i64, AppError> {
-    let (max,): (Option<i64>,) =
-        sqlx::query_as("SELECT MAX(seq) FROM messages WHERE session_id = ?")
-            .bind(session_id)
-            .fetch_one(pool)
-            .await?;
-    Ok(max.unwrap_or(0) + 1)
-}
-
 /// 把可选的 JSON 字段序列化为文本，供 SQLite 的 TEXT 列写入。
 fn json_text(value: Option<&serde_json::Value>, field: &str) -> Result<Option<String>, AppError> {
     value
@@ -310,7 +323,10 @@ fn json_text(value: Option<&serde_json::Value>, field: &str) -> Result<Option<St
         .map_err(|e| AppError::internal(format!("serialize {field}: {e}")))
 }
 
-pub async fn insert_message(pool: &SqlitePool, message: &Message) -> Result<(), AppError> {
+async fn insert_message_on(
+    conn: &mut sqlx::SqliteConnection,
+    message: &Message,
+) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO messages (id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, segments, parent_ref, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -331,8 +347,30 @@ pub async fn insert_message(pool: &SqlitePool, message: &Message) -> Result<(), 
     .bind(json_text(message.segments.as_ref(), "segments")?)
     .bind(&message.parent_ref)
     .bind(&message.created_at)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+pub async fn insert_message(pool: &SqlitePool, message: &Message) -> Result<(), AppError> {
+    let mut conn = pool.acquire().await?;
+    insert_message_on(&mut conn, message).await
+}
+
+/// 在单个写事务内分配 `seq` 并插入消息，避免并发写入产生重复序号。
+pub async fn insert_message_next_seq(
+    pool: &SqlitePool,
+    message: &mut Message,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
+    let (max,): (Option<i64>,) =
+        sqlx::query_as("SELECT MAX(seq) FROM messages WHERE session_id = ?")
+            .bind(&message.session_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    message.seq = max.unwrap_or(0) + 1;
+    insert_message_on(&mut tx, message).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -347,10 +385,10 @@ pub async fn create_message(
             "role must be user | agent | system".into(),
         ));
     }
-    let message = Message {
+    let mut message = Message {
         id: new_id("msg"),
         session_id: session_id.to_string(),
-        seq: next_message_seq(pool, session_id).await?,
+        seq: 0,
         role: input.role,
         agent_id: input.agent_id,
         content: input.content,
@@ -365,7 +403,7 @@ pub async fn create_message(
         parent_ref: input.parent_ref,
         created_at: now_iso(),
     };
-    insert_message(pool, &message).await?;
+    insert_message_next_seq(pool, &mut message).await?;
     Ok(message)
 }
 
@@ -516,13 +554,15 @@ pub async fn finish_message(
     status: &str,
     kind: Option<&str>,
 ) -> Result<(), AppError> {
-    sqlx::query("UPDATE messages SET content = ?, status = ?, kind = COALESCE(?, kind) WHERE id = ?")
-        .bind(content)
-        .bind(status)
-        .bind(kind)
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE messages SET content = ?, status = ?, kind = COALESCE(?, kind) WHERE id = ?",
+    )
+    .bind(content)
+    .bind(status)
+    .bind(kind)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -639,11 +679,7 @@ pub async fn create_task(
     Ok(task)
 }
 
-pub async fn update_task(
-    pool: &SqlitePool,
-    id: &str,
-    input: UpdateTask,
-) -> Result<Task, AppError> {
+pub async fn update_task(pool: &SqlitePool, id: &str, input: UpdateTask) -> Result<Task, AppError> {
     let current = get_task(pool, id).await?;
     let status = input.status.unwrap_or(current.status.clone());
     if !matches!(status.as_str(), "pending" | "in_progress" | "done") {
@@ -760,7 +796,9 @@ pub async fn create_file(
     if let Some(task_id) = &input.task_id {
         let _ = get_task(pool, task_id).await?;
     }
-    let language = input.language.unwrap_or_else(|| language_from_name(&input.name));
+    let language = input
+        .language
+        .unwrap_or_else(|| language_from_name(&input.name));
     let file = FileArtifact {
         id: new_id("fil"),
         session_id: session_id.to_string(),
@@ -790,7 +828,13 @@ pub async fn delete_file(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
 
 /// 按文件名推断前端代码面板使用的语言标识。
 pub fn language_from_name(name: &str) -> String {
-    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "md" | "markdown" => "markdown",
         "rs" => "rust",
         "ts" | "tsx" => "typescript",

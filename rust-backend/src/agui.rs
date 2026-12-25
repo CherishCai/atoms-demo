@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use ag_ui::{Event, JsonObject, TextMessageRole, ToolCallStartEvent};
 use async_stream::stream;
 use futures_util::{Stream, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::models::{EngineEvent, Message, ProcessStep};
 
@@ -112,7 +112,7 @@ impl AgUiMapper {
             return;
         }
         state.opened = true;
-        let mut start = ag_ui::TextMessageStartEvent::new(message_id.to_string(), state.role.clone());
+        let mut start = ag_ui::TextMessageStartEvent::new(message_id.to_string(), state.role);
         start.name = state.name.clone();
         let event: Event = start.into();
         let event = event.with_metadata(state.metadata.clone());
@@ -124,10 +124,10 @@ impl AgUiMapper {
         if self.open_messages.remove(message_id) {
             out.push(Event::text_message_end(message_id));
         }
-        if let Some(state) = self.messages.get_mut(message_id) {
-            if state.opened {
-                state.closed = true;
-            }
+        if let Some(state) = self.messages.get_mut(message_id)
+            && state.opened
+        {
+            state.closed = true;
         }
     }
 
@@ -208,7 +208,10 @@ impl AgUiMapper {
                 }
                 self.ensure_open(&mut out, message_id);
                 if self.open_messages.contains(message_id) {
-                    out.push(Event::text_message_content(message_id.clone(), delta.clone()));
+                    out.push(Event::text_message_content(
+                        message_id.clone(),
+                        delta.clone(),
+                    ));
                 }
             }
             EngineEvent::ThinkingDelta { message_id, delta } => out.push(Event::custom(
@@ -257,22 +260,19 @@ impl AgUiMapper {
                 self.on_tool_update(&mut out, message_id, tool)
             }
             EngineEvent::StepUpdate { step } => self.on_step_update(&mut out, step),
-            EngineEvent::TaskUpdate { task } => out.push(Event::custom(
-                CUSTOM_TASK_UPDATE,
-                json!({ "task": task }),
-            )),
-            EngineEvent::FileCreated { file } => out.push(Event::custom(
-                CUSTOM_FILE_CREATED,
-                json!({ "file": file }),
-            )),
+            EngineEvent::TaskUpdate { task } => {
+                out.push(Event::custom(CUSTOM_TASK_UPDATE, json!({ "task": task })))
+            }
+            EngineEvent::FileCreated { file } => {
+                out.push(Event::custom(CUSTOM_FILE_CREATED, json!({ "file": file })))
+            }
             EngineEvent::FileDelta { file_id, delta } => out.push(Event::custom(
                 CUSTOM_FILE_DELTA,
                 json!({ "fileId": file_id, "delta": delta }),
             )),
-            EngineEvent::FileUpdate { file } => out.push(Event::custom(
-                CUSTOM_FILE_UPDATE,
-                json!({ "file": file }),
-            )),
+            EngineEvent::FileUpdate { file } => {
+                out.push(Event::custom(CUSTOM_FILE_UPDATE, json!({ "file": file })))
+            }
             EngineEvent::EditorOpen {
                 session_id,
                 file_id,
@@ -280,10 +280,9 @@ impl AgUiMapper {
                 CUSTOM_EDITOR_OPEN,
                 json!({ "sessionId": session_id, "fileId": file_id }),
             )),
-            EngineEvent::RunStarted { run } => out.push(Event::custom(
-                CUSTOM_RUN_STARTED,
-                json!({ "run": run }),
-            )),
+            EngineEvent::RunStarted { run } => {
+                out.push(Event::custom(CUSTOM_RUN_STARTED, json!({ "run": run })))
+            }
             EngineEvent::RunOutput {
                 run_id,
                 stream,
@@ -292,10 +291,9 @@ impl AgUiMapper {
                 CUSTOM_RUN_OUTPUT,
                 json!({ "runId": run_id, "stream": stream, "delta": delta }),
             )),
-            EngineEvent::RunFinished { run } => out.push(Event::custom(
-                CUSTOM_RUN_FINISHED,
-                json!({ "run": run }),
-            )),
+            EngineEvent::RunFinished { run } => {
+                out.push(Event::custom(CUSTOM_RUN_FINISHED, json!({ "run": run })))
+            }
             EngineEvent::TerminalOutput {
                 session_id,
                 stream,
@@ -328,10 +326,9 @@ impl AgUiMapper {
                 }
                 self.terminated = true;
             }
-            EngineEvent::Warning { message } => out.push(Event::custom(
-                CUSTOM_WARNING,
-                json!({ "message": message }),
-            )),
+            EngineEvent::Warning { message } => {
+                out.push(Event::custom(CUSTOM_WARNING, json!({ "message": message })))
+            }
             EngineEvent::Error { message, .. } => {
                 self.close_all_messages(&mut out);
                 self.close_all_tools(&mut out);
@@ -445,17 +442,12 @@ impl AgUiMapper {
                     out.push(Event::step_started(name.clone()));
                 }
             }
-            "done" => {
-                if self.open_steps.remove(&name) {
-                    out.push(Event::step_finished(name.clone()));
-                }
+            "done" if self.open_steps.remove(&name) => {
+                out.push(Event::step_finished(name.clone()));
             }
             _ => {}
         }
-        out.push(Event::custom(
-            CUSTOM_STEP_UPDATE,
-            json!({ "step": step }),
-        ));
+        out.push(Event::custom(CUSTOM_STEP_UPDATE, json!({ "step": step })));
     }
 }
 
@@ -515,7 +507,6 @@ pub fn map_stream(
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -665,7 +656,10 @@ mod tests {
 
     fn same_types(actual: &[Event], expected: &[Event]) -> bool {
         actual.len() == expected.len()
-            && actual.iter().zip(expected.iter()).all(|(a, b)| same_type(a, b))
+            && actual
+                .iter()
+                .zip(expected.iter())
+                .all(|(a, b)| same_type(a, b))
     }
 
     fn opened_mapper() -> AgUiMapper {
@@ -722,7 +716,10 @@ mod tests {
         let out = mapper.map(&EngineEvent::MessageStart {
             message: msg("msg_u", "user", None, None, "你好", "done"),
         });
-        assert!(same_types(&out, &[custom(), text_start(), text_content(), text_end()]));
+        assert!(same_types(
+            &out,
+            &[custom(), text_start(), text_content(), text_end()]
+        ));
     }
 
     #[test]
@@ -876,7 +873,10 @@ mod tests {
             }),
         };
         let out_done = mapper.map(&done);
-        assert!(same_types(&out_done, &[custom(), tool_end(), tool_result()]));
+        assert!(same_types(
+            &out_done,
+            &[custom(), tool_end(), tool_result()]
+        ));
 
         // 已关闭的工具再次收到 done 只下发 CUSTOM。
         let done_again = mapper.map(&done);
@@ -992,9 +992,7 @@ mod tests {
         });
         assert!(same_types(&fd, &[custom()]));
 
-        let fu = mapper.map(&EngineEvent::FileUpdate {
-            file: file("done"),
-        });
+        let fu = mapper.map(&EngineEvent::FileUpdate { file: file("done") });
         assert!(same_types(&fu, &[custom()]));
 
         let eo = mapper.map(&EngineEvent::EditorOpen {
@@ -1097,7 +1095,10 @@ mod tests {
             message: "boom".into(),
             session_id: None,
         });
-        assert!(same_types(&out, &[text_end(), step_finished(), run_error()]));
+        assert!(same_types(
+            &out,
+            &[text_end(), step_finished(), run_error()]
+        ));
     }
 
     #[tokio::test]
@@ -1111,9 +1112,10 @@ mod tests {
                 task: task("pending"),
             },
         ];
-        let out: Vec<Event> = map_stream(futures_stream::iter(events), "ses_t".into(), "run_1".into())
-            .collect()
-            .await;
+        let out: Vec<Event> =
+            map_stream(futures_stream::iter(events), "ses_t".into(), "run_1".into())
+                .collect()
+                .await;
         assert!(same_types(
             &out,
             &[run_started(), custom(), custom(), run_error()]
@@ -1123,9 +1125,10 @@ mod tests {
     #[tokio::test]
     async fn map_stream_emits_run_started_and_run_error_for_empty_source() {
         let empty: Vec<EngineEvent> = Vec::new();
-        let out: Vec<Event> = map_stream(futures_stream::iter(empty), "ses_t".into(), "run_1".into())
-            .collect()
-            .await;
+        let out: Vec<Event> =
+            map_stream(futures_stream::iter(empty), "ses_t".into(), "run_1".into())
+                .collect()
+                .await;
         assert!(same_types(&out, &[run_started(), run_error()]));
     }
 
@@ -1140,9 +1143,10 @@ mod tests {
                 session_id: "ses_t".into(),
             },
         ];
-        let out: Vec<Event> = map_stream(futures_stream::iter(events), "ses_t".into(), "run_1".into())
-            .collect()
-            .await;
+        let out: Vec<Event> =
+            map_stream(futures_stream::iter(events), "ses_t".into(), "run_1".into())
+                .collect()
+                .await;
         assert!(same_types(
             &out,
             &[run_started(), custom(), custom(), run_finished()]

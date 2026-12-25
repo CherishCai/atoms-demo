@@ -4,7 +4,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -35,21 +35,28 @@ pub fn api_router() -> Router<AppState> {
         .route("/projects", get(list_projects).post(create_project))
         .route(
             "/projects/{id}",
-            get(get_project).patch(update_project).delete(delete_project),
+            get(get_project)
+                .patch(update_project)
+                .delete(delete_project),
         )
         .route("/projects/{id}/sessions", get(list_project_sessions))
         // Sessions
         .route("/sessions", get(list_sessions).post(create_session))
         .route(
             "/sessions/{id}",
-            get(get_session).patch(update_session).delete(delete_session),
+            get(get_session)
+                .patch(update_session)
+                .delete(delete_session),
         )
         // 会话标题生成（首条用户消息：≤10 词直接取消息，>10 词调用模型总结，失败回退本地规则）
         .route("/sessions/{id}/title", post(generate_session_title))
         // 中断正在进行的运行并立即回收会话状态（允许随后立即发送新消息）
         .route("/sessions/{id}/interrupt", post(interrupt_session))
         // Streaming run (SSE): POST with JSON body, or GET with ?prompt=
-        .route("/sessions/{id}/stream", post(stream_session).get(stream_session_get))
+        .route(
+            "/sessions/{id}/stream",
+            post(stream_session).get(stream_session_get),
+        )
         // AG-UI 协议端点（SSE）：POST 发起一轮协作；GET 重连到进行中的运行并重放 / 续听事件流
         .route(
             "/ag-ui/sessions/{id}/stream",
@@ -60,7 +67,10 @@ pub fn api_router() -> Router<AppState> {
             "/sessions/{id}/messages",
             get(list_messages).post(create_message),
         )
-        .route("/messages/{id}", patch(update_message).delete(delete_message))
+        .route(
+            "/messages/{id}",
+            patch(update_message).delete(delete_message),
+        )
         // 回答提问卡片（等待中的 kind=question 消息）
         .route("/messages/{id}/answer", post(answer_question))
         // Tasks
@@ -88,8 +98,12 @@ pub fn api_router() -> Router<AppState> {
 
 // ===================== SSE 流式协作 =====================
 
-fn sse_response(st: &AppState, session_id: String, prompt: String) -> impl IntoResponse {
-    Sse::new(orchestrator::run_session_stream(
+async fn sse_response(
+    st: &AppState,
+    session_id: String,
+    prompt: String,
+) -> Result<Response, AppError> {
+    let stream = orchestrator::run_session_stream(
         st.pool.clone(),
         session_id,
         prompt,
@@ -98,8 +112,16 @@ fn sse_response(st: &AppState, session_id: String, prompt: String) -> impl IntoR
         st.config.llm_model.clone(),
         st.config.as_ref().clone(),
         st.runtime,
-    ))
-    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+    )
+    .await
+    .map_err(|_| AppError::Conflict("session is already running".into()))?;
+    Ok(Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response())
 }
 
 /// `POST /api/sessions/{id}/stream`，请求体 `{"prompt": "..."}`，响应 `text/event-stream`。
@@ -107,7 +129,7 @@ async fn stream_session(
     State(st): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<RunSessionRequest>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     let session = repo::get_session(&st.pool, &id).await?;
     let prompt = body.prompt.trim().to_string();
     if prompt.is_empty() {
@@ -116,7 +138,7 @@ async fn stream_session(
     if session.status == "running" {
         return Err(AppError::Conflict("session is already running".into()));
     }
-    Ok(sse_response(&st, id, prompt).into_response())
+    sse_response(&st, id, prompt).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,7 +151,7 @@ async fn stream_session_get(
     State(st): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     let session = repo::get_session(&st.pool, &id).await?;
     let prompt = q.prompt.trim().to_string();
     if prompt.is_empty() {
@@ -138,7 +160,7 @@ async fn stream_session_get(
     if session.status == "running" {
         return Err(AppError::Conflict("session is already running".into()));
     }
-    Ok(sse_response(&st, id, prompt).into_response())
+    sse_response(&st, id, prompt).await
 }
 
 /// `POST /api/ag-ui/sessions/{id}/stream`：AG-UI 协议端点。
@@ -204,9 +226,13 @@ async fn agui_stream_session(
         st.config.llm_model.clone(),
         st.config.as_ref().clone(),
         st.runtime,
-    );
+    )
+    .await
+    .map_err(|_| AppError::Conflict("session is already running".into()))?;
     let agui_stream = agui::map_stream(events, thread_id, run_id);
-    Ok(response.keep_alive(Duration::from_secs(15)).stream(agui_stream))
+    Ok(response
+        .keep_alive(Duration::from_secs(15))
+        .stream(agui_stream))
 }
 
 /// `GET /api/ag-ui/sessions/{id}/stream`：重连到进行中的运行。
@@ -228,7 +254,9 @@ async fn agui_attach_session(
     let response = SseResponse::negotiate(accept.as_deref())
         .map_err(|err| AppError::BadRequest(err.to_string()))?;
     let agui_stream = agui::map_stream(events, id, run_id);
-    Ok(response.keep_alive(Duration::from_secs(15)).stream(agui_stream))
+    Ok(response
+        .keep_alive(Duration::from_secs(15))
+        .stream(agui_stream))
 }
 
 /// `POST /api/sessions/{id}/interrupt`：取消正在运行的协作并立即回收会话状态（idle / 清理流式中间态）。
@@ -238,6 +266,10 @@ async fn interrupt_session(
 ) -> Result<axum::http::StatusCode, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
     let signalled = orchestrator::request_cancel(&id);
+    if signalled {
+        // 等待旧 worker 退出（最多 2 秒），避免其继续写库与后续新运行重叠。
+        let _ = orchestrator::wait_for_run_exit(&id, Duration::from_secs(2)).await;
+    }
     orchestrator::recover_after_failure(&st.pool, &id).await;
     tracing::info!("会话 {id} 已请求中断（active_run={signalled}）");
     Ok(axum::http::StatusCode::NO_CONTENT)
@@ -280,9 +312,10 @@ async fn answer_question(
             )));
         }
         let message = repo::get_message(&st.pool, &id).await?;
-        let question = message.question.as_ref().ok_or_else(|| {
-            AppError::BadRequest(format!("message {id} has no question payload"))
-        })?;
+        let question = message
+            .question
+            .as_ref()
+            .ok_or_else(|| AppError::BadRequest(format!("message {id} has no question payload")))?;
         crate::ask_user::validate_answers(question, &answers).map_err(AppError::BadRequest)?;
         AnswerKind::Answers(answers)
     } else if let Some(text) = body
@@ -353,7 +386,14 @@ async fn delete_project(
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
     // 先取会话列表用于回收沙箱容器，再级联删除数据。
-    let sessions = repo::list_sessions(&st.pool, Some(&id)).await.unwrap_or_default();
+    let sessions = repo::list_sessions(&st.pool, Some(&id))
+        .await
+        .unwrap_or_default();
+    for session in &sessions {
+        if orchestrator::request_cancel(&session.id) {
+            let _ = orchestrator::wait_for_run_exit(&session.id, Duration::from_secs(2)).await;
+        }
+    }
     repo::delete_project(&st.pool, &id).await?;
     for session in sessions {
         sandbox::remove_container(st.runtime, &session.id).await;
@@ -379,7 +419,9 @@ async fn list_sessions(
     State(st): State<AppState>,
     Query(q): Query<SessionQuery>,
 ) -> Result<Json<Vec<Session>>, AppError> {
-    Ok(Json(repo::list_sessions(&st.pool, q.project_id.as_deref()).await?))
+    Ok(Json(
+        repo::list_sessions(&st.pool, q.project_id.as_deref()).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,6 +456,9 @@ async fn delete_session(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
+    if orchestrator::request_cancel(&id) {
+        let _ = orchestrator::wait_for_run_exit(&id, Duration::from_secs(2)).await;
+    }
     repo::delete_session(&st.pool, &id).await?;
     // run_records 随会话 ON DELETE CASCADE 清理，这里回收对应的会话容器、宿主机沙箱 / 预览目录与内存态。
     sandbox::remove_container(st.runtime, &id).await;
@@ -435,7 +480,12 @@ async fn generate_session_title(
     Json(body): Json<TitleRequest>,
 ) -> Result<Json<Value>, AppError> {
     let session = repo::get_session(&st.pool, &id).await?;
-    let prompt = match body.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+    let prompt = match body
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
         Some(prompt) => prompt.to_string(),
         None => repo::list_messages(&st.pool, &id)
             .await?
@@ -449,12 +499,7 @@ async fn generate_session_title(
             "prompt is required (or add a user message first)".into(),
         ));
     }
-    let result = crate::title::generate_title(
-        &prompt,
-        st.llm.as_ref(),
-        &st.config.llm_model,
-    )
-    .await;
+    let result = crate::title::generate_title(&prompt, st.llm.as_ref(), &st.config.llm_model).await;
     let updated = repo::set_session_title(&st.pool, &session.id, &result.title).await?;
     tracing::info!(
         "会话标题接口：session={} source={} title={}",
@@ -617,10 +662,7 @@ fn request_origin(headers: &axum::http::HeaderMap) -> Option<String> {
 /// 2. 后端托管前端产物且未显式配置时，按请求 Host / X-Forwarded-Proto 自动推导同源端点
 ///    （`<origin>/api/ag-ui`，公网反代场景可直接使用）；
 /// 3. 否则留空，前端继续使用「本地 mock AG-UI 事件流」。
-async fn runtime_config(
-    State(st): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Json<Value> {
+async fn runtime_config(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Json<Value> {
     let host = if st.config.host.trim().is_empty() || st.config.host == "0.0.0.0" {
         "127.0.0.1"
     } else {
@@ -712,14 +754,19 @@ async fn run_session_artifact(
         .map(|f| (f.path.clone(), f.content.clone()))
         .collect();
     let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
-    let container = match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
-        Ok(c) => c,
-        Err(msg) => {
-            tracing::warn!("沙箱容器不可用，回退模拟运行：{msg}");
-            None
-        }
+    let container =
+        match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
+            Ok(c) => c,
+            Err(msg) => {
+                tracing::warn!("沙箱容器不可用，回退模拟运行：{msg}");
+                None
+            }
+        };
+    let runtime_used = if container.is_some() {
+        st.runtime
+    } else {
+        sandbox::Runtime::Simulated
     };
-    let runtime_used = if container.is_some() { st.runtime } else { sandbox::Runtime::Simulated };
     let now = repo::now_iso();
     let run = RunRecord {
         id: repo::new_id("run"),
@@ -740,8 +787,12 @@ async fn run_session_artifact(
     let config = st.config.clone();
     let session_id = id.clone();
     let run_id = run.id.clone();
-    let events = async_stream::stream! {
-        yield Ok::<axum::response::sse::Event, Infallible>(agui_custom("run_started", json!({ "run": run })));
+    // 执行与落库放到独立后台任务中：SSE 客户端断开只丢弃输出订阅，`run_records` 仍会正常收尾。
+    let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel::<axum::response::sse::Event>(128);
+    tokio::spawn(async move {
+        let _ = sse_tx
+            .send(agui_custom("run_started", json!({ "run": run.clone() })))
+            .await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::models::EngineEvent>(64);
         let cfg = config.clone();
         let rt = runtime_used;
@@ -753,17 +804,33 @@ async fn run_session_artifact(
             sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, &rid, &cmd, "run", tx).await
         });
         while let Some(ev) = rx.recv().await {
-            if let crate::models::EngineEvent::RunOutput { run_id: rid, stream, delta } = ev {
-                yield Ok(agui_custom(
-                    "run_output",
-                    json!({ "runId": rid, "stream": stream, "delta": delta }),
-                ));
+            if let crate::models::EngineEvent::RunOutput {
+                run_id: rid,
+                stream,
+                delta,
+            } = ev
+            {
+                let _ = sse_tx
+                    .send(agui_custom(
+                        "run_output",
+                        json!({ "runId": rid, "stream": stream, "delta": delta }),
+                    ))
+                    .await;
             }
         }
         let (output, exit_code) = exec_task.await.unwrap_or((String::new(), 1));
         let status = if exit_code == 0 { "success" } else { "failed" };
         let finished_at = repo::now_iso();
-        let _ = repo::update_run(&pool, &run_id, status, &output, Some(exit_code), container.as_deref(), Some(&finished_at)).await;
+        let _ = repo::update_run(
+            &pool,
+            &run_id,
+            status,
+            &output,
+            Some(exit_code),
+            container.as_deref(),
+            Some(&finished_at),
+        )
+        .await;
         let done = RunRecord {
             status: status.to_string(),
             output,
@@ -771,9 +838,22 @@ async fn run_session_artifact(
             finished_at: Some(finished_at),
             ..run
         };
-        yield Ok(agui_custom("run_finished", json!({ "run": done })));
+        let _ = sse_tx
+            .send(agui_custom("run_finished", json!({ "run": done })))
+            .await;
+    });
+    let events = async_stream::stream! {
+        while let Some(ev) = sse_rx.recv().await {
+            yield Ok::<axum::response::sse::Event, Infallible>(ev);
+        }
     };
-    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response())
+    Ok(Sse::new(events)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response())
 }
 
 /// `POST /api/sessions/{id}/terminal`：在会话容器内执行一条命令（白名单校验、超时、会话隔离）。
@@ -785,22 +865,27 @@ async fn terminal_command(
     Json(body): Json<TerminalRequest>,
 ) -> Result<Response, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
-    let command = sandbox::validate_terminal_command(&body.command)
-        .map_err(|msg| AppError::BadRequest(msg))?;
+    let command =
+        sandbox::validate_terminal_command(&body.command).map_err(AppError::BadRequest)?;
     let files = repo::list_files(&st.pool, &id).await?;
     let mounted: Vec<(String, String)> = files
         .iter()
         .map(|f| (f.path.clone(), f.content.clone()))
         .collect();
     let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
-    let container = match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
-        Ok(c) => c,
-        Err(msg) => {
-            tracing::warn!("终端容器不可用，回退模拟模式：{msg}");
-            None
-        }
+    let container =
+        match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
+            Ok(c) => c,
+            Err(msg) => {
+                tracing::warn!("终端容器不可用，回退模拟模式：{msg}");
+                None
+            }
+        };
+    let runtime_used = if container.is_some() {
+        st.runtime
+    } else {
+        sandbox::Runtime::Simulated
     };
-    let runtime_used = if container.is_some() { st.runtime } else { sandbox::Runtime::Simulated };
     let config = st.config.clone();
     let session_id = id.clone();
     let cmd = command.clone();
@@ -828,7 +913,13 @@ async fn terminal_command(
             json!({ "sessionId": session_id, "command": cmd, "exitCode": exit_code, "runtime": runtime_used.as_str() }),
         ));
     };
-    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response())
+    Ok(Sse::new(events)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response())
 }
 
 // ===================== 静态预览（路线 A） =====================
@@ -839,7 +930,11 @@ async fn get_preview(
     Path(id): Path<String>,
 ) -> Result<Json<PreviewStatus>, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
-    let cached = st.previews.lock().ok().and_then(|map| map.get(&id).cloned());
+    let cached = st
+        .previews
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&id).cloned());
     Ok(Json(match cached {
         Some(status) => status,
         None => preview::status_from_disk(&st.config, &id),
@@ -858,14 +953,13 @@ impl Drop for PreviewBuildGuard {
         if !self.armed {
             return;
         }
-        if let Ok(mut map) = self.previews.lock() {
-            if map
+        if let Ok(mut map) = self.previews.lock()
+            && map
                 .get(&self.session_id)
                 .map(|status| status.status == "building")
                 .unwrap_or(false)
-            {
-                map.remove(&self.session_id);
-            }
+        {
+            map.remove(&self.session_id);
         }
     }
 }
@@ -884,7 +978,11 @@ async fn start_preview(
             .previews
             .lock()
             .map_err(|_| AppError::internal("preview state poisoned"))?;
-        if map.get(&id).map(|p| p.status == "building").unwrap_or(false) {
+        if map
+            .get(&id)
+            .map(|p| p.status == "building")
+            .unwrap_or(false)
+        {
             return Err(AppError::Conflict("preview is already building".into()));
         }
     }
@@ -921,7 +1019,11 @@ async fn delete_preview(
             .previews
             .lock()
             .map_err(|_| AppError::internal("preview state poisoned"))?;
-        if map.get(&id).map(|p| p.status == "building").unwrap_or(false) {
+        if map
+            .get(&id)
+            .map(|p| p.status == "building")
+            .unwrap_or(false)
+        {
             return Err(AppError::Conflict("preview is still building".into()));
         }
     }
@@ -968,7 +1070,11 @@ async fn preview_response(st: &AppState, id: &str, requested: &str) -> Response 
         )
             .into_response();
     }
-    if rel.split('/').any(|segment| segment == ".." || segment == ".") || rel.contains('\\') {
+    if rel
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+        || rel.contains('\\')
+    {
         return plain_text(axum::http::StatusCode::BAD_REQUEST, "invalid preview path");
     }
     let Some(target) = preview::resolve_relative_path(&asset.root, rel) else {
@@ -1027,7 +1133,10 @@ async fn serve_preview_file(root: &std::path::Path, target: &std::path::Path) ->
 fn plain_text(status: axum::http::StatusCode, message: &'static str) -> Response {
     (
         status,
-        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
         message,
     )
         .into_response()

@@ -14,7 +14,7 @@ use common::*;
 use multiagent_backend::build_app;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FakeMode {
@@ -46,7 +46,10 @@ impl FakeLlm {
     }
 
     fn captured_user_prompts(&self) -> Vec<String> {
-        self.captured.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -187,9 +190,7 @@ impl Llm for FakeLlm {
         }
         if system.contains("【评审后的修复决策】") {
             if self.mode == FakeMode::ReviewError {
-                return Err(adk_rust::AdkError::model(
-                    "fake review decision failure",
-                ));
+                return Err(adk_rust::AdkError::model("fake review decision failure"));
             }
             let text = match self.mode {
                 FakeMode::ReviewSkip => r#"{"action":"skip","note":"用户暂不修复"}"#,
@@ -239,7 +240,8 @@ impl Llm for FakeLlm {
         };
 
         let mut parts = Vec::new();
-        if self.mode == FakeMode::StageThinking && text.starts_with("（FakeLLM）阶段输出完成。") {
+        if self.mode == FakeMode::StageThinking && text.starts_with("（FakeLLM）阶段输出完成。")
+        {
             parts.push(adk_rust::Part::Thinking {
                 thinking: "先梳理阶段目标再作答".to_string(),
                 signature: None,
@@ -255,7 +257,8 @@ impl Llm for FakeLlm {
             turn_complete: true,
             ..Default::default()
         };
-        let stream: adk_rust::LlmResponseStream = Box::pin(futures_util::stream::iter(vec![Ok(response)]));
+        let stream: adk_rust::LlmResponseStream =
+            Box::pin(futures_util::stream::iter(vec![Ok(response)]));
         Ok(stream)
     }
 }
@@ -297,9 +300,9 @@ fn function_responses(req: &LlmRequest) -> Vec<Value> {
         .iter()
         .flat_map(|c| c.parts.iter())
         .filter_map(|p| match p {
-            adk_rust::Part::FunctionResponse { function_response, .. } => {
-                Some(function_response.response.clone())
-            }
+            adk_rust::Part::FunctionResponse {
+                function_response, ..
+            } => Some(function_response.response.clone()),
             _ => None,
         })
         .collect()
@@ -319,7 +322,10 @@ impl ScriptedLlm {
     }
 
     fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -368,7 +374,11 @@ async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
 async fn setup_session(app: &axum::Router) -> String {
     let (status, _, body) = send(
         app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": "LLM 产物项目" })),
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "LLM 产物项目" }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -405,7 +415,7 @@ async fn run_prompt(app: &axum::Router, sid: &str, prompt: &str) -> Vec<SseFrame
             .unwrap_or("")
             .contains("text/event-stream")
     );
-    parse_sse(&String::from_utf8(body.to_vec()).unwrap())
+    parse_sse(core::str::from_utf8(&body).unwrap())
 }
 
 fn event_names(frames: &[SseFrame]) -> Vec<String> {
@@ -424,7 +434,10 @@ async fn llm_generates_plan_and_python_artifact_end_to_end() {
 
     assert_eq!(names.first().map(String::as_str), Some("session_status"));
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
-    assert!(!contains(&names, "warning"), "unexpected warning: {names:?}");
+    assert!(
+        !contains(&names, "warning"),
+        "unexpected warning: {names:?}"
+    );
     assert!(!contains(&names, "error"), "unexpected error: {names:?}");
     assert!(contains(&names, "file_created"));
     assert!(contains(&names, "file_update"));
@@ -433,7 +446,8 @@ async fn llm_generates_plan_and_python_artifact_end_to_end() {
     let created_py = frames
         .iter()
         .find(|f| {
-            f.event.as_deref() == Some("file_created") && f.data["file"]["path"] == "scripts/todo.py"
+            f.event.as_deref() == Some("file_created")
+                && f.data["file"]["path"] == "scripts/todo.py"
         })
         .expect("file_created for scripts/todo.py");
     assert_eq!(created_py.data["file"]["language"], "python");
@@ -447,7 +461,12 @@ async fn llm_generates_plan_and_python_artifact_end_to_end() {
     let paths: Vec<&str> = list.iter().filter_map(|f| f["path"].as_str()).collect();
     assert_eq!(
         paths,
-        vec!["docs/research.md", "docs/usage.md", "scripts/todo.py", "docs/review.md"]
+        vec![
+            "docs/research.md",
+            "docs/usage.md",
+            "scripts/todo.py",
+            "docs/review.md"
+        ]
     );
     assert!(
         !paths.iter().any(|p| p.contains("models.rs")),
@@ -470,7 +489,12 @@ async fn llm_generates_plan_and_python_artifact_end_to_end() {
         .find(|f| f["path"] == "docs/research.md")
         .expect("research file persisted");
     assert_eq!(research["language"], "markdown");
-    assert!(research["content"].as_str().unwrap().contains("docs/research.md"));
+    assert!(
+        research["content"]
+            .as_str()
+            .unwrap()
+            .contains("docs/research.md")
+    );
 
     // 任务标题来自模型计划，并保留修复复检的第 5 个任务。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
@@ -491,8 +515,14 @@ async fn llm_generates_plan_and_python_artifact_end_to_end() {
         messages_text.contains("scripts/todo.py"),
         "messages should reference model-generated artifact path"
     );
-    assert!(!messages_text.contains("models.rs"), "stale mock rust path leaked: {messages_text}");
-    assert!(!messages_text.contains("cargo check"), "stale cargo command leaked: {messages_text}");
+    assert!(
+        !messages_text.contains("models.rs"),
+        "stale mock rust path leaked: {messages_text}"
+    );
+    assert!(
+        !messages_text.contains("cargo check"),
+        "stale cargo command leaked: {messages_text}"
+    );
 
     // 会话标题由模型总结（>10 词触发）。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
@@ -509,7 +539,10 @@ async fn invalid_plan_json_falls_back_to_mock_plan_with_warning() {
     let names = event_names(&frames);
 
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
-    assert!(contains(&names, "warning"), "expected fallback warning in {names:?}");
+    assert!(
+        contains(&names, "warning"),
+        "expected fallback warning in {names:?}"
+    );
     let warning = frames
         .iter()
         .find(|f| f.event.as_deref() == Some("warning"))
@@ -534,7 +567,12 @@ async fn invalid_plan_json_falls_back_to_mock_plan_with_warning() {
         .collect();
     assert_eq!(
         paths,
-        vec!["docs/调研报告.md", "docs/协作方案说明.md", "rust-backend/src/models.rs", "docs/评审报告.md"]
+        vec![
+            "docs/调研报告.md",
+            "docs/协作方案说明.md",
+            "rust-backend/src/models.rs",
+            "docs/评审报告.md"
+        ]
     );
     let rust = files
         .as_array()
@@ -553,7 +591,10 @@ async fn file_generation_failure_falls_back_to_placeholder_with_warning() {
     let names = event_names(&frames);
 
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
-    assert!(contains(&names, "warning"), "expected file fallback warning in {names:?}");
+    assert!(
+        contains(&names, "warning"),
+        "expected file fallback warning in {names:?}"
+    );
     let warning = frames
         .iter()
         .find(|f| f.event.as_deref() == Some("warning"))
@@ -679,14 +720,32 @@ async fn follow_up_turn_uses_history_and_artifacts_in_llm_mode() {
         .iter()
         .find(|p| p.contains("【用户最新消息】") && p.contains(follow_up))
         .expect("follow-up prompt captured");
-    assert!(follow_up_prompt.contains("【历史对话】"), "{follow_up_prompt}");
-    assert!(follow_up_prompt.contains("【已产出文件】"), "{follow_up_prompt}");
-    assert!(follow_up_prompt.contains("scripts/todo.py"), "{follow_up_prompt}");
-    assert!(follow_up_prompt.contains("docs/research.md"), "{follow_up_prompt}");
+    assert!(
+        follow_up_prompt.contains("【历史对话】"),
+        "{follow_up_prompt}"
+    );
+    assert!(
+        follow_up_prompt.contains("【已产出文件】"),
+        "{follow_up_prompt}"
+    );
+    assert!(
+        follow_up_prompt.contains("scripts/todo.py"),
+        "{follow_up_prompt}"
+    );
+    assert!(
+        follow_up_prompt.contains("docs/research.md"),
+        "{follow_up_prompt}"
+    );
     // 历史对话包含已回答提问卡片的问答摘要（多问题卡片与旧单问题卡片均支持）。
-    assert!(follow_up_prompt.contains("主控提问："), "{follow_up_prompt}");
+    assert!(
+        follow_up_prompt.contains("主控提问："),
+        "{follow_up_prompt}"
+    );
     assert!(follow_up_prompt.contains("前端原型"), "{follow_up_prompt}");
-    assert!(follow_up_prompt.contains("先做可运行版本"), "{follow_up_prompt}");
+    assert!(
+        follow_up_prompt.contains("先做可运行版本"),
+        "{follow_up_prompt}"
+    );
 
     // 任务 / 文件保持不变，新增一条主控回复消息。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
@@ -703,7 +762,6 @@ async fn follow_up_turn_uses_history_and_artifacts_in_llm_mode() {
         .expect("follow-up reply message");
     assert_eq!(last_agent["content"], "（FakeLLM）阶段输出完成。");
 }
-
 
 #[tokio::test]
 async fn role_requests_inject_own_history_without_other_roles() {
@@ -764,7 +822,10 @@ async fn stage_model_thinking_emits_thinking_delta_and_persists_segments() {
     let sid = setup_session(&t.app).await;
     let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
     let names = event_names(&frames);
-    assert!(contains(&names, "thinking_delta"), "expected thinking_delta: {names:?}");
+    assert!(
+        contains(&names, "thinking_delta"),
+        "expected thinking_delta: {names:?}"
+    );
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
     let thinking: String = frames
         .iter()
@@ -785,18 +846,23 @@ async fn stage_model_thinking_emits_thinking_delta_and_persists_segments() {
             })
             .unwrap_or(false)
     });
-    assert!(has_ordered_segments, "expected thinking before message segments persisted");
+    assert!(
+        has_ordered_segments,
+        "expected thinking before message segments persisted"
+    );
     assert!(
         messages
             .as_array()
             .unwrap()
             .iter()
             .filter(|m| m["agent_id"].is_string())
-            .all(|m| !m["content"].as_str().unwrap_or("").contains("先梳理阶段目标再作答")),
+            .all(|m| !m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("先梳理阶段目标再作答")),
         "thinking must not pollute message content"
     );
 }
-
 
 #[tokio::test]
 async fn interruption_suffix_is_emitted_and_persisted_for_replay() {
@@ -814,12 +880,16 @@ async fn interruption_suffix_is_emitted_and_persisted_for_replay() {
     );
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
     let messages = parse_json(&body);
-    let has_suffix = messages
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["content"].as_str().unwrap_or("").contains("（模型输出中断，已保留已生成内容）"));
-    assert!(has_suffix, "interruption suffix must be persisted in message content");
+    let has_suffix = messages.as_array().unwrap().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("（模型输出中断，已保留已生成内容）")
+    });
+    assert!(
+        has_suffix,
+        "interruption suffix must be persisted in message content"
+    );
 }
 
 #[tokio::test]
@@ -865,7 +935,9 @@ async fn first_turn_clarify_uses_ask_user_question_in_llm_mode() {
             if path.ends_with(".rs") {
                 return vec![text_response("// FakeLlm 生成的 Rust 占位源码\n")];
             }
-            return vec![text_response(&format!("# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"))];
+            return vec![text_response(&format!(
+                "# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"
+            ))];
         }
         vec![text_response("（ScriptedLlm）阶段输出完成。")]
     }))
@@ -874,7 +946,10 @@ async fn first_turn_clarify_uses_ask_user_question_in_llm_mode() {
     let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
     let names = event_names(&frames);
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
-    assert!(!contains(&names, "warning"), "unexpected warning: {names:?}");
+    assert!(
+        !contains(&names, "warning"),
+        "unexpected warning: {names:?}"
+    );
     assert!(!contains(&names, "error"), "unexpected error: {names:?}");
 
     // 澄清阶段请求只声明 AskUserQuestion，且携带约定阶段标记。
@@ -883,7 +958,10 @@ async fn first_turn_clarify_uses_ask_user_question_in_llm_mode() {
         .iter()
         .filter(|r| r.system.contains("【需求澄清阶段】"))
         .collect();
-    assert!(!clarify_requests.is_empty(), "clarify stage request should be sent");
+    assert!(
+        !clarify_requests.is_empty(),
+        "clarify stage request should be sent"
+    );
     for r in &clarify_requests {
         assert_eq!(r.tool_names, vec!["AskUserQuestion".to_string()]);
     }
@@ -897,7 +975,10 @@ async fn first_turn_clarify_uses_ask_user_question_in_llm_mode() {
     let updated = &clarify_update.data["question"];
     assert_eq!(updated["status"], "answered");
     assert_eq!(updated["answers"][0]["question_id"], "q1");
-    assert_eq!(updated["answers"][0]["selected_option_ids"], json!(["opt_1"]));
+    assert_eq!(
+        updated["answers"][0]["selected_option_ids"],
+        json!(["opt_1"])
+    );
 
     // 提问卡片落库：kind=question 且含选项描述。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
@@ -1026,7 +1107,9 @@ async fn first_turn_clarify_rejects_undeclared_tool_call() {
             if path.ends_with(".rs") {
                 return vec![text_response("// ScriptedLlm 生成的 Rust 占位源码\n")];
             }
-            return vec![text_response(&format!("# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"))];
+            return vec![text_response(&format!(
+                "# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"
+            ))];
         }
         vec![text_response("（ScriptedLlm）阶段输出完成。")]
     }))
@@ -1035,7 +1118,10 @@ async fn first_turn_clarify_rejects_undeclared_tool_call() {
     let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
     let names = event_names(&frames);
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
-    assert!(!contains(&names, "warning"), "unexpected warning: {names:?}");
+    assert!(
+        !contains(&names, "warning"),
+        "unexpected warning: {names:?}"
+    );
     assert!(!contains(&names, "error"), "unexpected error: {names:?}");
 
     // 模型收到错误 FunctionResponse：未声明工具不执行，ok=false 且带可读原因。
@@ -1083,13 +1169,17 @@ async fn first_turn_clarify_rejects_undeclared_tool_call() {
     for m in list {
         if let Some(tools) = m["tools"].as_array() {
             assert!(
-                tools.iter().all(|t| t["name"].as_str() != Some("run_command")),
+                tools
+                    .iter()
+                    .all(|t| t["name"].as_str() != Some("run_command")),
                 "undeclared tool card persisted: {m}"
             );
         }
         if let Some(segments) = m["segments"].as_array() {
             assert!(
-                segments.iter().all(|s| s["tool"]["name"].as_str() != Some("run_command")),
+                segments
+                    .iter()
+                    .all(|s| s["tool"]["name"].as_str() != Some("run_command")),
                 "undeclared tool segment persisted: {m}"
             );
         }
@@ -1195,7 +1285,9 @@ async fn first_turn_clarify_rejects_undeclared_dispatch_agent_without_tool_card(
     for m in messages.as_array().unwrap() {
         if let Some(tools) = m["tools"].as_array() {
             assert!(
-                tools.iter().all(|tool| tool["name"].as_str() != Some("dispatch_agent")),
+                tools
+                    .iter()
+                    .all(|tool| tool["name"].as_str() != Some("dispatch_agent")),
                 "undeclared dispatch_agent card persisted: {m}"
             );
         }
@@ -1218,7 +1310,10 @@ async fn review_decision_skip_skips_fix_and_recheck() {
     let names = event_names(&frames);
     assert_eq!(names.last().map(String::as_str), Some("session_done"));
     assert!(!contains(&names, "error"), "unexpected error: {names:?}");
-    assert!(!contains(&names, "warning"), "unexpected warning: {names:?}");
+    assert!(
+        !contains(&names, "warning"),
+        "unexpected warning: {names:?}"
+    );
 
     // skip 决策不创建修复任务（只保留 4 个计划任务）。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
@@ -1320,7 +1415,11 @@ async fn review_decision_invalid_json_warns_and_defaults_to_fix() {
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
     let tasks = parse_json(&body);
     let task_list = tasks.as_array().unwrap();
-    assert_eq!(task_list.len(), 5, "default fix should add fix task: {tasks}");
+    assert_eq!(
+        task_list.len(),
+        5,
+        "default fix should add fix task: {tasks}"
+    );
     assert_eq!(task_list[4]["title"], "修复评审问题并复检");
     assert!(frames.iter().any(|f| {
         f.event.as_deref() == Some("assignment_update")
@@ -1381,9 +1480,11 @@ async fn review_decision_request_declares_only_ask_user_question_and_defaults_to
         decision_requests[0].tool_names,
         vec!["AskUserQuestion".to_string()]
     );
-    assert!(decision_requests[0]
-        .user
-        .contains("用户需求：请用 Python 写一个待办事项管理器"));
+    assert!(
+        decision_requests[0]
+            .user
+            .contains("用户需求：请用 Python 写一个待办事项管理器")
+    );
     assert!(decision_requests[0].user.contains("评审结论："));
     assert!(decision_requests[0].user.contains("前序产出摘要："));
 
@@ -1489,7 +1590,8 @@ async fn review_decision_llm_error_finishes_message_warns_and_defaults_to_fix() 
         })
         .collect();
     assert!(
-        !streamed_text.contains("\"action\"") && !streamed_text.contains("fake review decision failure"),
+        !streamed_text.contains("\"action\"")
+            && !streamed_text.contains("fake review decision failure"),
         "review decision failure must not be streamed into visible messages: {streamed_text}"
     );
 
@@ -1497,7 +1599,11 @@ async fn review_decision_llm_error_finishes_message_warns_and_defaults_to_fix() 
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/tasks"))).await;
     let tasks = parse_json(&body);
     let task_list = tasks.as_array().unwrap();
-    assert_eq!(task_list.len(), 5, "default fix should add fix task: {tasks}");
+    assert_eq!(
+        task_list.len(),
+        5,
+        "default fix should add fix task: {tasks}"
+    );
     assert_eq!(task_list[4]["title"], "修复评审问题并复检");
     assert!(frames.iter().any(|f| {
         f.event.as_deref() == Some("assignment_update")
@@ -1597,7 +1703,10 @@ async fn review_decision_allows_at_most_one_ask_user_question() {
         .iter()
         .filter(|m| m["kind"] == "question")
         .count();
-    assert_eq!(cards, 1, "第二次 AskUserQuestion 被拒绝，不应创建第二张卡片");
+    assert_eq!(
+        cards, 1,
+        "第二次 AskUserQuestion 被拒绝，不应创建第二张卡片"
+    );
     // 仅提问卡片可见；决策 JSON 不落库也不流式输出。
     assert!(
         messages

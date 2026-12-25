@@ -64,11 +64,13 @@ export function loadState(): WorkspaceState {
   }
 }
 
-export function saveState(state: WorkspaceState): void {
+export function saveState(state: WorkspaceState): boolean {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    return true;
   } catch {
-    // Storage quota exceeded or unavailable: keep the in-memory state usable.
+    // Storage quota exceeded or unavailable: keep the in-memory state usable and report failure.
+    return false;
   }
 }
 

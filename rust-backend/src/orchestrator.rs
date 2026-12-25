@@ -5,9 +5,9 @@
 //! - `LLM_ENABLED=true`：每个阶段通过 `adk_rust::prelude::Llm::generate_content` 流式调用模型，
 //!   收到的增量再按小块节奏推给 SSE，失败时自动回退到演示文案。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -91,11 +91,36 @@ fn stage_label(stage: &str) -> &'static str {
 fn step_defs(run_id: &str, session_id: &str) -> Vec<ProcessStep> {
     let now = now_iso();
     let defs: [(&str, &str, &str, &str); 5] = [
-        ("decompose", "主控拆解", "理解需求并拆解为可执行任务", "lead"),
-        ("dispatch", "分派子 Agent", "按任务类型分派给调研、写作、编码与评审", "lead"),
-        ("execute", "子 Agent 执行", "各子 Agent 并行产出并流式回传", "coder"),
-        ("review", "评审", "核对一致性、完整性与风险，并复检修复结果", "reviewer"),
-        ("summarize", "汇总回复", "主控整合各子 Agent 结果并交付", "lead"),
+        (
+            "decompose",
+            "主控拆解",
+            "理解需求并拆解为可执行任务",
+            "lead",
+        ),
+        (
+            "dispatch",
+            "分派子 Agent",
+            "按任务类型分派给调研、写作、编码与评审",
+            "lead",
+        ),
+        (
+            "execute",
+            "子 Agent 执行",
+            "各子 Agent 并行产出并流式回传",
+            "coder",
+        ),
+        (
+            "review",
+            "评审",
+            "核对一致性、完整性与风险，并复检修复结果",
+            "reviewer",
+        ),
+        (
+            "summarize",
+            "汇总回复",
+            "主控整合各子 Agent 结果并交付",
+            "lead",
+        ),
     ];
     defs.iter()
         .enumerate()
@@ -114,9 +139,14 @@ fn step_defs(run_id: &str, session_id: &str) -> Vec<ProcessStep> {
         .collect()
 }
 
+/// 事件重放历史上限：超出后丢弃最旧事件（订阅者自动跳到窗口起点），避免超长运行无限占用内存。
+const MAX_HUB_EVENTS: usize = 20_000;
+
 /// 单次运行的事件历史与订阅通知：客户端断开不再取消运行，刷新后可从历史起点重放并继续监听。
 struct HubState {
-    events: Vec<EngineEvent>,
+    events: VecDeque<EngineEvent>,
+    /// 下一条事件将分配到的绝对序号（含已被丢弃的旧事件），供订阅者计算游标。
+    next_index: u64,
     finished: bool,
     generation: u64,
 }
@@ -131,7 +161,8 @@ impl EventHub {
         let (version, _) = watch::channel(0u64);
         Arc::new(Self {
             state: Mutex::new(HubState {
-                events: Vec::new(),
+                events: VecDeque::new(),
+                next_index: 0,
                 finished: false,
                 generation: 0,
             }),
@@ -149,7 +180,11 @@ impl EventHub {
             if state.finished {
                 return;
             }
-            state.events.push(event);
+            if state.events.len() >= MAX_HUB_EVENTS {
+                state.events.pop_front();
+            }
+            state.events.push_back(event);
+            state.next_index = state.next_index.wrapping_add(1);
             if terminal {
                 state.finished = true;
             }
@@ -173,10 +208,15 @@ impl EventHub {
         self.version.send_replace(generation);
     }
 
-    fn snapshot(&self) -> (Vec<EngineEvent>, bool, watch::Receiver<u64>) {
+    fn snapshot(&self) -> (Vec<EngineEvent>, u64, bool, watch::Receiver<u64>) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.version.subscribe();
-        (state.events.clone(), state.finished, rx)
+        (
+            state.events.iter().cloned().collect(),
+            state.next_index,
+            state.finished,
+            rx,
+        )
     }
 }
 
@@ -184,8 +224,15 @@ impl EventHub {
 struct ActiveRun {
     run_id: String,
     cancel: watch::Sender<bool>,
+    cancelled: Arc<AtomicBool>,
+    /// 运行收尾后由 worker 置为 true，供中断 / 接管流程等待旧 worker 真正退出。
+    done: watch::Receiver<bool>,
     hub: Arc<EventHub>,
 }
+
+/// 同一会话已有活动运行时再次启动返回的错误（映射为 HTTP 409）。
+#[derive(Debug, Clone, Copy)]
+pub struct RunAlreadyActive;
 
 fn active_runs() -> &'static Mutex<HashMap<String, ActiveRun>> {
     static ACTIVE: OnceLock<Mutex<HashMap<String, ActiveRun>>> = OnceLock::new();
@@ -209,8 +256,7 @@ fn subscribe_hub(
     replay_marker: bool,
 ) -> impl Stream<Item = EngineEvent> + Send + 'static {
     stream! {
-        let (replay, finished, mut version) = hub.snapshot();
-        let mut cursor = replay.len();
+        let (replay, mut cursor, finished, mut version) = hub.snapshot();
         for event in replay {
             yield event;
         }
@@ -227,23 +273,33 @@ fn subscribe_hub(
             loop {
                 let batch = {
                     let state = hub.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if cursor < state.events.len() {
-                        Some(state.events[cursor..].to_vec())
+                    let base = state
+                        .next_index
+                        .saturating_sub(state.events.len() as u64);
+                    // 历史窗口溢出时跳过已被丢弃的旧事件，从当前窗口起点继续。
+                    if cursor < base {
+                        cursor = base;
+                    }
+                    if cursor < state.next_index {
+                        let skip = (cursor - base) as usize;
+                        let events: Vec<EngineEvent> =
+                            state.events.iter().skip(skip).cloned().collect();
+                        cursor = state.next_index;
+                        Some(events)
                     } else {
                         None
                     }
                 };
                 let Some(batch) = batch else { break; };
-                cursor += batch.len();
                 for event in batch {
                     yield event;
                 }
             }
-            let (done, len) = {
+            let (done, next_index) = {
                 let state = hub.state.lock().unwrap_or_else(|e| e.into_inner());
-                (state.finished, state.events.len())
+                (state.finished, state.next_index)
             };
-            if done && cursor >= len {
+            if done && cursor >= next_index {
                 break;
             }
         }
@@ -251,18 +307,29 @@ fn subscribe_hub(
 }
 
 /// 请求取消指定会话当前正在进行的运行（若存在）；返回是否找到活动运行。
+/// 标记为已取消后，新运行可立即接管同一会话；旧运行退出时若已被接管则不再覆盖状态。
 pub fn request_cancel(session_id: &str) -> bool {
-    let sender = {
-        let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
-        runs.get(session_id).map(|run| run.cancel.clone())
+    let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(run) = runs.get_mut(session_id) else {
+        return false;
     };
-    match sender {
-        Some(tx) => {
-            let _ = tx.send(true);
-            true
-        }
-        None => false,
-    }
+    run.cancelled.store(true, Ordering::SeqCst);
+    let _ = run.cancel.send(true);
+    true
+}
+
+/// 等待指定会话当前运行结束（最多等待 `timeout`）；没有活动运行或已结束时返回 true。
+pub async fn wait_for_run_exit(session_id: &str, timeout: Duration) -> bool {
+    let done = {
+        let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+        runs.get(session_id).map(|run| run.done.clone())
+    };
+    let Some(mut done) = done else {
+        return true;
+    };
+    tokio::time::timeout(timeout, done.wait_for(|finished| *finished))
+        .await
+        .is_ok()
 }
 
 fn unregister_active_run(session_id: &str, run_id: &str) {
@@ -401,7 +468,12 @@ impl RunContext {
             }
             list.clone()
         };
-        let _ = repo::save_message_segments(&self.pool, message_id, &serde_json::Value::Array(segments)).await;
+        let _ = repo::save_message_segments(
+            &self.pool,
+            message_id,
+            &serde_json::Value::Array(segments),
+        )
+        .await;
     }
 
     /// 追加中断提示等模型文本到消息正文，并同步写入事件流与分段（保证重放可还原）。
@@ -418,7 +490,10 @@ impl RunContext {
 
     /// 写入或更新工具调用分段（保持首次出现的位置，不移动到末尾）。
     async fn record_tool_segment(&self, message_id: &str, tool: &serde_json::Value) {
-        let tool_id = tool.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let tool_id = tool
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
         let segments = {
             let mut map = self.segments.lock().unwrap_or_else(|e| e.into_inner());
             let list = map.entry(message_id.to_string()).or_default();
@@ -447,7 +522,12 @@ impl RunContext {
             }
             list.clone()
         };
-        let _ = repo::save_message_segments(&self.pool, message_id, &serde_json::Value::Array(segments)).await;
+        let _ = repo::save_message_segments(
+            &self.pool,
+            message_id,
+            &serde_json::Value::Array(segments),
+        )
+        .await;
     }
 
     fn is_cancelled(&self) -> bool {
@@ -459,6 +539,18 @@ impl RunContext {
             return;
         }
         let duration = Duration::from_millis(self.delay_ms * multiplier.min(30));
+        let mut cancel = self.cancel.clone();
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => {}
+            _ = wait_cancel(&mut cancel) => {}
+        }
+    }
+
+    /// 分块间隔休眠，取消时可立即唤醒（用于流式输出节奏控制）。
+    async fn sleep_or_cancel(&self, duration: Duration) {
+        if self.is_cancelled() {
+            return;
+        }
         let mut cancel = self.cancel.clone();
         tokio::select! {
             _ = tokio::time::sleep(duration) => {}
@@ -516,11 +608,10 @@ impl RunContext {
         initial_content: &str,
         status: &str,
     ) -> Result<Message, AppError> {
-        let seq = repo::next_message_seq(&self.pool, &self.session_id).await?;
-        let message = Message {
+        let mut message = Message {
             id: new_id("msg"),
             session_id: self.session_id.clone(),
-            seq,
+            seq: 0,
             role: role.to_string(),
             agent_id: agent_id.map(str::to_string),
             content: initial_content.to_string(),
@@ -535,7 +626,7 @@ impl RunContext {
             parent_ref: parent_ref.map(str::to_string),
             created_at: now_iso(),
         };
-        repo::insert_message(&self.pool, &message).await?;
+        repo::insert_message_next_seq(&self.pool, &mut message).await?;
         self.emit(EngineEvent::MessageStart {
             message: message.clone(),
         })
@@ -625,7 +716,8 @@ impl RunContext {
             created_at: now_iso(),
         };
         repo::insert_file(&self.pool, &file).await?;
-        self.emit(EngineEvent::FileCreated { file: file.clone() }).await;
+        self.emit(EngineEvent::FileCreated { file: file.clone() })
+            .await;
         self.emit(EngineEvent::EditorOpen {
             session_id: self.session_id.clone(),
             file_id: file.id.clone(),
@@ -636,7 +728,9 @@ impl RunContext {
         let chunk_base = (d.content.chars().count() / 160).clamp(4, 48);
         for (i, chunk) in split_chunks(&d.content, chunk_base).into_iter().enumerate() {
             acc.push_str(&chunk);
-            let _ = repo::update_file_content(&self.pool, &file.id, &acc, byte_len(&acc), "streaming").await;
+            let _ =
+                repo::update_file_content(&self.pool, &file.id, &acc, byte_len(&acc), "streaming")
+                    .await;
             self.emit(EngineEvent::FileDelta {
                 file_id: file.id.clone(),
                 delta: chunk,
@@ -644,7 +738,7 @@ impl RunContext {
             .await;
             let dly = chunk_delay(self.delay_ms, i);
             if dly > 0 {
-                tokio::time::sleep(Duration::from_millis(dly)).await;
+                self.sleep_or_cancel(Duration::from_millis(dly)).await;
             }
         }
         let size = byte_len(&acc);
@@ -673,8 +767,12 @@ impl RunContext {
             TextBackend::Mock => deliverable.clone(),
             TextBackend::Llm { client, model } => {
                 // 注入该交付物所属角色的历史工作轨迹。
-                let history =
-                    crate::agent_history::build_agent_history(&self.pool, &self.session_id, role_id).await;
+                let history = crate::agent_history::build_agent_history(
+                    &self.pool,
+                    &self.session_id,
+                    role_id,
+                )
+                .await;
                 let mut cancel = self.cancel.clone();
                 let generation = tokio::select! {
                     res = planner::generate_deliverable_content(
@@ -868,7 +966,9 @@ impl RunContext {
             )
             .await?;
         self.end_message(&msg, "question").await;
-        let outcome = self.wait_for_question_answer(&msg, &question, default_option_id).await;
+        let outcome = self
+            .wait_for_question_answer(&msg, &question, default_option_id)
+            .await;
         Ok((msg, outcome))
     }
 
@@ -885,15 +985,15 @@ impl RunContext {
                 .get("options")
                 .and_then(|o| o.as_array())
                 .and_then(|options| {
-                    options.iter().find(|opt| {
-                        opt.get("id").and_then(|v| v.as_str()) == Some(option_id)
-                    })
+                    options
+                        .iter()
+                        .find(|opt| opt.get("id").and_then(|v| v.as_str()) == Some(option_id))
                 })
                 .and_then(|opt| opt.get("label").and_then(|v| v.as_str()))
                 .map(str::to_string)
         };
-        let default_label = label_for(default_option_id)
-            .unwrap_or_else(|| mock::DEFAULT_OPTION_LABEL.to_string());
+        let default_label =
+            label_for(default_option_id).unwrap_or_else(|| mock::DEFAULT_OPTION_LABEL.to_string());
 
         let mut updated = question.clone();
         let outcome = if self.delay_ms == 0 {
@@ -902,7 +1002,8 @@ impl RunContext {
             if is_multi {
                 // 多问题卡片：每题取第一个选项自动回答。
                 let items = first_option_answers(question);
-                updated["answers"] = serde_json::to_value(&items).unwrap_or(serde_json::Value::Null);
+                updated["answers"] =
+                    serde_json::to_value(&items).unwrap_or(serde_json::Value::Null);
                 QuestionOutcome {
                     status: "answered".to_string(),
                     option_id: None,
@@ -991,8 +1092,8 @@ impl RunContext {
                         match crate::ask_user::validate_answers(question, &items) {
                             Ok(()) => {
                                 updated["status"] = serde_json::json!("answered");
-                                updated["answers"] = serde_json::to_value(&items)
-                                    .unwrap_or(serde_json::Value::Null);
+                                updated["answers"] =
+                                    serde_json::to_value(&items).unwrap_or(serde_json::Value::Null);
                                 QuestionOutcome {
                                     status: "answered".to_string(),
                                     option_id: None,
@@ -1062,7 +1163,7 @@ impl RunContext {
                     ok: false,
                     events: vec![],
                     output: err,
-                }
+                };
             }
         };
         let limit = self.ask_limit.load(Ordering::SeqCst);
@@ -1098,7 +1199,7 @@ impl RunContext {
                     ok: false,
                     events: vec![],
                     output: format!("创建提问卡片失败：{err}"),
-                }
+                };
             }
         };
         self.end_message(&msg, "question").await;
@@ -1134,7 +1235,7 @@ impl RunContext {
             .await;
             let d = chunk_delay(self.delay_ms, i);
             if d > 0 {
-                tokio::time::sleep(Duration::from_millis(d)).await;
+                self.sleep_or_cancel(Duration::from_millis(d)).await;
             }
         }
         let _ = repo::finish_message(&self.pool, &msg.id, &acc, "done", kind).await;
@@ -1169,7 +1270,7 @@ impl RunContext {
             let d = chunk_delay(self.delay_ms, *chunk_step);
             *chunk_step += 1;
             if d > 0 {
-                tokio::time::sleep(Duration::from_millis(d)).await;
+                self.sleep_or_cancel(Duration::from_millis(d)).await;
             }
         }
         false
@@ -1202,6 +1303,7 @@ impl RunContext {
     }
 
     /// 调用真实模型并按其输出增量流式推送；出错时返回错误信息，由调用方决定回退。
+    #[allow(clippy::too_many_arguments)]
     async fn stream_from_llm(
         &self,
         client: &Arc<dyn Llm>,
@@ -1214,7 +1316,8 @@ impl RunContext {
     ) -> Result<String, String> {
         let system = agents::instruction_for(role_id);
         // 注入该角色自身的历史工作轨迹（历史为空时保持原提示词不变）。
-        let history = crate::agent_history::build_agent_history(&self.pool, &self.session_id, role_id).await;
+        let history =
+            crate::agent_history::build_agent_history(&self.pool, &self.session_id, role_id).await;
         let history_block = if history.trim().is_empty() {
             String::new()
         } else {
@@ -1259,15 +1362,59 @@ impl RunContext {
                 Content::new("user").with_text(user_prompt),
             ],
         );
+        let deadline = tokio::time::Instant::now() + agents::LLM_REQUEST_TIMEOUT;
         let mut cancel = self.cancel.clone();
-        let mut stream = tokio::select! {
-            res = client.generate_content(request, true) => res.map_err(|e| e.to_string())?,
-            _ = wait_cancel(&mut cancel) => return Err("cancelled".to_string()),
+        let mut stream = {
+            let mut last_err = String::new();
+            let mut opened = None;
+            for attempt in 0..2 {
+                let generated = tokio::select! {
+                    res = tokio::time::timeout_at(deadline, client.generate_content(request.clone(), true)) => match res {
+                        Ok(Ok(stream)) => Ok(stream),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => return Err(agents::llm_timeout_message()),
+                    },
+                    _ = wait_cancel(&mut cancel) => return Err("cancelled".to_string()),
+                };
+                match generated {
+                    Ok(stream) => {
+                        opened = Some(stream);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = err;
+                        if attempt == 0 {
+                            tracing::warn!("模型调用失败，重试一次：{last_err}");
+                        }
+                    }
+                }
+            }
+            match opened {
+                Some(stream) => stream,
+                None => return Err(last_err),
+            }
         };
 
         let mut acc = String::new();
         let mut chunk_step = 0usize;
-        while let Some(item) = stream.next().await {
+        loop {
+            let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(_) => {
+                    let timeout_msg = agents::llm_timeout_message();
+                    if acc.is_empty() {
+                        return Err(timeout_msg);
+                    }
+                    self.append_message_note(
+                        &msg.id,
+                        &mut acc,
+                        &format!("\n\n（{timeout_msg}，已保留已生成内容）"),
+                    )
+                    .await;
+                    break;
+                }
+            };
             if self.is_cancelled() {
                 return Err("cancelled".to_string());
             }
@@ -1277,8 +1424,12 @@ impl RunContext {
                     if acc.is_empty() {
                         return Err(err.to_string());
                     }
-                    self.append_message_note(&msg.id, &mut acc, "\n\n（模型输出中断，已保留已生成内容）")
-                        .await;
+                    self.append_message_note(
+                        &msg.id,
+                        &mut acc,
+                        "\n\n（模型输出中断，已保留已生成内容）",
+                    )
+                    .await;
                     break;
                 }
             };
@@ -1291,7 +1442,8 @@ impl RunContext {
                         if thinking.is_empty() {
                             continue;
                         }
-                        self.record_text_segment(&msg.id, "thinking", thinking).await;
+                        self.record_text_segment(&msg.id, "thinking", thinking)
+                            .await;
                         self.emit(EngineEvent::ThinkingDelta {
                             message_id: msg.id.clone(),
                             delta: thinking.clone(),
@@ -1318,7 +1470,7 @@ impl RunContext {
                             let d = chunk_delay(self.delay_ms, chunk_step);
                             chunk_step += 1;
                             if d > 0 {
-                                tokio::time::sleep(Duration::from_millis(d)).await;
+                                self.sleep_or_cancel(Duration::from_millis(d)).await;
                             }
                         }
                     }
@@ -1361,77 +1513,293 @@ impl RunContext {
         task_id: Option<&'a str>,
         tools: ToolDeclarations,
         split_after_dispatch: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+    {
         Box::pin(async move {
-        let mut contents: Vec<Content> = vec![
-            Content::new("system").with_text(system),
-            Content::new("user").with_text(user_prompt),
-        ];
-        let mut tools_list: Vec<serde_json::Value> = Vec::new();
-        let mut acc = String::new();
-        // 当前活跃消息：AskUserQuestion 创建提问卡片后，后续输出会新建消息承载（active 置空后按需创建）。
-        let mut active_msg: Option<Message> = Some(msg.clone());
-        // 提问卡片之前那条消息的正文（若模型在提问后不再输出，用于返回已有内容）。
-        let mut previous_acc = String::new();
-        let mut tool_rounds = 0usize;
-        let mut chunk_step = 0usize;
-        let mut finished = false;
-        let mut need_separator = false;
-        let mut hit_tool_limit = false;
-        // 工具执行受本次请求声明的工具集约束：只有声明过的工具才允许真正执行。
-        // - 分派只有一层：仅当本次请求的工具集包含 `dispatch_agent`（主控追问）时才允许执行分派。
-        //   子 Agent 的请求只声明 4 个会话工具，即使模型幻觉 / 被文件内容注入出同名 FunctionCall，
-        //   也只能收到错误结果而不会递归分派。
-        // - `AskUserQuestion` 同样只允许声明了该工具的主控请求调用。
-        // - 其余会话工具（list_files / read_file / write_file / run_command）只允许声明过它们的请求执行；
-        //   未声明的调用不执行、不生成工具卡片，只回错误 FunctionResponse（澄清阶段仅声明 `AskUserQuestion`，依赖此约束）。
-        let can_dispatch = tools.contains_key("dispatch_agent");
-        let can_ask_user = tools.contains_key("AskUserQuestion");
-        // 分派后新建的主控汇总消息及其累积正文（仅 split_after_dispatch 且确实发生分派时使用）。
-        let mut final_msg: Option<Message> = None;
-        let mut final_acc = String::new();
+            let mut contents: Vec<Content> = vec![
+                Content::new("system").with_text(system),
+                Content::new("user").with_text(user_prompt),
+            ];
+            let mut tools_list: Vec<serde_json::Value> = Vec::new();
+            let mut acc = String::new();
+            // 当前活跃消息：AskUserQuestion 创建提问卡片后，后续输出会新建消息承载（active 置空后按需创建）。
+            let mut active_msg: Option<Message> = Some(msg.clone());
+            // 提问卡片之前那条消息的正文（若模型在提问后不再输出，用于返回已有内容）。
+            let mut previous_acc = String::new();
+            let mut tool_rounds = 0usize;
+            let mut chunk_step = 0usize;
+            let mut finished = false;
+            let mut need_separator = false;
+            let mut hit_tool_limit = false;
+            // 工具执行受本次请求声明的工具集约束：只有声明过的工具才允许真正执行。
+            // - 分派只有一层：仅当本次请求的工具集包含 `dispatch_agent`（主控追问）时才允许执行分派。
+            //   子 Agent 的请求只声明 4 个会话工具，即使模型幻觉 / 被文件内容注入出同名 FunctionCall，
+            //   也只能收到错误结果而不会递归分派。
+            // - `AskUserQuestion` 同样只允许声明了该工具的主控请求调用。
+            // - 其余会话工具（list_files / read_file / write_file / run_command）只允许声明过它们的请求执行；
+            //   未声明的调用不执行、不生成工具卡片，只回错误 FunctionResponse（澄清阶段仅声明 `AskUserQuestion`，依赖此约束）。
+            let can_dispatch = tools.contains_key("dispatch_agent");
+            let can_ask_user = tools.contains_key("AskUserQuestion");
+            // 分派后新建的主控汇总消息及其累积正文（仅 split_after_dispatch 且确实发生分派时使用）。
+            let mut final_msg: Option<Message> = None;
+            let mut final_acc = String::new();
 
-        for _round in 0..agent_tools::MAX_TOOL_ROUNDS {
-            if self.is_cancelled() {
-                return Ok(acc);
-            }
-            let mut request = LlmRequest::new(model.to_string(), contents.clone());
-            request.tools = tools.clone();
-            let mut cancel = self.cancel.clone();
-            let generated = tokio::select! {
-                res = client.generate_content(request, true) => res.map_err(|e| e.to_string()),
-                _ = wait_cancel(&mut cancel) => return Ok(acc),
-            };
-            let mut stream = match generated {
-                Ok(stream) => stream,
-                Err(err) => {
-                    if acc.trim().is_empty() && tools_list.is_empty() {
-                        return Err(err);
-                    }
-                    let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-                    self.append_message_note(&active.id, &mut acc, "\n\n（模型调用中断，已保留已生成内容）")
-                        .await;
-                    break;
-                }
-            };
-            let mut content_parts: Vec<Part> = Vec::new();
-            let mut calls: Vec<(String, String, serde_json::Value, Option<String>)> = Vec::new();
-            let mut pending_text = String::new();
-            // split_after_dispatch 模式下本轮文本先缓冲，待本轮是否发起工具调用确定后再决定写入哪条消息。
-            let mut round_text = String::new();
-            while let Some(item) = stream.next().await {
+            for _round in 0..agent_tools::MAX_TOOL_ROUNDS {
                 if self.is_cancelled() {
                     return Ok(acc);
                 }
-                let response = match item {
-                    Ok(response) => response,
+                let mut request = LlmRequest::new(model.to_string(), contents.clone());
+                request.tools = tools.clone();
+                let deadline = tokio::time::Instant::now() + agents::LLM_REQUEST_TIMEOUT;
+                let mut cancel = self.cancel.clone();
+                let generated = tokio::select! {
+                    res = tokio::time::timeout_at(deadline, client.generate_content(request, true)) => match res {
+                        Ok(Ok(stream)) => Ok(stream),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err(agents::llm_timeout_message()),
+                    },
+                    _ = wait_cancel(&mut cancel) => return Ok(acc),
+                };
+                let mut stream = match generated {
+                    Ok(stream) => stream,
                     Err(err) => {
-                        if acc.trim().is_empty() && tools_list.is_empty() && pending_text.is_empty() {
-                            return Err(err.to_string());
+                        if acc.trim().is_empty() && tools_list.is_empty() {
+                            return Err(err);
                         }
-                        if split_after_dispatch && !round_text.is_empty() {
-                            // 先把已缓冲的本轮文本写入工作消息，避免中断时丢失正文。
-                            let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
+                        let active = self
+                            .ensure_active_message(&mut active_msg, msg, kind)
+                            .await?;
+                        self.append_message_note(
+                            &active.id,
+                            &mut acc,
+                            "\n\n（模型调用中断，已保留已生成内容）",
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                let mut content_parts: Vec<Part> = Vec::new();
+                let mut calls: Vec<(String, String, serde_json::Value, Option<String>)> =
+                    Vec::new();
+                let mut pending_text = String::new();
+                // split_after_dispatch 模式下本轮文本先缓冲，待本轮是否发起工具调用确定后再决定写入哪条消息。
+                let mut round_text = String::new();
+                loop {
+                    if self.is_cancelled() {
+                        return Ok(acc);
+                    }
+                    let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+                        Ok(Some(item)) => item,
+                        Ok(None) => break,
+                        Err(_) => {
+                            let timeout_msg = agents::llm_timeout_message();
+                            if acc.trim().is_empty()
+                                && tools_list.is_empty()
+                                && pending_text.is_empty()
+                            {
+                                return Err(timeout_msg);
+                            }
+                            if split_after_dispatch && !round_text.is_empty() {
+                                let active = self
+                                    .ensure_active_message(&mut active_msg, msg, kind)
+                                    .await?;
+                                if self
+                                    .flush_round_text(
+                                        &active.id,
+                                        &mut acc,
+                                        &round_text,
+                                        &mut need_separator,
+                                        &mut chunk_step,
+                                    )
+                                    .await
+                                {
+                                    return Ok(acc);
+                                }
+                                round_text.clear();
+                            }
+                            let active = self
+                                .ensure_active_message(&mut active_msg, msg, kind)
+                                .await?;
+                            self.append_message_note(
+                                &active.id,
+                                &mut acc,
+                                &format!("\n\n（{timeout_msg}，已保留已生成内容）"),
+                            )
+                            .await;
+                            break;
+                        }
+                    };
+                    let response = match item {
+                        Ok(response) => response,
+                        Err(err) => {
+                            if acc.trim().is_empty()
+                                && tools_list.is_empty()
+                                && pending_text.is_empty()
+                            {
+                                return Err(err.to_string());
+                            }
+                            if split_after_dispatch && !round_text.is_empty() {
+                                // 先把已缓冲的本轮文本写入工作消息，避免中断时丢失正文。
+                                let active = self
+                                    .ensure_active_message(&mut active_msg, msg, kind)
+                                    .await?;
+                                if self
+                                    .flush_round_text(
+                                        &active.id,
+                                        &mut acc,
+                                        &round_text,
+                                        &mut need_separator,
+                                        &mut chunk_step,
+                                    )
+                                    .await
+                                {
+                                    return Ok(acc);
+                                }
+                                round_text.clear();
+                            }
+                            let active = self
+                                .ensure_active_message(&mut active_msg, msg, kind)
+                                .await?;
+                            self.append_message_note(
+                                &active.id,
+                                &mut acc,
+                                "\n\n（模型输出中断，已保留已生成内容）",
+                            )
+                            .await;
+                            break;
+                        }
+                    };
+                    let Some(content) = response.content else {
+                        continue;
+                    };
+                    for part in content.parts {
+                        match &part {
+                            Part::Text { text } => {
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                pending_text.push_str(text);
+                                if split_after_dispatch {
+                                    // 缓冲本轮文本，轮次结束后再决定写入工作消息还是新建的汇总消息。
+                                    round_text.push_str(text);
+                                } else {
+                                    let active = self
+                                        .ensure_active_message(&mut active_msg, msg, kind)
+                                        .await?;
+                                    if need_separator && !acc.is_empty() {
+                                        acc.push_str("\n\n");
+                                        let _ = repo::save_message_progress(
+                                            &self.pool, &active.id, &acc,
+                                        )
+                                        .await;
+                                        self.record_text_segment(&active.id, "message", "\n\n")
+                                            .await;
+                                        self.emit(EngineEvent::MessageDelta {
+                                            message_id: active.id.clone(),
+                                            delta: "\n\n".to_string(),
+                                        })
+                                        .await;
+                                        need_separator = false;
+                                    }
+                                    if self
+                                        .stream_text_chunks(
+                                            &active.id,
+                                            &mut acc,
+                                            text,
+                                            &mut chunk_step,
+                                        )
+                                        .await
+                                    {
+                                        return Ok(acc);
+                                    }
+                                }
+                                content_parts.push(part);
+                            }
+                            Part::Thinking { thinking, .. } => {
+                                if thinking.is_empty() {
+                                    continue;
+                                }
+                                let active = self
+                                    .ensure_active_message(&mut active_msg, msg, kind)
+                                    .await?;
+                                self.record_text_segment(&active.id, "thinking", thinking)
+                                    .await;
+                                self.emit(EngineEvent::ThinkingDelta {
+                                    message_id: active.id.clone(),
+                                    delta: thinking.clone(),
+                                })
+                                .await;
+                                content_parts.push(part);
+                            }
+                            Part::FunctionCall {
+                                name,
+                                args,
+                                id,
+                                thought_signature,
+                            } => {
+                                let call_id = id.clone().unwrap_or_else(|| new_id("call"));
+                                calls.push((
+                                    call_id,
+                                    name.clone(),
+                                    args.clone(),
+                                    thought_signature.clone(),
+                                ));
+                                content_parts.push(part);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if calls.is_empty() {
+                    if split_after_dispatch {
+                        let dispatched = self.dispatches.load(Ordering::SeqCst) > 0;
+                        if dispatched && !round_text.trim().is_empty() {
+                            // 已发生分派：最终答复写入新建的 lead 汇总消息（排在子 Agent 消息之后）。
+                            let summary_msg = self
+                                .start_message_full(
+                                    "agent",
+                                    Some("lead"),
+                                    Some("normal"),
+                                    None,
+                                    Some(&self.run_id),
+                                    None,
+                                    None,
+                                    None,
+                                    "",
+                                    "streaming",
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if self
+                                .stream_text_chunks(
+                                    &summary_msg.id,
+                                    &mut final_acc,
+                                    &round_text,
+                                    &mut chunk_step,
+                                )
+                                .await
+                            {
+                                return Ok(acc);
+                            }
+                            let _ = repo::finish_message(
+                                &self.pool,
+                                &summary_msg.id,
+                                &final_acc,
+                                "done",
+                                Some("normal"),
+                            )
+                            .await;
+                            self.emit(EngineEvent::MessageEnd {
+                                message_id: summary_msg.id.clone(),
+                                kind: Some("normal".to_string()),
+                            })
+                            .await;
+                            final_msg = Some(summary_msg);
+                        } else if !round_text.is_empty() {
+                            // 未发生分派：正文写入当前活跃消息（AskUserQuestion 之后为新消息）。
+                            let active = self
+                                .ensure_active_message(&mut active_msg, msg, kind)
+                                .await?;
                             if self
                                 .flush_round_text(
                                     &active.id,
@@ -1444,368 +1812,252 @@ impl RunContext {
                             {
                                 return Ok(acc);
                             }
-                            round_text.clear();
-                        }
-                        let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-                        self.append_message_note(&active.id, &mut acc, "\n\n（模型输出中断，已保留已生成内容）")
-                            .await;
-                        break;
-                    }
-                };
-                let Some(content) = response.content else {
-                    continue;
-                };
-                for part in content.parts {
-                    match &part {
-                        Part::Text { text } => {
-                            if text.is_empty() {
-                                continue;
-                            }
-                            pending_text.push_str(text);
-                            if split_after_dispatch {
-                                // 缓冲本轮文本，轮次结束后再决定写入工作消息还是新建的汇总消息。
-                                round_text.push_str(text);
-                            } else {
-                                let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-                                if need_separator && !acc.is_empty() {
-                                    acc.push_str("\n\n");
-                                    let _ = repo::save_message_progress(&self.pool, &active.id, &acc).await;
-                                    self.record_text_segment(&active.id, "message", "\n\n").await;
-                                    self.emit(EngineEvent::MessageDelta {
-                                        message_id: active.id.clone(),
-                                        delta: "\n\n".to_string(),
-                                    })
-                                    .await;
-                                    need_separator = false;
-                                }
-                                if self
-                                    .stream_text_chunks(&active.id, &mut acc, text, &mut chunk_step)
-                                    .await
-                                {
-                                    return Ok(acc);
-                                }
-                            }
-                            content_parts.push(part);
-                        }
-                        Part::Thinking { thinking, .. } => {
-                            if thinking.is_empty() {
-                                continue;
-                            }
-                            let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-                            self.record_text_segment(&active.id, "thinking", thinking).await;
-                            self.emit(EngineEvent::ThinkingDelta {
-                                message_id: active.id.clone(),
-                                delta: thinking.clone(),
-                            })
-                            .await;
-                            content_parts.push(part);
-                        }
-                        Part::FunctionCall {
-                            name,
-                            args,
-                            id,
-                            thought_signature,
-                        } => {
-                            let call_id = id.clone().unwrap_or_else(|| new_id("call"));
-                            calls.push((
-                                call_id,
-                                name.clone(),
-                                args.clone(),
-                                thought_signature.clone(),
-                            ));
-                            content_parts.push(part);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if calls.is_empty() {
-                if split_after_dispatch {
-                    let dispatched = self.dispatches.load(Ordering::SeqCst) > 0;
-                    if dispatched && !round_text.trim().is_empty() {
-                        // 已发生分派：最终答复写入新建的 lead 汇总消息（排在子 Agent 消息之后）。
-                        let summary_msg = self
-                            .start_message_full(
-                                "agent",
-                                Some("lead"),
-                                Some("normal"),
-                                None,
-                                Some(&self.run_id),
-                                None,
-                                None,
-                                None,
-                                "",
-                                "streaming",
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        if self
-                            .stream_text_chunks(
-                                &summary_msg.id,
-                                &mut final_acc,
-                                &round_text,
-                                &mut chunk_step,
-                            )
-                            .await
-                        {
-                            return Ok(acc);
-                        }
-                        let _ = repo::finish_message(
-                            &self.pool,
-                            &summary_msg.id,
-                            &final_acc,
-                            "done",
-                            Some("normal"),
-                        )
-                        .await;
-                        self.emit(EngineEvent::MessageEnd {
-                            message_id: summary_msg.id.clone(),
-                            kind: Some("normal".to_string()),
-                        })
-                        .await;
-                        final_msg = Some(summary_msg);
-                    } else if !round_text.is_empty() {
-                        // 未发生分派：正文写入当前活跃消息（AskUserQuestion 之后为新消息）。
-                        let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-                        if self
-                            .flush_round_text(
-                                &active.id,
-                                &mut acc,
-                                &round_text,
-                                &mut need_separator,
-                                &mut chunk_step,
-                            )
-                            .await
-                        {
-                            return Ok(acc);
                         }
                     }
-                }
-                finished = true;
-                break;
-            }
-            if split_after_dispatch && !round_text.is_empty() {
-                // 本轮发起了工具调用：先把叙述文本写入当前活跃消息（工具卡片保持同消息），再执行工具调用。
-                let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-                if self
-                    .flush_round_text(
-                        &active.id,
-                        &mut acc,
-                        &round_text,
-                        &mut need_separator,
-                        &mut chunk_step,
-                    )
-                    .await
-                {
-                    return Ok(acc);
-                }
-            }
-            contents.push(Content {
-                role: "model".to_string(),
-                parts: content_parts,
-            });
-            for (call_id, name, args, _) in calls {
-                if self.is_cancelled() {
-                    return Ok(acc);
-                }
-                if tool_rounds >= agent_tools::MAX_TOOL_CALLS {
-                    // 超出总次数上限：不再执行，直接结束工具循环并给出明确终止提示。
-                    hit_tool_limit = true;
+                    finished = true;
                     break;
                 }
-                tool_rounds += 1;
-                // `AskUserQuestion` 以独立提问卡片呈现，不写入主控消息的工具卡片 / 分段，也不发 tool_update。
-                let is_ask_user = name == "AskUserQuestion";
-                let declared = tools.contains_key(&name);
-                // 只有声明过的工具才生成工具卡片；未声明的调用（包括子 Agent / 澄清阶段幻觉的
-                // dispatch_agent）不执行、不生成任何工具卡片，只回错误结果。
-                let has_card = !is_ask_user && declared;
-                let mut tool = serde_json::Value::Null;
-                if has_card {
-                    let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-                    let action = agent_tools::action_label(&name);
-                    let target = agent_tools::target_for(&name, &args);
-                    let input = agent_tools::input_preview(&name, &args);
-                    tool = serde_json::json!({
-                        "id": new_id("tool"),
-                        "name": name.clone(),
-                        "action": action,
-                        "target": target,
-                        "input": input,
-                        "status": "running",
-                        "started_at": now_iso(),
-                    });
-                    tools_list.push(tool.clone());
-                    let _ = repo::save_message_tools(
-                        &self.pool,
-                        &active.id,
-                        &serde_json::Value::Array(tools_list.clone()),
-                    )
-                    .await;
-                    self.record_tool_segment(&active.id, &tool).await;
-                    self.emit(EngineEvent::ToolUpdate {
-                        message_id: active.id.clone(),
-                        tool: tool.clone(),
-                    })
-                    .await;
-                    self.pause(8).await;
+                if split_after_dispatch && !round_text.is_empty() {
+                    // 本轮发起了工具调用：先把叙述文本写入当前活跃消息（工具卡片保持同消息），再执行工具调用。
+                    let active = self
+                        .ensure_active_message(&mut active_msg, msg, kind)
+                        .await?;
+                    if self
+                        .flush_round_text(
+                            &active.id,
+                            &mut acc,
+                            &round_text,
+                            &mut need_separator,
+                            &mut chunk_step,
+                        )
+                        .await
+                    {
+                        return Ok(acc);
+                    }
                 }
-                let result = if name == "dispatch_agent" {
-                    if can_dispatch {
-                        self.dispatch_follow_up_agent(&args).await
-                    } else {
-                        agent_tools::ToolResult {
+                contents.push(Content {
+                    role: "model".to_string(),
+                    parts: content_parts,
+                });
+                for (call_id, name, args, _) in calls {
+                    if self.is_cancelled() {
+                        return Ok(acc);
+                    }
+                    if tool_rounds >= agent_tools::MAX_TOOL_CALLS {
+                        // 超出总次数上限：不再执行，直接结束工具循环并给出明确终止提示。
+                        hit_tool_limit = true;
+                        break;
+                    }
+                    tool_rounds += 1;
+                    // `AskUserQuestion` 以独立提问卡片呈现，不写入主控消息的工具卡片 / 分段，也不发 tool_update。
+                    let is_ask_user = name == "AskUserQuestion";
+                    let declared = tools.contains_key(&name);
+                    // 只有声明过的工具才生成工具卡片；未声明的调用（包括子 Agent / 澄清阶段幻觉的
+                    // dispatch_agent）不执行、不生成任何工具卡片，只回错误结果。
+                    let has_card = !is_ask_user && declared;
+                    let mut tool = serde_json::Value::Null;
+                    if has_card {
+                        let active = self
+                            .ensure_active_message(&mut active_msg, msg, kind)
+                            .await?;
+                        let action = agent_tools::action_label(&name);
+                        let target = agent_tools::target_for(&name, &args);
+                        let input = agent_tools::input_preview(&name, &args);
+                        tool = serde_json::json!({
+                            "id": new_id("tool"),
+                            "name": name.clone(),
+                            "action": action,
+                            "target": target,
+                            "input": input,
+                            "status": "running",
+                            "started_at": now_iso(),
+                        });
+                        tools_list.push(tool.clone());
+                        let _ = repo::save_message_tools(
+                            &self.pool,
+                            &active.id,
+                            &serde_json::Value::Array(tools_list.clone()),
+                        )
+                        .await;
+                        self.record_tool_segment(&active.id, &tool).await;
+                        self.emit(EngineEvent::ToolUpdate {
+                            message_id: active.id.clone(),
+                            tool: tool.clone(),
+                        })
+                        .await;
+                        self.pause(8).await;
+                    }
+                    let result = if name == "dispatch_agent" {
+                        if can_dispatch {
+                            self.dispatch_follow_up_agent(&args).await
+                        } else {
+                            agent_tools::ToolResult {
                             ok: false,
                             events: vec![],
                             output: "只有主控可以在追问阶段调用 dispatch_agent；子 Agent 不能再次分派，请直接完成任务并输出结果".into(),
                         }
-                    }
-                } else if is_ask_user {
-                    if can_ask_user {
-                        self.ask_user_question(&args, &self.run_id).await
-                    } else {
-                        agent_tools::ToolResult {
+                        }
+                    } else if is_ask_user {
+                        if can_ask_user {
+                            self.ask_user_question(&args, &self.run_id).await
+                        } else {
+                            agent_tools::ToolResult {
                             ok: false,
                             events: vec![],
                             output: "只有主控可以调用 AskUserQuestion；当前请求未声明该工具，请直接完成任务并输出结果".into(),
                         }
+                        }
+                    } else if declared {
+                        agent_tools::execute(
+                            &self.pool,
+                            &self.config,
+                            self.runtime,
+                            &self.session_id,
+                            agent_id,
+                            task_id,
+                            &name,
+                            &args,
+                        )
+                        .await
+                    } else {
+                        agent_tools::ToolResult {
+                            ok: false,
+                            events: vec![],
+                            output: format!("当前请求未声明工具 {name}，请只使用已声明的工具"),
+                        }
+                    };
+                    if self.is_cancelled() {
+                        return Ok(acc);
                     }
-                } else if declared {
-                    agent_tools::execute(
-                        &self.pool,
-                        &self.config,
-                        self.runtime,
-                        &self.session_id,
-                        agent_id,
-                        task_id,
-                        &name,
-                        &args,
-                    )
-                    .await
-                } else {
-                    agent_tools::ToolResult {
-                        ok: false,
-                        events: vec![],
-                        output: format!("当前请求未声明工具 {name}，请只使用已声明的工具"),
+                    for event in result.events {
+                        self.emit(event).await;
                     }
-                };
-                if self.is_cancelled() {
-                    return Ok(acc);
-                }
-                for event in result.events {
-                    self.emit(event).await;
-                }
-                if is_ask_user && result.ok {
-                    // 提问卡片是独立消息：结束当前消息，后续输出由新消息承载（排在提问卡片之后）。
-                    let old = self
-                        .finish_active_message(&mut active_msg, &mut acc, kind)
+                    if is_ask_user && result.ok {
+                        // 提问卡片是独立消息：结束当前消息，后续输出由新消息承载（排在提问卡片之后）。
+                        let old = self
+                            .finish_active_message(&mut active_msg, &mut acc, kind)
+                            .await;
+                        if !old.is_empty() {
+                            previous_acc = old;
+                        }
+                        tools_list.clear();
+                        chunk_step = 0;
+                    }
+                    if has_card {
+                        let active = self
+                            .ensure_active_message(&mut active_msg, msg, kind)
+                            .await?;
+                        tool["status"] =
+                            serde_json::json!(if result.ok { "done" } else { "error" });
+                        tool["output"] = serde_json::json!(result.output);
+                        tool["finished_at"] = serde_json::json!(now_iso());
+                        if let Some(last) = tools_list.last_mut() {
+                            *last = tool.clone();
+                        }
+                        let _ = repo::save_message_tools(
+                            &self.pool,
+                            &active.id,
+                            &serde_json::Value::Array(tools_list.clone()),
+                        )
                         .await;
-                    if !old.is_empty() {
-                        previous_acc = old;
+                        self.record_tool_segment(&active.id, &tool).await;
+                        self.emit(EngineEvent::ToolUpdate {
+                            message_id: active.id.clone(),
+                            tool,
+                        })
+                        .await;
                     }
-                    tools_list.clear();
-                    chunk_step = 0;
+                    contents.push(Content {
+                        role: "function".to_string(),
+                        parts: vec![Part::FunctionResponse {
+                            function_response: FunctionResponseData::new(
+                                name,
+                                serde_json::json!({ "ok": result.ok, "output": result.output }),
+                            ),
+                            id: Some(call_id),
+                            annotations: None,
+                        }],
+                    });
                 }
-                if has_card {
-                    let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-                    tool["status"] = serde_json::json!(if result.ok { "done" } else { "error" });
-                    tool["output"] = serde_json::json!(result.output);
-                    tool["finished_at"] = serde_json::json!(now_iso());
-                    if let Some(last) = tools_list.last_mut() {
-                        *last = tool.clone();
-                    }
-                    let _ = repo::save_message_tools(
-                        &self.pool,
-                        &active.id,
-                        &serde_json::Value::Array(tools_list.clone()),
+                if tool_rounds >= agent_tools::MAX_TOOL_CALLS {
+                    hit_tool_limit = true;
+                }
+                if hit_tool_limit {
+                    break;
+                }
+                need_separator = true;
+            }
+            if self.is_cancelled() {
+                return Ok(acc);
+            }
+            if !finished {
+                let reason = if hit_tool_limit {
+                    format!(
+                        "已达到工具调用次数上限（{} 次），已停止继续调用工具",
+                        agent_tools::MAX_TOOL_CALLS
                     )
-                    .await;
-                    self.record_tool_segment(&active.id, &tool).await;
-                    self.emit(EngineEvent::ToolUpdate {
-                        message_id: active.id.clone(),
-                        tool,
+                } else {
+                    format!(
+                        "已达到最大工具调用轮数（{} 轮），已停止继续调用工具",
+                        agent_tools::MAX_TOOL_ROUNDS
+                    )
+                };
+                tracing::warn!("{reason}");
+                let _ = self
+                    .emit(EngineEvent::Warning {
+                        message: format!("工具调用已终止：{reason}，已输出当前结果"),
                     })
                     .await;
+                if !acc.trim().is_empty() && !acc.ends_with('\n') {
+                    acc.push('\n');
                 }
-                contents.push(Content {
-                    role: "function".to_string(),
-                    parts: vec![Part::FunctionResponse {
-                        function_response: FunctionResponseData::new(
-                            name,
-                            serde_json::json!({ "ok": result.ok, "output": result.output }),
-                        ),
-                        id: Some(call_id),
-                        annotations: None,
-                    }],
-                });
-            }
-            if tool_rounds >= agent_tools::MAX_TOOL_CALLS {
-                hit_tool_limit = true;
-            }
-            if hit_tool_limit {
-                break;
-            }
-            need_separator = true;
-        }
-        if self.is_cancelled() {
-            return Ok(acc);
-        }
-        if !finished {
-            let reason = if hit_tool_limit {
-                format!(
-                    "已达到工具调用次数上限（{} 次），已停止继续调用工具",
-                    agent_tools::MAX_TOOL_CALLS
-                )
-            } else {
-                format!(
-                    "已达到最大工具调用轮数（{} 轮），已停止继续调用工具",
-                    agent_tools::MAX_TOOL_ROUNDS
-                )
-            };
-            tracing::warn!("{reason}");
-            let _ = self
-                .emit(EngineEvent::Warning {
-                    message: format!("工具调用已终止：{reason}，已输出当前结果"),
+                let note = format!("\n\n> 工具调用已终止：{reason}。以上为已完成的工具调用结果。");
+                acc.push_str(&note);
+                let active = self
+                    .ensure_active_message(&mut active_msg, msg, kind)
+                    .await?;
+                let _ = repo::save_message_progress(&self.pool, &active.id, &acc).await;
+                self.record_text_segment(&active.id, "message", &note).await;
+                self.emit(EngineEvent::MessageDelta {
+                    message_id: active.id.clone(),
+                    delta: note,
                 })
                 .await;
-            if !acc.trim().is_empty() && !acc.ends_with('\n') {
-                acc.push('\n');
             }
-            let note = format!("\n\n> 工具调用已终止：{reason}。以上为已完成的工具调用结果。");
-            acc.push_str(&note);
-            let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
-            let _ = repo::save_message_progress(&self.pool, &active.id, &acc).await;
-            self.record_text_segment(&active.id, "message", &note).await;
-            self.emit(EngineEvent::MessageDelta {
-                message_id: active.id.clone(),
-                delta: note,
-            })
-            .await;
-        }
-        // 分派后最终答复在新建汇总消息里；工作消息可能只有工具卡片（正文为空）。
-        let answer_is_empty = match &final_msg {
-            Some(_) => final_acc.trim().is_empty(),
-            None => {
-                active_msg.is_some() && acc.trim().is_empty() && previous_acc.trim().is_empty()
+            // 分派后最终答复在新建汇总消息里；工作消息可能只有工具卡片（正文为空）。
+            let answer_is_empty = match &final_msg {
+                Some(_) => final_acc.trim().is_empty(),
+                None => {
+                    active_msg.is_some() && acc.trim().is_empty() && previous_acc.trim().is_empty()
+                }
+            };
+            if answer_is_empty {
+                return Err("模型返回了空内容".to_string());
             }
-        };
-        if answer_is_empty {
-            return Err("模型返回了空内容".to_string());
-        }
-        let kind_owned = kind.map(str::to_string);
-        if let Some(active) = active_msg.take() {
-            let _ = repo::finish_message(&self.pool, &active.id, &acc, "done", kind_owned.as_deref())
+            let kind_owned = kind.map(str::to_string);
+            if let Some(active) = active_msg.take() {
+                let _ = repo::finish_message(
+                    &self.pool,
+                    &active.id,
+                    &acc,
+                    "done",
+                    kind_owned.as_deref(),
+                )
                 .await;
-            self.emit(EngineEvent::MessageEnd {
-                message_id: active.id,
-                kind: kind_owned,
+                self.emit(EngineEvent::MessageEnd {
+                    message_id: active.id,
+                    kind: kind_owned,
+                })
+                .await;
+            }
+            if final_msg.is_some() {
+                return Ok(final_acc);
+            }
+            Ok(if acc.trim().is_empty() {
+                previous_acc
+            } else {
+                acc
             })
-            .await;
-        }
-        if final_msg.is_some() {
-            return Ok(final_acc);
-        }
-        Ok(if acc.trim().is_empty() { previous_acc } else { acc })
         })
     }
 
@@ -1834,7 +2086,9 @@ impl RunContext {
             return agent_tools::ToolResult {
                 ok: false,
                 events: vec![],
-                output: format!("未知子 Agent 角色：{role}（可用：research / writer / coder / reviewer）"),
+                output: format!(
+                    "未知子 Agent 角色：{role}（可用：research / writer / coder / reviewer）"
+                ),
             };
         }
         if title.is_empty() || detail.is_empty() {
@@ -1853,7 +2107,9 @@ impl RunContext {
             };
         }
         // 1) 建任务（in_progress）
-        let seq = repo::next_task_seq(&self.pool, &self.session_id).await.unwrap_or(1);
+        let seq = repo::next_task_seq(&self.pool, &self.session_id)
+            .await
+            .unwrap_or(1);
         let now = now_iso();
         let task = Task {
             id: format!("tsk_{}_fu{}", self.run_id, n),
@@ -1874,16 +2130,20 @@ impl RunContext {
                 output: format!("创建任务失败：{err}"),
             };
         }
-        self.emit(EngineEvent::TaskUpdate { task: task.clone() }).await;
+        self.emit(EngineEvent::TaskUpdate { task: task.clone() })
+            .await;
         // 2) 指派卡片
-        let assign = match self.open_assignment(&role, &title, &detail, Some(&task.id), &self.run_id).await {
+        let assign = match self
+            .open_assignment(&role, &title, &detail, Some(&task.id), &self.run_id)
+            .await
+        {
             Ok(m) => m,
             Err(err) => {
                 return agent_tools::ToolResult {
                     ok: false,
                     events: vec![],
                     output: format!("发指派卡片失败：{err}"),
-                }
+                };
             }
         };
         // 3) 嵌套消息
@@ -1908,11 +2168,12 @@ impl RunContext {
                     ok: false,
                     events: vec![],
                     output: format!("创建子 Agent 消息失败：{err}"),
-                }
+                };
             }
         };
         // 4-6) 组装提示词并调用子 Agent（仅 4 个会话工具）
-        let history = crate::agent_history::build_agent_history(&self.pool, &self.session_id, &role).await;
+        let history =
+            crate::agent_history::build_agent_history(&self.pool, &self.session_id, &role).await;
         let system = format!(
             "{}\n\n你现在被主控在追问阶段分派处理一项追加任务。你可以使用工具：list_files / read_file 查看工作区文件，write_file 创建或修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证。不要再次分派；如果缺少关键信息，把疑问写进结果由主控决定是否询问用户。",
             agents::instruction_for(&role)
@@ -2172,18 +2433,28 @@ impl RunContext {
                 }
                 let mut request = LlmRequest::new(model.to_string(), contents.clone());
                 request.tools = tools.clone();
+                let deadline = tokio::time::Instant::now() + agents::LLM_REQUEST_TIMEOUT;
                 let mut cancel = self.cancel.clone();
                 let generated = tokio::select! {
-                    res = client.generate_content(request, true) => res.map_err(|e| e.to_string()),
+                    res = tokio::time::timeout_at(deadline, client.generate_content(request, true)) => match res {
+                        Ok(Ok(stream)) => Ok(stream),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err(agents::llm_timeout_message()),
+                    },
                     _ = wait_cancel(&mut cancel) => return Err("已取消".to_string()),
                 };
                 let mut stream = generated?;
                 let mut content_parts: Vec<Part> = Vec::new();
                 let mut calls: Vec<(String, String, serde_json::Value)> = Vec::new();
-                while let Some(item) = stream.next().await {
+                loop {
                     if self.is_cancelled() {
                         return Err("已取消".to_string());
                     }
+                    let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+                        Ok(Some(item)) => item,
+                        Ok(None) => break,
+                        Err(_) => return Err(agents::llm_timeout_message()),
+                    };
                     let response = item.map_err(|e| e.to_string())?;
                     let Some(content) = response.content else {
                         continue;
@@ -2378,7 +2649,12 @@ impl RunContext {
         self.stream_text(msg, &text, kind).await
     }
 
-    async fn update_task(&mut self, idx: usize, status: &str, result: Option<String>) -> Result<(), AppError> {
+    async fn update_task(
+        &mut self,
+        idx: usize,
+        status: &str,
+        result: Option<String>,
+    ) -> Result<(), AppError> {
         let id = self.tasks[idx].id.clone();
         let updated = repo::update_task(
             &self.pool,
@@ -2449,7 +2725,13 @@ fn adapt_tool_specs(specs: &mut [mock::ToolSpec], plans: &[mock::TaskPlan]) {
             replacements.push((default_name.to_string(), d.name.clone()));
         }
     }
-    let check_command = match coder_path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+    let check_command = match coder_path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "py" => Some(format!("python3 -m py_compile '{}'", coder_path)),
         "js" | "mjs" | "cjs" => Some(format!("node --check '{}'", coder_path)),
         _ => None,
@@ -2459,14 +2741,17 @@ fn adapt_tool_specs(specs: &mut [mock::ToolSpec], plans: &[mock::TaskPlan]) {
         spec.note = substitute_placeholders(&spec.note, &replacements);
         spec.output = substitute_placeholders(&spec.output, &replacements);
         substitute_in_value(&mut spec.input, &replacements);
-        if let Some(cmd) = &check_command {
-            if spec.name == "run_tests" || spec.name == "run_lint" {
-                spec.target = cmd.clone();
-                if let Some(obj) = spec.input.as_object_mut() {
-                    if obj.contains_key("command") {
-                        obj.insert("command".to_string(), serde_json::Value::String(cmd.clone()));
-                    }
-                }
+        if let Some(cmd) = &check_command
+            && (spec.name == "run_tests" || spec.name == "run_lint")
+        {
+            spec.target = cmd.clone();
+            if let Some(obj) = spec.input.as_object_mut()
+                && obj.contains_key("command")
+            {
+                obj.insert(
+                    "command".to_string(),
+                    serde_json::Value::String(cmd.clone()),
+                );
             }
         }
     }
@@ -2485,7 +2770,9 @@ fn clip_text(text: &str, max_chars: usize) -> String {
 /// 构造多轮追问的历史上下文：历史对话 + 已产出文件摘要与内容片段 + 任务列表 + 最新用户消息。
 async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) -> String {
     let mut sections: Vec<String> = Vec::new();
-    let messages = repo::list_messages(&ctx.pool, &ctx.session_id).await.unwrap_or_default();
+    let messages = repo::list_messages(&ctx.pool, &ctx.session_id)
+        .await
+        .unwrap_or_default();
     let mut dialog: Vec<String> = Vec::new();
     for m in messages.iter().filter(|m| m.id != current_user_msg_id) {
         // 提问卡片正文可能为空（AskUserQuestion 落库形态），需按 question 载荷生成摘要，不能被空正文过滤掉。
@@ -2522,7 +2809,9 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
         sections.push(format!("【历史对话】\n{}", dialog.join("\n")));
     }
 
-    let files = repo::list_files(&ctx.pool, &ctx.session_id).await.unwrap_or_default();
+    let files = repo::list_files(&ctx.pool, &ctx.session_id)
+        .await
+        .unwrap_or_default();
     if !files.is_empty() {
         let mut lines = vec!["【已产出文件】".to_string()];
         for f in files.iter().take(6) {
@@ -2536,7 +2825,9 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
         sections.push(lines.join("\n"));
     }
 
-    let tasks = repo::list_tasks(&ctx.pool, &ctx.session_id).await.unwrap_or_default();
+    let tasks = repo::list_tasks(&ctx.pool, &ctx.session_id)
+        .await
+        .unwrap_or_default();
     if !tasks.is_empty() {
         let lines: Vec<String> = tasks
             .iter()
@@ -2561,61 +2852,62 @@ async fn finish_follow_up_run(
 ) -> Result<(), AppError> {
     let history = build_follow_up_history(ctx, user_msg_id).await;
     // 演示模式命中追问关键词：走任务 + 指派卡片 + 子 Agent + 主控汇总流程。
-    if let TextBackend::Mock = &ctx.backend {
-        if let Some(role) = mock::route_follow_up(&ctx.prompt) {
-            // 主控分派说明（kind=dispatch）
-            let lead_msg = ctx
-                .start_message(
-                    "agent",
-                    Some("lead"),
-                    Some("dispatch"),
-                    None,
-                    Some(run_id),
-                    None,
-                    "",
-                    "streaming",
-                )
-                .await?;
-            let intro = mock::stage_text("lead", "follow_up_dispatch", &ctx.prompt, role);
-            ctx.stream_text(&lead_msg, &intro, Some("dispatch")).await;
-            if ctx.is_cancelled() {
-                return Ok(());
-            }
-            // 复用分派执行：内部会创建任务 / 指派卡片 / 子 Agent 消息并返回子 Agent 结果文本
-            let args = serde_json::json!({
-                "agent": role,
-                "title": format!("处理追问：{}", mock::truncate_chars(&ctx.prompt, 20)),
-                "description": ctx.prompt.clone(),
-            });
-            let result = ctx.dispatch_follow_up_agent(&args).await;
-            if ctx.is_cancelled() {
-                return Ok(());
-            }
-            // 主控汇总消息（在子 Agent 消息之后新建，保证按时间线排序）
-            let summary_msg = ctx
-                .start_message(
-                    "agent",
-                    Some("lead"),
-                    Some("normal"),
-                    None,
-                    Some(run_id),
-                    None,
-                    "",
-                    "streaming",
-                )
-                .await?;
-            let summary = mock::stage_text("lead", "follow_up_summary", &ctx.prompt, &result.output);
-            ctx.stream_text(&summary_msg, &summary, Some("normal")).await;
-            if ctx.is_cancelled() {
-                return Ok(());
-            }
-            repo::set_session_status(&ctx.pool, &ctx.session_id, "done").await?;
-            ctx.emit(EngineEvent::SessionDone {
-                session_id: ctx.session_id.clone(),
-            })
-            .await;
+    if let TextBackend::Mock = &ctx.backend
+        && let Some(role) = mock::route_follow_up(&ctx.prompt)
+    {
+        // 主控分派说明（kind=dispatch）
+        let lead_msg = ctx
+            .start_message(
+                "agent",
+                Some("lead"),
+                Some("dispatch"),
+                None,
+                Some(run_id),
+                None,
+                "",
+                "streaming",
+            )
+            .await?;
+        let intro = mock::stage_text("lead", "follow_up_dispatch", &ctx.prompt, role);
+        ctx.stream_text(&lead_msg, &intro, Some("dispatch")).await;
+        if ctx.is_cancelled() {
             return Ok(());
         }
+        // 复用分派执行：内部会创建任务 / 指派卡片 / 子 Agent 消息并返回子 Agent 结果文本
+        let args = serde_json::json!({
+            "agent": role,
+            "title": format!("处理追问：{}", mock::truncate_chars(&ctx.prompt, 20)),
+            "description": ctx.prompt.clone(),
+        });
+        let result = ctx.dispatch_follow_up_agent(&args).await;
+        if ctx.is_cancelled() {
+            return Ok(());
+        }
+        // 主控汇总消息（在子 Agent 消息之后新建，保证按时间线排序）
+        let summary_msg = ctx
+            .start_message(
+                "agent",
+                Some("lead"),
+                Some("normal"),
+                None,
+                Some(run_id),
+                None,
+                "",
+                "streaming",
+            )
+            .await?;
+        let summary = mock::stage_text("lead", "follow_up_summary", &ctx.prompt, &result.output);
+        ctx.stream_text(&summary_msg, &summary, Some("normal"))
+            .await;
+        if ctx.is_cancelled() {
+            return Ok(());
+        }
+        repo::set_session_status(&ctx.pool, &ctx.session_id, "done").await?;
+        ctx.emit(EngineEvent::SessionDone {
+            session_id: ctx.session_id.clone(),
+        })
+        .await;
+        return Ok(());
     }
     let reply = ctx
         .start_message(
@@ -2702,7 +2994,11 @@ async fn execute_run(
             }
             TextBackend::Mock => crate::title::generate_title(&prompt, None, "").await,
         };
-        tracing::info!("会话标题已生成（source={}）：{}", result.source, result.title);
+        tracing::info!(
+            "会话标题已生成（source={}）：{}",
+            result.source,
+            result.title
+        );
         if let Err(err) = repo::set_session_title(&pool, &session_id, &result.title).await {
             tracing::warn!("会话标题持久化失败：{err}");
         }
@@ -2712,6 +3008,9 @@ async fn execute_run(
             source: result.source,
         })
         .await;
+    }
+    if ctx.is_cancelled() {
+        return Ok(());
     }
 
     // 多轮追问：会话已有用户消息时，不再重跑提问 / 拆解 / 分派流程，由主控结合上下文直接回复。
@@ -2758,14 +3057,24 @@ async fn execute_run(
 
     // 主控发布「已处理 N 个步骤」活动卡片（空内容，前端按 run_ref 关联过程步骤）
     let activity = ctx
-        .start_message("agent", Some("lead"), Some("activity"), None, Some(&run_id), None, "", "done")
+        .start_message(
+            "agent",
+            Some("lead"),
+            Some("activity"),
+            None,
+            Some(&run_id),
+            None,
+            "",
+            "done",
+        )
         .await?;
     ctx.stream_text(&activity, "", Some("activity")).await;
 
     // 创建 5 个过程步骤并广播待处理状态
     for step in &ctx.steps {
         repo::insert_step(&pool, step).await?;
-        ctx.emit(EngineEvent::StepUpdate { step: step.clone() }).await;
+        ctx.emit(EngineEvent::StepUpdate { step: step.clone() })
+            .await;
     }
 
     // 任务计划：真实模型模式由主控模型生成（4 个任务 + 各自的交付文件路径），失败时回退演示计划。
@@ -2778,7 +3087,10 @@ async fn execute_run(
                         "任务计划已由模型生成：{}",
                         plans
                             .iter()
-                            .filter_map(|p| p.deliverable.as_ref().map(|d| format!("{}（{}）", d.path, p.agent)))
+                            .filter_map(|p| p
+                                .deliverable
+                                .as_ref()
+                                .map(|d| format!("{}（{}）", d.path, p.agent)))
                             .collect::<Vec<_>>()
                             .join("、")
                     );
@@ -2797,6 +3109,10 @@ async fn execute_run(
         }
         TextBackend::Mock => mock::plan_from_prompt(&prompt),
     };
+    // 任务计划调用模型期间可能已被中断：不再继续写入步骤与消息，避免取消后的旧 worker 污染会话。
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     let topic = mock::truncate_chars(&prompt, 30);
     let plan_brief = plans
         .iter()
@@ -2808,7 +3124,10 @@ async fn execute_run(
                 p.title,
                 agent_label(&p.agent),
                 p.description,
-                p.deliverable.as_ref().map(|d| d.path.as_str()).unwrap_or("无")
+                p.deliverable
+                    .as_ref()
+                    .map(|d| d.path.as_str())
+                    .unwrap_or("无")
             )
         })
         .collect::<Vec<_>>()
@@ -2818,7 +3137,16 @@ async fn execute_run(
     // ---------- 1. 主控拆解 ----------
     ctx.set_step(0, "in_progress").await?;
     let lead1 = ctx
-        .start_message("agent", Some("lead"), Some("normal"), None, None, None, "", "streaming")
+        .start_message(
+            "agent",
+            Some("lead"),
+            Some("normal"),
+            None,
+            None,
+            None,
+            "",
+            "streaming",
+        )
         .await?;
     let intro_head = format!(
         "收到需求（{confirmed_prefix}）。我先将「{topic}」拆解为 {} 个任务，再分派给对应的子 Agent：\n",
@@ -2851,7 +3179,8 @@ async fn execute_run(
             updated_at: now.clone(),
         };
         repo::insert_task(&pool, &task).await?;
-        ctx.emit(EngineEvent::TaskUpdate { task: task.clone() }).await;
+        ctx.emit(EngineEvent::TaskUpdate { task: task.clone() })
+            .await;
         ctx.tasks.push(task);
     }
     ctx.set_step(0, "done").await?;
@@ -2860,9 +3189,19 @@ async fn execute_run(
     // ---------- 2. 分派（@提及 + 指派卡片）----------
     ctx.set_step(1, "in_progress").await?;
     let lead2 = ctx
-        .start_message("agent", Some("lead"), Some("dispatch"), None, Some(&run_id), None, "", "streaming")
+        .start_message(
+            "agent",
+            Some("lead"),
+            Some("dispatch"),
+            None,
+            Some(&run_id),
+            None,
+            "",
+            "streaming",
+        )
         .await?;
-    ctx.stream_stage(&lead2, "lead", "dispatch", Some("dispatch"), &plan_brief).await;
+    ctx.stream_stage(&lead2, "lead", "dispatch", Some("dispatch"), &plan_brief)
+        .await;
     ctx.pause(6).await;
 
     let exec_count = plans.len().saturating_sub(1);
@@ -2871,7 +3210,13 @@ async fn execute_run(
         let plan = &plans[i];
         let task_id = ctx.tasks[i].id.clone();
         let assignment = ctx
-            .open_assignment(&plan.agent, &plan.title, &plan.description, Some(&task_id), &run_id)
+            .open_assignment(
+                &plan.agent,
+                &plan.title,
+                &plan.description,
+                Some(&task_id),
+                &run_id,
+            )
             .await?;
         assigns.push(Some(assignment));
     }
@@ -2921,7 +3266,9 @@ async fn execute_run(
             .await?;
         ctx.pause(10).await;
         ctx.run_tools(&msg.id, stage, &plans).await;
-        let result = ctx.stream_stage(&msg, role_id, stage, Some("normal"), &task_context).await;
+        let result = ctx
+            .stream_stage(&msg, role_id, stage, Some("normal"), &task_context)
+            .await;
         if ctx.is_cancelled() {
             return Ok(());
         }
@@ -2933,7 +3280,9 @@ async fn execute_run(
 
         if let Some(d) = &plan.deliverable {
             let file_context = exec_results.join("\n\n");
-            let deliverable = ctx.resolve_deliverable(role_id, plan, d, &file_context).await;
+            let deliverable = ctx
+                .resolve_deliverable(role_id, plan, d, &file_context)
+                .await;
             if ctx.is_cancelled() {
                 return Ok(());
             }
@@ -2985,7 +3334,13 @@ async fn execute_run(
     ctx.pause(10).await;
     ctx.run_tools(&review_msg.id, "review", &plans).await;
     let review_result = ctx
-        .stream_stage(&review_msg, "reviewer", "review", Some("normal"), &review_context)
+        .stream_stage(
+            &review_msg,
+            "reviewer",
+            "review",
+            Some("normal"),
+            &review_context,
+        )
         .await;
     if ctx.is_cancelled() {
         return Ok(());
@@ -3002,7 +3357,8 @@ async fn execute_run(
         if ctx.is_cancelled() {
             return Ok(());
         }
-        ctx.stream_file(&review_task_id, "reviewer", &deliverable).await?;
+        ctx.stream_file(&review_task_id, "reviewer", &deliverable)
+            .await?;
     }
 
     if ctx.is_cancelled() {
@@ -3042,142 +3398,161 @@ async fn execute_run(
 
     // ---------- 4.2 修复 + 复检（用户选择暂不修复时跳过）----------
     if !skip_fix {
-    let fix_task_seq = repo::next_task_seq(&pool, &session_id).await?;
-    let now_fix = now_iso();
-    let fix_task = Task {
-        id: format!("tsk_{run_id}_5"),
-        session_id: session_id.clone(),
-        seq: fix_task_seq,
-        title: mock::FIX_TASK_TITLE.to_string(),
-        description: mock::FIX_TASK_DESCRIPTION.to_string(),
-        assignee_agent_id: "coder".into(),
-        status: "pending".into(),
-        result: None,
-        created_at: now_fix.clone(),
-        updated_at: now_fix,
-    };
-    repo::insert_task(&pool, &fix_task).await?;
-    ctx.emit(EngineEvent::TaskUpdate { task: fix_task.clone() }).await;
-    ctx.tasks.push(fix_task);
-    let fix_idx = ctx.tasks.len() - 1;
+        let fix_task_seq = repo::next_task_seq(&pool, &session_id).await?;
+        let now_fix = now_iso();
+        let fix_task = Task {
+            id: format!("tsk_{run_id}_5"),
+            session_id: session_id.clone(),
+            seq: fix_task_seq,
+            title: mock::FIX_TASK_TITLE.to_string(),
+            description: mock::FIX_TASK_DESCRIPTION.to_string(),
+            assignee_agent_id: "coder".into(),
+            status: "pending".into(),
+            result: None,
+            created_at: now_fix.clone(),
+            updated_at: now_fix,
+        };
+        repo::insert_task(&pool, &fix_task).await?;
+        ctx.emit(EngineEvent::TaskUpdate {
+            task: fix_task.clone(),
+        })
+        .await;
+        ctx.tasks.push(fix_task);
+        let fix_idx = ctx.tasks.len() - 1;
 
-    let fix_assign = ctx
-        .open_assignment(
-            "coder",
-            "修复评审问题",
-            "修正字段命名不一致，并补充异常路径兜底；完成后交给评审复检。",
-            None,
-            &run_id,
-        )
-        .await?;
-    ctx.update_task(fix_idx, "in_progress", None).await?;
-    let fix_msg = ctx
-        .start_message_full(
-            "agent",
-            Some("coder"),
-            Some("normal"),
-            Some(ctx.tasks[fix_idx].id.as_str()),
-            Some(&run_id),
-            None,
-            None,
-            Some(&fix_assign.id),
-            "",
-            "streaming",
-        )
-        .await?;
-    ctx.pause(10).await;
-    let fix_backend = ctx.backend.clone();
-    match fix_backend {
-        TextBackend::Llm { client, model } => {
-            let fix_task_id = ctx.tasks[fix_idx].id.clone();
-            let system = format!(
-                "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / read_file 查看工作区文件，write_file 修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证，并用简洁中文说明修改内容与验证结果。",
-                agents::instruction_for("coder")
-            );
-            // 编码修复阶段注入 coder 自身的历史工作轨迹。
-            let history = crate::agent_history::build_agent_history(&ctx.pool, &ctx.session_id, "coder").await;
-            let history_block = if history.trim().is_empty() {
-                String::new()
-            } else {
-                format!("\n\n【你的历史工作】\n{history}")
-            };
-            let user_prompt = format!(
-                "用户需求：{}\n\n评审意见：\n{}\n\n前序产出摘要：\n{}\n\n请修复上述问题（必要时修改文件并运行验证）。{}",
-                ctx.prompt,
-                clip_text(&review_result, 1500),
-                review_context,
-                history_block
-            );
-            match ctx
-                .stream_llm_with_tools(
-                    &client,
-                    &model,
-                    &fix_msg,
-                    &system,
-                    &user_prompt,
-                    Some("normal"),
-                    "coder",
-                    Some(&fix_task_id),
-                    agent_tools::declarations(),
-                    false,
-                )
-                .await
-            {
-                Ok(text) => fix_result = text,
-                Err(err) => {
-                    if ctx.is_cancelled() {
-                        fix_result = String::new();
-                    } else {
-                    tracing::warn!("真实模型修复阶段失败，回退演示文案：{err}");
-                    let _ = ctx
-                        .emit(EngineEvent::Warning {
-                            message: format!("模型修复阶段失败，已回退演示文案：{err}"),
-                        })
+        let fix_assign = ctx
+            .open_assignment(
+                "coder",
+                "修复评审问题",
+                "修正字段命名不一致，并补充异常路径兜底；完成后交给评审复检。",
+                None,
+                &run_id,
+            )
+            .await?;
+        ctx.update_task(fix_idx, "in_progress", None).await?;
+        let fix_msg = ctx
+            .start_message_full(
+                "agent",
+                Some("coder"),
+                Some("normal"),
+                Some(ctx.tasks[fix_idx].id.as_str()),
+                Some(&run_id),
+                None,
+                None,
+                Some(&fix_assign.id),
+                "",
+                "streaming",
+            )
+            .await?;
+        ctx.pause(10).await;
+        let fix_backend = ctx.backend.clone();
+        match fix_backend {
+            TextBackend::Llm { client, model } => {
+                let fix_task_id = ctx.tasks[fix_idx].id.clone();
+                let system = format!(
+                    "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / read_file 查看工作区文件，write_file 修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证，并用简洁中文说明修改内容与验证结果。",
+                    agents::instruction_for("coder")
+                );
+                // 编码修复阶段注入 coder 自身的历史工作轨迹。
+                let history =
+                    crate::agent_history::build_agent_history(&ctx.pool, &ctx.session_id, "coder")
                         .await;
-                    let fallback = mock::stage_text("coder", "fix", &ctx.prompt, &review_context);
-                    fix_result = ctx.stream_text(&fix_msg, &fallback, Some("normal")).await;
+                let history_block = if history.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n【你的历史工作】\n{history}")
+                };
+                let user_prompt = format!(
+                    "用户需求：{}\n\n评审意见：\n{}\n\n前序产出摘要：\n{}\n\n请修复上述问题（必要时修改文件并运行验证）。{}",
+                    ctx.prompt,
+                    clip_text(&review_result, 1500),
+                    review_context,
+                    history_block
+                );
+                match ctx
+                    .stream_llm_with_tools(
+                        &client,
+                        &model,
+                        &fix_msg,
+                        &system,
+                        &user_prompt,
+                        Some("normal"),
+                        "coder",
+                        Some(&fix_task_id),
+                        agent_tools::declarations(),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(text) => fix_result = text,
+                    Err(err) => {
+                        if ctx.is_cancelled() {
+                            fix_result = String::new();
+                        } else {
+                            tracing::warn!("真实模型修复阶段失败，回退演示文案：{err}");
+                            let _ = ctx
+                                .emit(EngineEvent::Warning {
+                                    message: format!("模型修复阶段失败，已回退演示文案：{err}"),
+                                })
+                                .await;
+                            let fallback =
+                                mock::stage_text("coder", "fix", &ctx.prompt, &review_context);
+                            fix_result = ctx.stream_text(&fix_msg, &fallback, Some("normal")).await;
+                        }
                     }
                 }
             }
+            TextBackend::Mock => {
+                ctx.run_tools(&fix_msg.id, "fix", &plans).await;
+                fix_result = ctx
+                    .stream_stage(&fix_msg, "coder", "fix", Some("normal"), &review_context)
+                    .await;
+            }
         }
-        TextBackend::Mock => {
-            ctx.run_tools(&fix_msg.id, "fix", &plans).await;
-            fix_result = ctx
-                .stream_stage(&fix_msg, "coder", "fix", Some("normal"), &review_context)
-                .await;
-        }
-    }
-    ctx.update_task(fix_idx, "done", Some(fix_result.clone())).await?;
-    ctx.close_assignment(&fix_assign).await;
-    ctx.pause(6).await;
+        ctx.update_task(fix_idx, "done", Some(fix_result.clone()))
+            .await?;
+        ctx.close_assignment(&fix_assign).await;
+        ctx.pause(6).await;
 
-    if ctx.is_cancelled() {
-        return Ok(());
-    }
-    let recheck_assign = ctx
-        .open_assignment("reviewer", "复检修复结果", "确认 2 个待改进项均已关闭。", None, &run_id)
-        .await?;
-    let recheck_msg = ctx
-        .start_message_full(
-            "agent",
-            Some("reviewer"),
-            Some("normal"),
-            Some(ctx.tasks[fix_idx].id.as_str()),
-            Some(&run_id),
-            None,
-            None,
-            Some(&recheck_assign.id),
-            "",
-            "streaming",
-        )
-        .await?;
-    ctx.pause(8).await;
-    ctx.run_tools(&recheck_msg.id, "recheck", &plans).await;
-    recheck_result = ctx
-        .stream_stage(&recheck_msg, "reviewer", "recheck", Some("normal"), &fix_result)
-        .await;
-    ctx.close_assignment(&recheck_assign).await;
-    ctx.close_assignment(&review_assign).await;
+        if ctx.is_cancelled() {
+            return Ok(());
+        }
+        let recheck_assign = ctx
+            .open_assignment(
+                "reviewer",
+                "复检修复结果",
+                "确认 2 个待改进项均已关闭。",
+                None,
+                &run_id,
+            )
+            .await?;
+        let recheck_msg = ctx
+            .start_message_full(
+                "agent",
+                Some("reviewer"),
+                Some("normal"),
+                Some(ctx.tasks[fix_idx].id.as_str()),
+                Some(&run_id),
+                None,
+                None,
+                Some(&recheck_assign.id),
+                "",
+                "streaming",
+            )
+            .await?;
+        ctx.pause(8).await;
+        ctx.run_tools(&recheck_msg.id, "recheck", &plans).await;
+        recheck_result = ctx
+            .stream_stage(
+                &recheck_msg,
+                "reviewer",
+                "recheck",
+                Some("normal"),
+                &fix_result,
+            )
+            .await;
+        ctx.close_assignment(&recheck_assign).await;
+        ctx.close_assignment(&review_assign).await;
     } else {
         ctx.close_assignment(&review_assign).await;
     }
@@ -3190,7 +3565,16 @@ async fn execute_run(
     // ---------- 5. 汇总回复 ----------
     ctx.set_step(4, "in_progress").await?;
     let summary_msg = ctx
-        .start_message("agent", Some("lead"), Some("summary"), None, Some(&run_id), None, "", "streaming")
+        .start_message(
+            "agent",
+            Some("lead"),
+            Some("summary"),
+            None,
+            Some(&run_id),
+            None,
+            "",
+            "streaming",
+        )
         .await?;
     let file_list: Vec<&str> = plans
         .iter()
@@ -3203,9 +3587,7 @@ async fn execute_run(
             } else {
                 "拆解 → 指派 → 执行 → 评审 → 确认 → 修复复检 → 汇总"
             };
-            let mut summary = format!(
-                "本次协作已完成，共经过两轮协作（{flow}），汇总如下：\n\n"
-            );
+            let mut summary = format!("本次协作已完成，共经过两轮协作（{flow}），汇总如下：\n\n");
             summary.push_str(&format!("1. 调研：{}\n", exec_results[0]));
             summary.push_str(&format!("2. 写作：{}\n", exec_results[1]));
             summary.push_str(&format!("3. 编码：{}\n", exec_results[2]));
@@ -3218,8 +3600,11 @@ async fn execute_run(
             if !file_list.is_empty() {
                 summary.push_str(&format!("产出文件：{}。\n", file_list.join("、")));
             }
-            summary.push_str("你可以在任务 / 文件面板查看详情，也可以继续追问，我会结合当前上下文继续回复。");
-            ctx.stream_text(&summary_msg, &summary, Some("summary")).await;
+            summary.push_str(
+                "你可以在任务 / 文件面板查看详情，也可以继续追问，我会结合当前上下文继续回复。",
+            );
+            ctx.stream_text(&summary_msg, &summary, Some("summary"))
+                .await;
         }
         TextBackend::Llm { .. } => {
             let fix_text = if skip_fix {
@@ -3329,8 +3714,8 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
     match repo::list_messages(pool, session_id).await {
         Ok(messages) => {
             for message in messages {
-                if message.status == "streaming" {
-                    if let Err(err) = repo::finish_message(
+                if message.status == "streaming"
+                    && let Err(err) = repo::finish_message(
                         pool,
                         &message.id,
                         &message.content,
@@ -3338,47 +3723,41 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
                         message.kind.as_deref(),
                     )
                     .await
-                    {
-                        tracing::warn!("消息状态回收失败（{}）：{err}", message.id);
-                    }
+                {
+                    tracing::warn!("消息状态回收失败（{}）：{err}", message.id);
                 }
-                if message.kind.as_deref() == Some("question") {
-                    if let Some(mut question) = message.question.clone() {
-                        if question.get("status").and_then(serde_json::Value::as_str) == Some("waiting") {
-                            question["status"] = serde_json::json!("skipped");
-                            // 多问题卡片按文档约定在 skipped 时落库空数组；旧单问题卡片保留旧字段不变。
-                            if question.get("questions").is_some() {
-                                question["answers"] = serde_json::json!([]);
-                            }
-                            let _ = repo::save_message_question(pool, &message.id, &question).await;
-                        }
+                if message.kind.as_deref() == Some("question")
+                    && let Some(mut question) = message.question.clone()
+                    && question.get("status").and_then(serde_json::Value::as_str) == Some("waiting")
+                {
+                    question["status"] = serde_json::json!("skipped");
+                    // 多问题卡片按文档约定在 skipped 时落库空数组；旧单问题卡片保留旧字段不变。
+                    if question.get("questions").is_some() {
+                        question["answers"] = serde_json::json!([]);
                     }
+                    let _ = repo::save_message_question(pool, &message.id, &question).await;
                 }
-                if message.kind.as_deref() == Some("assignment") {
-                    if let Some(mut assignment) = message.assignment.clone() {
-                        let status = assignment
-                            .get("status")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        if status == "pending" || status == "accepted" {
-                            // 关联任务已完成（done）时保留卡片；任务进行中 / 缺失 / 未关联任务都视为未完成并取消。
-                            let backed_by_done_task = message
-                                .task_ref
-                                .as_deref()
-                                .and_then(|task_id| task_statuses.get(task_id))
-                                .map(|status| status == "done")
-                                .unwrap_or(false);
-                            if !backed_by_done_task {
-                                assignment["status"] = serde_json::json!("cancelled");
-                                if let Err(err) = repo::save_message_assignment(
-                                    pool,
-                                    &message.id,
-                                    &assignment,
-                                )
-                                .await
-                                {
-                                    tracing::warn!("指派卡片状态回收失败（{}）：{err}", message.id);
-                                }
+                if message.kind.as_deref() == Some("assignment")
+                    && let Some(mut assignment) = message.assignment.clone()
+                {
+                    let status = assignment
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if status == "pending" || status == "accepted" {
+                        // 关联任务已完成（done）时保留卡片；任务进行中 / 缺失 / 未关联任务都视为未完成并取消。
+                        let backed_by_done_task = message
+                            .task_ref
+                            .as_deref()
+                            .and_then(|task_id| task_statuses.get(task_id))
+                            .map(|status| status == "done")
+                            .unwrap_or(false);
+                        if !backed_by_done_task {
+                            assignment["status"] = serde_json::json!("cancelled");
+                            if let Err(err) =
+                                repo::save_message_assignment(pool, &message.id, &assignment).await
+                            {
+                                tracing::warn!("指派卡片状态回收失败（{}）：{err}", message.id);
                             }
                         }
                     }
@@ -3391,16 +3770,17 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
 
 /// 服务启动时回收上次进程残留的 running 会话（运行中被重启 / 崩溃导致无法收尾）。
 pub async fn recover_stale_running_sessions(pool: &SqlitePool) -> usize {
-    let ids = match sqlx::query_scalar::<_, String>("SELECT id FROM sessions WHERE status = 'running'")
-        .fetch_all(pool)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(err) => {
-            tracing::warn!("查询残留 running 会话失败：{err}");
-            return 0;
-        }
-    };
+    let ids =
+        match sqlx::query_scalar::<_, String>("SELECT id FROM sessions WHERE status = 'running'")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!("查询残留 running 会话失败：{err}");
+                return 0;
+            }
+        };
     for id in &ids {
         tracing::warn!("检测到上次运行残留的 running 会话，回收为 idle：{id}");
         recover_after_failure(pool, id).await;
@@ -3414,7 +3794,7 @@ pub async fn recover_stale_running_sessions(pool: &SqlitePool) -> usize {
 /// - HTTP/SSE 连接断开只结束当前订阅，不会取消后台运行；刷新页面后可通过
 ///   `attach_session_events` 重放当前运行历史并继续监听，只有显式中断接口才取消运行。
 #[allow(clippy::too_many_arguments)]
-pub fn run_session_events(
+pub async fn run_session_events(
     pool: SqlitePool,
     session_id: String,
     prompt: String,
@@ -3423,24 +3803,73 @@ pub fn run_session_events(
     model: String,
     config: Config,
     runtime: Runtime,
-) -> impl Stream<Item = EngineEvent> + Send + 'static {
+) -> Result<impl Stream<Item = EngineEvent> + Send + 'static, RunAlreadyActive> {
     let backend = match llm {
         Some(client) => TextBackend::Llm { client, model },
         None => TextBackend::Mock,
     };
     let run_token = new_id("run");
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = watch::channel(false);
     let hub = EventHub::new();
-    {
-        let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
-        runs.insert(
-            session_id.clone(),
-            ActiveRun {
-                run_id: run_token.clone(),
-                cancel: cancel_tx.clone(),
-                hub: hub.clone(),
-            },
-        );
+    loop {
+        enum Step {
+            Inserted,
+            Wait(watch::Receiver<bool>),
+        }
+        let step = {
+            let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+            match runs.get(&session_id) {
+                Some(existing) if !existing.cancelled.load(Ordering::SeqCst) => {
+                    return Err(RunAlreadyActive);
+                }
+                // 已取消的旧运行尚未退出：先等它收尾，避免新旧运行同时写同一会话。
+                Some(existing) if !*existing.done.borrow() => Step::Wait(existing.done.clone()),
+                _ => {
+                    runs.insert(
+                        session_id.clone(),
+                        ActiveRun {
+                            run_id: run_token.clone(),
+                            cancel: cancel_tx.clone(),
+                            cancelled: cancelled.clone(),
+                            done: done_rx.clone(),
+                            hub: hub.clone(),
+                        },
+                    );
+                    Step::Inserted
+                }
+            }
+        };
+        match step {
+            Step::Inserted => break,
+            Step::Wait(mut done) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    done.wait_for(|finished| *finished),
+                )
+                .await;
+                // 若旧 worker 仍未退出，下一轮循环会重新检查并允许接管（避免永久阻塞新运行）。
+                let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+                if runs
+                    .get(&session_id)
+                    .map(|existing| existing.cancelled.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+                {
+                    runs.insert(
+                        session_id.clone(),
+                        ActiveRun {
+                            run_id: run_token.clone(),
+                            cancel: cancel_tx.clone(),
+                            cancelled: cancelled.clone(),
+                            done: done_rx.clone(),
+                            hub: hub.clone(),
+                        },
+                    );
+                    break;
+                }
+            }
+        }
     }
 
     let worker_session = session_id.clone();
@@ -3449,63 +3878,67 @@ pub fn run_session_events(
     let worker_cancel = cancel_rx.clone();
     let worker_hub = hub.clone();
     tokio::spawn(async move {
-        let outcome = std::panic::AssertUnwindSafe(execute_run(
-            pool,
-            session_id,
-            prompt,
-            delay_ms,
-            backend,
-            worker_hub.clone(),
-            config,
-            runtime,
-            cancel_rx,
-        ))
-        .catch_unwind()
-        .await;
-        let result = match outcome {
-            Ok(result) => result,
-            Err(_) => {
-                tracing::error!("协作运行异常终止（会话 {worker_session}）");
+        async move {
+            let outcome = std::panic::AssertUnwindSafe(execute_run(
+                pool,
+                session_id,
+                prompt,
+                delay_ms,
+                backend,
+                worker_hub.clone(),
+                config,
+                runtime,
+                cancel_rx,
+            ))
+            .catch_unwind()
+            .await;
+            let result = match outcome {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::error!("协作运行异常终止（会话 {worker_session}）");
+                    if is_active_run(&worker_session, &worker_token) {
+                        recover_after_failure(&worker_pool, &worker_session).await;
+                    }
+                    worker_hub.publish(EngineEvent::Error {
+                        message: "协作运行异常终止".to_string(),
+                        session_id: Some(worker_session.clone()),
+                    });
+                    worker_hub.finish();
+                    unregister_active_run(&worker_session, &worker_token);
+                    return;
+                }
+            };
+            if *worker_cancel.borrow() {
+                tracing::info!("会话 {worker_session} 已被中断，取消后台运行");
                 if is_active_run(&worker_session, &worker_token) {
                     recover_after_failure(&worker_pool, &worker_session).await;
                 }
-                worker_hub.publish(EngineEvent::Error {
-                    message: "协作运行异常终止".to_string(),
-                    session_id: Some(worker_session.clone()),
-                });
                 worker_hub.finish();
                 unregister_active_run(&worker_session, &worker_token);
                 return;
             }
-        };
-        if *worker_cancel.borrow() {
-            tracing::info!("会话 {worker_session} 已被中断，取消后台运行");
-            if is_active_run(&worker_session, &worker_token) {
+            if let Err(err) = result {
+                tracing::error!("协作运行失败（会话 {worker_session}）：{err}");
+                // 致命错误：先把会话状态从 running 回收，避免后续请求全部 409，再通知客户端终止。
                 recover_after_failure(&worker_pool, &worker_session).await;
+                worker_hub.publish(EngineEvent::Error {
+                    message: err.to_string(),
+                    session_id: Some(worker_session.clone()),
+                });
             }
             worker_hub.finish();
             unregister_active_run(&worker_session, &worker_token);
-            return;
         }
-        if let Err(err) = result {
-            tracing::error!("协作运行失败（会话 {worker_session}）：{err}");
-            // 致命错误：先把会话状态从 running 回收，避免后续请求全部 409，再通知客户端终止。
-            recover_after_failure(&worker_pool, &worker_session).await;
-            worker_hub.publish(EngineEvent::Error {
-                message: err.to_string(),
-                session_id: Some(worker_session.clone()),
-            });
-        }
-        worker_hub.finish();
-        unregister_active_run(&worker_session, &worker_token);
+        .await;
+        let _ = done_tx.send(true);
     });
 
-    subscribe_hub(hub, false)
+    Ok(subscribe_hub(hub, false))
 }
 
 /// 启动一次协作并把内部事件转成旧版 `event:` + JSON 的 SSE 帧（`/api/sessions/{id}/stream`）。
 #[allow(clippy::too_many_arguments)]
-pub fn run_session_stream(
+pub async fn run_session_stream(
     pool: SqlitePool,
     session_id: String,
     prompt: String,
@@ -3514,14 +3947,17 @@ pub fn run_session_stream(
     model: String,
     config: Config,
     runtime: Runtime,
-) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
-    let events = run_session_events(pool, session_id, prompt, delay_ms, llm, model, config, runtime);
-    stream! {
+) -> Result<impl Stream<Item = Result<Event, Infallible>> + Send + 'static, RunAlreadyActive> {
+    let events = run_session_events(
+        pool, session_id, prompt, delay_ms, llm, model, config, runtime,
+    )
+    .await?;
+    Ok(stream! {
         futures_util::pin_mut!(events);
         while let Some(event) = events.next().await {
             yield Ok::<Event, Infallible>(to_sse(&event));
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -3538,7 +3974,10 @@ mod tests {
 
         // 基准为 4 时，块大小为 PATTERN 原值（3,5,2,6,4 循环）。
         let ascii = "abcdefghijklmnopqrstuvwxyz";
-        let sizes: Vec<usize> = split_chunks(ascii, 4).iter().map(|c| c.chars().count()).collect();
+        let sizes: Vec<usize> = split_chunks(ascii, 4)
+            .iter()
+            .map(|c| c.chars().count())
+            .collect();
         assert_eq!(sizes, vec![3, 5, 2, 6, 4, 3, 3]);
         assert_eq!(split_chunks(ascii, 4).concat(), ascii);
     }
@@ -3599,7 +4038,10 @@ mod tests {
         let steps = step_defs("run_x", "ses_x");
         assert_eq!(steps.len(), 5);
         let keys: Vec<&str> = steps.iter().map(|s| s.key.as_str()).collect();
-        assert_eq!(keys, vec!["decompose", "dispatch", "execute", "review", "summarize"]);
+        assert_eq!(
+            keys,
+            vec!["decompose", "dispatch", "execute", "review", "summarize"]
+        );
         let agents: Vec<&str> = steps.iter().map(|s| s.agent_id.as_str()).collect();
         assert_eq!(agents, vec!["lead", "lead", "coder", "reviewer", "lead"]);
         for (i, step) in steps.iter().enumerate() {
@@ -3627,12 +4069,14 @@ mod tests {
             delta: "你好".into(),
         };
         let frame = to_sse(&event);
-        let sse = axum::response::Sse::new(futures_util::stream::iter(vec![Ok::<
-            Event,
-            Infallible,
-        >(frame)]));
+        let sse =
+            axum::response::Sse::new(futures_util::stream::iter(vec![Ok::<Event, Infallible>(
+                frame,
+            )]));
         let resp = sse.into_response();
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("event: message_delta"), "frame: {text}");
         assert!(text.contains("\"type\":\"message_delta\""), "frame: {text}");
@@ -3664,6 +4108,32 @@ mod tests {
             }
             .event_name(),
             "error"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_hub_replay_window_is_bounded_and_keeps_streaming() {
+        let hub = EventHub::new();
+        for _ in 0..(MAX_HUB_EVENTS + 5) {
+            hub.publish(EngineEvent::ReplayComplete);
+        }
+        let (replay, next_index, finished, _) = hub.snapshot();
+        assert_eq!(replay.len(), MAX_HUB_EVENTS);
+        assert_eq!(next_index, (MAX_HUB_EVENTS + 5) as u64);
+        assert!(!finished);
+
+        let mut sub = Box::pin(subscribe_hub(hub.clone(), true));
+        for _ in 0..(MAX_HUB_EVENTS + 1) {
+            assert!(sub.next().await.is_some());
+        }
+        hub.publish(EngineEvent::SessionDone {
+            session_id: "ses_bounded".into(),
+        });
+        let event = sub.next().await.expect("live event after replay");
+        assert!(matches!(event, EngineEvent::SessionDone { .. }));
+        assert!(
+            sub.next().await.is_none(),
+            "stream ends after terminal event"
         );
     }
 }

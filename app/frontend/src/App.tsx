@@ -1,30 +1,35 @@
+import { Suspense, lazy } from 'react';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
-import Index from './pages/Index';
-import SessionPage from './pages/SessionPage';
-import ProjectsPage from './pages/ProjectsPage';
-import SettingsPage from './pages/SettingsPage';
-import ComingSoonPage from './pages/ComingSoonPage';
 import { WorkspaceProvider } from '@/lib/workspace';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
+import PageFallback from '@/components/layout/PageFallback';
 // MODULE_IMPORTS_START
 // MODULE_IMPORTS_END
+
+const Index = lazy(() => import('./pages/Index'));
+const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
+const SessionPage = lazy(() => import('./pages/SessionPage'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
+const ComingSoonPage = lazy(() => import('./pages/ComingSoonPage'));
 
 const queryClient = new QueryClient();
 
 const AppRoutes = () => (
-  <Routes>
-    <Route path="/" element={<Index />} />
-    <Route path="/projects" element={<ProjectsPage />} />
-    <Route path="/sessions/:sessionId" element={<SessionPage />} />
-    <Route path="/settings" element={<SettingsPage />} />
-    <Route path="/coming-soon/settings" element={<SettingsPage />} />
-    <Route path="/coming-soon/:feature" element={<ComingSoonPage />} />
-    {/* MODULE_ROUTES_START */}
-    {/* MODULE_ROUTES_END */}
-  </Routes>
+  <Suspense fallback={<PageFallback />}>
+    <Routes>
+      <Route path="/" element={<Index />} />
+      <Route path="/projects" element={<ProjectsPage />} />
+      <Route path="/sessions/:sessionId" element={<SessionPage />} />
+      <Route path="/settings" element={<SettingsPage />} />
+      <Route path="/coming-soon/settings" element={<SettingsPage />} />
+      <Route path="/coming-soon/:feature" element={<ComingSoonPage />} />
+      {/* MODULE_ROUTES_START */}
+      {/* MODULE_ROUTES_END */}
+    </Routes>
+  </Suspense>
 );
 
 const App = () => (

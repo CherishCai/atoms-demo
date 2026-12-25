@@ -43,7 +43,9 @@ const ALLOWED: &[&str] = &[
     "find", "env", "date", "tree", "file", "stat", "df", "du", "free", "ps", "which", "rustc",
     "cargo", "node", "npm", "pnpm", "python", "python3", "go", "sqlite3", "git",
 ];
-const FORBIDDEN: &[&str] = &["rm -rf /", ":(){", "mkfs", "dd if=", "shutdown", "reboot", "sudo "];
+const FORBIDDEN: &[&str] = &[
+    "rm -rf /", ":(){", "mkfs", "dd if=", "shutdown", "reboot", "sudo ",
+];
 
 /// 按 shell 语义拆分组合命令：`;`、`&&`、`||`、`|`、`&`（后台）与换行作为分隔符；
 /// 引号（`'...'` / `"..."`）与反斜杠转义内的分隔符视为普通参数，重定向 `2>&1` / `&>` 不拆分。
@@ -177,7 +179,9 @@ pub fn validate_terminal_command(raw: &str) -> Result<String, String> {
         };
         let base = head.rsplit('/').next().unwrap_or(head);
         if !ALLOWED.contains(&base) {
-            return Err(format!("命令 `{base}` 不在白名单内（允许：ls/cat/rustc/cargo/node 等）"));
+            return Err(format!(
+                "命令 `{base}` 不在白名单内（允许：ls/cat/rustc/cargo/node 等）"
+            ));
         }
         checked += 1;
     }
@@ -316,7 +320,10 @@ pub async fn resolve_session_image(
 }
 
 fn container_name(session_id: &str) -> String {
-    format!("atoms-sbx-{}", session_id.replace(|c: char| !c.is_ascii_alphanumeric(), ""))
+    format!(
+        "atoms-sbx-{}",
+        session_id.replace(|c: char| !c.is_ascii_alphanumeric(), "")
+    )
 }
 
 fn absolute_host_path(raw: &str) -> std::path::PathBuf {
@@ -355,7 +362,11 @@ pub fn preview_root_dir(config: &Config, session_id: &str) -> std::path::PathBuf
 
 /// 网络模式标签值：默认 `none`（`--network none`），开启 `SANDBOX_NETWORK_ENABLED` 后为 `default`（运行时默认网络）。
 fn network_mode_label(config: &Config) -> &'static str {
-    if config.sandbox_network_enabled { "default" } else { "none" }
+    if config.sandbox_network_enabled {
+        "default"
+    } else {
+        "none"
+    }
 }
 
 async fn container_label(bin: &str, name: &str, label: &str) -> String {
@@ -415,17 +426,16 @@ async fn ensure_container_with_network(
         return Ok(None);
     }
     // 非默认镜像不存在时直接回退默认镜像，避免每次运行都尝试切换并重建容器。
-    let effective_image = if image != config.sandbox_image.as_str()
-        && !image_exists(runtime.as_str(), image).await
-    {
-        tracing::warn!(
-            "沙箱镜像 {image} 不存在，回退默认镜像 {}",
-            config.sandbox_image
-        );
-        config.sandbox_image.as_str()
-    } else {
-        image
-    };
+    let effective_image =
+        if image != config.sandbox_image.as_str() && !image_exists(runtime.as_str(), image).await {
+            tracing::warn!(
+                "沙箱镜像 {image} 不存在，回退默认镜像 {}",
+                config.sandbox_image
+            );
+            config.sandbox_image.as_str()
+        } else {
+            image
+        };
     match ensure_container_with_image(
         config,
         runtime,
@@ -490,7 +500,11 @@ async fn ensure_container_with_image(
         let _ = std::fs::write(&target, content);
     }
     // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存是否与当前配置一致。
-    let network_mode = if network_enabled { "default" } else { network_mode_label(config) };
+    let network_mode = if network_enabled {
+        "default"
+    } else {
+        network_mode_label(config)
+    };
     let npm_cache_dir = host_npm_cache_dir(config);
     if let Some(dir) = npm_cache_dir.as_deref() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建共享 npm 缓存目录失败: {e}"))?;
@@ -523,7 +537,10 @@ async fn ensure_container_with_image(
         );
     }
     // 清理已停止或配置不一致的同名容器后重新创建。
-    let _ = Command::new(bin).args(["rm", "-f", name.as_str()]).output().await;
+    let _ = Command::new(bin)
+        .args(["rm", "-f", name.as_str()])
+        .output()
+        .await;
     let mount = format!("{host_dir}:/workspace");
     let cache_mount = npm_cache_dir
         .as_deref()
@@ -583,6 +600,7 @@ async fn ensure_container_with_image(
 
 /// 在容器内执行命令并流式发送 `EngineEvent`（`RunOutput` / `TerminalOutput`）。
 /// 返回 (完整输出, 退出码)。`kind`: `run` | `terminal`。
+#[allow(clippy::too_many_arguments)]
 pub async fn exec_stream(
     config: &Config,
     runtime: Runtime,
@@ -598,9 +616,25 @@ pub async fn exec_stream(
     }
     let bin = runtime.as_str();
     let name = container.unwrap_or_default();
+    let timeout_ms = config.sandbox_timeout_ms.max(1000);
+    let inner_secs = timeout_ms.div_ceil(1000);
+    let inner_timeout = format!("{inner_secs}s");
     // 用非登录 shell：`sh -lc` 会读 /etc/profile 重置 PATH，丢掉镜像 ENV 里的工具链路径（如 rust 镜像的 /usr/local/cargo/bin）。
+    // 容器内套一层 `timeout`：超时时终止容器内整个进程组，避免只杀 CLI 客户端而让命令继续占用容器。
     let mut child = match Command::new(bin)
-        .args(["exec", name, "sh", "-c", command])
+        .args([
+            "exec",
+            name,
+            "timeout",
+            "-s",
+            "TERM",
+            "-k",
+            "2",
+            inner_timeout.as_str(),
+            "sh",
+            "-c",
+            command,
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -646,8 +680,10 @@ pub async fn exec_stream(
         }
         acc
     });
-    let timeout = Duration::from_millis(config.sandbox_timeout_ms.max(1000));
-    let code = match tokio::time::timeout(timeout, child.wait()).await {
+    let timeout = Duration::from_millis(timeout_ms);
+    // 给容器内 timeout 留出 TERM → KILL 的收尾时间，等待其自行返回退出码。
+    let wait_limit = Duration::from_secs(inner_secs + 3);
+    let code = match tokio::time::timeout(wait_limit, child.wait()).await {
         Ok(Ok(s)) => s.code().unwrap_or(1) as i64,
         Ok(Err(_)) => {
             let _ = child.kill().await;
@@ -657,7 +693,7 @@ pub async fn exec_stream(
         }
         Err(_) => {
             let _ = child.kill().await;
-            // 超时终止后同样等待子进程退出，再返回超时结果。
+            // 兜底：容器内 timeout 未生效（如镜像缺少 timeout）时至少回收 CLI 子进程。
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             let msg = format!("命令超时（超过 {} ms），已终止。\n", timeout.as_millis());
             let _ = send_chunk(&tx, kind, session_id, run_id, "stderr", &msg).await;
@@ -666,7 +702,13 @@ pub async fn exec_stream(
     };
     let out = out_task.await.unwrap_or_default();
     let err = err_task.await.unwrap_or_default();
-    (format!("{out}{err}"), code)
+    let mut combined = format!("{out}{err}");
+    if code == 124 {
+        let msg = format!("命令超时（超过 {} ms），已终止。\n", timeout.as_millis());
+        let _ = send_chunk(&tx, kind, session_id, run_id, "stderr", &msg).await;
+        combined.push_str(&msg);
+    }
+    (combined, code)
 }
 
 async fn send_chunk(
@@ -707,7 +749,8 @@ async fn simulate_exec(
         (
             vec![
                 "   Compiling sandbox output v0.1.0 (/workspace)".to_string(),
-                "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.84s".to_string(),
+                "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.84s"
+                    .to_string(),
                 "     Running `/tmp/app`".to_string(),
                 "sandbox check ok: 1 artifact compiled and executed".to_string(),
                 "[simulated] 容器运行时不可用，以上为模拟输出".to_string(),
@@ -758,7 +801,10 @@ pub async fn remove_container(runtime: Runtime, session_id: &str) {
         return;
     }
     let name = container_name(session_id);
-    let _ = Command::new(runtime.as_str()).args(["rm", "-f", name.as_str()]).output().await;
+    let _ = Command::new(runtime.as_str())
+        .args(["rm", "-f", name.as_str()])
+        .output()
+        .await;
 }
 
 /// 清理会话在宿主机上的沙箱与预览目录（含 `.preview` 与 node_modules）；非法会话 id 直接跳过。
@@ -810,7 +856,10 @@ mod tests {
     #[test]
     fn validate_trims_and_accepts_allowed_commands() {
         assert_eq!(validate_terminal_command("  ls -la  ").unwrap(), "ls -la");
-        assert_eq!(validate_terminal_command("echo hello").unwrap(), "echo hello");
+        assert_eq!(
+            validate_terminal_command("echo hello").unwrap(),
+            "echo hello"
+        );
         assert_eq!(
             validate_terminal_command("cat docs/调研报告.md | head -n 20").unwrap(),
             "cat docs/调研报告.md | head -n 20"
@@ -848,14 +897,20 @@ mod tests {
         let err = validate_terminal_command("echo ok; sh -c id").unwrap_err();
         assert!(err.contains("`sh`"), "unexpected error: {err}");
         let err = validate_terminal_command("ls && sudo id").unwrap_err();
-        assert!(err.contains("该命令被沙箱安全策略禁止"), "unexpected error: {err}");
+        assert!(
+            err.contains("该命令被沙箱安全策略禁止"),
+            "unexpected error: {err}"
+        );
         assert!(validate_terminal_command(" ; ").is_err());
     }
 
     #[test]
     fn validate_rejects_empty_command() {
         assert_eq!(validate_terminal_command("").unwrap_err(), "命令不能为空");
-        assert_eq!(validate_terminal_command("   \t ").unwrap_err(), "命令不能为空");
+        assert_eq!(
+            validate_terminal_command("   \t ").unwrap_err(),
+            "命令不能为空"
+        );
     }
 
     #[test]
@@ -917,14 +972,8 @@ mod tests {
             default_command_for("docs/调研报告.md"),
             "wc -l 'docs/调研报告.md' && head -n 20 'docs/调研报告.md'"
         );
-        assert_eq!(
-            default_command_for("app/main.py"),
-            "python3 'app/main.py'"
-        );
-        assert_eq!(
-            default_command_for("web/index.js"),
-            "node 'web/index.js'"
-        );
+        assert_eq!(default_command_for("app/main.py"), "python3 'app/main.py'");
+        assert_eq!(default_command_for("web/index.js"), "node 'web/index.js'");
         assert_eq!(
             default_command_for("data/config.json"),
             "cat 'data/config.json' | head -n 40"
@@ -933,18 +982,21 @@ mod tests {
             default_command_for("notes/readme.txt"),
             "ls -la && head -n 30 'notes/readme.txt'"
         );
-        assert_eq!(
-            default_command_for("plain"),
-            "ls -la && head -n 30 'plain'"
-        );
+        assert_eq!(default_command_for("plain"), "ls -la && head -n 30 'plain'");
     }
 
     #[test]
     fn sandbox_rel_path_preserves_chinese_names_and_blocks_traversal() {
         assert_eq!(sandbox_rel_path("docs/调研报告.md"), "docs/调研报告.md");
-        assert_eq!(sandbox_rel_path("docs/协作方案说明.md"), "docs/协作方案说明.md");
+        assert_eq!(
+            sandbox_rel_path("docs/协作方案说明.md"),
+            "docs/协作方案说明.md"
+        );
         assert_eq!(sandbox_rel_path("docs/评审报告.md"), "docs/评审报告.md");
-        assert_eq!(sandbox_rel_path("/rust-backend/src/models.rs"), "rust-backend/src/models.rs");
+        assert_eq!(
+            sandbox_rel_path("/rust-backend/src/models.rs"),
+            "rust-backend/src/models.rs"
+        );
         assert_eq!(sandbox_rel_path("../../etc/passwd"), "etc/passwd");
         assert_eq!(sandbox_rel_path("a/./b/../c.txt"), "a/b/c.txt");
         assert_eq!(sandbox_rel_path("a\\b\\c.txt"), "a/b/c.txt");
@@ -961,10 +1013,14 @@ mod tests {
         let disabled = config_from(&[("SANDBOX_ENABLED", "false"), ("SANDBOX_RUNTIME", "podman")]);
         assert_eq!(detect_runtime(&disabled).await, Runtime::Simulated);
 
-        let explicit_none = config_from(&[("SANDBOX_ENABLED", "true"), ("SANDBOX_RUNTIME", "none")]);
+        let explicit_none =
+            config_from(&[("SANDBOX_ENABLED", "true"), ("SANDBOX_RUNTIME", "none")]);
         assert_eq!(detect_runtime(&explicit_none).await, Runtime::Simulated);
 
-        let explicit_sim = config_from(&[("SANDBOX_ENABLED", "true"), ("SANDBOX_RUNTIME", "simulated")]);
+        let explicit_sim = config_from(&[
+            ("SANDBOX_ENABLED", "true"),
+            ("SANDBOX_RUNTIME", "simulated"),
+        ]);
         assert_eq!(detect_runtime(&explicit_sim).await, Runtime::Simulated);
     }
 
@@ -982,7 +1038,11 @@ mod tests {
             assert!(is_frontend_prompt(prompt), "prompt={prompt}");
             assert_eq!(image_for_prompt(&cfg, prompt), "node:24-bookworm");
         }
-        for prompt in ["写一个 Python 数据分析脚本", "用 Rust 实现命令行工具", "帮我做一份方案文档"] {
+        for prompt in [
+            "写一个 Python 数据分析脚本",
+            "用 Rust 实现命令行工具",
+            "帮我做一份方案文档",
+        ] {
             assert!(!is_frontend_prompt(prompt), "prompt={prompt}");
             assert_eq!(image_for_prompt(&cfg, prompt), "rust:1-bookworm");
         }
@@ -990,7 +1050,10 @@ mod tests {
         // 未配置 Node 镜像时始终回退默认镜像。
         let mut no_node = cfg.clone();
         no_node.sandbox_image_node.clear();
-        assert_eq!(image_for_prompt(&no_node, "帮我写一个前端页面"), "rust:1-bookworm");
+        assert_eq!(
+            image_for_prompt(&no_node, "帮我写一个前端页面"),
+            "rust:1-bookworm"
+        );
     }
 
     #[test]
@@ -1071,22 +1134,56 @@ mod tests {
         let cfg = simulated_config();
 
         let (tx, mut rx) = mpsc::channel::<EngineEvent>(16);
-        let (out, code) = exec_stream(&cfg, Runtime::Simulated, None, "ses_t", "run_ls", "ls -la", "run", tx).await;
+        let (out, code) = exec_stream(
+            &cfg,
+            Runtime::Simulated,
+            None,
+            "ses_t",
+            "run_ls",
+            "ls -la",
+            "run",
+            tx,
+        )
+        .await;
         assert_eq!(code, 0);
         assert!(out.contains("docs"));
         assert_eq!(rx.try_recv().unwrap().event_name(), "run_output");
 
         let (tx, _rx) = mpsc::channel::<EngineEvent>(16);
-        let (out, code) = exec_stream(&cfg, Runtime::Simulated, None, "ses_t", "run_fail", "cargo test --fail", "run", tx).await;
+        let (out, code) = exec_stream(
+            &cfg,
+            Runtime::Simulated,
+            None,
+            "ses_t",
+            "run_fail",
+            "cargo test --fail",
+            "run",
+            tx,
+        )
+        .await;
         assert_eq!(code, 1);
         assert!(out.contains("退出码 1"));
 
         let (tx, mut rx) = mpsc::channel::<EngineEvent>(16);
-        let (out, code) = exec_stream(&cfg, Runtime::Simulated, None, "ses_t", "terminal", "whoami", "terminal", tx).await;
+        let (out, code) = exec_stream(
+            &cfg,
+            Runtime::Simulated,
+            None,
+            "ses_t",
+            "terminal",
+            "whoami",
+            "terminal",
+            tx,
+        )
+        .await;
         assert_eq!(code, 0);
         assert!(out.contains("$ whoami"));
         match rx.try_recv().unwrap() {
-            EngineEvent::TerminalOutput { session_id, stream, delta } => {
+            EngineEvent::TerminalOutput {
+                session_id,
+                stream,
+                delta,
+            } => {
                 assert_eq!(session_id, "ses_t");
                 assert_eq!(stream, "stdout");
                 assert!(delta.contains("$ whoami"));
@@ -1099,7 +1196,17 @@ mod tests {
     async fn exec_stream_simulates_exit_1_command() {
         let cfg = simulated_config();
         let (tx, _rx) = mpsc::channel::<EngineEvent>(16);
-        let (out, code) = exec_stream(&cfg, Runtime::Simulated, None, "ses_t", "run_x", "echo exit 1", "run", tx).await;
+        let (out, code) = exec_stream(
+            &cfg,
+            Runtime::Simulated,
+            None,
+            "ses_t",
+            "run_x",
+            "echo exit 1",
+            "run",
+            tx,
+        )
+        .await;
         assert_eq!(code, 1);
         assert!(out.contains("build failed"));
     }

@@ -94,7 +94,10 @@ async fn backend_serves_frontend_dist_with_spa_fallback_and_api_404() {
         assert!(header_str(&headers, "content-type").contains("application/json"));
         let err = parse_json(&body);
         assert_eq!(err["error"]["code"], "not_found", "path={api_path}");
-        assert_eq!(err["error"]["message"], "route not found", "path={api_path}");
+        assert_eq!(
+            err["error"]["message"], "route not found",
+            "path={api_path}"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -110,7 +113,10 @@ async fn runtime_config_derives_same_origin_agui_endpoint_when_serving_frontend(
         &t.app,
         req_get_with_headers(
             "/api/config",
-            &[("host", "atoms.example.com"), ("x-forwarded-proto", "https")],
+            &[
+                ("host", "atoms.example.com"),
+                ("x-forwarded-proto", "https"),
+            ],
         ),
     )
     .await;
@@ -172,7 +178,10 @@ async fn explicit_agui_endpoint_overrides_derived_and_absent_dist_keeps_mock_def
         &t.app,
         req_get_with_headers(
             "/api/config",
-            &[("host", "atoms.example.com"), ("x-forwarded-proto", "https")],
+            &[
+                ("host", "atoms.example.com"),
+                ("x-forwarded-proto", "https"),
+            ],
         ),
     )
     .await;
@@ -187,7 +196,10 @@ async fn explicit_agui_endpoint_overrides_derived_and_absent_dist_keeps_mock_def
         &t2.app,
         req_get_with_headers(
             "/api/config",
-            &[("host", "atoms.example.com"), ("x-forwarded-proto", "https")],
+            &[
+                ("host", "atoms.example.com"),
+                ("x-forwarded-proto", "https"),
+            ],
         ),
     )
     .await;

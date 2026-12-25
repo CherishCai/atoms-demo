@@ -4,7 +4,7 @@
 //! 执行结果返回给编排器，由编排器写回 `FunctionResponse` 消息并继续下一轮模型调用。
 
 use adk_rust::ToolDeclarations;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::config::Config;
@@ -211,21 +211,26 @@ pub fn target_for(name: &str, args: &Value) -> String {
 /// 工具入参预览（用于卡片「入参」展开；大段文件内容只保留前 600 字符，分派描述只保留前 200 字符）。
 pub fn input_preview(name: &str, args: &Value) -> String {
     let mut shown = args.clone();
-    if name == "write_file" {
-        if let Some(obj) = shown.as_object_mut() {
-            if let Some(content) = obj.get("content").and_then(Value::as_str).map(str::to_string) {
-                obj.insert("content".to_string(), json!(clip_chars(&content, 600)));
-            }
-        }
+    if name == "write_file"
+        && let Some(obj) = shown.as_object_mut()
+        && let Some(content) = obj
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    {
+        obj.insert("content".to_string(), json!(clip_chars(&content, 600)));
     }
-    if name == "dispatch_agent" {
-        if let Some(obj) = shown.as_object_mut() {
-            if let Some(description) =
-                obj.get("description").and_then(Value::as_str).map(str::to_string)
-            {
-                obj.insert("description".to_string(), json!(clip_chars(&description, 200)));
-            }
-        }
+    if name == "dispatch_agent"
+        && let Some(obj) = shown.as_object_mut()
+        && let Some(description) = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    {
+        obj.insert(
+            "description".to_string(),
+            json!(clip_chars(&description, 200)),
+        );
     }
     serde_json::to_string_pretty(&shown).unwrap_or_else(|_| "{}".to_string())
 }
@@ -295,7 +300,9 @@ pub async fn execute(
         "read_file" => read_file(pool, session_id, args).await,
         "write_file" => write_file(pool, session_id, agent_id, task_id, args).await,
         "run_command" => run_command(pool, config, runtime, session_id, args).await,
-        other => ToolResult::err(format!("未知工具：{other}（可用：list_files / read_file / write_file / run_command）")),
+        other => ToolResult::err(format!(
+            "未知工具：{other}（可用：list_files / read_file / write_file / run_command）"
+        )),
     }
 }
 
@@ -311,7 +318,11 @@ async fn list_files(pool: &SqlitePool, session_id: &str) -> ToolResult {
                         f.path,
                         f.language,
                         f.size_bytes,
-                        if f.summary.is_empty() { String::new() } else { format!("：{}", f.summary) }
+                        if f.summary.is_empty() {
+                            String::new()
+                        } else {
+                            format!("：{}", f.summary)
+                        }
                     )
                 })
                 .collect();
@@ -340,7 +351,11 @@ async fn read_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
             let available: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
             ToolResult::err(format!(
                 "文件不存在：{path}（可用文件：{}）",
-                if available.is_empty() { "无".to_string() } else { available.join("、") }
+                if available.is_empty() {
+                    "无".to_string()
+                } else {
+                    available.join("、")
+                }
             ))
         }
     }
@@ -385,9 +400,9 @@ async fn write_file(
             content.chars().count(),
             size_bytes
         ));
-        result.events.push(EngineEvent::FileUpdate {
-            file: updated,
-        });
+        result
+            .events
+            .push(EngineEvent::FileUpdate { file: updated });
         result
     } else {
         let summary = string_arg(args, "summary")
@@ -414,9 +429,9 @@ async fn write_file(
             content.chars().count(),
             size_bytes
         ));
-        result.events.push(EngineEvent::FileCreated {
-            file: file.clone(),
-        });
+        result
+            .events
+            .push(EngineEvent::FileCreated { file: file.clone() });
         result.events.push(EngineEvent::EditorOpen {
             session_id: session_id.to_string(),
             file_id: file.id,
@@ -443,18 +458,16 @@ async fn run_command(
         Ok(files) => files,
         Err(err) => return ToolResult::err(format!("读取工作区文件失败：{err}")),
     };
-    let mounted: Vec<(String, String)> = files
-        .into_iter()
-        .map(|f| (f.path, f.content))
-        .collect();
+    let mounted: Vec<(String, String)> = files.into_iter().map(|f| (f.path, f.content)).collect();
     let image = sandbox::resolve_session_image(pool, config, session_id).await;
-    let container = match sandbox::ensure_container(config, runtime, session_id, &mounted, &image).await {
-        Ok(container) => container,
-        Err(err) => {
-            tracing::warn!("工具 run_command 启动沙箱容器失败，回退模拟执行：{err}");
-            None
-        }
-    };
+    let container =
+        match sandbox::ensure_container(config, runtime, session_id, &mounted, &image).await {
+            Ok(container) => container,
+            Err(err) => {
+                tracing::warn!("工具 run_command 启动沙箱容器失败，回退模拟执行：{err}");
+                None
+            }
+        };
     let runtime_used = if container.is_some() {
         runtime
     } else {
@@ -511,9 +524,16 @@ mod tests {
             "title": "实现登录接口",
             "description": "长描述".repeat(100)
         });
-        assert_eq!(target_for("dispatch_agent", &dispatch_args), "编码 Agent · 实现登录接口");
-        let preview: Value = serde_json::from_str(&input_preview("dispatch_agent", &dispatch_args)).unwrap();
-        assert_eq!(preview["description"].as_str().unwrap().chars().count(), 201);
+        assert_eq!(
+            target_for("dispatch_agent", &dispatch_args),
+            "编码 Agent · 实现登录接口"
+        );
+        let preview: Value =
+            serde_json::from_str(&input_preview("dispatch_agent", &dispatch_args)).unwrap();
+        assert_eq!(
+            preview["description"].as_str().unwrap().chars().count(),
+            201
+        );
 
         let ask_args = json!({ "questions": [ { "question": "选哪个？", "options": [] }, { "question": "继续吗？", "options": [] } ] });
         assert_eq!(target_for("AskUserQuestion", &ask_args), "2 个问题");
