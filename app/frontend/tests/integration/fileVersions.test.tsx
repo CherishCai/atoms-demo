@@ -69,8 +69,14 @@ describe('CodePanel file version history', () => {
       />,
     );
 
+    expect(screen.getByTestId('file-tree')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '查看历史版本' }));
     await waitFor(() => expect(onListVersions).toHaveBeenCalledWith('fil_v'));
+    // Narrow layout: the file tree yields its width to the version/diff panel unless fullscreen.
+    expect(screen.queryByTestId('file-tree')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '代码面板全屏' }));
+    expect(screen.getByTestId('file-tree')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '退出代码面板全屏' }));
     expect(await screen.findByTestId('version-2')).toHaveTextContent('工具修改');
     expect(screen.getByTestId('version-1')).toHaveTextContent('模型生成文件');
 

@@ -195,4 +195,21 @@ describe('CodePanel', () => {
     expect(wrapButton).toHaveAttribute('aria-pressed', 'true');
     expect(body.querySelector('[data-wrap="on"]')).not.toBeNull();
   });
+
+  it('toggles code panel fullscreen and exits with Escape', () => {
+    setup();
+    const toggle = screen.getByRole('button', { name: '代码面板全屏' });
+    expect(screen.getByTestId('code-panel')).toHaveAttribute('data-fullscreen', 'false');
+    fireEvent.click(toggle);
+    const exit = screen.getByRole('button', { name: '退出代码面板全屏' });
+    expect(exit).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('code-panel')).toHaveAttribute('data-fullscreen', 'true');
+    expect(screen.getByTestId('code-panel').className).toContain('fixed');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: '代码面板全屏' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(screen.getByTestId('code-panel')).toHaveAttribute('data-fullscreen', 'false');
+  });
 });

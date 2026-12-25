@@ -11,6 +11,8 @@ import {
   Hash,
   History,
   Loader2,
+  Maximize2,
+  Minimize2,
   PanelRightClose,
   Play,
   RotateCcw,
@@ -125,6 +127,7 @@ export function CodePanel({
   const [versionLoading, setVersionLoading] = useState(false);
   const [confirmRollback, setConfirmRollback] = useState<number | null>(null);
   const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const copyTimer = useRef<number | null>(null);
   const activeIdRef = useRef(active?.id);
@@ -186,6 +189,18 @@ export function CodePanel({
     setConfirmRollback(null);
     setRollbackBusy(false);
   }, [active?.id]);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullscreen]);
 
   useEffect(() => {
     if (!formatted) return;
@@ -340,8 +355,12 @@ export function CodePanel({
 
   return (
     <div
-      className="relative flex h-full min-h-0 flex-col bg-[#1e1e1e] text-[#d4d4d4]"
+      className={cn(
+        'relative flex h-full min-h-0 flex-col bg-[#1e1e1e] text-[#d4d4d4]',
+        fullscreen && 'fixed inset-0 z-[60] h-screen w-screen',
+      )}
       data-testid="code-panel"
+      data-fullscreen={fullscreen ? 'true' : 'false'}
       aria-label="代码面板"
     >
       {/* Tab bar */}
@@ -436,6 +455,21 @@ export function CodePanel({
           </button>
           <button
             type="button"
+            onClick={() => setFullscreen((v) => !v)}
+            className="flex h-7 items-center gap-1 rounded px-1.5 text-[12px] text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white"
+            aria-label={fullscreen ? '退出代码面板全屏' : '代码面板全屏'}
+            aria-pressed={fullscreen}
+            title={fullscreen ? '退出全屏（Esc）' : '全屏显示代码面板'}
+          >
+            {fullscreen ? (
+              <Minimize2 className="h-3.5 w-3.5" aria-hidden />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" aria-hidden />
+            )}
+            <span className="hidden sm:inline">{fullscreen ? '退出全屏' : '全屏'}</span>
+          </button>
+          <button
+            type="button"
             onClick={onClose}
             className="flex h-7 w-7 items-center justify-center rounded text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white"
             aria-label="关闭代码面板"
@@ -446,7 +480,9 @@ export function CodePanel({
       </div>
 
       <div className="flex min-h-0 flex-1">
-        <FileTree files={treeFiles} activeId={activeFileId} onOpen={handleTreeOpen} />
+        {(!historyOpen || fullscreen) && (
+          <FileTree files={treeFiles} activeId={activeFileId} onOpen={handleTreeOpen} />
+        )}
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {active ? (
@@ -718,7 +754,7 @@ export function CodePanel({
           <aside
             data-testid="file-history-panel"
             aria-label="文件版本历史"
-            className="flex w-[248px] shrink-0 flex-col border-l border-black/50 bg-[#252526] max-sm:absolute max-sm:inset-y-0 max-sm:right-0 max-sm:z-30 max-sm:w-[82%] max-sm:shadow-2xl"
+            className="flex w-[248px] shrink-0 flex-col border-l border-black/50 bg-[#252526] max-sm:absolute max-sm:inset-y-0 max-sm:right-0 max-sm:z-30 max-sm:w-[82%] max-sm:shadow-2xl xl:w-[292px]"
           >
             <div className="flex h-9 shrink-0 items-center justify-between border-b border-black/40 px-2.5 text-[12px] font-semibold text-[#dcdcdc]">
               <span className="inline-flex items-center gap-1">
