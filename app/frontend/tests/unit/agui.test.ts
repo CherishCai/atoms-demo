@@ -119,7 +119,7 @@ describe('AgUiDecoder messages', () => {
     expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' })).toEqual([]);
   });
 
-  it('streams deltas into a streaming CUSTOM message and closes on TEXT_MESSAGE_END', () => {
+  it('streams deltas into a streaming CUSTOM message and only completes on CUSTOM message_end', () => {
     const d = decoder();
     d.push({
       type: 'CUSTOM',
@@ -132,11 +132,25 @@ describe('AgUiDecoder messages', () => {
     expect(
       d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: 'Hi' }),
     ).toEqual([{ type: 'message_delta', message_id: 'msg_1', delta: 'Hi' }]);
-    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' })).toEqual([
-      { type: 'message_end', message_id: 'msg_1', kind: undefined },
-    ]);
+    // 工具调用前协议层会关闭文本分段，但消息本身仍在运行，不能标记完成。
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' })).toEqual([]);
     expect(
       d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: 'late' }),
+    ).toEqual([]);
+    expect(
+      d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.messageEnd,
+        value: { messageId: 'msg_1', kind: 'normal' },
+      }),
+    ).toEqual([{ type: 'message_end', message_id: 'msg_1', kind: 'normal' }]);
+    // 重复的 message_end 不会再次触发。
+    expect(
+      d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.messageEnd,
+        value: { messageId: 'msg_1', kind: 'normal' },
+      }),
     ).toEqual([]);
   });
 
@@ -293,7 +307,8 @@ describe('MockAgUiEncoder', () => {
     expect(delta.map((e) => e.type)).toEqual(['TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT']);
     expect(delta[0]).toMatchObject({ messageId: 'm1', role: 'assistant' });
     const end = enc.push({ type: 'message_end', message_id: 'm1' });
-    expect(end.map((e) => e.type)).toEqual(['TEXT_MESSAGE_END']);
+    expect(end.map((e) => e.type)).toEqual(['TEXT_MESSAGE_END', 'CUSTOM']);
+    expect(end[1]).toMatchObject({ name: AGUI_CUSTOM.messageEnd, value: { messageId: 'm1' } });
   });
 
   it('emits full text sequence for non-streaming messages and skips cards', () => {
@@ -427,5 +442,29 @@ describe('MockAgUiEncoder', () => {
     expect(out.filter((e) => e.type === 'message_delta').map((e) => (e as { delta: string }).delta)).toEqual(['Hel', 'lo']);
     expect(out.some((e) => e.type === 'message_end')).toBe(true);
     expect(out.some((e) => e.type === 'session_done')).toBe(true);
+  });
+
+  it('keeps a streaming message unfinished across tool calls until message_end', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    const dec = decoder();
+    const out: EngineEvent[] = [];
+    const send = (event: EngineEvent) => {
+      for (const ev of enc.push(event)) out.push(...dec.push(ev));
+    };
+    send({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    send({ type: 'message_start', message: message({ id: 'm1', status: 'streaming' }) });
+    send({ type: 'message_delta', message_id: 'm1', delta: '我先读取文件' });
+    send({ type: 'tool_update', message_id: 'm1', tool: tool() });
+    send({
+      type: 'tool_update',
+      message_id: 'm1',
+      tool: tool({ status: 'done', output: 'ok' }),
+    });
+    expect(out.some((e) => e.type === 'message_end')).toBe(false);
+
+    send({ type: 'message_end', message_id: 'm1', kind: 'normal' });
+    expect(out.filter((e) => e.type === 'message_end')).toEqual([
+      { type: 'message_end', message_id: 'm1', kind: 'normal' },
+    ]);
   });
 });

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   Check,
   ChevronDown,
@@ -14,6 +15,7 @@ import type { Message, MessageSegment, ProcessStep, QuestionAnswer, ToolCall } f
 import { AGENT_MAP, agentDisplayName } from '@/lib/agents';
 import { resolveMessageSegments } from '@/lib/messageSegments';
 import { copyText, formatTime } from '@/lib/format';
+import { languageLabel, TOKEN_COLORS, tokenizeLine } from '@/lib/highlight';
 import { cn } from '@/lib/utils';
 import { ActivityCard } from './ActivityCard';
 import { AgentAvatar } from './AgentAvatar';
@@ -135,6 +137,129 @@ function ThinkingBlock({ content, active }: { content: string; active: boolean }
   );
 }
 
+const LANGUAGE_ALIASES: Record<string, string> = {
+  ts: 'typescript',
+  tsx: 'typescript',
+  js: 'javascript',
+  jsx: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  rs: 'rust',
+  py: 'python',
+  sh: 'shell',
+  bash: 'shell',
+  zsh: 'shell',
+  shellscript: 'shell',
+  yml: 'yaml',
+  md: 'markdown',
+  htm: 'html',
+  xml: 'html',
+  svg: 'html',
+  jsonc: 'json',
+  json5: 'json',
+};
+
+function normalizeLanguage(raw?: string): string {
+  const lang = (raw ?? '').trim().toLowerCase();
+  if (!lang) return 'text';
+  return LANGUAGE_ALIASES[lang] ?? lang;
+}
+
+function collectText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join('');
+  if (node && typeof node === 'object' && 'props' in node) {
+    const props = (node as { props?: { children?: ReactNode } }).props;
+    return collectText(props?.children);
+  }
+  return '';
+}
+
+function findLanguage(node: ReactNode): string {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const lang = findLanguage(child);
+      if (lang) return lang;
+    }
+    return '';
+  }
+  if (node && typeof node === 'object' && 'props' in node) {
+    const props = (node as { props?: { className?: string; children?: ReactNode } }).props;
+    const match = /(?:^|\s)(?:lang|language)-([\w+#.-]+)/.exec(props?.className ?? '');
+    if (match) return normalizeLanguage(match[1]);
+    return findLanguage(props?.children);
+  }
+  return '';
+}
+
+/** Fenced code block with per-language syntax highlighting and copy action. */
+function CodeBlock({ language, code }: { language: string; code: string }) {
+  const { copied, copy } = useCopyState();
+  const lines = useMemo(() => code.replace(/\n$/, '').split('\n'), [code]);
+  return (
+    <div
+      className="my-2 overflow-hidden rounded-[12px] border border-line bg-[#1e1e1e]"
+      data-testid="code-block"
+      data-language={language}
+    >
+      <div className="flex items-center justify-between border-b border-black/40 bg-[#252526] px-3 py-1.5">
+        <span className="font-mono-num text-[11px] font-medium text-[#c5c5c5]">
+          {languageLabel(language)}
+        </span>
+        <button
+          type="button"
+          onClick={() => void copy(code)}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11.5px] text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white"
+          aria-label="复制代码"
+        >
+          {copied ? (
+            <Check className="h-3 w-3 text-[#4ec9b0]" aria-hidden />
+          ) : (
+            <Copy className="h-3 w-3" aria-hidden />
+          )}
+          {copied ? '已复制' : '复制'}
+        </button>
+      </div>
+      <pre className="scroll-dark overflow-x-auto px-3 py-2.5 font-mono-num text-[12.5px] leading-[1.65] text-[#d4d4d4]">
+        <code>
+          {lines.map((line, i) => (
+            <span key={i} className="block whitespace-pre">
+              {line ? (
+                tokenizeLine(line, language).map((tok, j) => (
+                  <span key={j} style={{ color: TOKEN_COLORS[tok.kind] }}>
+                    {tok.text}
+                  </span>
+                ))
+              ) : (
+                '\u00a0'
+              )}
+            </span>
+          ))}
+        </code>
+      </pre>
+    </div>
+  );
+}
+
+function PreBlock({ children }: { children?: ReactNode }) {
+  const language = findLanguage(children) || 'text';
+  const code = collectText(children);
+  return <CodeBlock language={language} code={code} />;
+}
+
+function InlineCode({ className, children }: { className?: string; children?: ReactNode }) {
+  return (
+    <code
+      className={cn(
+        'rounded bg-secondary px-1 py-0.5 font-mono-num text-[12.5px]',
+        className,
+      )}
+    >
+      {children}
+    </code>
+  );
+}
+
 function MarkdownContent({ content }: { content: string }) {
   return (
     <Markdown
@@ -146,7 +271,8 @@ function MarkdownContent({ content }: { content: string }) {
           ul: { component: 'ul', props: { className: 'my-2 list-disc space-y-1 pl-5' } },
           li: { component: 'li', props: { className: 'leading-[1.7]' } },
           strong: { component: 'strong', props: { className: 'font-semibold text-ink' } },
-          code: { component: 'code', props: { className: 'rounded bg-secondary px-1 py-0.5 font-mono-num text-[12.5px]' } },
+          code: { component: InlineCode },
+          pre: { component: PreBlock },
           a: { component: 'a', props: { className: 'text-brand underline underline-offset-2' } },
         },
       }}

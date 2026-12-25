@@ -552,6 +552,54 @@ impl RunContext {
         .await;
     }
 
+    /// 确保主控当前活跃消息存在：`AskUserQuestion` 之后的输出需要新建消息（排在提问卡片之后）。
+    async fn ensure_active_message(
+        &self,
+        active: &mut Option<Message>,
+        template: &Message,
+        kind: Option<&str>,
+    ) -> Result<Message, String> {
+        if let Some(m) = active.as_ref() {
+            return Ok(m.clone());
+        }
+        let created = self
+            .start_message_full(
+                &template.role,
+                template.agent_id.as_deref(),
+                kind.or(template.kind.as_deref()),
+                template.task_ref.as_deref(),
+                template.run_ref.as_deref(),
+                None,
+                None,
+                template.parent_ref.as_deref(),
+                "",
+                "streaming",
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        *active = Some(created.clone());
+        Ok(created)
+    }
+
+    /// 结束当前活跃消息并把累积正文返回，供后续在提问卡片之后新建消息。
+    async fn finish_active_message(
+        &self,
+        active: &mut Option<Message>,
+        acc: &mut String,
+        kind: Option<&str>,
+    ) -> String {
+        let old_acc = std::mem::take(acc);
+        if let Some(m) = active.take() {
+            let _ = repo::finish_message(&self.pool, &m.id, &old_acc, "done", kind).await;
+            self.emit(EngineEvent::MessageEnd {
+                message_id: m.id.clone(),
+                kind: kind.map(str::to_string),
+            })
+            .await;
+        }
+        old_acc
+    }
+
     /// 逐块写出一个产出文件：`file_created(streaming)` → `editor_open` → `file_delta` → `file_update(done)`。
     ///
     /// 与前端 `demoEngine.streamFile` 一致：代码面板随 `file_delta` 实时刷新正在生成的报告 / 代码。
@@ -1321,6 +1369,10 @@ impl RunContext {
         ];
         let mut tools_list: Vec<serde_json::Value> = Vec::new();
         let mut acc = String::new();
+        // 当前活跃消息：AskUserQuestion 创建提问卡片后，后续输出会新建消息承载（active 置空后按需创建）。
+        let mut active_msg: Option<Message> = Some(msg.clone());
+        // 提问卡片之前那条消息的正文（若模型在提问后不再输出，用于返回已有内容）。
+        let mut previous_acc = String::new();
         let mut tool_rounds = 0usize;
         let mut chunk_step = 0usize;
         let mut finished = false;
@@ -1356,7 +1408,8 @@ impl RunContext {
                     if acc.trim().is_empty() && tools_list.is_empty() {
                         return Err(err);
                     }
-                    self.append_message_note(&msg.id, &mut acc, "\n\n（模型调用中断，已保留已生成内容）")
+                    let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
+                    self.append_message_note(&active.id, &mut acc, "\n\n（模型调用中断，已保留已生成内容）")
                         .await;
                     break;
                 }
@@ -1378,9 +1431,10 @@ impl RunContext {
                         }
                         if split_after_dispatch && !round_text.is_empty() {
                             // 先把已缓冲的本轮文本写入工作消息，避免中断时丢失正文。
+                            let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
                             if self
                                 .flush_round_text(
-                                    &msg.id,
+                                    &active.id,
                                     &mut acc,
                                     &round_text,
                                     &mut need_separator,
@@ -1392,7 +1446,8 @@ impl RunContext {
                             }
                             round_text.clear();
                         }
-                        self.append_message_note(&msg.id, &mut acc, "\n\n（模型输出中断，已保留已生成内容）")
+                        let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
+                        self.append_message_note(&active.id, &mut acc, "\n\n（模型输出中断，已保留已生成内容）")
                             .await;
                         break;
                     }
@@ -1411,19 +1466,20 @@ impl RunContext {
                                 // 缓冲本轮文本，轮次结束后再决定写入工作消息还是新建的汇总消息。
                                 round_text.push_str(text);
                             } else {
+                                let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
                                 if need_separator && !acc.is_empty() {
                                     acc.push_str("\n\n");
-                                    let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
-                                    self.record_text_segment(&msg.id, "message", "\n\n").await;
+                                    let _ = repo::save_message_progress(&self.pool, &active.id, &acc).await;
+                                    self.record_text_segment(&active.id, "message", "\n\n").await;
                                     self.emit(EngineEvent::MessageDelta {
-                                        message_id: msg.id.clone(),
+                                        message_id: active.id.clone(),
                                         delta: "\n\n".to_string(),
                                     })
                                     .await;
                                     need_separator = false;
                                 }
                                 if self
-                                    .stream_text_chunks(&msg.id, &mut acc, text, &mut chunk_step)
+                                    .stream_text_chunks(&active.id, &mut acc, text, &mut chunk_step)
                                     .await
                                 {
                                     return Ok(acc);
@@ -1435,9 +1491,10 @@ impl RunContext {
                             if thinking.is_empty() {
                                 continue;
                             }
-                            self.record_text_segment(&msg.id, "thinking", thinking).await;
+                            let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
+                            self.record_text_segment(&active.id, "thinking", thinking).await;
                             self.emit(EngineEvent::ThinkingDelta {
-                                message_id: msg.id.clone(),
+                                message_id: active.id.clone(),
                                 delta: thinking.clone(),
                             })
                             .await;
@@ -1508,10 +1565,11 @@ impl RunContext {
                         .await;
                         final_msg = Some(summary_msg);
                     } else if !round_text.is_empty() {
-                        // 未发生分派：与原有行为一致，正文照常写入工作消息。
+                        // 未发生分派：正文写入当前活跃消息（AskUserQuestion 之后为新消息）。
+                        let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
                         if self
                             .flush_round_text(
-                                &msg.id,
+                                &active.id,
                                 &mut acc,
                                 &round_text,
                                 &mut need_separator,
@@ -1527,10 +1585,11 @@ impl RunContext {
                 break;
             }
             if split_after_dispatch && !round_text.is_empty() {
-                // 本轮发起了工具调用：先把叙述文本写入工作消息（工具卡片保持同消息），再执行工具调用。
+                // 本轮发起了工具调用：先把叙述文本写入当前活跃消息（工具卡片保持同消息），再执行工具调用。
+                let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
                 if self
                     .flush_round_text(
-                        &msg.id,
+                        &active.id,
                         &mut acc,
                         &round_text,
                         &mut need_separator,
@@ -1563,6 +1622,7 @@ impl RunContext {
                 let has_card = !is_ask_user && declared;
                 let mut tool = serde_json::Value::Null;
                 if has_card {
+                    let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
                     let action = agent_tools::action_label(&name);
                     let target = agent_tools::target_for(&name, &args);
                     let input = agent_tools::input_preview(&name, &args);
@@ -1578,13 +1638,13 @@ impl RunContext {
                     tools_list.push(tool.clone());
                     let _ = repo::save_message_tools(
                         &self.pool,
-                        &msg.id,
+                        &active.id,
                         &serde_json::Value::Array(tools_list.clone()),
                     )
                     .await;
-                    self.record_tool_segment(&msg.id, &tool).await;
+                    self.record_tool_segment(&active.id, &tool).await;
                     self.emit(EngineEvent::ToolUpdate {
-                        message_id: msg.id.clone(),
+                        message_id: active.id.clone(),
                         tool: tool.clone(),
                     })
                     .await;
@@ -1635,7 +1695,19 @@ impl RunContext {
                 for event in result.events {
                     self.emit(event).await;
                 }
+                if is_ask_user && result.ok {
+                    // 提问卡片是独立消息：结束当前消息，后续输出由新消息承载（排在提问卡片之后）。
+                    let old = self
+                        .finish_active_message(&mut active_msg, &mut acc, kind)
+                        .await;
+                    if !old.is_empty() {
+                        previous_acc = old;
+                    }
+                    tools_list.clear();
+                    chunk_step = 0;
+                }
                 if has_card {
+                    let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
                     tool["status"] = serde_json::json!(if result.ok { "done" } else { "error" });
                     tool["output"] = serde_json::json!(result.output);
                     tool["finished_at"] = serde_json::json!(now_iso());
@@ -1644,13 +1716,13 @@ impl RunContext {
                     }
                     let _ = repo::save_message_tools(
                         &self.pool,
-                        &msg.id,
+                        &active.id,
                         &serde_json::Value::Array(tools_list.clone()),
                     )
                     .await;
-                    self.record_tool_segment(&msg.id, &tool).await;
+                    self.record_tool_segment(&active.id, &tool).await;
                     self.emit(EngineEvent::ToolUpdate {
-                        message_id: msg.id.clone(),
+                        message_id: active.id.clone(),
                         tool,
                     })
                     .await;
@@ -1701,10 +1773,11 @@ impl RunContext {
             }
             let note = format!("\n\n> 工具调用已终止：{reason}。以上为已完成的工具调用结果。");
             acc.push_str(&note);
-            let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
-            self.record_text_segment(&msg.id, "message", &note).await;
+            let active = self.ensure_active_message(&mut active_msg, msg, kind).await?;
+            let _ = repo::save_message_progress(&self.pool, &active.id, &acc).await;
+            self.record_text_segment(&active.id, "message", &note).await;
             self.emit(EngineEvent::MessageDelta {
-                message_id: msg.id.clone(),
+                message_id: active.id.clone(),
                 delta: note,
             })
             .await;
@@ -1712,22 +1785,27 @@ impl RunContext {
         // 分派后最终答复在新建汇总消息里；工作消息可能只有工具卡片（正文为空）。
         let answer_is_empty = match &final_msg {
             Some(_) => final_acc.trim().is_empty(),
-            None => acc.trim().is_empty(),
+            None => {
+                active_msg.is_some() && acc.trim().is_empty() && previous_acc.trim().is_empty()
+            }
         };
         if answer_is_empty {
             return Err("模型返回了空内容".to_string());
         }
-        let kind = kind.map(str::to_string);
-        let _ = repo::finish_message(&self.pool, &msg.id, &acc, "done", kind.as_deref()).await;
-        self.emit(EngineEvent::MessageEnd {
-            message_id: msg.id.clone(),
-            kind,
-        })
-        .await;
+        let kind_owned = kind.map(str::to_string);
+        if let Some(active) = active_msg.take() {
+            let _ = repo::finish_message(&self.pool, &active.id, &acc, "done", kind_owned.as_deref())
+                .await;
+            self.emit(EngineEvent::MessageEnd {
+                message_id: active.id,
+                kind: kind_owned,
+            })
+            .await;
+        }
         if final_msg.is_some() {
             return Ok(final_acc);
         }
-        Ok(acc)
+        Ok(if acc.trim().is_empty() { previous_acc } else { acc })
         })
     }
 

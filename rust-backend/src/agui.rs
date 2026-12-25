@@ -24,6 +24,8 @@ use crate::models::{EngineEvent, Message, ProcessStep};
 
 /// 完整消息对象（含提问 / 指派 / 活动卡片与普通文本消息）。
 pub const CUSTOM_MESSAGE: &str = "message";
+/// 消息真正结束（与协议层为工具调用关闭文本分段的 `TEXT_MESSAGE_END` 区分）。
+pub const CUSTOM_MESSAGE_END: &str = "message_end";
 /// 提问卡片状态更新（已回答 / 跳过 / 自动继续）。
 pub const CUSTOM_QUESTION_UPDATE: &str = "question_update";
 /// 指派卡片状态更新（pending → accepted → done）。
@@ -71,6 +73,8 @@ struct MessageState {
     opened: bool,
     /// 是否已发出 `TEXT_MESSAGE_END`（同一 id 不能再次开启）。
     closed: bool,
+    /// 是否已处理真正的 `MessageEnd`（避免重复下发 CUSTOM `message_end`）。
+    ended: bool,
 }
 
 /// 单次 run 的 AG-UI 映射器：维护打开的文本消息 / 工具调用 / 步骤，保证事件顺序合法。
@@ -214,16 +218,26 @@ impl AgUiMapper {
             EngineEvent::ReplayComplete => {
                 out.push(Event::custom(CUSTOM_REPLAY_COMPLETE, json!({})))
             }
-            EngineEvent::MessageEnd { message_id, .. } => {
+            EngineEvent::MessageEnd { message_id, kind } => {
+                let Some(state) = self.messages.get(message_id) else {
+                    return out;
+                };
+                if state.ended {
+                    return out;
+                }
                 // 空内容的流式消息也要成对出现 START / END。
-                let need_open = self
-                    .messages
-                    .get(message_id)
-                    .is_some_and(|state| !state.opened && !state.closed);
+                let need_open = !state.opened && !state.closed;
+                if let Some(state) = self.messages.get_mut(message_id) {
+                    state.ended = true;
+                }
                 if need_open {
                     self.ensure_open(&mut out, message_id);
                 }
                 self.close_message(&mut out, message_id);
+                out.push(Event::custom(
+                    CUSTOM_MESSAGE_END,
+                    json!({ "messageId": message_id, "kind": kind }),
+                ));
             }
             EngineEvent::QuestionUpdate {
                 message_id,
@@ -356,6 +370,7 @@ impl AgUiMapper {
                 metadata: meta_of(message),
                 opened: false,
                 closed: false,
+                ended: false,
             },
         );
         if message.status != "streaming" {
@@ -754,7 +769,7 @@ mod tests {
             message_id: "msg_s".into(),
             kind: Some("normal".into()),
         });
-        assert!(same_types(&end, &[text_end()]));
+        assert!(same_types(&end, &[text_end(), custom()]));
 
         // 已关闭的消息不再接受增量，也不会重复关闭。
         let late = mapper.map(&EngineEvent::MessageDelta {
@@ -799,7 +814,7 @@ mod tests {
             message_id: "msg_s2".into(),
             kind: Some("normal".into()),
         });
-        assert!(same_types(&end2, &[text_start(), text_end()]));
+        assert!(same_types(&end2, &[text_start(), text_end(), custom()]));
     }
 
     #[test]

@@ -41,6 +41,7 @@ export type AgUiEvent =
 /** 业务 CUSTOM 事件名称（与 rust-backend/src/agui.rs 中的常量一致）。 */
 export const AGUI_CUSTOM = {
   message: 'message',
+  messageEnd: 'message_end',
   questionUpdate: 'question_update',
   assignmentUpdate: 'assignment_update',
   toolUpdate: 'tool_update',
@@ -78,6 +79,8 @@ interface MessageTrack {
   closed: boolean;
   /** 由 CUSTOM 携带完整内容的消息（非流式）：不再接受 TEXT_MESSAGE_* 增量。 */
   complete: boolean;
+  /** 流式消息由后端 CUSTOM `message_end` 显式收尾；TEXT_MESSAGE_END 只代表文本分段关闭（如工具调用前）。 */
+  awaitCustomEnd: boolean;
 }
 
 /**
@@ -140,10 +143,13 @@ export class AgUiDecoder {
       }
       case 'TEXT_MESSAGE_END': {
         const track = this.messages.get(String(e.messageId));
-        if (track && !track.closed && !track.complete) {
+        if (track && !track.complete) {
           track.closed = true;
-          track.message.status = 'done';
-          out.push({ type: 'message_end', message_id: track.message.id, kind: track.message.kind });
+          if (!track.awaitCustomEnd) {
+            track.complete = true;
+            track.message.status = 'done';
+            out.push({ type: 'message_end', message_id: track.message.id, kind: track.message.kind });
+          }
         }
         break;
       }
@@ -215,7 +221,13 @@ export class AgUiDecoder {
       status: 'streaming',
       created_at: nowIso(),
     };
-    this.messages.set(id, { message, opened: true, closed: false, complete: false });
+    this.messages.set(id, {
+      message,
+      opened: true,
+      closed: false,
+      complete: false,
+      awaitCustomEnd: false,
+    });
     out.push({ type: 'message_start', message });
   }
 
@@ -227,7 +239,13 @@ export class AgUiDecoder {
         if (!message) break;
         if (message.role === 'user' && this.ctx.skipUserEcho) {
           // 已由 UI 写入的用户消息：只登记 id，过滤后端回显的文本事件。
-          this.messages.set(message.id, { message, opened: false, closed: true, complete: true });
+          this.messages.set(message.id, {
+            message,
+            opened: false,
+            closed: true,
+            complete: true,
+            awaitCustomEnd: false,
+          });
           break;
         }
         const streaming = message.status === 'streaming';
@@ -236,8 +254,24 @@ export class AgUiDecoder {
           opened: false,
           closed: !streaming,
           complete: !streaming,
+          awaitCustomEnd: streaming,
         });
         out.push({ type: 'message_start', message });
+        break;
+      }
+      case AGUI_CUSTOM.messageEnd: {
+        const messageId = typeof v.messageId === 'string' ? v.messageId : '';
+        const track = messageId ? this.messages.get(messageId) : undefined;
+        if (track && !track.complete) {
+          track.complete = true;
+          track.closed = true;
+          track.message.status = 'done';
+          out.push({
+            type: 'message_end',
+            message_id: track.message.id,
+            kind: (v.kind as Message['kind'] | undefined) ?? track.message.kind,
+          });
+        }
         break;
       }
       case AGUI_CUSTOM.questionUpdate: {
@@ -399,6 +433,8 @@ interface MockMessageMeta {
   name?: string;
   status: RunStatus;
   content: string;
+  /** 卡片类消息（提问 / 指派 / 进度）不参与文本消息生命周期。 */
+  card: boolean;
 }
 
 /**
@@ -442,6 +478,7 @@ export class MockAgUiEncoder {
           name: m.agent_id && m.agent_id !== 'lead' ? m.agent_id : undefined,
           status: m.status,
           content: m.content,
+          card: m.kind === 'question' || m.kind === 'assignment' || m.kind === 'activity',
         });
         if (m.kind === 'question' || m.kind === 'assignment' || m.kind === 'activity') break;
         if (m.status !== 'streaming') {
@@ -468,9 +505,16 @@ export class MockAgUiEncoder {
       }
       case 'message_end': {
         const meta = this.messageMeta.get(event.message_id);
-        if (!meta) break;
-        this.openText(out, event.message_id);
-        this.closeText(out, event.message_id);
+        if (!meta || meta.card) break;
+        if (meta.status === 'streaming') {
+          this.openText(out, event.message_id);
+          this.closeText(out, event.message_id);
+        }
+        out.push({
+          type: 'CUSTOM',
+          name: AGUI_CUSTOM.messageEnd,
+          value: { messageId: event.message_id, kind: event.kind },
+        });
         break;
       }
       case 'question_update': {

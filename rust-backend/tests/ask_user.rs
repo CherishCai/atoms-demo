@@ -654,6 +654,11 @@ async fn tool_loop_ask_user_question_creates_multi_question_card_and_auto_answer
     assert_eq!(reply["content"], "已按你的选择继续实现。");
     let tools_len = reply["tools"].as_array().map(|a| a.len()).unwrap_or(0);
     assert_eq!(tools_len, 0, "AskUserQuestion must not persist tool cards");
+    assert!(
+        reply["seq"].as_i64().unwrap() > card["seq"].as_i64().unwrap(),
+        "后续输出应写入提问卡片之后的新消息: card={card}, reply={reply}"
+    );
+    assert_ne!(reply["id"], card["id"]);
 }
 
 #[tokio::test]

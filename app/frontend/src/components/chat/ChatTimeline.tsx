@@ -61,7 +61,22 @@ export function ChatTimeline({
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, steps]);
 
-  if (messages.length === 0) {
+  // 没有正文 / 工具 / 分段 / 卡片载荷的已完成 Agent 消息（如提问卡片之前的空占位）不渲染。
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter((m) => {
+        if (m.role !== 'agent' || m.status !== 'done') return true;
+        if (m.kind === 'activity' || m.kind === 'question' || m.kind === 'assignment') return true;
+        if (m.question || m.assignment) return true;
+        const hasText = Boolean(m.content.trim());
+        const hasTools = (m.tools?.length ?? 0) > 0;
+        const hasSegments = m.segments?.some((s) => Boolean(s.tool) || Boolean(s.content?.trim())) ?? false;
+        return hasText || hasTools || hasSegments;
+      }),
+    [messages],
+  );
+
+  if (visibleMessages.length === 0) {
     return (
       <div className="flex h-full min-h-[240px] flex-col items-center justify-center px-6 text-center">
         <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-surface">
@@ -91,13 +106,13 @@ export function ChatTimeline({
       aria-label="会话消息时间线"
     >
       <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
-        {messages.map((m) => (
+        {visibleMessages.map((m) => (
           <MessageBubble
             key={m.id}
             message={m}
             runSteps={m.run_ref ? stepsByRun.get(m.run_ref) ?? [] : []}
             runActive={running && !!m.run_ref && m.run_ref === activeRunKey}
-            nested={!!m.parent_ref && messages.some((p) => p.id === m.parent_ref)}
+            nested={!!m.parent_ref && visibleMessages.some((p) => p.id === m.parent_ref)}
             onOpenTask={onOpenTask}
             onResend={onResend}
             onOpenTool={onOpenTool}

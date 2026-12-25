@@ -4,6 +4,7 @@ import { ClarificationCard } from '@/components/chat/ClarificationCard';
 import { AssignmentCard } from '@/components/chat/AssignmentCard';
 import { ToolCallList } from '@/components/chat/ToolCallList';
 import { MessageBubble } from '@/components/chat/MessageBubble';
+import { ChatTimeline } from '@/components/chat/ChatTimeline';
 import type { Clarification, Message, ToolCall } from '@/lib/types';
 
 const ts = '2026-01-01T00:00:00.000Z';
@@ -447,5 +448,49 @@ describe('MessageBubble ordered output', () => {
     const toolCard = screen.getByTestId('tool-call-list');
     const reply = screen.getByText('最终回复');
     expect(toolCard.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('renders fenced code blocks with language label and highlighted tokens', () => {
+    const codeMessage: Message = {
+      ...message,
+      segments: [
+        {
+          id: 'seg_code',
+          type: 'message',
+          content: '示例代码：\n\n```ts\nconst answer: number = 42;\n```',
+        },
+      ],
+    };
+    render(<MessageBubble message={codeMessage} />);
+    const block = screen.getByTestId('code-block');
+    expect(block).toHaveAttribute('data-language', 'typescript');
+    expect(block).toHaveTextContent('TypeScript');
+    expect(block).toHaveTextContent('const answer: number = 42;');
+    expect(block.querySelector('pre code')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '复制代码' })).toBeInTheDocument();
+  });
+});
+
+describe('ChatTimeline question split', () => {
+  const base = { session_id: 'ses_demo', seq: 1, role: 'agent' as const, agent_id: 'lead' as const, created_at: ts };
+
+  it('hides empty finished agent placeholders but keeps the question card and split reply', () => {
+    const messages: Message[] = [
+      { ...base, id: 'm_empty', seq: 1, content: '', status: 'done', kind: 'normal' },
+      {
+        ...base,
+        id: 'm_question',
+        seq: 2,
+        content: '',
+        status: 'done',
+        kind: 'question',
+        question: { ...question, status: 'answered', selected_option_id: 'opt_runnable' },
+      },
+      { ...base, id: 'm_reply', seq: 3, content: '已按你的选择继续实现。', status: 'done', kind: 'normal' },
+    ];
+    render(<ChatTimeline messages={messages} />);
+    expect(screen.getAllByText('主控调度')).toHaveLength(2);
+    expect(screen.getByText('已按你的选择继续实现。')).toBeInTheDocument();
+    expect(screen.getByText(/问题已确认/)).toBeInTheDocument();
   });
 });
