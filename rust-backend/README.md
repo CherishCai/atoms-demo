@@ -50,7 +50,8 @@ rust-backend/
 │   ├── 0005_file_streaming.sql    # file_artifacts.agent_id / status（文件流式产出）
 │   ├── 0006_run_records.sql       # run_records（沙箱运行记录：命令、状态、输出、退出码、容器 id）
 │   ├── 0007_message_segments.sql  # messages.segments（思考 / 消息 / 工具的有序过程分段）
-│   └── 0008_message_seq_unique.sql # messages(session_id, seq) 唯一索引
+│   ├── 0008_message_seq_unique.sql # messages(session_id, seq) 唯一索引
+│   └── 0009_file_versions.sql     # file_versions（文件版本快照与回滚）
 ├── docs/API.md                    # 接口清单与 curl 示例
 └── src/
     ├── main.rs                    # 入口：配置、CORS、路由、优雅退出、模式切换、沙箱运行时检测
@@ -328,8 +329,8 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 ## 数据表
 
-见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`、`0007_message_segments.sql`、`0008_message_seq_unique.sql`：
-`projects`、`sessions`、`messages`（含 `kind`、`task_ref`、`run_ref`、`question`、`assignment`、`tools`、`parent_ref`）、`tasks`、`file_artifacts`（含 `agent_id`、`status`：streaming / done）、`process_steps`、`run_records`（沙箱运行记录）；`messages.segments` 存储思考 / 消息 / 工具的有序过程分段（JSON）。
+见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`、`0007_message_segments.sql`、`0008_message_seq_unique.sql`、`0009_file_versions.sql`：
+`projects`、`sessions`、`messages`（含 `kind`、`task_ref`、`run_ref`、`question`、`assignment`、`tools`、`parent_ref`）、`tasks`、`file_artifacts`（含 `agent_id`、`status`：streaming / done）、`file_versions`（文件版本快照：版本号、正文、来源、摘要）、`process_steps`、`run_records`（沙箱运行记录）；`messages.segments` 存储思考 / 消息 / 工具的有序过程分段（JSON）。
 外键均为 `ON DELETE CASCADE`（文件到任务、运行记录到文件为 `SET NULL`），删除项目/会话会级联清理子表并回收容器。
 
 ## 接口文档

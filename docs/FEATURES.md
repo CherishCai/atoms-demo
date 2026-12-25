@@ -62,6 +62,7 @@
 - 深色代码查看器：文件目录树（搜索、展开 / 收起）、行号、多语言语法高亮（Rust / TypeScript / JavaScript / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）。
 - 格式化代码、自动换行、复制 / 下载、行数显示。
 - Markdown 文件支持「源码 / 预览」切换。
+- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；本地演示模式在 `localStorage` 中记录版本，示例会话预置两版调研报告便于体验。
 - 流式写入时自动滚动；可从文件面板「在代码面板打开」、工具卡片「在代码面板查看 →」或点击步骤标题打开。
 - 支持「运行当前文件」，运行输出在底部运行面板流式追加。
 
@@ -201,7 +202,7 @@ atoms-demo/
 │   └── README.md              # 前端目录与命令说明
 ├── rust-backend/              # 后端（Rust edition 2024，adk-rust + axum + sqlx/SQLite）
 │   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、agent_history、ask_user、questions、agui、title、sandbox、preview、agents、routes、error
-│   ├── migrations/            # 0001–0008 SQL 迁移
+│   ├── migrations/            # 0001–0009 SQL 迁移
 │   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 角色历史 / 追问分派 / 多问题卡片 / 静态托管集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
 │   ├── docs/API.md            # 接口文档（REST、SSE、AG-UI 映射表、前端对接说明）
 │   ├── .env.example           # 环境变量示例

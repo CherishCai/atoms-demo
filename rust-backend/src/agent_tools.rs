@@ -386,8 +386,16 @@ async fn write_file(
     };
     let size_bytes = repo::byte_len(content);
     if let Some(existing) = files.iter().find(|f| f.path == path) {
-        if let Err(err) =
-            repo::update_file_content(pool, &existing.id, content, size_bytes, "done").await
+        if let Err(err) = repo::update_file_content_versioned(
+            pool,
+            &existing.id,
+            content,
+            size_bytes,
+            "done",
+            "tool",
+            "模型通过 write_file 更新文件",
+        )
+        .await
         {
             return ToolResult::err(format!("更新文件失败：{err}"));
         }
@@ -423,6 +431,18 @@ async fn write_file(
         };
         if let Err(err) = repo::insert_file(pool, &file).await {
             return ToolResult::err(format!("创建文件失败：{err}"));
+        }
+        if let Err(err) = repo::append_file_version(
+            pool,
+            &file.id,
+            content,
+            size_bytes,
+            "tool",
+            "模型通过 write_file 创建文件",
+        )
+        .await
+        {
+            tracing::warn!("写入文件版本失败（{}）：{err}", file.id);
         }
         let mut result = ToolResult::ok(format!(
             "已创建文件 {path}（{} 字符，{} 字节）",

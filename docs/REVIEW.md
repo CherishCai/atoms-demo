@@ -9,7 +9,7 @@
 
 | 维度 | 评价 | 说明 |
 |---|---|---|
-| 文档与实现一致性 | 一致 | 路由路径、AG-UI 事件名、字段命名（snake_case，仅 `AgentRole.personName` 为 camelCase）、迁移 0001–0008 与 `models.rs` 逐项对应；默认沙箱镜像、默认运行命令、真实模型能力、前端静态托管（`FRONTEND_DIST` / 同源端点推导）均已同步到文档 |
+| 文档与实现一致性 | 一致 | 路由路径、AG-UI 事件名、字段命名（snake_case，仅 `AgentRole.personName` 为 camelCase）、迁移 0001–0009 与 `models.rs` 逐项对应；默认沙箱镜像、默认运行命令、真实模型能力、前端静态托管（`FRONTEND_DIST` / 同源端点推导）均已同步到文档 |
 | 前后端契约完整性 | 完整 | REST / SSE 端点、AG-UI SSE、运行 / 终端 SSE、沙箱客户端与回退逻辑均有对应实现；`tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/sandbox_api.rs`、`tests/static_frontend.rs` 覆盖 |
 | 架构合理性与可维护性 | 良好 | `lib.rs` 暴露 `build_app` 便于集成测试，并在托管前端时挂载 `ServeDir`（SPA 回退、API 兜底优先）；`remoteData.ts` 单一数据访问层；`workspace.tsx` 统一归约；`agui.ts` 编解码对称；模型计划与产物生成集中在 `planner.rs` |
 | 真实链路可用性 | 可用 | `cargo test` 151 项全过；Podman + `rust:1-bookworm` 真实容器运行 `.py` 成功；OpenAI 兼容 `deepseek-v4.1-flash` 端到端生成计划与产物并运行；`pnpm run build` 后单服务托管页面与 API 实测通过；前端需求会话选 Node 镜像、沙箱网络开关与路线 A 静态预览（真实 Podman 构建 + 浏览器 iframe 交互验证）已测试 |

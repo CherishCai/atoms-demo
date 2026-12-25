@@ -2,7 +2,7 @@ import { act, renderHook } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
-import type { EngineEvent, FileArtifact, ProcessStep, Task } from '@/lib/types';
+import type { EngineEvent, FileArtifact, FileVersionMeta, ProcessStep, Task } from '@/lib/types';
 
 const wrapper = ({ children }: { children: ReactNode }) => (
   <WorkspaceProvider>{children}</WorkspaceProvider>
@@ -676,5 +676,49 @@ describe('workspace applyEngineEvent', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('records local file versions and supports version lookup and rollback in demo mode', async () => {
+    window.localStorage.clear();
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const fileId = 'fil_demo_research';
+    const original = result.current.state.files.find((f) => f.id === fileId)!;
+
+    // Seeded demo file ships with two historical versions (v1 draft, v2 current).
+    const seeded = await result.current.listFileVersions(fileId);
+    expect(seeded.map((v) => v.version)).toEqual([2, 1]);
+    const seededV1 = await result.current.getFileVersion(fileId, 1);
+    expect(seededV1.content).toContain('建议先完成前端原型与核心对话流程');
+    expect(seededV1.content).not.toBe(original.content);
+
+    // file_update records a new version with the updated content.
+    const nextContent = `${original.content}\n新增一行`;
+    act(() =>
+      result.current.applyEngineEvent({
+        type: 'file_update',
+        file: { ...original, content: nextContent, size_bytes: nextContent.length },
+      }),
+    );
+    const afterUpdate = await result.current.listFileVersions(fileId);
+    expect(afterUpdate.map((v) => v.version)).toEqual([3, 2, 1]);
+    const latest = await result.current.getFileVersion(fileId, 3);
+    expect(latest.content).toBe(nextContent);
+    expect(latest.source).toBe('model');
+
+    // Rollback restores v1 content, appends a rollback version, and updates the file.
+    let rolledMeta: FileVersionMeta | undefined;
+    await act(async () => {
+      rolledMeta = await result.current.rollbackFileVersion(fileId, 1);
+    });
+    expect(rolledMeta).toMatchObject({ version: 4, source: 'rollback', summary: '回滚到 v1' });
+    expect(result.current.state.files.find((f) => f.id === fileId)?.content).toBe(seededV1.content);
+    const afterRollback = await result.current.listFileVersions(fileId);
+    expect(afterRollback[0]).toMatchObject({
+      version: 4,
+      source: 'rollback',
+      summary: '回滚到 v1',
+    });
+    const detail = await result.current.getFileVersion(fileId, 4);
+    expect(detail.content).toBe(seededV1.content);
   });
 });

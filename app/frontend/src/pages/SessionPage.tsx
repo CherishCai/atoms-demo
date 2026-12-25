@@ -130,6 +130,9 @@ export default function SessionPage() {
     refreshSession,
     waitForRemoteWrites,
     remoteLoading,
+    listFileVersions,
+    getFileVersion,
+    rollbackFileVersion,
   } = useWorkspace();
   const { openComingSoon } = useComingSoon();
 
@@ -1307,6 +1310,9 @@ export default function SessionPage() {
                   streaming: f.status === 'streaming',
                 }))}
                 onOpenFile={openFileInPanel}
+                onListVersions={listFileVersions}
+                onGetVersion={getFileVersion}
+                onRollbackVersion={rollbackFileVersion}
               />
             </aside>
           )}

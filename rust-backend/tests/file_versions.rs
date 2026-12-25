@@ -1,0 +1,180 @@
+//! 文件版本历史集成测试：创建 / 更新自动记录版本、版本列表与详情、回滚追加新版本、
+//! 参数校验与文件删除级联清理。使用内存 SQLite，不依赖容器或外部服务。
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::json;
+
+async fn setup_file(t: &TestApp) -> (String, String) {
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/projects",
+            &json!({ "name": "版本项目" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = str_field(&parse_json(&body), "id");
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": pid, "title": "版本会话" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = str_field(&parse_json(&body), "id");
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({
+                "name": "main.py",
+                "path": "scripts/main.py",
+                "content": "print('v1')\n"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let fid = str_field(&parse_json(&body), "id");
+    (sid, fid)
+}
+
+#[tokio::test]
+async fn file_versions_are_recorded_listed_diffed_and_rolled_back() {
+    let t = new_app().await;
+    let (_sid, fid) = setup_file(&t).await;
+
+    // 创建时自动记录 v1。
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let versions = parse_json(&body);
+    let list = versions.as_array().expect("versions array");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["version"], 1);
+    assert_eq!(list[0]["source"], "api");
+    assert!(list[0].get("content").is_none(), "列表不应返回正文");
+
+    // 模拟工具写入更新（版本化写入自动记录 v2）。
+    multiagent_backend::repo::update_file_content_versioned(
+        &t.pool,
+        &fid,
+        "print('v2')\nprint('changed')\n",
+        "print('v2')\nprint('changed')\n".len() as i64,
+        "done",
+        "tool",
+        "工具修改",
+    )
+    .await
+    .expect("versioned update");
+
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let versions = parse_json(&body);
+    let list = versions.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["version"], 2);
+    assert_eq!(list[0]["source"], "tool");
+    assert_eq!(list[1]["version"], 1);
+
+    // 指定版本详情包含正文，可用于前端计算 Diff。
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions/1"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let v1 = parse_json(&body);
+    assert_eq!(v1["content"], "print('v1')\n");
+    assert_eq!(v1["session_id"], _sid);
+    assert_eq!(v1["size_bytes"], 12);
+
+    // 回滚到 v1：文件正文恢复，并追加 v3（source=rollback，非破坏性）。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/files/{fid}/rollback"),
+            &json!({ "version": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rolled = parse_json(&body);
+    assert_eq!(rolled["file"]["content"], "print('v1')\n");
+    assert_eq!(rolled["file"]["size_bytes"], 12);
+    assert_eq!(rolled["version"]["version"], 3);
+    assert_eq!(rolled["version"]["source"], "rollback");
+    assert_eq!(rolled["version"]["summary"], "回滚到 v1");
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}"))).await;
+    assert_eq!(parse_json(&body)["content"], "print('v1')\n");
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    let versions = parse_json(&body);
+    let list = versions.as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["version"], 3);
+    assert_eq!(list[1]["version"], 2);
+    assert_eq!(list[2]["version"], 1);
+
+    // 删除文件后版本记录随之清理。
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/files/{fid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM file_versions WHERE file_id = ?")
+        .bind(&fid)
+        .fetch_one(&t.pool)
+        .await
+        .expect("count versions");
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn rollback_and_version_lookup_validate_inputs() {
+    let t = new_app().await;
+    let (_sid, fid) = setup_file(&t).await;
+
+    // 不存在的版本号：详情与回滚均返回 404，且不回写文件。
+    let (status, _, _) = send(&t.app, req_get(&format!("/api/files/{fid}/versions/99"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/files/{fid}/rollback"),
+            &json!({ "version": 99 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 非法版本号：400。
+    let (status, _, _) = send(&t.app, req_get(&format!("/api/files/{fid}/versions/0"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/files/{fid}/rollback"),
+            &json!({ "version": 0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 不存在的文件：404。
+    let (status, _, _) = send(&t.app, req_get("/api/files/fil_missing/versions")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 失败回滚没有追加额外版本。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+}

@@ -11,6 +11,8 @@
  */
 import type {
   FileArtifact,
+  FileVersion,
+  FileVersionMeta,
   Message,
   ProcessStep,
   Project,
@@ -403,6 +405,26 @@ export function createFile(
 
 export function deleteFile(id: string): Promise<void> {
   return request<void>(`/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function listFileVersions(fileId: string): Promise<FileVersionMeta[]> {
+  return request<FileVersionMeta[]>(`/files/${encodeURIComponent(fileId)}/versions`);
+}
+
+export function getFileVersion(fileId: string, version: number): Promise<FileVersion> {
+  return request<FileVersion>(`/files/${encodeURIComponent(fileId)}/versions/${version}`);
+}
+
+export interface RollbackFileResult {
+  file: FileArtifact;
+  version: FileVersionMeta;
+}
+
+export function rollbackFileVersion(fileId: string, version: number): Promise<RollbackFileResult> {
+  return request<RollbackFileResult>(`/files/${encodeURIComponent(fileId)}/rollback`, {
+    method: 'POST',
+    body: JSON.stringify({ version }),
+  });
 }
 
 // ===================== Process steps =====================

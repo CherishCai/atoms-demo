@@ -87,6 +87,45 @@ pub struct FileArtifact {
     pub created_at: String,
 }
 
+/// 文件版本元数据（列表接口不返回正文，避免响应过大）。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct FileVersionMeta {
+    pub id: String,
+    pub file_id: String,
+    pub version: i64,
+    pub size_bytes: i64,
+    pub source: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+/// 单个文件版本（含完整正文）。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct FileVersion {
+    pub id: String,
+    pub file_id: String,
+    pub session_id: String,
+    pub version: i64,
+    pub content: String,
+    pub size_bytes: i64,
+    pub source: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+/// 回滚到指定文件版本。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RollbackFileRequest {
+    pub version: i64,
+}
+
+/// 回滚结果：更新后的文件与本次回滚产生的版本记录。
+#[derive(Debug, Clone, Serialize)]
+pub struct RollbackFileResponse {
+    pub file: FileArtifact,
+    pub version: FileVersionMeta,
+}
+
 /// 与前端 `ProcessStep` 对齐。key: decompose | dispatch | execute | review | summarize
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct ProcessStep {

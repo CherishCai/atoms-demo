@@ -1,5 +1,6 @@
 import type {
   FileArtifact,
+  FileVersion,
   Message,
   ProcessStep,
   Project,
@@ -160,6 +161,44 @@ const fileResearchMd = `# 调研报告
 ## 结论与建议
 建议按「调研 → 文档 → 实现 → 评审」四步推进，每步产出可核对的结果，并在评审后安排一次修复复检。
 `;
+
+const researchDraftV1 = `# 调研报告
+
+## 调研背景
+为主控 Agent 调度子 Agent 的多智能体协作工作台初版提供背景与边界依据。
+
+## 目标用户与核心场景
+- 需求提出者：希望把想法交给智能体团队落地的产品与研发人员
+- 核心场景：需求输入 → 主控拆解 → 子 Agent 执行 → 评审 → 汇总交付
+
+## 结论与建议
+建议先完成前端原型与核心对话流程。
+`;
+
+const fileVersions: FileVersion[] = [
+  {
+    id: 'filv_demo_research_1',
+    file_id: 'fil_demo_research',
+    session_id: session.id,
+    version: 1,
+    content: researchDraftV1,
+    size_bytes: byteLength(researchDraftV1),
+    source: 'model',
+    summary: '初版调研提纲',
+    created_at: iso(110),
+  },
+  {
+    id: 'filv_demo_research_2',
+    file_id: 'fil_demo_research',
+    session_id: session.id,
+    version: 2,
+    content: fileResearchMd,
+    size_bytes: byteLength(fileResearchMd),
+    source: 'model',
+    summary: '补充约束、风险与关键发现',
+    created_at: iso(100),
+  },
+];
 
 const fileReviewMd = `# 评审报告
 
@@ -738,6 +777,7 @@ export function createSeedState(): WorkspaceState {
     messages,
     tasks,
     files,
+    file_versions: fileVersions,
     steps,
     queued: [],
     editor: null,

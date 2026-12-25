@@ -185,6 +185,11 @@
 | POST | `/api/sessions/{id}/files` | 新增文件 `{task_id?, agent_id?, name, path, language?, size_bytes?, summary?, content}` → 201（`status` 固定为 `done`） |
 | GET | `/api/files/{id}` | 文件详情（含 content） |
 | DELETE | `/api/files/{id}` | 删除文件 → 204 |
+| GET | `/api/files/{id}/versions` | 文件版本列表（`FileVersionMeta[]`，按版本号倒序，不含正文） |
+| GET | `/api/files/{id}/versions/{version}` | 指定版本完整内容（`FileVersion`，含 content；版本号不存在 404，`<=0` 返回 400） |
+| POST | `/api/files/{id}/rollback` | 回滚到指定版本，请求体 `{"version": N}` → 返回 `{file, version}`（更新后的文件与新建的 rollback 版本记录） |
+
+- **版本记录**：文件创建（`source=api`）、模型生成完成（`model`）、`write_file` 工具更新/创建（`tool`）、中断回收（`recovery`）与回滚（`rollback`）时自动追加版本快照；流式增量（`streaming`）不逐块记录。回滚为非破坏性：恢复目标版本正文并追加新版本，历史版本保留。Diff 由前端基于两个版本正文计算（不提供独立 diff 接口）。删除文件/会话/项目时版本记录级联清理；旧库升级迁移 `0009_file_versions.sql` 会为既有非空文件补一条 `initial` 快照。
 
 ### 过程步骤 Steps
 

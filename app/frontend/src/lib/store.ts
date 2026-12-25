@@ -32,6 +32,7 @@ function normalize(state: WorkspaceState): WorkspaceState {
     f.status === 'streaming' ? { ...f, status: 'done' as const } : f,
   );
   const editor = state.editor ?? null;
+  const fileVersions = Array.isArray(state.file_versions) ? state.file_versions : [];
   // Runs left "running" by a page reload settle into a stable failed state.
   const runs = (Array.isArray(state.runs) ? state.runs : []).map((r) =>
     r.status === 'running'
@@ -41,7 +42,19 @@ function normalize(state: WorkspaceState): WorkspaceState {
   const terminal = (Array.isArray(state.terminal) ? state.terminal : []).map((l) =>
     l.open ? { ...l, open: false } : l,
   );
-  return { ...state, messages, sessions, tasks, steps, queued, files, editor, runs, terminal };
+  return {
+    ...state,
+    messages,
+    sessions,
+    tasks,
+    steps,
+    queued,
+    files,
+    file_versions: fileVersions,
+    editor,
+    runs,
+    terminal,
+  };
 }
 
 export function loadState(): WorkspaceState {

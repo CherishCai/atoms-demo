@@ -60,7 +60,7 @@
 
 ### 5. 容器沙箱：代码面板、运行参数、终端与预览
 
-- **代码面板**：目录树搜索、行号、多语言语法高亮（Rust / TS / JS / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）、格式化、自动换行、复制 / 下载、Markdown 源码 / 预览切换、流式写入自动滚动。
+- **代码面板**：目录树搜索、行号、多语言语法高亮（Rust / TS / JS / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）、格式化、自动换行、复制 / 下载、Markdown 源码 / 预览切换、流式写入自动滚动；**历史版本**抽屉支持版本列表、Unified Diff 对比当前内容与确认回滚（回滚追加新版本，不丢失历史）。
 - **运行参数 / 完整命令**：运行面板顶部可切换「参数」模式（在默认命令后追加参数）或「完整命令」模式（整体覆盖默认命令），需要传参的脚本（如 `python3 'scripts/sales_stats.py' data/sales.csv --top 10`）可直接运行。
 - **容器沙箱**：后端封装 podman / docker CLI 创建单会话容器，产物挂载 `/workspace`，默认 `--network none` 无网络并施加内存 / CPU / 进程限制（设置 `SANDBOX_NETWORK_ENABLED=true` 可开放运行时默认网络的出站请求）；默认镜像 `rust:1-bookworm` 自带 Python 3.11 与 rustc / cargo；识别为前端需求的会话（首条用户消息命中前端关键词，如 React / Vue / 页面 / 界面 / Node 等）自动改用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），其余使用默认镜像；Node 镜像不可用时回退默认镜像，运行时或镜像均不可用时回退模拟运行。
 - **应用预览（路线 A 静态托管）**：页头 / 停靠区「预览」入口对会话产物做同源 iframe 预览——React / JSX 组件套用内置 Vite + React 18 模板，含 `package.json` build 脚本的完整 Vite 多文件项目按自身配置构建（类型检查失败时回退 `vite build`），在启用默认网络的会话容器内执行 `npm install --prefer-offline` 与构建（保留会话 `node_modules` 缓存，二次构建约 2 秒），静态 HTML 产物直接复制托管；构建产物由 `/api/sessions/{id}/preview/` 同源提供，支持刷新、新窗口打开、重新构建、停止清理与构建日志；宿主机 npm 缓存目录（`SANDBOX_NPM_CACHE_DIR`，默认 `data/npm-cache`）共享挂载到所有沙箱容器 `/npm-cache`，跨会话复用依赖，新会话首个预览无需重复下载。
@@ -100,7 +100,7 @@ cargo run                 # 首次会拉取依赖并编译
 
 - 默认监听 `http://127.0.0.1:8080`；健康检查：`curl http://127.0.0.1:8080/api/health`（返回 `llm_mode: "mock" | "llm"`、`sandbox_runtime` 等）。
 - **直接托管前端**：前端执行 `pnpm run build` 后，若 `../app/frontend/dist/index.html` 存在，后端会自动托管前端构建产物：`GET /` 返回页面、前端路由回退 `index.html`、`/api/*` 保持 REST / SSE，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可指定其他目录（默认 `../app/frontend/dist`，从仓库根目录启动时也兼容 `app/frontend/dist`）；找不到 `index.html` 时 `GET /` 退回服务信息 JSON。
-- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0008`）。
+- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0009`）。
 - 生产构建：`cargo build --release && ./target/release/multiagent-backend`。
 - 完整环境变量见 `rust-backend/.env.example` 与 `rust-backend/README.md`。
 

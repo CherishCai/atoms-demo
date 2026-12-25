@@ -92,7 +92,7 @@ cp .env.example .env
 cargo run
 ```
 - 默认监听 `http://127.0.0.1:8080`。
-- 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0008）。
+- 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0009）。
 - 健康检查：访问 `GET /api/health`，返回 `llm_mode`（mock / llm）、`llm_model`、`sandbox_runtime`、`sandbox_image`、`sandbox_enabled` 等。
 - 单服务模式（后端直接托管前端）：在 `app/frontend` 执行 `pnpm run build` 后重启后端，访问 `http://127.0.0.1:8080/` 即可看到前端页面；SPA 路由回退 `index.html`，`/api/*` 保持 API，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可覆盖构建产物目录（默认 `../app/frontend/dist`）。
 

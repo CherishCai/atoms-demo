@@ -184,6 +184,24 @@ export interface FileArtifact {
   created_at: string;
 }
 
+/** File version metadata (list endpoint excludes content). */
+export interface FileVersionMeta {
+  id: string;
+  file_id: string;
+  version: number;
+  size_bytes: number;
+  /** api | model | tool | rollback | recovery | initial */
+  source: string;
+  summary: string;
+  created_at: string;
+}
+
+/** A single file snapshot including its full content. */
+export interface FileVersion extends FileVersionMeta {
+  session_id: string;
+  content: string;
+}
+
 /** Code panel state: open file tabs and the active tab (driven by AG-UI `editor_open` events). */
 export interface EditorState {
   session_id: string;
@@ -260,6 +278,8 @@ export interface WorkspaceState {
   messages: Message[];
   tasks: Task[];
   files: FileArtifact[];
+  /** Local demo-mode file version history (remote mode reads versions from the backend). */
+  file_versions?: FileVersion[];
   steps: ProcessStep[];
   queued: QueuedMessage[];
   /** Code panel (file tabs + active file); `null` when closed. */

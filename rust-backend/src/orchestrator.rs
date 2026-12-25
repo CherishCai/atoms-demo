@@ -742,7 +742,16 @@ impl RunContext {
             }
         }
         let size = byte_len(&acc);
-        let _ = repo::update_file_content(&self.pool, &file.id, &acc, size, "done").await;
+        let _ = repo::update_file_content_versioned(
+            &self.pool,
+            &file.id,
+            &acc,
+            size,
+            "done",
+            "model",
+            "模型生成文件",
+        )
+        .await;
         let done = FileArtifact {
             content: acc,
             size_bytes: size,
@@ -3659,12 +3668,14 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
     match repo::list_files(pool, session_id).await {
         Ok(files) => {
             for file in files.into_iter().filter(|f| f.status == "streaming") {
-                if let Err(err) = repo::update_file_content(
+                if let Err(err) = repo::update_file_content_versioned(
                     pool,
                     &file.id,
                     &file.content,
                     file.size_bytes,
                     "done",
+                    "recovery",
+                    "中断回收已写入内容",
                 )
                 .await
                 {

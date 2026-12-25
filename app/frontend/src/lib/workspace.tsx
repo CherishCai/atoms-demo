@@ -13,6 +13,8 @@ import type {
   EditorState,
   EngineEvent,
   FileArtifact,
+  FileVersion,
+  FileVersionMeta,
   Message,
   ProcessStep,
   Project,
@@ -35,15 +37,18 @@ import {
   deleteProject as deleteProjectRemote,
   deleteSession as deleteSessionRemote,
   fetchSessionData,
+  getFileVersion as getFileVersionRemote,
   isRemoteConflict,
   isRemoteDataEnabled,
   isRemoteNotFound,
+  listFileVersions as listFileVersionsRemote,
   listProjects as listProjectsRemote,
   listSessions as listSessionsRemote,
   markBackendDegraded,
   probeBackendDetailed,
   remoteErrorMessage,
   remoteOperational,
+  rollbackFileVersion as rollbackFileVersionRemote,
   updateProject as updateProjectRemote,
   updateSession as updateSessionRemote,
 } from './remoteData';
@@ -72,7 +77,8 @@ type Action =
   | { type: 'add_user_message'; message: Message; session_status: SessionStatus; session_title?: string }
   | { type: 'enqueue_message'; item: QueuedMessage }
   | { type: 'remove_queued'; id: string }
-  | { type: 'engine_event'; event: EngineEvent }
+  | { type: 'engine_event'; event: EngineEvent; recordVersions?: boolean }
+  | { type: 'apply_file_rollback'; file: FileArtifact; version?: FileVersion }
   | { type: 'open_file'; sessionId: string; fileId: string }
   | { type: 'close_editor' }
   | { type: 'close_file_tab'; fileId: string }
@@ -146,6 +152,33 @@ function sortProjects(list: Project[]): Project[] {
   return list.slice().sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
 }
 
+function nextLocalFileVersion(versions: FileVersion[], fileId: string): number {
+  return versions
+    .filter((v) => v.file_id === fileId)
+    .reduce((max, v) => Math.max(max, v.version), 0) + 1;
+}
+
+function makeLocalFileVersion(
+  file: FileArtifact,
+  version: number,
+  content: string,
+  sizeBytes: number,
+  source: string,
+  summary: string,
+): FileVersion {
+  return {
+    id: `filv_${file.id}_${version}`,
+    file_id: file.id,
+    session_id: file.session_id,
+    version,
+    content,
+    size_bytes: sizeBytes,
+    source,
+    summary,
+    created_at: nowIso(),
+  };
+}
+
 function reducer(state: WorkspaceState, action: Action): WorkspaceState {
   switch (action.type) {
     case 'create_project':
@@ -186,6 +219,9 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         messages: state.messages.filter((m) => !sessionIds.includes(m.session_id)),
         tasks: state.tasks.filter((t) => !sessionIds.includes(t.session_id)),
         files: state.files.filter((f) => !sessionIds.includes(f.session_id)),
+        file_versions: (state.file_versions ?? []).filter(
+          (v) => !sessionIds.includes(v.session_id),
+        ),
         steps: state.steps.filter((s) => !sessionIds.includes(s.session_id)),
         queued: state.queued.filter((q) => !sessionIds.includes(q.session_id)),
         runs: (state.runs ?? []).filter((r) => !sessionIds.includes(r.session_id)),
@@ -238,6 +274,7 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         messages: state.messages.filter((m) => sessionIds.has(m.session_id)),
         tasks: state.tasks.filter((t) => sessionIds.has(t.session_id)),
         files: state.files.filter((f) => sessionIds.has(f.session_id)),
+        file_versions: (state.file_versions ?? []).filter((v) => sessionIds.has(v.session_id)),
         steps: state.steps.filter((s) => sessionIds.has(s.session_id)),
         queued: state.queued.filter((q) => sessionIds.has(q.session_id)),
         runs: (state.runs ?? []).filter((r) => sessionIds.has(r.session_id)),
@@ -266,6 +303,7 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         messages: [...state.messages.filter((m) => m.session_id !== sessionId), ...action.messages],
         tasks: [...state.tasks.filter((t) => t.session_id !== sessionId), ...action.tasks],
         files: [...state.files.filter((f) => f.session_id !== sessionId), ...action.files],
+        file_versions: (state.file_versions ?? []).filter((v) => v.session_id !== sessionId),
         steps: [...state.steps.filter((s) => s.session_id !== sessionId), ...action.steps],
         runs: [...(state.runs ?? []).filter((r) => r.session_id !== sessionId), ...action.runs],
         editor,
@@ -279,6 +317,7 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         messages: state.messages.filter((m) => m.session_id !== action.id),
         tasks: state.tasks.filter((t) => t.session_id !== action.id),
         files: state.files.filter((f) => f.session_id !== action.id),
+        file_versions: (state.file_versions ?? []).filter((v) => v.session_id !== action.id),
         steps: state.steps.filter((s) => s.session_id !== action.id),
         queued: state.queued.filter((q) => q.session_id !== action.id),
         runs: (state.runs ?? []).filter((r) => r.session_id !== action.id),
@@ -311,7 +350,19 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
     case 'remove_queued':
       return { ...state, queued: state.queued.filter((q) => q.id !== action.id) };
     case 'engine_event':
-      return applyEngineEvent(state, action.event);
+      return applyEngineEvent(state, action.event, action.recordVersions ?? false);
+    case 'apply_file_rollback': {
+      const versions = state.file_versions ?? [];
+      const nextVersions =
+        action.version && !versions.some((v) => v.id === action.version!.id)
+          ? [...versions, action.version]
+          : versions;
+      return {
+        ...state,
+        files: upsertFile(state.files, action.file),
+        file_versions: nextVersions,
+      };
+    }
     case 'open_file':
       return openEditorTab(state, action.sessionId, action.fileId);
     case 'close_editor':
@@ -371,7 +422,11 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
   }
 }
 
-function applyEngineEvent(state: WorkspaceState, event: EngineEvent): WorkspaceState {
+function applyEngineEvent(
+  state: WorkspaceState,
+  event: EngineEvent,
+  recordVersions: boolean,
+): WorkspaceState {
   switch (event.type) {
     case 'session_title':
       return {
@@ -471,8 +526,32 @@ function applyEngineEvent(state: WorkspaceState, event: EngineEvent): WorkspaceS
       return { ...state, steps: upsertBySeq<ProcessStep>(state.steps, event.step) };
     case 'task_update':
       return { ...state, tasks: upsertBySeq<Task>(state.tasks, event.task) };
-    case 'file_created':
-      return { ...state, files: upsertFile(state.files, event.file) };
+    case 'file_created': {
+      const versions = state.file_versions ?? [];
+      const shouldRecord =
+        recordVersions &&
+        event.file.content !== '' &&
+        event.file.status !== 'streaming' &&
+        !versions.some((v) => v.file_id === event.file.id);
+      const nextVersions = shouldRecord
+        ? [
+            ...versions,
+            makeLocalFileVersion(
+              event.file,
+              1,
+              event.file.content,
+              event.file.size_bytes,
+              'model',
+              event.file.summary || '生成文件',
+            ),
+          ]
+        : versions;
+      return {
+        ...state,
+        files: upsertFile(state.files, event.file),
+        file_versions: nextVersions,
+      };
+    }
     case 'file_delta':
       return {
         ...state,
@@ -485,8 +564,56 @@ function applyEngineEvent(state: WorkspaceState, event: EngineEvent): WorkspaceS
             : f,
         ),
       };
-    case 'file_update':
-      return { ...state, files: upsertFile(state.files, event.file) };
+    case 'file_update': {
+      const previous = state.files.find((f) => f.id === event.file.id);
+      let versions = state.file_versions ?? [];
+      if (recordVersions) {
+        const existing = versions.filter((v) => v.file_id === event.file.id);
+        // 已有文件首次被覆盖时，先保存原内容作为初始版本，保证可以对比与回滚。
+        if (
+          existing.length === 0 &&
+          previous &&
+          previous.content !== '' &&
+          previous.content !== event.file.content
+        ) {
+          versions = [
+            ...versions,
+            makeLocalFileVersion(
+              event.file,
+              1,
+              previous.content,
+              previous.size_bytes,
+              'initial',
+              '历史版本',
+            ),
+          ];
+        }
+        const latest = versions
+          .filter((v) => v.file_id === event.file.id)
+          .reduce<FileVersion | null>(
+            (acc, v) => (!acc || v.version > acc.version ? v : acc),
+            null,
+          );
+        if (latest?.content !== event.file.content) {
+          versions = [
+            ...versions,
+            makeLocalFileVersion(
+              event.file,
+              nextLocalFileVersion(versions, event.file.id),
+              event.file.content,
+              event.file.size_bytes,
+              'model',
+              event.file.summary || '更新文件',
+            ),
+          ];
+        }
+      }
+      return {
+        ...state,
+        files: upsertFile(state.files, event.file),
+        file_versions: versions,
+      };
+    }
     case 'editor_open':
       return openEditorTab(state, event.session_id, event.file_id);
     case 'run_started':
@@ -616,6 +743,12 @@ interface WorkspaceContextValue {
   remoteLoading: boolean;
   /** 等待已排队的远端写操作（例如新建项目 / 会话）完成，再发起依赖它们的流式请求。 */
   waitForRemoteWrites: () => Promise<void>;
+  /** 文件版本列表（远端读取后端；本地演示读取 localStorage 中的版本记录）。 */
+  listFileVersions: (fileId: string) => Promise<FileVersionMeta[]>;
+  /** 读取单个版本正文（用于前端计算 Diff）。 */
+  getFileVersion: (fileId: string, version: number) => Promise<FileVersion>;
+  /** 回滚文件到指定版本（非破坏性：追加新版本并更新文件内容），返回本次回滚产生的版本元数据。 */
+  rollbackFileVersion: (fileId: string, version: number) => Promise<FileVersionMeta>;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -925,7 +1058,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         duration: terminated ? 12000 : 6000,
       });
     }
-    dispatch({ type: 'engine_event', event });
+    dispatch({ type: 'engine_event', event, recordVersions: !isRemoteDataEnabled() });
   }, []);
 
   const openFile = useCallback((sessionId: string, fileId: string) => {
@@ -953,6 +1086,92 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const waitForRemoteWrites = useCallback(() => remoteChainRef.current.catch(() => undefined), []);
+
+  const listFileVersions = useCallback(
+    async (fileId: string): Promise<FileVersionMeta[]> => {
+      if (isRemoteDataEnabled() && remoteOperational()) {
+        try {
+          return await listFileVersionsRemote(fileId);
+        } catch (err) {
+          if (!isRemoteNotFound(err)) {
+            const reason = remoteErrorMessage(err);
+            markBackendDegraded(reason);
+            notifyRemoteFallback(reason);
+          }
+        }
+      }
+      return (stateRef.current.file_versions ?? [])
+        .filter((v) => v.file_id === fileId)
+        .sort((a, b) => b.version - a.version)
+        .map(({ id, file_id, version, size_bytes, source, summary, created_at }) => ({
+          id,
+          file_id,
+          version,
+          size_bytes,
+          source,
+          summary,
+          created_at,
+        }));
+    },
+    [notifyRemoteFallback],
+  );
+
+  const getFileVersion = useCallback(
+    async (fileId: string, version: number): Promise<FileVersion> => {
+      if (isRemoteDataEnabled() && remoteOperational()) {
+        return getFileVersionRemote(fileId, version);
+      }
+      const found = (stateRef.current.file_versions ?? []).find(
+        (v) => v.file_id === fileId && v.version === version,
+      );
+      if (!found) throw new Error(`版本 v${version} 不存在`);
+      return found;
+    },
+    [],
+  );
+
+  const rollbackFileVersion = useCallback(
+    async (fileId: string, version: number): Promise<FileVersionMeta> => {
+      if (isRemoteDataEnabled() && remoteOperational()) {
+        try {
+          const result = await rollbackFileVersionRemote(fileId, version);
+          dispatch({ type: 'apply_file_rollback', file: result.file });
+          return result.version;
+        } catch (err) {
+          if (!isRemoteNotFound(err)) {
+            const reason = remoteErrorMessage(err);
+            markBackendDegraded(reason);
+            notifyRemoteFallback(reason);
+          }
+          throw err;
+        }
+      }
+      const currentState = stateRef.current;
+      const target = (currentState.file_versions ?? []).find(
+        (v) => v.file_id === fileId && v.version === version,
+      );
+      if (!target) throw new Error(`版本 v${version} 不存在`);
+      const current = currentState.files.find((f) => f.id === fileId);
+      if (!current) throw new Error('文件不存在');
+      const updated: FileArtifact = {
+        ...current,
+        content: target.content,
+        size_bytes: target.size_bytes,
+        status: 'done',
+      };
+      const nextVersion = makeLocalFileVersion(
+        updated,
+        nextLocalFileVersion(currentState.file_versions ?? [], fileId),
+        target.content,
+        target.size_bytes,
+        'rollback',
+        `回滚到 v${version}`,
+      );
+      dispatch({ type: 'apply_file_rollback', file: updated, version: nextVersion });
+      return nextVersion;
+    },
+    [notifyRemoteFallback],
+  );
 
   const value = useMemo<WorkspaceContextValue>(
     () => ({
@@ -982,6 +1201,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       refreshRemoteWorkspace,
       remoteLoading,
       waitForRemoteWrites,
+      listFileVersions,
+      getFileVersion,
+      rollbackFileVersion,
     }),
     [
       state,
@@ -1010,6 +1232,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       refreshRemoteWorkspace,
       remoteLoading,
       waitForRemoteWrites,
+      listFileVersions,
+      getFileVersion,
+      rollbackFileVersion,
     ],
   );
 

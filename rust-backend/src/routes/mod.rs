@@ -14,7 +14,8 @@ use crate::agui;
 use crate::error::AppError;
 use crate::models::{
     AgentRole, CreateFile, CreateMessage, CreateProject, CreateSession, CreateTask, FileArtifact,
-    Message, ProcessStep, Project, RunCommandRequest, RunRecord, RunSessionRequest, Session, Task,
+    FileVersion, FileVersionMeta, Message, ProcessStep, Project, RollbackFileRequest,
+    RollbackFileResponse, RunCommandRequest, RunRecord, RunSessionRequest, Session, Task,
     TerminalRequest, TitleRequest, UpdateMessage, UpdateProject, UpdateSession, UpdateTask,
 };
 use crate::orchestrator;
@@ -79,6 +80,10 @@ pub fn api_router() -> Router<AppState> {
         // Files
         .route("/sessions/{id}/files", get(list_files).post(create_file))
         .route("/files/{id}", get(get_file).delete(delete_file))
+        // 文件版本历史：列表 / 指定版本正文 / 回滚（回滚会追加新版本，非破坏性）
+        .route("/files/{id}/versions", get(list_file_versions))
+        .route("/files/{id}/versions/{version}", get(get_file_version))
+        .route("/files/{id}/rollback", post(rollback_file))
         // Process steps
         .route("/sessions/{id}/steps", get(list_steps))
         .route("/steps/{id}", axum::routing::delete(delete_step))
@@ -616,6 +621,37 @@ async fn delete_file(
 ) -> Result<axum::http::StatusCode, AppError> {
     repo::delete_file(&st.pool, &id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/files/{id}/versions`：文件版本列表（按版本号倒序，不含正文）。
+async fn list_file_versions(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<FileVersionMeta>>, AppError> {
+    let _ = repo::get_file(&st.pool, &id).await?;
+    Ok(Json(repo::list_file_versions(&st.pool, &id).await?))
+}
+
+/// `GET /api/files/{id}/versions/{version}`：读取指定版本的完整内容（用于 Diff / 预览）。
+async fn get_file_version(
+    State(st): State<AppState>,
+    Path((id, version)): Path<(String, i64)>,
+) -> Result<Json<FileVersion>, AppError> {
+    let _ = repo::get_file(&st.pool, &id).await?;
+    if version <= 0 {
+        return Err(AppError::BadRequest("version must be positive".into()));
+    }
+    Ok(Json(repo::get_file_version(&st.pool, &id, version).await?))
+}
+
+/// `POST /api/files/{id}/rollback`：回滚到指定版本（恢复正文并追加一条 rollback 版本）。
+async fn rollback_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RollbackFileRequest>,
+) -> Result<Json<RollbackFileResponse>, AppError> {
+    let (file, version) = repo::rollback_file_version(&st.pool, &id, body.version).await?;
+    Ok(Json(RollbackFileResponse { file, version }))
 }
 
 // ===================== Process steps =====================

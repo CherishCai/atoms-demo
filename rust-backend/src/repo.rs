@@ -2,9 +2,9 @@ use sqlx::SqlitePool;
 
 use crate::error::AppError;
 use crate::models::{
-    CreateFile, CreateMessage, CreateProject, CreateSession, CreateTask, FileArtifact, Message,
-    ProcessStep, Project, RunRecord, Session, Task, UpdateMessage, UpdateProject, UpdateSession,
-    UpdateTask,
+    CreateFile, CreateMessage, CreateProject, CreateSession, CreateTask, FileArtifact, FileVersion,
+    FileVersionMeta, Message, ProcessStep, Project, RunRecord, Session, Task, UpdateMessage,
+    UpdateProject, UpdateSession, UpdateTask,
 };
 
 pub fn now_iso() -> String {
@@ -747,7 +747,10 @@ pub async fn get_file(pool: &SqlitePool, id: &str) -> Result<FileArtifact, AppEr
     .ok_or_else(|| AppError::NotFound(format!("file {id} not found")))
 }
 
-pub async fn insert_file(pool: &SqlitePool, file: &FileArtifact) -> Result<(), AppError> {
+async fn insert_file_on(
+    conn: &mut sqlx::SqliteConnection,
+    file: &FileArtifact,
+) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO file_artifacts (id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -764,8 +767,30 @@ pub async fn insert_file(pool: &SqlitePool, file: &FileArtifact) -> Result<(), A
     .bind(&file.content)
     .bind(&file.status)
     .bind(&file.created_at)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+pub async fn insert_file(pool: &SqlitePool, file: &FileArtifact) -> Result<(), AppError> {
+    let mut conn = pool.acquire().await?;
+    insert_file_on(&mut conn, file).await
+}
+
+async fn update_file_content_on(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    content: &str,
+    size_bytes: i64,
+    status: &str,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE file_artifacts SET content = ?, size_bytes = ?, status = ? WHERE id = ?")
+        .bind(content)
+        .bind(size_bytes)
+        .bind(status)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -777,14 +802,8 @@ pub async fn update_file_content(
     size_bytes: i64,
     status: &str,
 ) -> Result<(), AppError> {
-    sqlx::query("UPDATE file_artifacts SET content = ?, size_bytes = ?, status = ? WHERE id = ?")
-        .bind(content)
-        .bind(size_bytes)
-        .bind(status)
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(())
+    let mut conn = pool.acquire().await?;
+    update_file_content_on(&mut conn, id, content, size_bytes, status).await
 }
 
 pub async fn create_file(
@@ -813,7 +832,19 @@ pub async fn create_file(
         status: "done".to_string(),
         created_at: now_iso(),
     };
-    insert_file(pool, &file).await?;
+    let mut tx = pool.begin().await?;
+    insert_file_on(&mut tx, &file).await?;
+    append_file_version_on(
+        &mut tx,
+        &file.id,
+        &file.session_id,
+        &file.content,
+        file.size_bytes,
+        "api",
+        "创建文件",
+    )
+    .await?;
+    tx.commit().await?;
     Ok(file)
 }
 
@@ -824,6 +855,184 @@ pub async fn delete_file(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
         .execute(pool)
         .await?;
     Ok(())
+}
+
+// ===================== File versions =====================
+
+/// 在已有事务内追加一条文件版本快照：版本号由 `INSERT ... SELECT MAX(version)+1` 原子计算，
+/// 避免并发写入读到相同最大版本号。调用方传入实际落库的正文与字节数。
+async fn append_file_version_on(
+    conn: &mut sqlx::SqliteConnection,
+    file_id: &str,
+    session_id: &str,
+    content: &str,
+    size_bytes: i64,
+    source: &str,
+    summary: &str,
+) -> Result<FileVersionMeta, AppError> {
+    let id = new_id("filv");
+    let created_at = now_iso();
+    sqlx::query(
+        "INSERT INTO file_versions (id, file_id, session_id, version, content, size_bytes, source, summary, created_at) \
+         SELECT ?, ?, ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ? FROM file_versions WHERE file_id = ?",
+    )
+    .bind(&id)
+    .bind(file_id)
+    .bind(session_id)
+    .bind(content)
+    .bind(size_bytes)
+    .bind(source)
+    .bind(summary)
+    .bind(&created_at)
+    .bind(file_id)
+    .execute(&mut *conn)
+    .await?;
+    let (version,): (i64,) = sqlx::query_as("SELECT version FROM file_versions WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(FileVersionMeta {
+        id,
+        file_id: file_id.to_string(),
+        version,
+        size_bytes,
+        source: source.to_string(),
+        summary: summary.to_string(),
+        created_at,
+    })
+}
+
+/// 追加一条文件版本快照（独立事务）。调用方传入实际落库的正文与字节数。
+pub async fn append_file_version(
+    pool: &SqlitePool,
+    file_id: &str,
+    content: &str,
+    size_bytes: i64,
+    source: &str,
+    summary: &str,
+) -> Result<FileVersionMeta, AppError> {
+    let mut tx = pool.begin().await?;
+    let (session_id,): (String,) =
+        sqlx::query_as("SELECT session_id FROM file_artifacts WHERE id = ?")
+            .bind(file_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("file {file_id} not found")))?;
+    let meta = append_file_version_on(
+        &mut tx,
+        file_id,
+        &session_id,
+        content,
+        size_bytes,
+        source,
+        summary,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(meta)
+}
+
+/// 更新文件内容并在状态落为 `done` 时记录版本快照（流式 `streaming` 中间态不记版本）。
+#[allow(clippy::too_many_arguments)]
+pub async fn update_file_content_versioned(
+    pool: &SqlitePool,
+    id: &str,
+    content: &str,
+    size_bytes: i64,
+    status: &str,
+    source: &str,
+    summary: &str,
+) -> Result<Option<FileVersionMeta>, AppError> {
+    let mut tx = pool.begin().await?;
+    let session_id = if status == "done" {
+        let (session_id,): (String,) =
+            sqlx::query_as("SELECT session_id FROM file_artifacts WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("file {id} not found")))?;
+        Some(session_id)
+    } else {
+        None
+    };
+    update_file_content_on(&mut tx, id, content, size_bytes, status).await?;
+    let meta = match session_id {
+        Some(session_id) => Some(
+            append_file_version_on(
+                &mut tx,
+                id,
+                &session_id,
+                content,
+                size_bytes,
+                source,
+                summary,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    tx.commit().await?;
+    Ok(meta)
+}
+
+/// 文件版本列表（按版本号倒序，最新在前）。
+pub async fn list_file_versions(
+    pool: &SqlitePool,
+    file_id: &str,
+) -> Result<Vec<FileVersionMeta>, AppError> {
+    let rows = sqlx::query_as::<_, FileVersionMeta>(
+        "SELECT id, file_id, version, size_bytes, source, summary, created_at \
+         FROM file_versions WHERE file_id = ? ORDER BY version DESC",
+    )
+    .bind(file_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_file_version(
+    pool: &SqlitePool,
+    file_id: &str,
+    version: i64,
+) -> Result<FileVersion, AppError> {
+    sqlx::query_as::<_, FileVersion>(
+        "SELECT id, file_id, session_id, version, content, size_bytes, source, summary, created_at \
+         FROM file_versions WHERE file_id = ? AND version = ?",
+    )
+    .bind(file_id)
+    .bind(version)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("file {file_id} version {version} not found")))
+}
+
+/// 回滚文件到历史版本：恢复该版本正文，并追加一条 `rollback` 版本记录（非破坏性）。
+pub async fn rollback_file_version(
+    pool: &SqlitePool,
+    file_id: &str,
+    version: i64,
+) -> Result<(FileArtifact, FileVersionMeta), AppError> {
+    if version <= 0 {
+        return Err(AppError::BadRequest("version must be positive".into()));
+    }
+    let file = get_file(pool, file_id).await?;
+    let target = get_file_version(pool, file_id, version).await?;
+    let size_bytes = byte_len(&target.content);
+    let mut tx = pool.begin().await?;
+    update_file_content_on(&mut tx, file_id, &target.content, size_bytes, "done").await?;
+    let meta = append_file_version_on(
+        &mut tx,
+        file_id,
+        &file.session_id,
+        &target.content,
+        size_bytes,
+        "rollback",
+        &format!("回滚到 v{version}"),
+    )
+    .await?;
+    tx.commit().await?;
+    let file = get_file(pool, file_id).await?;
+    Ok((file, meta))
 }
 
 /// 按文件名推断前端代码面板使用的语言标识。
