@@ -171,7 +171,7 @@ export function ClarificationCard({ question, onAnswer }: ClarificationCardProps
                       <span
                         className={cn(
                           'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border',
-                          q.multi_select ? 'rounded-sm' : 'rounded-full',
+                          q.multi_select ? 'rounded-xs' : 'rounded-full',
                           active ? 'border-brand' : 'border-ink-muted/50',
                         )}
                         aria-hidden

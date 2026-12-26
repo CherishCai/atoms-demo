@@ -102,7 +102,7 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
       const next = await startPreview(targetSession);
       if (sessionRef.current !== targetSession) return;
       setStatus(next);
-      setFrameKey((key) => key + 1);
+      if (next.status === 'ready') setFrameKey((key) => key + 1);
     } catch (err) {
       if (sessionRef.current !== targetSession) return;
       setStatus(failedStatus(targetSession, err));
@@ -111,42 +111,54 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
     }
   }, []);
 
+  // POST /preview 立即返回 building，后台构建完成前轮询状态。
   useEffect(() => {
+    if (status?.status !== 'building') return;
     let cancelled = false;
     let timer: number | undefined;
-    setStatus(null);
-    setBusy(false);
-    setLogOpen(false);
-    setFrameKey((key) => key + 1);
+    let failures = 0;
     const poll = async () => {
       try {
         const current = await fetchPreview(sessionId);
         if (cancelled) return;
+        failures = 0;
+        setStatus(current);
         if (current.status === 'building') {
           timer = window.setTimeout(() => void poll(), 1500);
           return;
         }
         setBusy(false);
-        setStatus(current);
         if (current.status === 'ready') setFrameKey((key) => key + 1);
       } catch (err) {
         if (cancelled) return;
+        failures += 1;
+        if (failures < 3) {
+          timer = window.setTimeout(() => void poll(), 1500);
+          return;
+        }
         setBusy(false);
         setStatus(failedStatus(sessionId, err));
       }
     };
+    timer = window.setTimeout(() => void poll(), 1500);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [status?.status, sessionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setStatus(null);
+    setBusy(false);
+    setLogOpen(false);
+    setFrameKey((key) => key + 1);
     const load = async () => {
       try {
         const current = await fetchPreview(sessionId);
         if (cancelled) return;
         if (current.status === 'idle') {
           void runBuild(sessionId);
-          return;
-        }
-        if (current.status === 'building') {
-          setBusy(true);
-          setStatus(current);
-          timer = window.setTimeout(() => void poll(), 1500);
           return;
         }
         setStatus(current);
@@ -157,7 +169,6 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
     void load();
     return () => {
       cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [sessionId, runBuild]);
 
@@ -243,7 +254,7 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
           <button
             type="button"
             onClick={() => void runBuild(sessionId)}
-            disabled={busy}
+            disabled={busy || effectiveStatus === 'building'}
             className="flex h-7 items-center gap-1 rounded px-2 text-[11.5px] text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40"
             aria-label="重新构建预览"
           >
@@ -253,7 +264,7 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
           <button
             type="button"
             onClick={() => void handleStop()}
-            disabled={busy || !status || status.status === 'idle'}
+            disabled={busy || !status || status.status === 'idle' || status.status === 'building'}
             className="flex h-7 items-center gap-1 rounded px-2 text-[11.5px] text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40"
             aria-label="停止预览"
           >

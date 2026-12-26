@@ -156,13 +156,19 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    let cancelled = orchestrator::cancel_all_active_runs();
-    if cancelled > 0 {
-        tracing::info!("收到退出信号，正在取消 {cancelled} 个进行中的协作运行并等待收尾…");
-        if !orchestrator::wait_for_all_active_runs(Duration::from_secs(5)).await {
-            tracing::warn!("仍有协作运行未在 5 秒内退出，继续关闭服务");
-        }
+    let active = orchestrator::cancel_all_active_runs();
+    if active > 0 {
+        tracing::info!("收到退出信号，正在取消 {active} 个协作运行并等待收尾…");
     } else {
         tracing::info!("收到退出信号，正在关闭服务…");
     }
+    if !orchestrator::wait_for_all_active_runs(Duration::from_secs(5)).await {
+        tracing::warn!("仍有协作运行未在 5 秒内退出，继续关闭服务");
+    }
+    // 兜底：收到退出信号后若仍有 SSE 长连接未关闭，再等待 10 秒强制退出，避免 graceful shutdown 无限挂起。
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        tracing::warn!("优雅退出超时（共约 15 秒），强制结束进程");
+        std::process::exit(0);
+    });
 }

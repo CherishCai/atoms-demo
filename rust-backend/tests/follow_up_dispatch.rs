@@ -359,7 +359,7 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
                 && f.data["file"]["path"] == "scripts/todo.py")
     );
 
-    // 模型请求断言：主控声明 dispatch_agent；子 Agent 请求恰好 4 个会话工具。
+    // 模型请求断言：主控声明 dispatch_agent；子 Agent 请求恰好 5 个会话工具。
     let requests = llm.requests();
     let lead_reqs: Vec<&CapturedRequest> = requests
         .iter()

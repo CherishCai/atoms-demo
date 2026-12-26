@@ -147,6 +147,10 @@ async function runMockAgUi(opts: AgUiRunOptions): Promise<void> {
 export interface AgUiAttachOptions {
   sessionId: string;
   existingMessageCount: number;
+  /** 上次已收到的绝对事件游标；传入后后端只重放该游标之后的事件，避免重复增量。 */
+  after?: number;
+  /** 游标所属的运行 id；与当前活动运行不一致时后端会忽略 after 从头重放。 */
+  afterRunId?: string;
   emit: (event: EngineEvent) => void;
   signal: { cancelled: boolean };
 }
@@ -172,7 +176,11 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
     nextSeq: opts.existingMessageCount,
     skipUserEcho: true,
   });
-  const url = `${endpoint}/sessions/${encodeURIComponent(opts.sessionId)}/stream`;
+  const query = new URLSearchParams();
+  if (opts.after !== undefined) query.set('after', String(opts.after));
+  if (opts.afterRunId) query.set('run', opts.afterRunId);
+  const suffix = query.toString();
+  const url = `${endpoint}/sessions/${encodeURIComponent(opts.sessionId)}/stream${suffix ? `?${suffix}` : ''}`;
   let terminal = false;
   try {
     const response = await fetch(url, {

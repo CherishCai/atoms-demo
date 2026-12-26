@@ -19,7 +19,8 @@ use crate::repo::{self, new_id};
 use crate::sandbox::Runtime;
 
 use super::hub::{
-    ActiveRun, EventHub, active_runs, is_active_run, subscribe_hub, unregister_active_run,
+    ActiveRun, EventHub, active_runs, is_active_run, is_shutting_down, subscribe_hub,
+    unregister_active_run,
 };
 use super::{RunAlreadyActive, TextBackend, execute_run, to_sse};
 
@@ -185,6 +186,9 @@ pub async fn run_session_events(
     config: Config,
     runtime: Runtime,
 ) -> Result<impl Stream<Item = EngineEvent> + Send + 'static, RunAlreadyActive> {
+    if is_shutting_down() {
+        return Err(RunAlreadyActive);
+    }
     let backend = match llm {
         Some(client) => TextBackend::Llm { client, model },
         None => TextBackend::Mock,
@@ -194,10 +198,12 @@ pub async fn run_session_events(
     let cancelled = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = watch::channel(false);
     let hub = EventHub::new();
+    // 已取消的旧运行必须真正退出后才允许新运行接管；最多等待 5 秒，超时返回 409 让客户端稍后重试。
+    let takeover_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         enum Step {
             Inserted,
-            Wait(watch::Receiver<bool>),
+            Wait(watch::Receiver<bool>, String),
         }
         let step = {
             let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
@@ -205,8 +211,9 @@ pub async fn run_session_events(
                 Some(existing) if !existing.cancelled.load(Ordering::SeqCst) => {
                     return Err(RunAlreadyActive);
                 }
-                // 已取消的旧运行尚未退出：先等它收尾，避免新旧运行同时写同一会话。
-                Some(existing) if !*existing.done.borrow() => Step::Wait(existing.done.clone()),
+                Some(existing) if !*existing.done.borrow() => {
+                    Step::Wait(existing.done.clone(), existing.run_id.clone())
+                }
                 _ => {
                     runs.insert(
                         session_id.clone(),
@@ -224,31 +231,26 @@ pub async fn run_session_events(
         };
         match step {
             Step::Inserted => break,
-            Step::Wait(mut done) => {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    done.wait_for(|finished| *finished),
-                )
-                .await;
-                // 若旧 worker 仍未退出，下一轮循环会重新检查并允许接管（避免永久阻塞新运行）。
-                let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
-                if runs
-                    .get(&session_id)
-                    .map(|existing| existing.cancelled.load(Ordering::SeqCst))
-                    .unwrap_or(false)
-                {
-                    runs.insert(
-                        session_id.clone(),
-                        ActiveRun {
-                            run_id: run_token.clone(),
-                            cancel: cancel_tx.clone(),
-                            cancelled: cancelled.clone(),
-                            done: done_rx.clone(),
-                            hub: hub.clone(),
-                        },
-                    );
-                    break;
+            Step::Wait(mut done, expected_run_id) => {
+                let remaining =
+                    takeover_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(RunAlreadyActive);
                 }
+                let wait_result =
+                    tokio::time::timeout(remaining, done.wait_for(|finished| *finished)).await;
+                if matches!(wait_result, Ok(Err(_))) {
+                    // done sender 已 drop 但尚未完成 unregister：按异常退出处理并清理残留注册项。
+                    let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+                    if runs
+                        .get(&session_id)
+                        .map(|run| run.run_id == expected_run_id)
+                        .unwrap_or(false)
+                    {
+                        runs.remove(&session_id);
+                    }
+                }
+                // 循环重新检查：旧 worker 真正退出后才插入新运行，避免新旧运行同时写同一会话。
             }
         }
     }
@@ -314,7 +316,7 @@ pub async fn run_session_events(
         let _ = done_tx.send(true);
     });
 
-    Ok(subscribe_hub(hub, false))
+    Ok(subscribe_hub(hub, false, None, None))
 }
 
 /// 启动一次协作并把内部事件转成旧版 `event:` + JSON 的 SSE 帧（`/api/sessions/{id}/stream`）。

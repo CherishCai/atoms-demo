@@ -262,6 +262,7 @@ export function useSessionRun({
       await (initialRefreshRef.current ?? Promise.resolve()).catch(() => undefined);
       let attempt = 0;
       let warned = false;
+      let cursor: { index: number; runId: string } | undefined;
       while (active()) {
         let replaying = true;
         const existingMessages = messagesRef.current.filter((m) => m.session_id === sessionId).length;
@@ -269,7 +270,13 @@ export function useSessionRun({
           const result = await attachAgUiSession({
             sessionId,
             existingMessageCount: existingMessages,
+            after: cursor?.index,
+            afterRunId: cursor?.runId,
             emit: (event) => {
+              if (event.type === 'stream_cursor') {
+                cursor = { index: event.index, runId: event.run_id };
+                return;
+              }
               if (event.type === 'replay_complete') {
                 replaying = false;
                 return;

@@ -36,6 +36,8 @@ pub const CUSTOM_TOOL_UPDATE: &str = "tool_update";
 pub const CUSTOM_THINKING_DELTA: &str = "thinking_delta";
 /// 重连流中的历史事件重放结束标记。
 pub const CUSTOM_REPLAY_COMPLETE: &str = "replay_complete";
+/// 重连流绝对事件游标（index 为该事件之后的绝对序号）。
+pub const CUSTOM_STREAM_CURSOR: &str = "stream_cursor";
 /// 任务新增或状态更新。
 pub const CUSTOM_TASK_UPDATE: &str = "task_update";
 /// 产出文件。`file` 携带完整 FileArtifact（`status=streaming` 时内容为空，后续由 `file_delta` 追加）。
@@ -221,6 +223,10 @@ impl AgUiMapper {
             EngineEvent::ReplayComplete => {
                 out.push(Event::custom(CUSTOM_REPLAY_COMPLETE, json!({})))
             }
+            EngineEvent::StreamCursor { index, run_id } => out.push(Event::custom(
+                CUSTOM_STREAM_CURSOR,
+                json!({ "index": index, "runId": run_id }),
+            )),
             EngineEvent::MessageEnd { message_id, kind } => {
                 let Some(state) = self.messages.get(message_id) else {
                     return out;

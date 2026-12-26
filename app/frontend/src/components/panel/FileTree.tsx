@@ -44,6 +44,7 @@ function FileTypeIcon({ language }: { language: string }) {
 export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [query, setQuery] = useState('');
+  const [focusedPath, setFocusedPath] = useState('');
 
   const tree = useMemo(() => buildFileTree(files), [files]);
   const visible = useMemo(() => filterFileTree(tree, query), [tree, query]);
@@ -58,6 +59,22 @@ export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
     });
   };
 
+  const visiblePaths = useMemo(() => {
+    const paths: string[] = [];
+    const walk = (nodes: FileTreeNode[]) => {
+      for (const node of nodes) {
+        paths.push(node.path);
+        if (node.type === 'folder' && (searching || !collapsed.has(node.path))) {
+          walk(node.children);
+        }
+      }
+    };
+    walk(visible);
+    return paths;
+  }, [visible, searching, collapsed]);
+  // 焦点路径因搜索 / 折叠 / 文件删除失效时回退到首个可见节点，保证文件树始终有可 Tab 进入的入口。
+  const tabbablePath = visiblePaths.includes(focusedPath) ? focusedPath : (visiblePaths[0] ?? '');
+
   const renderNodes = (nodes: FileTreeNode[], depth: number) =>
     nodes.map((node) => {
       const padding = 8 + depth * 12;
@@ -68,6 +85,9 @@ export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
             <button
               type="button"
               onClick={() => toggleFolder(node.path)}
+              tabIndex={tabbablePath === node.path ? 0 : -1}
+              onFocus={() => setFocusedPath(node.path)}
+              data-tree-path={node.path}
               className="flex h-7 w-full items-center gap-1 pr-2 text-left text-[12.5px] text-[#d4d4d4] transition-colors hover:bg-white/[0.06]"
               style={{ paddingLeft: padding }}
               aria-expanded={open}
@@ -111,6 +131,9 @@ export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
             aria-label={`打开文件 ${file.path}`}
             aria-current={active ? 'true' : undefined}
             title={file.path}
+            tabIndex={tabbablePath === node.path ? 0 : -1}
+            onFocus={() => setFocusedPath(node.path)}
+            data-tree-path={node.path}
           >
             <FileTypeIcon language={file.language} />
             <span className="truncate">{node.name}</span>
@@ -135,7 +158,10 @@ export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
     else if (event.key === 'ArrowUp') next = (idx - 1 + buttons.length) % buttons.length;
     else if (event.key === 'Home') next = 0;
     else next = buttons.length - 1;
-    buttons[next]?.focus();
+    const target = buttons[next];
+    target?.focus();
+    const path = target?.getAttribute('data-tree-path');
+    if (path) setFocusedPath(path);
   };
 
   return (

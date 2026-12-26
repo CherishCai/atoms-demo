@@ -840,3 +840,31 @@ async fn health_reports_degraded_when_database_unavailable() {
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["db_ok"], false);
 }
+
+#[tokio::test]
+async fn delete_session_returns_conflict_while_session_lock_is_held() {
+    let t = new_app().await;
+    let (_, _, body) = send(
+        &t.app,
+        req_json(Method::POST, "/api/projects", &json!({ "name": "锁测试" })),
+    )
+    .await;
+    let pid = str_field(&parse_json(&body), "id");
+    let (_, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            "/api/sessions",
+            &json!({ "project_id": pid, "title": "锁测试会话" }),
+        ),
+    )
+    .await;
+    let sid = str_field(&parse_json(&body), "id");
+
+    let held = multiagent_backend::sandbox::acquire_session_lock(&sid).await;
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    drop(held);
+    let (status, _, _) = send(&t.app, req_delete(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}

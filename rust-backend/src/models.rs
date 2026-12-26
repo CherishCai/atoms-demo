@@ -201,6 +201,11 @@ pub enum EngineEvent {
     },
     /// 重连流中的历史事件重放结束标记（其后为实时事件）。
     ReplayComplete,
+    /// 重连流的绝对事件游标（仅 attach 重放/续听流发出，用于断线后从游标续接）。
+    StreamCursor {
+        index: u64,
+        run_id: String,
+    },
     MessageEnd {
         message_id: String,
         kind: Option<String>,
@@ -296,6 +301,7 @@ impl EngineEvent {
             EngineEvent::MessageDelta { .. } => "message_delta",
             EngineEvent::ThinkingDelta { .. } => "thinking_delta",
             EngineEvent::ReplayComplete => "replay_complete",
+            EngineEvent::StreamCursor { .. } => "stream_cursor",
             EngineEvent::MessageEnd { .. } => "message_end",
             EngineEvent::QuestionUpdate { .. } => "question_update",
             EngineEvent::AssignmentUpdate { .. } => "assignment_update",

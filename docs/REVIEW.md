@@ -2,7 +2,7 @@
 
 > 说明：本文件为历史评审快照（早于 Agent 独立上下文、追问分派与 `AskUserQuestion` 流程改造）；最新测试数量、e2e 复跑状态与当前能力以 `docs/ACCEPTANCE.md` 为准。
 
-- 评审对象：`app/frontend`（React 18 + Vite 5 + TS）、`rust-backend`（Rust edition 2024 / axum 0.8 / sqlx 0.9 / adk-rust 3.1 / ag-ui 1.0）、根目录 `README.md`、`docs/FEATURES.md`、`docs/ACCEPTANCE.md`、`app/frontend/DESIGN.md`、`rust-backend/README.md`、`rust-backend/docs/API.md`
+- 评审对象：`app/frontend`（React 19 + Vite 7 + TS）、`rust-backend`（Rust edition 2024 / axum 0.8 / sqlx 0.9 / adk-rust 3.1 / ag-ui 1.0）、根目录 `README.md`、`docs/FEATURES.md`、`docs/ACCEPTANCE.md`、`app/frontend/DESIGN.md`、`rust-backend/README.md`、`rust-backend/docs/API.md`
 - 结论：前后端契约一致；后端已完成编译与全量测试；真实 Podman 容器与真实 OpenAI 兼容大模型（模型生成 `.py` 产物并在容器内运行）均已联调通过；后端可直接托管前端构建产物（单服务）并自动推导同源 AG-UI 端点。
 
 ## 1. 总体评价

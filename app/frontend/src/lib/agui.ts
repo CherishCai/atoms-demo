@@ -47,6 +47,7 @@ export const AGUI_CUSTOM = {
   toolUpdate: 'tool_update',
   thinkingDelta: 'thinking_delta',
   replayComplete: 'replay_complete',
+  streamCursor: 'stream_cursor',
   taskUpdate: 'task_update',
   fileCreated: 'file_created',
   fileDelta: 'file_delta',
@@ -310,6 +311,12 @@ export class AgUiDecoder {
       }
       case AGUI_CUSTOM.replayComplete: {
         out.push({ type: 'replay_complete' });
+        break;
+      }
+      case AGUI_CUSTOM.streamCursor: {
+        if (typeof v.index === 'number' && typeof v.runId === 'string') {
+          out.push({ type: 'stream_cursor', index: v.index, run_id: v.runId });
+        }
         break;
       }
       case AGUI_CUSTOM.taskUpdate: {

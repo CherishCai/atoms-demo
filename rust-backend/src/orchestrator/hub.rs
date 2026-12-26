@@ -114,27 +114,60 @@ pub(super) fn active_runs() -> &'static Mutex<HashMap<String, ActiveRun>> {
 /// 返回指定会话当前活动运行的事件流与运行令牌（不存在则返回 None）。
 pub fn attach_session_events(
     session_id: &str,
+    after: Option<u64>,
+    client_run_id: Option<&str>,
 ) -> Option<(impl Stream<Item = EngineEvent> + Send + 'static, String)> {
     let (hub, run_id) = {
         let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
         let run = runs.get(session_id)?;
         (run.hub.clone(), run.run_id.clone())
     };
-    Some((subscribe_hub(hub, true), run_id))
+    // 游标只在同一 run 内有效：客户端带入的 run 与当前活动运行不一致时从头重放（新 run 序号从 0 开始）。
+    let after = if client_run_id == Some(run_id.as_str()) {
+        after
+    } else {
+        None
+    };
+    Some((
+        subscribe_hub(hub, true, after, Some(run_id.clone())),
+        run_id,
+    ))
 }
 
 pub(super) fn subscribe_hub(
     hub: Arc<EventHub>,
     replay_marker: bool,
+    after: Option<u64>,
+    run_id: Option<String>,
 ) -> impl Stream<Item = EngineEvent> + Send + 'static {
     stream! {
-        let (replay, mut cursor, finished, mut version) = hub.snapshot();
-        for event in replay {
+        let (replay, next_index, finished, mut version) = hub.snapshot();
+        let base = next_index.saturating_sub(replay.len() as u64);
+        // 游标是「下一条要接收的绝对序号」；窗口溢出时从当前窗口起点开始，避免向已丢弃区间请求。
+        let mut cursor = after.unwrap_or(base).clamp(base, next_index);
+        let skip = (cursor - base) as usize;
+        let mut emitted_cursor = false;
+        for event in replay.into_iter().skip(skip) {
             yield event;
+            cursor += 1;
+            if replay_marker {
+                yield EngineEvent::StreamCursor {
+                    index: cursor,
+                    run_id: run_id.clone().unwrap_or_default(),
+                };
+                emitted_cursor = true;
+            }
         }
         if replay_marker {
+            if !emitted_cursor {
+                yield EngineEvent::StreamCursor {
+                    index: cursor,
+                    run_id: run_id.clone().unwrap_or_default(),
+                };
+            }
             yield EngineEvent::ReplayComplete;
         }
+        cursor = next_index;
         if finished {
             return;
         }
@@ -156,7 +189,6 @@ pub(super) fn subscribe_hub(
                         let skip = (cursor - base) as usize;
                         let events: Vec<EngineEvent> =
                             state.events.iter().skip(skip).cloned().collect();
-                        cursor = state.next_index;
                         Some(events)
                     } else {
                         None
@@ -165,6 +197,13 @@ pub(super) fn subscribe_hub(
                 let Some(batch) = batch else { break; };
                 for event in batch {
                     yield event;
+                    cursor += 1;
+                    if replay_marker {
+                        yield EngineEvent::StreamCursor {
+                            index: cursor,
+                            run_id: run_id.clone().unwrap_or_default(),
+                        };
+                    }
                 }
             }
             let (done, next_index) = {
@@ -179,7 +218,7 @@ pub(super) fn subscribe_hub(
 }
 
 /// 请求取消指定会话当前正在进行的运行（若存在）；返回是否找到活动运行。
-/// 标记为已取消后，新运行可立即接管同一会话；旧运行退出时若已被接管则不再覆盖状态。
+/// 标记为已取消后，需等待旧 worker 真正退出才允许新运行接管（最多等待 5 秒），避免新旧运行同时写库。
 pub fn request_cancel(session_id: &str) -> bool {
     let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
     let Some(run) = runs.get_mut(session_id) else {
@@ -190,35 +229,64 @@ pub fn request_cancel(session_id: &str) -> bool {
     true
 }
 
-/// 等待当前所有活动运行收尾（最多 `timeout`）；无活动运行或全部退出返回 true。
-pub async fn wait_for_all_active_runs(timeout: std::time::Duration) -> bool {
-    let mut dones: Vec<tokio::sync::watch::Receiver<bool>> = {
-        let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
-        runs.values().map(|run| run.done.clone()).collect()
-    };
-    if dones.is_empty() {
-        return true;
-    }
-    let wait_all = async {
-        for done in &mut dones {
-            let _ = done.wait_for(|finished| *finished).await;
-        }
-    };
-    tokio::time::timeout(timeout, wait_all).await.is_ok()
+/// 进程是否已进入优雅退出流程（退出期间拒绝注册新运行）。
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// 标记进入优雅退出并返回当前是否有活动运行。
+pub fn begin_shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
 }
 
-/// 取消所有活动运行（进程优雅退出时调用），返回触发取消的运行数量。
-pub fn cancel_all_active_runs() -> usize {
+/// 是否正在优雅退出。
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
+
+/// 指定会话当前是否存在活动运行。
+pub fn has_active_run(session_id: &str) -> bool {
     let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
-    let mut count = 0;
+    runs.contains_key(session_id)
+}
+
+/// 等待当前所有活动运行收尾（最多 `timeout`）；无活动运行或全部退出返回 true。
+/// 退出期间已拒绝新运行；循环再检查一次以覆盖取消瞬间注册的运行。
+pub async fn wait_for_all_active_runs(timeout: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let mut dones: Vec<tokio::sync::watch::Receiver<bool>> = {
+            let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+            runs.values().map(|run| run.done.clone()).collect()
+        };
+        if dones.is_empty() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let wait_all = async {
+            for done in &mut dones {
+                let _ = done.wait_for(|finished| *finished).await;
+            }
+        };
+        if tokio::time::timeout(remaining, wait_all).await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// 取消所有活动运行（进程优雅退出时调用），返回当前活动运行数量（含已取消尚未退出的）。
+pub fn cancel_all_active_runs() -> usize {
+    begin_shutdown();
+    let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+    let total = runs.len();
     for run in runs.values() {
         if !run.cancelled.load(Ordering::SeqCst) {
             run.cancelled.store(true, Ordering::SeqCst);
             let _ = run.cancel.send(true);
-            count += 1;
         }
     }
-    count
+    total
 }
 
 /// 等待指定会话当前运行结束（最多等待 `timeout`）；没有活动运行或已结束时返回 true。

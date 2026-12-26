@@ -39,6 +39,16 @@ pub struct PreviewStatus {
     pub updated_at: String,
 }
 
+/// 构造失败状态（供路由层在读取会话文件失败等场景复用）。
+pub fn failed_status(
+    session_id: &str,
+    runtime: Runtime,
+    error: String,
+    log: String,
+) -> PreviewStatus {
+    PreviewStatus::failed(session_id, runtime_label(runtime), error, log)
+}
+
 impl PreviewStatus {
     pub fn idle(session_id: &str) -> Self {
         Self {
@@ -160,6 +170,11 @@ fn read_meta(config: &Config, session_id: &str) -> Option<PreviewStatus> {
     let path = safe_fs::canonical_within(&boundary, &meta_path(config, session_id))?;
     let text = safe_fs::read_to_string_no_follow(&path).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// 将预览状态写入磁盘元数据（供路由层后台任务在异常分支复用）。
+pub fn persist_status(config: &Config, session_id: &str, status: &PreviewStatus) {
+    write_meta(config, session_id, status);
 }
 
 fn finish(config: &Config, session_id: &str, status: PreviewStatus) -> PreviewStatus {

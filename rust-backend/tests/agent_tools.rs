@@ -665,4 +665,49 @@ async fn edit_file_tool_replaces_unique_snippet_and_records_version() {
     .await;
     assert!(!ambiguous.ok);
     assert!(ambiguous.output.contains("出现了"));
+
+    // replace_all 替换全部匹配；同值与缺失文件返回明确错误。
+    let replace_all = multiagent_backend::agent_tools::execute(
+        &t.pool,
+        &test_config(),
+        Runtime::Simulated,
+        &sid,
+        "lead",
+        None,
+        "edit_file",
+        &json!({
+            "path": "scripts/main.py",
+            "old_string": "    return ",
+            "new_string": "    return  ",
+            "replace_all": true
+        }),
+    )
+    .await;
+    assert!(replace_all.ok, "replace_all failed: {}", replace_all.output);
+    assert!(replace_all.output.contains("替换 2 处"));
+    let same = multiagent_backend::agent_tools::execute(
+        &t.pool,
+        &test_config(),
+        Runtime::Simulated,
+        &sid,
+        "lead",
+        None,
+        "edit_file",
+        &json!({ "path": "scripts/main.py", "old_string": "x", "new_string": "x" }),
+    )
+    .await;
+    assert!(!same.ok);
+    let missing = multiagent_backend::agent_tools::execute(
+        &t.pool,
+        &test_config(),
+        Runtime::Simulated,
+        &sid,
+        "lead",
+        None,
+        "edit_file",
+        &json!({ "path": "scripts/missing.py", "old_string": "x", "new_string": "y" }),
+    )
+    .await;
+    assert!(!missing.ok);
+    assert!(missing.output.contains("文件不存在"));
 }

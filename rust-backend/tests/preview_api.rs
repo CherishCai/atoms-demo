@@ -87,6 +87,27 @@ fn req_post(uri: &str) -> Request<Body> {
         .expect("build post request")
 }
 
+async fn post_preview_and_wait(app: &axum::Router, path: &str) -> (StatusCode, axum::body::Bytes) {
+    let (status, _, body) = send(app, req_post(path)).await;
+    if status != StatusCode::OK {
+        return (status, body);
+    }
+    if status_of(&body)["status"] != "building" {
+        return (status, body);
+    }
+    for _ in 0..2000 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let (s, _, b) = send(app, req_get(path)).await;
+        if s != StatusCode::OK {
+            return (s, b);
+        }
+        if status_of(&b)["status"] != "building" {
+            return (StatusCode::OK, b);
+        }
+    }
+    panic!("preview build did not finish");
+}
+
 fn status_of(body: &axum::body::Bytes) -> Value {
     parse_json(body)
 }
@@ -121,7 +142,8 @@ async fn static_html_preview_builds_serves_and_cleans_up() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // 构建静态预览（非根 index.html 入口，会自动重定向到实际入口路径）。
-    let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    let (status, body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let preview = status_of(&body);
     assert_eq!(preview["status"], "ready");
@@ -222,7 +244,8 @@ async fn static_html_preview_builds_serves_and_cleans_up() {
         .execute(&t.pool)
         .await
         .expect("update file content");
-    let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    let (status, body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(status_of(&body)["status"], "ready");
     let (_, _, body) = send(
@@ -269,7 +292,8 @@ async fn root_index_html_serves_at_preview_root_and_assets() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
 
-    let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    let (status, body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let preview = status_of(&body);
     assert_eq!(preview["status"], "ready");
@@ -294,7 +318,8 @@ async fn react_component_in_simulated_runtime_reports_actionable_failure() {
     )
     .await;
 
-    let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    let (status, body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
     assert_eq!(status, StatusCode::OK);
     let preview = status_of(&body);
     assert_eq!(preview["status"], "failed");
@@ -350,7 +375,8 @@ async fn project_preview_in_simulated_runtime_explains_missing_container_and_del
         );
     }
 
-    let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    let (status, body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
     assert_eq!(status, StatusCode::OK);
     let preview = status_of(&body);
     assert_eq!(preview["status"], "failed");
@@ -379,7 +405,8 @@ async fn session_without_previewable_files_fails_with_clear_reason() {
     let (t, workdir) = app_with_workdir("none").await;
     let sid = create_session_with_file(&t.app, "scripts/main.py", "print('hello')").await;
 
-    let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    let (status, body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
     assert_eq!(status, StatusCode::OK);
     let preview = status_of(&body);
     assert_eq!(preview["status"], "failed");
@@ -405,7 +432,8 @@ async fn preview_rejects_symlinks_escaping_session_dir() {
 
     let (t, workdir) = app_with_workdir("symlink").await;
     let sid = create_session_with_file(&t.app, "web/index.html", "<h1>ok</h1>").await;
-    let (status, _, _) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    let (status, _body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
     assert_eq!(status, StatusCode::OK);
 
     let outside = std::env::temp_dir().join(format!(
@@ -445,7 +473,8 @@ async fn preview_rejects_symlinks_escaping_session_dir() {
     // 3) `.preview` 目录被替换为符号链接：重新构建会移除链接并重建真实目录，不向外部目录写入。
     fs::remove_dir_all(&session_preview).unwrap();
     symlink(&outside, &session_preview).unwrap();
-    let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    let (status, body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(status_of(&body)["status"], "ready");
     assert!(
@@ -467,4 +496,48 @@ async fn preview_rejects_symlinks_escaping_session_dir() {
 
     let _ = fs::remove_dir_all(&workdir);
     let _ = fs::remove_dir_all(&outside);
+}
+
+#[tokio::test]
+async fn concurrent_preview_start_returns_conflict_while_session_lock_is_held() {
+    use multiagent_backend::sandbox::Runtime;
+    use multiagent_backend::state::AppState;
+
+    let dir = std::env::temp_dir().join(format!(
+        "atoms-preview-lock-{}",
+        multiagent_backend::repo::new_id("t")
+    ));
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.sandbox_workdir = dir.to_string_lossy().to_string();
+    // 使用非模拟运行时以启用会话锁；静态 HTML 预览不依赖真实容器。
+    let state = AppState::new(pool.clone(), config, None, Runtime::Podman);
+    let app = build_app(state);
+    let sid = create_session_with_file(&app, "web/index.html", "<h1>lock</h1>").await;
+
+    let held = multiagent_backend::sandbox::acquire_session_lock(&sid).await;
+    let (status, _, body) = send(&app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_of(&body)["status"], "building");
+
+    let (status, _, _) = send(&app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = send(&app, req_delete(&format!("/api/sessions/{sid}"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    drop(held);
+    let mut ready = false;
+    for _ in 0..200 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let (_, _, body) = send(&app, req_get(&format!("/api/sessions/{sid}/preview"))).await;
+        if status_of(&body)["status"] == "ready" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(
+        ready,
+        "preview should finish ready after session lock is released"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

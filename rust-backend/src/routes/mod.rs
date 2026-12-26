@@ -244,13 +244,24 @@ async fn agui_stream_session(
 ///
 /// 响应先重放当前运行已产生的全部事件，再持续推送后续事件，直到运行结束；连接断开不会取消后台运行。
 /// 没有活动运行时返回 204，前端据此回退到快照状态。
+#[derive(serde::Deserialize)]
+struct AttachQuery {
+    /// 上次已收到的绝对事件游标（下一条期望序号）；缺省从重放窗口起点开始。
+    after: Option<u64>,
+    /// 游标所属的运行 id；与当前活动运行不一致时忽略 after，从头重放。
+    run: Option<String>,
+}
+
 async fn agui_attach_session(
     State(st): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<AttachQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
-    let Some((events, run_id)) = orchestrator::attach_session_events(&id) else {
+    let Some((events, run_id)) =
+        orchestrator::attach_session_events(&id, q.after, q.run.as_deref())
+    else {
         return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
     };
     let accept = headers
@@ -264,7 +275,7 @@ async fn agui_attach_session(
         .stream(agui_stream))
 }
 
-/// `POST /api/sessions/{id}/interrupt`：取消正在运行的协作并立即回收会话状态（idle / 清理流式中间态）。
+/// `POST /api/sessions/{id}/interrupt`：取消正在运行的协作，等待 worker 退出并回收会话状态（idle / 清理流式中间态）。
 async fn interrupt_session(
     State(st): State<AppState>,
     Path(id): Path<String>,
@@ -272,10 +283,14 @@ async fn interrupt_session(
     let _ = repo::get_session(&st.pool, &id).await?;
     let signalled = orchestrator::request_cancel(&id);
     if signalled {
-        // 等待旧 worker 退出（最多 2 秒），避免其继续写库与后续新运行重叠。
-        let _ = orchestrator::wait_for_run_exit(&id, Duration::from_secs(2)).await;
+        // 等待旧 worker 响应取消并退出（最多 5 秒）；worker 取消分支会自行回收状态，路由不再重复回收以免误伤新运行。
+        if !orchestrator::wait_for_run_exit(&id, Duration::from_secs(5)).await {
+            tracing::warn!("会话 {id} 的运行尚未在 5 秒内退出，等待其自行收尾");
+        }
+    } else if !orchestrator::has_active_run(&id) {
+        // 没有活动运行但会话可能残留在 running（例如上次异常退出）：仅在没有新运行并发注册时兜底回收。
+        orchestrator::recover_after_failure(&st.pool, &id).await;
     }
-    orchestrator::recover_after_failure(&st.pool, &id).await;
     tracing::info!("会话 {id} 已请求中断（active_run={signalled}）");
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -394,10 +409,36 @@ async fn delete_project(
     let sessions = repo::list_sessions(&st.pool, Some(&id))
         .await
         .unwrap_or_default();
+    if let Ok(map) = st.previews.lock()
+        && sessions.iter().any(|session| {
+            map.get(&session.id)
+                .map(|p| p.status == "building")
+                .unwrap_or(false)
+        })
+    {
+        return Err(AppError::Conflict(
+            "项目内有会话正在构建预览，请稍后重试".into(),
+        ));
+    }
     for session in &sessions {
-        if orchestrator::request_cancel(&session.id) {
-            let _ = orchestrator::wait_for_run_exit(&session.id, Duration::from_secs(2)).await;
+        if orchestrator::request_cancel(&session.id)
+            && !orchestrator::wait_for_run_exit(&session.id, Duration::from_secs(5)).await
+        {
+            return Err(AppError::Conflict(
+                "项目内有协作运行正在停止，请稍后重试".into(),
+            ));
         }
+    }
+    let mut session_guards = Vec::new();
+    for session in &sessions {
+        let Some(guard) =
+            sandbox::try_acquire_session_lock(&session.id, Duration::from_secs(2)).await
+        else {
+            return Err(AppError::Conflict(
+                "项目内有会话正在执行命令或预览构建，请稍后重试".into(),
+            ));
+        };
+        session_guards.push(guard);
     }
     repo::delete_project(&st.pool, &id).await?;
     for session in sessions {
@@ -461,9 +502,27 @@ async fn delete_session(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
-    if orchestrator::request_cancel(&id) {
-        let _ = orchestrator::wait_for_run_exit(&id, Duration::from_secs(2)).await;
+    if let Ok(map) = st.previews.lock()
+        && map
+            .get(&id)
+            .map(|p| p.status == "building")
+            .unwrap_or(false)
+    {
+        return Err(AppError::Conflict("preview is still building".into()));
     }
+    if orchestrator::request_cancel(&id)
+        && !orchestrator::wait_for_run_exit(&id, Duration::from_secs(5)).await
+    {
+        return Err(AppError::Conflict(
+            "会话仍在停止协作运行，请稍后重试".into(),
+        ));
+    }
+    let Some(_session_guard) = sandbox::try_acquire_session_lock(&id, Duration::from_secs(2)).await
+    else {
+        return Err(AppError::Conflict(
+            "会话正在执行命令或预览构建，请稍后重试".into(),
+        ));
+    };
     repo::delete_session(&st.pool, &id).await?;
     // run_records 随会话 ON DELETE CASCADE 清理，这里回收对应的会话容器、宿主机沙箱 / 预览目录与内存态。
     sandbox::remove_container(st.runtime, &id).await;
@@ -722,11 +781,15 @@ async fn runtime_config(State(st): State<AppState>, headers: axum::http::HeaderM
 }
 
 async fn health(State(st): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
-    // 深健康检查：不仅返回服务元信息，还探测一次 SQLite 连通性。
-    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
-        .fetch_one(&st.pool)
-        .await
-        .is_ok();
+    // 深健康检查：带超时执行 SQLite 文件完整性快速检查（PRAGMA quick_check），避免仅验证连接可用。
+    let db_ok = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sqlx::query_scalar::<_, String>("PRAGMA quick_check").fetch_one(&st.pool),
+        )
+        .await,
+        Ok(Ok(check)) if check == "ok"
+    );
     let status = if db_ok { "ok" } else { "degraded" };
     let code = if db_ok {
         axum::http::StatusCode::OK
@@ -805,6 +868,11 @@ async fn run_session_artifact(
         .map(|f| (f.path.clone(), f.content.clone()))
         .collect();
     let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
+    let session_guard = if st.runtime == sandbox::Runtime::Simulated {
+        None
+    } else {
+        Some(sandbox::acquire_session_lock(&id).await)
+    };
     let container =
         match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
             Ok(c) => c,
@@ -841,6 +909,7 @@ async fn run_session_artifact(
     // 执行与落库放到独立后台任务中：SSE 客户端断开只丢弃输出订阅，`run_records` 仍会正常收尾。
     let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel::<axum::response::sse::Event>(128);
     tokio::spawn(async move {
+        let _session_guard = session_guard;
         let _ = sse_tx
             .send(agui_custom("run_started", json!({ "run": run.clone() })))
             .await;
@@ -924,6 +993,11 @@ async fn terminal_command(
         .map(|f| (f.path.clone(), f.content.clone()))
         .collect();
     let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
+    let session_guard = if st.runtime == sandbox::Runtime::Simulated {
+        None
+    } else {
+        Some(sandbox::acquire_session_lock(&id).await)
+    };
     let container =
         match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
             Ok(c) => c,
@@ -948,6 +1022,8 @@ async fn terminal_command(
         let sid = session_id.clone();
         let command2 = cmd.clone();
         let exec_task = tokio::spawn(async move {
+            // 锁跟随实际执行任务：即使 SSE 客户端断开也保持到命令结束，避免并发重建容器。
+            let _session_guard = session_guard;
             sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, "terminal", &command2, "terminal", tx).await
         });
         while let Some(ev) = rx.recv().await {
@@ -1015,7 +1091,8 @@ impl Drop for PreviewBuildGuard {
     }
 }
 
-/// `POST /api/sessions/{id}/preview`：构建预览并同步返回最终状态（失败时 `status=failed` 且带日志）。
+/// `POST /api/sessions/{id}/preview`：原子占位 `building` 并启动后台构建任务，立即返回 building 状态；
+/// 前端通过 `GET /api/sessions/{id}/preview` 轮询直至 `ready` / `failed`。
 ///
 /// React 场景会以启用默认网络的容器执行 `npm install && npm run build`；
 /// 静态 HTML 场景直接复制文件到宿主机预览目录，不依赖容器。
@@ -1023,6 +1100,94 @@ async fn start_preview(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PreviewStatus>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    // 原子检查并占位 building：并发预览请求立即得到 409，不会阻塞等待锁或重复构建。
+    {
+        let mut map = st
+            .previews
+            .lock()
+            .map_err(|_| AppError::internal("preview state poisoned"))?;
+        if map
+            .get(&id)
+            .map(|p| p.status == "building")
+            .unwrap_or(false)
+        {
+            return Err(AppError::Conflict("preview is already building".into()));
+        }
+        map.insert(id.clone(), PreviewStatus::building(&id, st.runtime));
+    }
+    let guard = PreviewBuildGuard {
+        previews: st.previews.clone(),
+        session_id: id.clone(),
+        armed: true,
+    };
+    let pool = st.pool.clone();
+    let config = st.config.clone();
+    let runtime = st.runtime;
+    let previews = st.previews.clone();
+    let session_id = id.clone();
+    tokio::spawn(async move {
+        // 整体移入 guard，保证任务结束（含 panic）时才由 Drop 回收 building 占位。
+        let mut guard = guard;
+        // 与同会话运行 / 终端互斥，避免彼此重建容器（模拟运行时无容器，无需等待）。
+        let _session_guard = if runtime == sandbox::Runtime::Simulated {
+            None
+        } else {
+            Some(sandbox::acquire_session_lock(&session_id).await)
+        };
+        // 任务真正开始前复核会话仍存在，避免删除会话与排队构建竞态时重建孤儿目录。
+        if repo::get_session(&pool, &session_id).await.is_err() {
+            if let Ok(mut map) = previews.lock() {
+                map.remove(&session_id);
+            }
+            guard.armed = false;
+            return;
+        }
+        let files = match repo::list_files(&pool, &session_id).await {
+            Ok(files) => files,
+            Err(err) => {
+                let status = preview::failed_status(
+                    &session_id,
+                    runtime,
+                    format!("读取会话文件失败：{err}"),
+                    String::new(),
+                );
+                preview::persist_status(&config, &session_id, &status);
+                if let Ok(mut map) = previews.lock() {
+                    map.insert(session_id.clone(), status);
+                    guard.armed = false;
+                }
+                return;
+            }
+        };
+        let mounted: Vec<(String, String)> = files
+            .iter()
+            .map(|f| (f.path.clone(), f.content.clone()))
+            .collect();
+        let image = sandbox::resolve_session_image(&pool, &config, &session_id).await;
+        let status = preview::build_preview(&config, runtime, &session_id, &mounted, &image).await;
+        // 构建期间会话被删除时清理产物并丢弃结果，不再写入已删会话的预览状态。
+        if repo::get_session(&pool, &session_id).await.is_err() {
+            sandbox::remove_session_workdir(&config, &session_id);
+            if let Ok(mut map) = previews.lock() {
+                map.remove(&session_id);
+            }
+            guard.armed = false;
+            return;
+        }
+        if let Ok(mut map) = previews.lock() {
+            map.insert(session_id.clone(), status);
+            guard.armed = false;
+        }
+    });
+    Ok(Json(PreviewStatus::building(&id, st.runtime)))
+}
+
+/// `DELETE /api/sessions/{id}/preview`：清理预览产物与状态（不删除会话文件与容器）。
+async fn delete_preview(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
     {
         let map = st
@@ -1034,37 +1199,15 @@ async fn start_preview(
             .map(|p| p.status == "building")
             .unwrap_or(false)
         {
-            return Err(AppError::Conflict("preview is already building".into()));
+            return Err(AppError::Conflict("preview is still building".into()));
         }
     }
-    if let Ok(mut map) = st.previews.lock() {
-        map.insert(id.clone(), PreviewStatus::building(&id, st.runtime));
-    }
-    let mut guard = PreviewBuildGuard {
-        previews: st.previews.clone(),
-        session_id: id.clone(),
-        armed: true,
+    let Some(_session_guard) = sandbox::try_acquire_session_lock(&id, Duration::from_secs(2)).await
+    else {
+        return Err(AppError::Conflict(
+            "会话正在执行命令或预览构建，请稍后重试".into(),
+        ));
     };
-    let files = repo::list_files(&st.pool, &id).await?;
-    let mounted: Vec<(String, String)> = files
-        .iter()
-        .map(|f| (f.path.clone(), f.content.clone()))
-        .collect();
-    let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
-    let status = preview::build_preview(&st.config, st.runtime, &id, &mounted, &image).await;
-    if let Ok(mut map) = st.previews.lock() {
-        map.insert(id.clone(), status.clone());
-    }
-    guard.armed = false;
-    Ok(Json(status))
-}
-
-/// `DELETE /api/sessions/{id}/preview`：清理预览产物与状态（不删除会话文件与容器）。
-async fn delete_preview(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<axum::http::StatusCode, AppError> {
-    let _ = repo::get_session(&st.pool, &id).await?;
     {
         let map = st
             .previews

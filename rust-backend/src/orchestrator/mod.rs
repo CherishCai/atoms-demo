@@ -12,8 +12,8 @@ use hub::{EventHub, wait_cancel};
 #[cfg(test)]
 use hub::{MAX_HUB_EVENTS, subscribe_hub};
 pub use hub::{
-    RunAlreadyActive, attach_session_events, cancel_all_active_runs, request_cancel,
-    wait_for_all_active_runs, wait_for_run_exit,
+    RunAlreadyActive, attach_session_events, cancel_all_active_runs, has_active_run,
+    request_cancel, wait_for_all_active_runs, wait_for_run_exit,
 };
 pub use run::{
     recover_after_failure, recover_stale_running_sessions, run_session_events, run_session_stream,
@@ -700,6 +700,9 @@ impl RunContext {
         adapt_tool_specs(&mut specs, plans);
         let mut calls: Vec<serde_json::Value> = Vec::new();
         for spec in specs {
+            if self.is_cancelled() {
+                return;
+            }
             let slot = calls.len();
             let mut tool = serde_json::json!({
                 "id": new_id("tool"),
@@ -725,6 +728,25 @@ impl RunContext {
             })
             .await;
             self.pause(14).await;
+            if self.is_cancelled() {
+                tool["status"] = serde_json::json!("error");
+                tool["output"] = serde_json::json!("已取消");
+                tool["finished_at"] = serde_json::json!(now_iso());
+                calls[slot] = tool.clone();
+                let _ = repo::save_message_tools(
+                    &self.pool,
+                    message_id,
+                    &serde_json::Value::Array(calls.clone()),
+                )
+                .await;
+                self.record_tool_segment(message_id, &tool).await;
+                self.emit(EngineEvent::ToolUpdate {
+                    message_id: message_id.to_string(),
+                    tool,
+                })
+                .await;
+                return;
+            }
             tool["status"] = serde_json::json!("done");
             tool["output"] = serde_json::json!(spec.output);
             tool["finished_at"] = serde_json::json!(now_iso());
@@ -1201,7 +1223,14 @@ impl RunContext {
         let mut acc = String::new();
         let mut chunk_step = 0usize;
         loop {
-            let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+            let next = tokio::select! {
+                res = tokio::time::timeout_at(deadline, stream.next()) => Some(res),
+                _ = wait_cancel(&mut cancel) => None,
+            };
+            let Some(next) = next else {
+                return Err("cancelled".to_string());
+            };
+            let item = match next {
                 Ok(Some(item)) => item,
                 Ok(None) => break,
                 Err(_) => {
@@ -1391,7 +1420,14 @@ impl RunContext {
                     if self.is_cancelled() {
                         return Ok(acc);
                     }
-                    let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+                    let next = tokio::select! {
+                        res = tokio::time::timeout_at(deadline, stream.next()) => Some(res),
+                        _ = wait_cancel(&mut cancel) => None,
+                    };
+                    let Some(next) = next else {
+                        return Ok(acc);
+                    };
+                    let item = match next {
                         Ok(Some(item)) => item,
                         Ok(None) => break,
                         Err(_) => {
@@ -1711,17 +1747,45 @@ impl RunContext {
                         }
                         }
                     } else if declared {
-                        agent_tools::execute(
-                            &self.pool,
-                            &self.config,
-                            self.runtime,
-                            &self.session_id,
-                            agent_id,
-                            task_id,
-                            &name,
-                            &args,
-                        )
-                        .await
+                        let mut cancel = self.cancel.clone();
+                        tokio::select! {
+                            res = agent_tools::execute(
+                                &self.pool,
+                                &self.config,
+                                self.runtime,
+                                &self.session_id,
+                                agent_id,
+                                task_id,
+                                &name,
+                                &args,
+                            ) => res,
+                            _ = wait_cancel(&mut cancel) => {
+                                if has_card {
+                                    tool["status"] = serde_json::json!("error");
+                                    tool["output"] = serde_json::json!("已取消");
+                                    tool["finished_at"] = serde_json::json!(now_iso());
+                                    if let Some(last) = tools_list.last_mut() {
+                                        *last = tool.clone();
+                                    }
+                                    let active = self
+                                        .ensure_active_message(&mut active_msg, msg, kind)
+                                        .await?;
+                                    let _ = repo::save_message_tools(
+                                        &self.pool,
+                                        &active.id,
+                                        &serde_json::Value::Array(tools_list.clone()),
+                                    )
+                                    .await;
+                                    self.record_tool_segment(&active.id, &tool).await;
+                                    self.emit(EngineEvent::ToolUpdate {
+                                        message_id: active.id.clone(),
+                                        tool,
+                                    })
+                                    .await;
+                                }
+                                return Ok(acc);
+                            }
+                        }
                     } else {
                         agent_tools::ToolResult {
                             ok: false,
@@ -2253,7 +2317,14 @@ impl RunContext {
                     if self.is_cancelled() {
                         return Err("已取消".to_string());
                     }
-                    let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+                    let next = tokio::select! {
+                        res = tokio::time::timeout_at(deadline, stream.next()) => Some(res),
+                        _ = wait_cancel(&mut cancel) => None,
+                    };
+                    let Some(next) = next else {
+                        return Err("已取消".to_string());
+                    };
+                    let item = match next {
                         Ok(Some(item)) => item,
                         Ok(None) => break,
                         Err(_) => return Err(agents::llm_timeout_message()),
@@ -2793,7 +2864,11 @@ async fn execute_run(
         let title_backend = ctx.backend.clone();
         let result = match &title_backend {
             TextBackend::Llm { client, model } => {
-                crate::title::generate_title(&prompt, Some(client), model).await
+                let mut cancel = ctx.cancel.clone();
+                tokio::select! {
+                    res = crate::title::generate_title(&prompt, Some(client), model) => res,
+                    _ = wait_cancel(&mut cancel) => return Ok(()),
+                }
             }
             TextBackend::Mock => crate::title::generate_title(&prompt, None, "").await,
         };
@@ -2884,7 +2959,12 @@ async fn execute_run(
     let plans = match &ctx.backend {
         TextBackend::Llm { client, model } => {
             let fallback = mock::plan_from_prompt(&prompt);
-            match planner::plan_with_llm(client, model, &prompt, &confirmed, fallback).await {
+            let mut cancel = ctx.cancel.clone();
+            let plan_result = tokio::select! {
+                res = planner::plan_with_llm(client, model, &prompt, &confirmed, fallback) => res,
+                _ = wait_cancel(&mut cancel) => return Ok(()),
+            };
+            match plan_result {
                 Ok(plans) => {
                     tracing::info!(
                         "任务计划已由模型生成：{}",
@@ -3290,7 +3370,7 @@ async fn execute_run(
                     Ok(text) => fix_result = text,
                     Err(err) => {
                         if ctx.is_cancelled() {
-                            fix_result = String::new();
+                            return Ok(());
                         } else {
                             tracing::warn!("真实模型修复阶段失败，回退演示文案：{err}");
                             let _ = ctx
@@ -3311,6 +3391,9 @@ async fn execute_run(
                     .stream_stage(&fix_msg, "coder", "fix", Some("normal"), &review_context)
                     .await;
             }
+        }
+        if ctx.is_cancelled() {
+            return Ok(());
         }
         ctx.update_task(fix_idx, "done", Some(fix_result.clone()))
             .await?;
@@ -3354,6 +3437,9 @@ async fn execute_run(
                 &fix_result,
             )
             .await;
+        if ctx.is_cancelled() {
+            return Ok(());
+        }
         ctx.close_assignment(&recheck_assign).await;
         ctx.close_assignment(&review_assign).await;
     } else {
@@ -3604,25 +3690,75 @@ mod tests {
     async fn event_hub_replay_window_is_bounded_and_keeps_streaming() {
         let hub = EventHub::new();
         for _ in 0..(MAX_HUB_EVENTS + 5) {
-            hub.publish(EngineEvent::ReplayComplete);
+            hub.publish(EngineEvent::Warning {
+                message: "bounded".into(),
+            });
         }
         let (replay, next_index, finished, _) = hub.snapshot();
         assert_eq!(replay.len(), MAX_HUB_EVENTS);
         assert_eq!(next_index, (MAX_HUB_EVENTS + 5) as u64);
         assert!(!finished);
 
-        let mut sub = Box::pin(subscribe_hub(hub.clone(), true));
-        for _ in 0..(MAX_HUB_EVENTS + 1) {
-            assert!(sub.next().await.is_some());
+        let mut sub = Box::pin(subscribe_hub(
+            hub.clone(),
+            true,
+            None,
+            Some("run_test".into()),
+        ));
+        let mut replayed = 0usize;
+        let mut last_cursor = 0u64;
+        loop {
+            match sub.next().await.expect("replay event") {
+                EngineEvent::StreamCursor { index, .. } => last_cursor = index,
+                EngineEvent::ReplayComplete => break,
+                _ => replayed += 1,
+            }
         }
+        assert_eq!(replayed, MAX_HUB_EVENTS);
+        assert_eq!(last_cursor, next_index);
+
         hub.publish(EngineEvent::SessionDone {
             session_id: "ses_bounded".into(),
         });
-        let event = sub.next().await.expect("live event after replay");
-        assert!(matches!(event, EngineEvent::SessionDone { .. }));
-        assert!(
-            sub.next().await.is_none(),
-            "stream ends after terminal event"
-        );
+        let mut saw_done = false;
+        while let Some(event) = sub.next().await {
+            match event {
+                EngineEvent::StreamCursor { .. } => {}
+                EngineEvent::SessionDone { .. } => saw_done = true,
+                other => panic!("unexpected live event after replay: {other:?}"),
+            }
+        }
+        assert!(saw_done, "stream should deliver terminal event then end");
+    }
+
+    #[tokio::test]
+    async fn event_hub_resumes_from_after_cursor_without_duplicates() {
+        let hub = EventHub::new();
+        for i in 0..5u64 {
+            hub.publish(EngineEvent::Warning {
+                message: format!("w{i}"),
+            });
+        }
+        let mut sub = Box::pin(subscribe_hub(
+            hub.clone(),
+            true,
+            Some(3),
+            Some("run_test".into()),
+        ));
+        let mut texts = Vec::new();
+        let mut cursors = Vec::new();
+        loop {
+            match sub.next().await.expect("resume event") {
+                EngineEvent::StreamCursor { index, run_id } => {
+                    assert_eq!(run_id, "run_test");
+                    cursors.push(index);
+                }
+                EngineEvent::ReplayComplete => break,
+                EngineEvent::Warning { message } => texts.push(message),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(texts, vec!["w3", "w4"]);
+        assert_eq!(cursors, vec![4, 5]);
     }
 }

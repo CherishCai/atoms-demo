@@ -5,7 +5,9 @@
 //! 特性，且该层没有面向「会话级容器 + 交互式终端」的稳定 API；因此这里直接封装容器运行时 CLI
 //! （优先 podman，回退 docker），保持零新依赖。运行时不可用时回退为「模拟运行」，接口行为一致。
 
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -988,6 +990,32 @@ fn orphan_container_names_for_workdir(
     orphans
 }
 
+fn session_locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 获取会话级互斥锁：同一会话的容器准备、预览构建与运行/终端命令串行执行，避免互相 `rm -f` 重建容器。
+pub async fn acquire_session_lock(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut map = session_locks().lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
+
+/// 在限时内尝试获取会话锁；超时返回 None（用于删除等需要快速失败的操作）。
+pub async fn try_acquire_session_lock(
+    session_id: &str,
+    timeout: Duration,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    tokio::time::timeout(timeout, acquire_session_lock(session_id))
+        .await
+        .ok()
+}
+
 /// 清理会话在宿主机上的沙箱与预览目录（含 `.preview` 与 node_modules）；非法会话 id 直接跳过。
 pub fn remove_session_workdir(config: &Config, session_id: &str) {
     if session_id.is_empty()
@@ -1523,6 +1551,49 @@ mod tests {
         assert!(completed, "pump should drain the whole pipe");
         assert!(acc.chars().count() <= MAX_CAPTURED_OUTPUT_CHARS + 100);
         assert!(acc.contains("上限"));
+    }
+
+    #[tokio::test]
+    async fn session_lock_serializes_same_session_and_allows_other_sessions() {
+        let first = acquire_session_lock("lock_ses_a").await;
+        let other = tokio::time::timeout(
+            Duration::from_millis(80),
+            acquire_session_lock("lock_ses_b"),
+        )
+        .await;
+        assert!(
+            other.is_ok(),
+            "different sessions should not block each other"
+        );
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(80),
+            acquire_session_lock("lock_ses_a"),
+        )
+        .await;
+        assert!(blocked.is_err(), "same session must wait for the held lock");
+        drop(first);
+        let reacquired = tokio::time::timeout(
+            Duration::from_millis(80),
+            acquire_session_lock("lock_ses_a"),
+        )
+        .await;
+        assert!(reacquired.is_ok(), "lock should be available after release");
+    }
+
+    #[tokio::test]
+    async fn try_acquire_session_lock_returns_none_when_held_then_some_after_release() {
+        let guard = acquire_session_lock("lock_try_ses").await;
+        assert!(
+            try_acquire_session_lock("lock_try_ses", Duration::from_millis(30))
+                .await
+                .is_none()
+        );
+        drop(guard);
+        assert!(
+            try_acquire_session_lock("lock_try_ses", Duration::from_millis(30))
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]

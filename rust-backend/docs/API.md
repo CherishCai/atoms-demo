@@ -223,7 +223,7 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/sessions/{id}/preview` | 读取预览状态（`PreviewStatus`）：`status=idle|building|ready|failed`，`kind=react|static`，`entry`、`out_dir`、`log`、`error`、`runtime`、`updated_at` |
-| POST | `/api/sessions/{id}/preview` | 同步构建预览并返回最终 `PreviewStatus`（构建失败返回 200 + `status=failed` 与 `error` / `log`；并发构建返回 `409`） |
+| POST | `/api/sessions/{id}/preview` | 异步启动预览构建：原子占位 `building` 后立即返回 `200` + `status=building`，后台任务完成后通过 GET 查询到 `ready` / `failed`；并发构建返回 `409` |
 | DELETE | `/api/sessions/{id}/preview` | 清理预览产物与状态 → `204`（不删除会话文件与容器；构建进行中返回 `409`） |
 | GET | `/api/sessions/{id}/preview/` | 预览入口（iframe 地址）；静态入口非根 `index.html` 时 `302` 重定向到 `entry` |
 | GET | `/api/sessions/{id}/preview/{*path}` | 托管构建后的静态资源（`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、SPA 无扩展名路由回退入口 HTML、缺失资源 404、拒绝 `..` / 反斜杠路径穿越） |

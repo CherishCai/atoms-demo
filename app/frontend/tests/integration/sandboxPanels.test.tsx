@@ -454,6 +454,36 @@ describe('PreviewPanel', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('polls after POST returns building until the background build is ready', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    let getCalls = 0;
+    const status = (value: string) => ({
+      session_id: 'ses_1',
+      status: value,
+      kind: '',
+      entry: null,
+      log: '',
+      error: null,
+      runtime: 'podman',
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/preview') && init?.method === 'POST') {
+        return new Response(JSON.stringify(status('building')), { status: 200 });
+      }
+      if (url.endsWith('/preview')) {
+        getCalls += 1;
+        return new Response(JSON.stringify(status(getCalls === 1 ? 'idle' : getCalls === 2 ? 'building' : 'ready')), { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    render(<PreviewPanel sessionId="ses_1" onClose={vi.fn()} />);
+    const iframe = await screen.findByTestId('preview-frame', undefined, { timeout: 10_000 });
+    expect(iframe).toHaveAttribute('src', 'http://127.0.0.1:8080/api/sessions/ses_1/preview/');
+    expect(screen.getByTestId('preview-status')).toHaveTextContent('预览就绪');
+  });
+
   it('shows a build failure with retry and can stop a ready preview', async () => {
     const endpoint = 'http://127.0.0.1:8080/api/ag-ui';
     vi.stubEnv('VITE_AGUI_ENDPOINT', endpoint);

@@ -587,6 +587,12 @@ async fn run_command(
     };
     let mounted: Vec<(String, String)> = files.into_iter().map(|f| (f.path, f.content)).collect();
     let image = sandbox::resolve_session_image(pool, config, session_id).await;
+    // 与运行 / 终端 / 预览共享同会话容器锁，避免并发重建容器。
+    let _session_guard = if runtime == Runtime::Simulated {
+        None
+    } else {
+        Some(sandbox::acquire_session_lock(session_id).await)
+    };
     let container =
         match sandbox::ensure_container(config, runtime, session_id, &mounted, &image).await {
             Ok(container) => container,
