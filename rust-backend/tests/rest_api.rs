@@ -3,7 +3,8 @@
 
 mod common;
 
-use axum::http::{Method, StatusCode};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
 use common::*;
 use serde_json::json;
 
@@ -809,4 +810,21 @@ async fn custom_ids_are_validated_and_message_seq_is_unique() {
     .execute(&t.pool)
     .await;
     assert!(dup.is_err(), "同一会话重复 seq 应被唯一索引拒绝");
+}
+
+#[tokio::test]
+async fn cors_defaults_to_same_origin_only() {
+    let t = new_app().await;
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/health")
+        .header("origin", "http://evil.example")
+        .body(Body::empty())
+        .expect("build request");
+    let (status, headers, _) = send(&t.app, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers.get("access-control-allow-origin").is_none(),
+        "default config must not allow cross-origin requests"
+    );
 }

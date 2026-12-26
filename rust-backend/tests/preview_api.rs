@@ -150,7 +150,18 @@ async fn static_html_preview_builds_serves_and_cleans_up() {
     assert_eq!(status, StatusCode::OK);
     assert!(header_str(&headers, "content-type").starts_with("text/html"));
     assert_eq!(header_str(&headers, "cache-control"), "no-store");
-    assert!(String::from_utf8_lossy(&body).contains("静态预览"));
+    assert!(header_str(&headers, "content-security-policy").contains("sandbox allow-scripts"));
+    assert!(header_str(&headers, "content-security-policy").contains("frame-ancestors 'self'"));
+    assert!(
+        header_str(&headers, "access-control-allow-origin").is_empty(),
+        "HTML document should not expose wildcard CORS"
+    );
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("静态预览"));
+    assert!(
+        html.contains("__atoms_preview_storage_shim__"),
+        "preview HTML should inject storage shim for opaque sandbox origin"
+    );
 
     let (status, headers, body) = send(
         &t.app,
@@ -159,6 +170,11 @@ async fn static_html_preview_builds_serves_and_cleans_up() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(header_str(&headers, "content-type").contains("javascript"));
+    assert_eq!(
+        header_str(&headers, "access-control-allow-origin"),
+        "*",
+        "static JS assets need CORS access from opaque preview origin"
+    );
     assert!(String::from_utf8_lossy(&body).contains("preview"));
 
     // 无扩展名的前端路由回退到入口 HTML；缺失的静态资源返回 404。
@@ -380,4 +396,75 @@ async fn session_without_previewable_files_fails_with_clear_reason() {
     assert_eq!(parse_json(&body)["error"]["code"], "not_found");
 
     let _ = fs::remove_dir_all(&workdir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preview_rejects_symlinks_escaping_session_dir() {
+    use std::os::unix::fs::symlink;
+
+    let (t, workdir) = app_with_workdir("symlink").await;
+    let sid = create_session_with_file(&t.app, "web/index.html", "<h1>ok</h1>").await;
+    let (status, _, _) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let outside = std::env::temp_dir().join(format!(
+        "atoms-preview-outside-{}",
+        multiagent_backend::repo::new_id("t")
+    ));
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "TOP_SECRET").unwrap();
+    let session_preview = workdir.join(&sid).join(".preview");
+
+    // 1) 入口文件被替换为指向宿主机外部文件的符号链接：拒绝托管，不泄露内容。
+    let entry = session_preview.join("static/web/index.html");
+    fs::remove_file(&entry).unwrap();
+    symlink(outside.join("secret.txt"), &entry).unwrap();
+    let (status, _, body) = send(
+        &t.app,
+        req_get(&format!("/api/sessions/{sid}/preview/web/index.html")),
+    )
+    .await;
+    assert!(
+        status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND,
+        "unexpected status {status}"
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("TOP_SECRET"));
+
+    // 2) 预览根目录整体被替换为指向宿主机外部目录的符号链接：拒绝托管。
+    fs::remove_dir_all(session_preview.join("static")).unwrap();
+    fs::write(outside.join("index.html"), "<h1>TOP_SECRET_DIR</h1>").unwrap();
+    symlink(&outside, session_preview.join("static")).unwrap();
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/preview/"))).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND,
+        "unexpected status {status}"
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("TOP_SECRET"));
+
+    // 3) `.preview` 目录被替换为符号链接：重新构建会移除链接并重建真实目录，不向外部目录写入。
+    fs::remove_dir_all(&session_preview).unwrap();
+    symlink(&outside, &session_preview).unwrap();
+    let (status, _, body) = send(&t.app, req_post(&format!("/api/sessions/{sid}/preview"))).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(status_of(&body)["status"], "ready");
+    assert!(
+        !fs::symlink_metadata(&session_preview)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        ".preview symlink should be replaced with a real directory"
+    );
+    assert!(!outside.join("web").exists());
+    assert!(!outside.join("static").exists());
+    let (status, _, body) = send(
+        &t.app,
+        req_get(&format!("/api/sessions/{sid}/preview/web/index.html")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("<h1>ok</h1>"));
+
+    let _ = fs::remove_dir_all(&workdir);
+    let _ = fs::remove_dir_all(&outside);
 }

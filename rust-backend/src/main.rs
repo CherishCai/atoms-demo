@@ -96,6 +96,13 @@ async fn main() {
         }
     }
 
+    // 后台清理上次进程遗留 / 已删除会话的孤儿沙箱容器（按 workdir 隔离、限时执行，不阻塞服务启动）。
+    let cleanup_pool = pool.clone();
+    let cleanup_config = config.clone();
+    tokio::spawn(async move {
+        sandbox::cleanup_orphan_containers(&cleanup_pool, &cleanup_config, sandbox_runtime).await;
+    });
+
     match config.frontend_dist_dir() {
         Some(dir) => tracing::info!("前端静态托管已启用：{}", dir.display()),
         None => tracing::info!(

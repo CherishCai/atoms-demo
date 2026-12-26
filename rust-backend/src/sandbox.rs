@@ -210,21 +210,27 @@ pub fn sandbox_rel_path(path: &str) -> String {
     }
 }
 
+/// 单引号 shell 转义：把内部 `'` 写成 `'\''`，避免路径中的引号截断命令。
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// 按文件类型推导默认运行命令（使用容器内完整相对路径，与写入路径保持一致）。
 pub fn default_command_for(path: &str) -> String {
     let rel = sandbox_rel_path(path);
+    let quoted = shell_single_quote(&rel);
     if rel.ends_with(".rs") {
-        format!("rustc --crate-type bin -o /tmp/app '{}' && /tmp/app", rel)
+        format!("rustc --crate-type bin -o /tmp/app {quoted} && /tmp/app")
     } else if rel.ends_with(".py") {
-        format!("python3 '{}'", rel)
+        format!("python3 {quoted}")
     } else if rel.ends_with(".js") || rel.ends_with(".mjs") || rel.ends_with(".cjs") {
-        format!("node '{}'", rel)
+        format!("node {quoted}")
     } else if rel.ends_with(".md") {
-        format!("wc -l '{}' && head -n 20 '{}'", rel, rel)
+        format!("wc -l {quoted} && head -n 20 {quoted}")
     } else if rel.ends_with(".json") {
-        format!("cat '{}' | head -n 40", rel)
+        format!("cat {quoted} | head -n 40")
     } else {
-        format!("ls -la && head -n 30 '{}'", rel)
+        format!("ls -la && head -n 30 {quoted}")
     }
 }
 
@@ -345,13 +351,19 @@ pub fn host_workdir(config: &Config, session_id: &str) -> String {
         .into_owned()
 }
 
-/// 共享 npm 缓存目录的宿主机绝对路径（`SANDBOX_NPM_CACHE_DIR` 留空时禁用共享缓存）。
-pub fn host_npm_cache_dir(config: &Config) -> Option<String> {
+/// 会话级 npm 缓存目录（`SANDBOX_NPM_CACHE_DIR` 作为根目录，按会话隔离挂载为容器内 `/npm-cache`，留空时禁用）。
+/// 按会话隔离可避免跨会话污染同一份可写缓存。
+pub fn host_npm_cache_dir(config: &Config, session_id: &str) -> Option<String> {
     let raw = config.sandbox_npm_cache_dir.trim();
     if raw.is_empty() {
         None
     } else {
-        Some(absolute_host_path(raw).to_string_lossy().into_owned())
+        Some(
+            absolute_host_path(raw)
+                .join(session_id)
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 
@@ -489,15 +501,14 @@ async fn ensure_container_with_image(
     let bin = runtime.as_str();
     let name = container_name(session_id);
     let host_dir = host_workdir(config, session_id);
-    std::fs::create_dir_all(&host_dir).map_err(|e| format!("创建沙箱目录失败: {e}"))?;
-    // 把会话产物写入宿主机挂载目录（保留原始相对路径与中文文件名，避免不同目录下的同名文件互相覆盖）。
+    let host_root = std::path::PathBuf::from(&host_dir);
+    std::fs::create_dir_all(&host_root).map_err(|e| format!("创建沙箱目录失败: {e}"))?;
+    // 把会话产物写入宿主机挂载目录（保留原始相对路径与中文文件名，避免不同目录下的同名文件互相覆盖）；
+    // 使用安全写入拒绝通过符号链接写到宿主机其他位置。
     for (path, content) in files {
         let rel = sandbox_rel_path(path);
-        let target = format!("{host_dir}/{rel}");
-        if let Some(parent) = std::path::Path::new(&target).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&target, content);
+        crate::safe_fs::write_file_under(&host_root, &host_root, &rel, content.as_bytes())
+            .map_err(|e| format!("写入会话产物失败: {e}"))?;
     }
     // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存是否与当前配置一致。
     let network_mode = if network_enabled {
@@ -505,7 +516,7 @@ async fn ensure_container_with_image(
     } else {
         network_mode_label(config)
     };
-    let npm_cache_dir = host_npm_cache_dir(config);
+    let npm_cache_dir = host_npm_cache_dir(config, session_id);
     if let Some(dir) = npm_cache_dir.as_deref() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建共享 npm 缓存目录失败: {e}"))?;
     }
@@ -548,6 +559,10 @@ async fn ensure_container_with_image(
     let image_label = format!("atoms.image={image}");
     let network_label = format!("atoms.network={network_mode}");
     let cache_label = format!("atoms.npm_cache={cache_label_value}");
+    let workdir_label_value = absolute_host_path(&config.sandbox_workdir)
+        .to_string_lossy()
+        .into_owned();
+    let workdir_label = format!("atoms.workdir={workdir_label_value}");
     let mut args: Vec<&str> = vec![
         "run",
         "-d",
@@ -563,6 +578,12 @@ async fn ensure_container_with_image(
         config.sandbox_cpus.as_str(),
         "--pids-limit",
         "256",
+        "--cap-drop=ALL",
+        // 保留最小文件权限能力：Linux rootful 且后端以非 root 用户运行时，容器 root 需越过绑定挂载目录的
+        // 宿主属主权限才能写入 /workspace 与 npm 缓存；其余能力（NET_RAW / SYS_ADMIN / SETUID 等）保持丢弃。
+        "--cap-add=DAC_OVERRIDE",
+        "--cap-add=FOWNER",
+        "--security-opt=no-new-privileges",
     ];
     if let Some(cache_mount) = cache_mount.as_deref() {
         args.extend(["-v", cache_mount, "--env", "NPM_CONFIG_CACHE=/npm-cache"]);
@@ -579,6 +600,8 @@ async fn ensure_container_with_image(
         network_label.as_str(),
         "--label",
         cache_label.as_str(),
+        "--label",
+        workdir_label.as_str(),
         image,
         "sleep",
         "infinity",
@@ -807,6 +830,92 @@ pub async fn remove_container(runtime: Runtime, session_id: &str) {
         .await;
 }
 
+/// 启动时清理会话已不存在的孤儿沙箱容器（进程崩溃 / 删除会话时未回收），返回清理数量。
+///
+/// 只处理带 `atoms.workdir=<当前 SANDBOX_WORKDIR 根目录>` 标签的容器，避免多个后端实例 / 不同数据库共用
+/// 同一容器运行时配置时误删其他实例的容器；所有容器运行时命令都带超时，且由调用方放到后台执行，不阻塞启动。
+pub async fn cleanup_orphan_containers(
+    pool: &sqlx::SqlitePool,
+    config: &Config,
+    runtime: Runtime,
+) -> usize {
+    if runtime == Runtime::Simulated {
+        return 0;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(runtime.as_str())
+            .args([
+                "ps",
+                "-a",
+                "--filter",
+                "label=atoms.sandbox=1",
+                "--format",
+                "{{.Names}}\t{{.Labels}}",
+            ])
+            .output(),
+    )
+    .await;
+    let output = match output {
+        Ok(Ok(out)) if out.status.success() => out,
+        _ => return 0,
+    };
+    // 先列出容器再查询会话：若在两步之间新建了会话，其容器不会出现在上面的列表里，不会被误删。
+    let Ok(sessions) = crate::repo::list_sessions(pool, None).await else {
+        return 0;
+    };
+    let known: Vec<String> = sessions.iter().map(|s| container_name(&s.id)).collect();
+    let workdir = absolute_host_path(&config.sandbox_workdir)
+        .to_string_lossy()
+        .into_owned();
+    let names = orphan_container_names_for_workdir(
+        &String::from_utf8_lossy(&output.stdout),
+        &workdir,
+        &known,
+    );
+    let mut removed = 0;
+    for name in names {
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            Command::new(runtime.as_str())
+                .args(["rm", "-f", name.as_str()])
+                .output(),
+        )
+        .await;
+        match result {
+            Ok(Ok(out)) if out.status.success() => removed += 1,
+            _ => tracing::warn!("清理孤儿沙箱容器失败或超时：{name}"),
+        }
+    }
+    if removed > 0 {
+        tracing::warn!("已清理 {removed} 个失联会话的孤儿沙箱容器");
+    }
+    removed
+}
+
+/// 从 `ps --format "{{.Names}}\t{{.Labels}}"` 输出中挑出属于当前 workdir、且会话已不存在的容器名。
+fn orphan_container_names_for_workdir(
+    ps_output: &str,
+    workdir: &str,
+    known: &[String],
+) -> Vec<String> {
+    let expected = format!("atoms.workdir={workdir}");
+    let mut orphans = Vec::new();
+    for line in ps_output.lines() {
+        let Some((name, labels)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || known.iter().any(|k| k == name) {
+            continue;
+        }
+        if labels.split(',').any(|label| label.trim() == expected) {
+            orphans.push(name.to_string());
+        }
+    }
+    orphans
+}
+
 /// 清理会话在宿主机上的沙箱与预览目录（含 `.preview` 与 node_modules）；非法会话 id 直接跳过。
 pub fn remove_session_workdir(config: &Config, session_id: &str) {
     if session_id.is_empty()
@@ -817,7 +926,12 @@ pub fn remove_session_workdir(config: &Config, session_id: &str) {
     {
         return;
     }
-    let _ = std::fs::remove_dir_all(host_workdir(config, session_id));
+    let target = std::path::PathBuf::from(host_workdir(config, session_id));
+    let _ = crate::safe_fs::remove_entry_no_follow(&target);
+    // 同步清理会话级 npm 缓存目录，避免长期运行后缓存目录累积。
+    if let Some(cache_dir) = host_npm_cache_dir(config, session_id) {
+        let _ = crate::safe_fs::remove_entry_no_follow(std::path::Path::new(&cache_dir));
+    }
 }
 
 #[cfg(test)]
@@ -1070,17 +1184,72 @@ mod tests {
     }
 
     #[test]
-    fn host_npm_cache_dir_is_shared_absolute_and_optional() {
-        let explicit = config_from(&[("SANDBOX_NPM_CACHE_DIR", "/tmp/atoms-shared-npm-cache/")]);
+    fn host_npm_cache_dir_is_per_session_absolute_and_optional() {
+        let explicit = config_from(&[("SANDBOX_NPM_CACHE_DIR", "/tmp/atoms-npm-cache-root/")]);
         assert_eq!(
-            host_npm_cache_dir(&explicit).as_deref(),
-            Some("/tmp/atoms-shared-npm-cache")
+            host_npm_cache_dir(&explicit, "ses_a").as_deref(),
+            Some("/tmp/atoms-npm-cache-root/ses_a")
+        );
+        assert_ne!(
+            host_npm_cache_dir(&explicit, "ses_a"),
+            host_npm_cache_dir(&explicit, "ses_b")
         );
         let disabled = config_from(&[("SANDBOX_NPM_CACHE_DIR", "   ")]);
-        assert_eq!(host_npm_cache_dir(&disabled), None);
-        let default = host_npm_cache_dir(&config_from(&[])).expect("default cache dir");
+        assert_eq!(host_npm_cache_dir(&disabled, "ses_a"), None);
+        let default = host_npm_cache_dir(&config_from(&[]), "ses_a").expect("default cache dir");
         assert!(std::path::Path::new(&default).is_absolute());
-        assert!(default.ends_with("data/npm-cache"));
+        assert!(default.ends_with("data/npm-cache/ses_a"));
+    }
+
+    #[test]
+    fn default_command_for_escapes_single_quotes_in_path() {
+        assert_eq!(
+            default_command_for("app/it's.py"),
+            "python3 'app/it'\\''s.py'"
+        );
+        assert_eq!(
+            default_command_for("x'; touch_pwn; echo '.py"),
+            "python3 'x'\\''; touch_pwn; echo '\\''.py'"
+        );
+    }
+
+    #[test]
+    fn orphan_container_names_only_returns_matching_workdir_unknown_containers() {
+        let ps = concat!(
+            "atoms-sbx-seskeep\tatoms.sandbox=1,atoms.workdir=/data/sandboxes\n",
+            "atoms-sbx-sesgone\tatoms.sandbox=1,atoms.workdir=/data/sandboxes\n",
+            "atoms-sbx-otherdb\tatoms.sandbox=1,atoms.workdir=/other/workdir\n",
+            "atoms-sbx-legacy\tatoms.sandbox=1\n",
+            "malformed-line-without-tab\n"
+        );
+        let known = vec!["atoms-sbx-seskeep".to_string()];
+        assert_eq!(
+            orphan_container_names_for_workdir(ps, "/data/sandboxes", &known),
+            vec!["atoms-sbx-sesgone".to_string()]
+        );
+    }
+
+    #[test]
+    fn remove_session_workdir_cleans_workdir_and_session_npm_cache() {
+        let base = std::env::temp_dir().join(format!("atoms-rm-{}", crate::repo::new_id("t")));
+        let workdir = base.join("sandboxes");
+        let cache = base.join("npm-cache");
+        let cfg = config_from(&[
+            ("SANDBOX_WORKDIR", workdir.to_str().unwrap()),
+            ("SANDBOX_NPM_CACHE_DIR", cache.to_str().unwrap()),
+        ]);
+        for sid in ["ses_a", "ses_b"] {
+            std::fs::create_dir_all(workdir.join(sid)).unwrap();
+            std::fs::write(workdir.join(sid).join("app.py"), "print(1)").unwrap();
+            std::fs::create_dir_all(cache.join(sid)).unwrap();
+            std::fs::write(cache.join(sid).join("cache.bin"), "x").unwrap();
+        }
+        remove_session_workdir(&cfg, "ses_a");
+        assert!(!workdir.join("ses_a").exists());
+        assert!(!cache.join("ses_a").exists());
+        assert!(workdir.join("ses_b/app.py").exists());
+        assert!(cache.join("ses_b/cache.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

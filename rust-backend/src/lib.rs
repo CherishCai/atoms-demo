@@ -20,6 +20,7 @@ pub mod preview;
 pub mod questions;
 pub mod repo;
 pub mod routes;
+pub mod safe_fs;
 pub mod sandbox;
 pub mod state;
 pub mod title;
@@ -52,13 +53,17 @@ pub async fn not_found() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-/// 按配置构建 CORS 层：`*` 允许任意来源，否则按逗号分隔的来源列表放行。
+/// 按配置构建 CORS 层：留空（默认）仅允许同源访问，`*` 允许任意来源，否则按逗号分隔的来源列表放行。
 pub fn build_cors(origin: &str) -> CorsLayer {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return CorsLayer::new();
+    }
     let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
-    if origin.trim() == "*" {
+    if trimmed == "*" {
         base.allow_origin(Any)
     } else {
-        let values: Vec<HeaderValue> = origin
+        let values: Vec<HeaderValue> = trimmed
             .split(',')
             .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
             .collect();

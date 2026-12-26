@@ -423,3 +423,72 @@ test.describe('Node 沙箱与 React 应用预览（真实后端）', () => {
     }
   });
 });
+
+
+test.describe('应用预览隔离（真实后端静态预览）', () => {
+  test('预览运行在 opaque origin：模块脚本可用、存储兜底生效且无法访问父页面', async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(120_000);
+    await requireBackend(request);
+
+    const projectRes = await request.post(`${BACKEND_URL}/api/projects`, {
+      data: { name: 'E2E 预览隔离（fixture）' },
+    });
+    expect(projectRes.ok()).toBeTruthy();
+    const projectId = ((await projectRes.json()) as { id: string }).id;
+    let sessionId = '';
+    try {
+      const sessionRes = await request.post(`${BACKEND_URL}/api/sessions`, {
+        data: { project_id: projectId, title: '预览隔离 fixture' },
+      });
+      expect(sessionRes.ok()).toBeTruthy();
+      sessionId = ((await sessionRes.json()) as { id: string }).id;
+
+      const html = [
+        '<!doctype html><html><head><meta charset="utf-8"><title>preview isolation</title></head><body>',
+        '<div id="module">pending</div><div id="storage">pending</div><div id="isolation">pending</div>',
+        '<script>',
+        '(function(){',
+        "  var s = document.getElementById('storage');",
+        "  try { localStorage.setItem('atoms_probe','v'); s.textContent = 'shim:' + localStorage.getItem('atoms_probe'); }",
+        "  catch (e) { s.textContent = 'storage-error'; }",
+        "  var i = document.getElementById('isolation');",
+        "  try { var p = window.parent.localStorage.getItem('atoms.multiagent.v1'); i.textContent = p ? 'leak' : 'no-leak'; }",
+        "  catch (e) { i.textContent = 'blocked'; }",
+        '})();',
+        '</script>',
+        '<script type="module" src="./mod.js"></script>',
+        '</body></html>',
+      ].join('\n');
+      for (const [path, content] of [
+        ['web/index.html', html],
+        ['web/mod.js', "document.getElementById('module').textContent = 'module:' + window.origin;"],
+      ] as const) {
+        const name = path.split('/').pop() as string;
+        const fileRes = await request.post(`${BACKEND_URL}/api/sessions/${sessionId}/files`, {
+          data: { name, path, content },
+        });
+        expect(fileRes.ok()).toBeTruthy();
+      }
+
+      await page.goto(`${BACKEND_URL}/sessions/${sessionId}`);
+      await expect(page.getByRole('heading', { name: '预览隔离 fixture' })).toBeVisible({
+        timeout: 30_000,
+      });
+      await waitForPreviewReady(page);
+      const frame = page.frameLocator('[data-testid="preview-frame"]');
+      await expect(frame.locator('#module')).toHaveText('module:null', { timeout: 20_000 });
+      await expect(frame.locator('#storage')).toHaveText('shim:v');
+      await expect(frame.locator('#isolation')).toHaveText('blocked');
+
+      // 预览内的写入不会落到主应用 localStorage（opaque origin 与父页面存储隔离）。
+      const parentProbe = await page.evaluate(() => window.localStorage.getItem('atoms_probe'));
+      expect(parentProbe).toBeNull();
+    } finally {
+      if (sessionId) await request.delete(`${BACKEND_URL}/api/sessions/${sessionId}`).catch(() => {});
+      await request.delete(`${BACKEND_URL}/api/projects/${projectId}`).catch(() => {});
+    }
+  });
+});

@@ -98,10 +98,10 @@
 
 ### 应用预览（路线 A 静态托管）
 
-- 底部停靠区与页头新增「预览」入口：打开后自动读取预览状态，未构建时自动发起构建，就绪后在面板内用同源 iframe 展示应用；支持刷新、新窗口打开、重新构建、停止清理（删除预览产物）与构建日志展开。
+- 底部停靠区与页头新增「预览」入口：打开后自动读取预览状态，未构建时自动发起构建，就绪后在面板内用沙箱隔离 iframe 展示应用（响应带 CSP `sandbox` 指令运行在 opaque origin，无法读取主应用存储或父页面 DOM；HTML 入口自动注入内存版 localStorage / sessionStorage 兜底）；支持刷新、新窗口打开、重新构建、停止清理（删除预览产物）与构建日志展开。
 - **产物识别**：会话存在带 `scripts.build` 的 `package.json` + `index.html`（完整 Vite/前端项目）时优先使用项目自身配置构建；否则存在 `.tsx` / `.jsx`（或含 React 标记的 `.js` / `.ts`）时套用内置 Vite 5 + React 18 模板（`base: './'`）构建；否则存在 `.html` 时直接做静态站点托管；均不存在时提示需要前端产物。
 - **构建方式**：React 组件写入 `.preview/app`（缺失 `export default` 自动补齐、缺失 CSS 导入补空文件），在会话容器内执行 `npm install --no-audit --no-fund --prefer-offline && npm run build`；完整项目则复制全部会话文件到 `.preview/app` 并在项目根目录执行同样命令，若 `npm run build` 因类型检查失败但检测到 Vite 工程，自动回退 `./node_modules/.bin/vite build`（跳过类型检查并保留两次日志），输出目录支持 `dist` / `build` / `out`；预览场景强制开启容器默认网络（`atoms.network=default`）以便联网拉取依赖，不受 `SANDBOX_NETWORK_ENABLED=false` 限制；后续普通运行 / 终端检测到网络标签不一致会自动重建回 `--network none`。
-- **共享 npm 缓存**：宿主机 `SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）作为共享卷挂载到所有沙箱容器 `/npm-cache`，并通过容器环境变量 `NPM_CONFIG_CACHE=/npm-cache` 生效；配合 `--prefer-offline`，首个会话下载的依赖元数据与 tarball 会被后续新会话复用，新会话预览无需重复下载（配置变化记入 `atoms.npm_cache` 标签并自动重建容器；留空可禁用共享缓存）。
+- **会话级 npm 缓存**：宿主机 `SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）作为根目录，按会话创建子目录挂载到容器 `/npm-cache`，并通过容器环境变量 `NPM_CONFIG_CACHE=/npm-cache` 生效；配合 `--prefer-offline` 与保留的 `node_modules` 加速同会话重建，同时避免跨会话共享可写缓存被投毒（配置变化记入 `atoms.npm_cache` 标签并自动重建容器；留空可禁用缓存挂载）。
 - **静态托管**：`/api/sessions/{id}/preview/` 同源托管构建产物，支持 `no-store`、SPA 无扩展名路由回退入口 HTML、入口重定向、路径穿越拒绝与常见静态资源 MIME。
 - **状态与缓存**：`idle | building | ready | failed`；构建日志截断保留末尾 6000 字符；重新构建保留 `app/node_modules` 复用 npm 缓存（二次构建约 2 秒）；最终状态落盘 `.preview/preview.json`，重启后仍可读取。
 - **回退与提示**：模拟沙箱运行时检测到 React 组件 / 前端项目时明确提示无法执行 `npm install / vite build`；静态 HTML 预览在模拟运行时可用；未配置后端时前端展示本地 mock 占位预览页。
@@ -113,11 +113,11 @@
 - 后端用 `tokio::process::Command` 封装 **podman** 或 **docker** CLI，为每个会话创建隔离容器，把会话产物目录（宿主机绝对路径）挂载到容器内 `/workspace`。
 - 默认镜像 `rust:1-bookworm`：官方 Rust 镜像，自带 Python 3.11 与 rustc / cargo，可直接运行 `.py` / `.rs` 产物。
 - **前端会话镜像选择**：按会话首条用户消息判断需求方向（与演示编排共用 `sandbox::is_frontend_prompt`，关键词含 `前端 / react / vue / angular / svelte / 页面 / 界面 / 组件 / 网页 / 小程序 / node / nodejs / javascript / typescript / html / css / vite / next.js / nuxt`）；命中前端时使用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`，可直接运行 `.js` 产物），其余使用 `SANDBOX_IMAGE`；Node 镜像不存在或启动失败时自动回退默认镜像。
-- **容器与镜像一致性**：容器带 `atoms.image=<镜像>`、`atoms.network=<none|default>` 与 `atoms.npm_cache=<共享缓存路径>` 标签；若已有运行中的同名容器镜像、网络模式或共享 npm 缓存配置不一致，自动删除并重建（产物挂载在宿主机目录，不丢失）。模拟沙箱模式不创建容器，镜像选择与网络模式逻辑仍可测试。
-- **共享 npm 缓存挂载**：`SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）以 `-v <绝对路径>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到沙箱容器，所有会话与 Node/rust 镜像共用；留空则不挂载。
+- **容器与镜像一致性**：容器带 `atoms.image=<镜像>`、`atoms.network=<none|default>`、`atoms.npm_cache=<会话缓存路径>` 与 `atoms.workdir=<工作目录根路径>` 标签；若已有运行中的同名容器镜像、网络模式或会话级 npm 缓存配置不一致，自动删除并重建（产物挂载在宿主机目录，不丢失）。模拟沙箱模式不创建容器，镜像选择与网络模式逻辑仍可测试。
+- **会话级 npm 缓存挂载**：`SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）按会话创建 `<根目录>/<session_id>`，以 `-v <绝对路径>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到沙箱容器；留空则不挂载。预览构建完成后立即销毁临时联网容器。
 - 容器以 `sleep infinity` 保活，默认 `--network none` 无网络并应用内存 / CPU / 进程限制（`SANDBOX_NETWORK_ENABLED=true` 时使用运行时默认网络，可发起出站请求；不发布入站端口）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）。
 - `SANDBOX_ENABLED=false` 或未检测到可用运行时（`SANDBOX_RUNTIME=none`）时自动回退模拟运行 / 模拟终端，接口与事件行为一致。
-- 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`（默认镜像，默认 `rust:1-bookworm`）、`SANDBOX_IMAGE_NODE`（前端会话镜像，默认 `node:24-bookworm`）、`SANDBOX_NETWORK_ENABLED`（默认 `false` 即 `--network none`；`true` 使用运行时默认网络，切换后已有容器下次运行自动重建）、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）、`SANDBOX_NPM_CACHE_DIR`（共享 npm 缓存目录，默认 `data/npm-cache`，挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，留空禁用）。
+- 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`（默认镜像，默认 `rust:1-bookworm`）、`SANDBOX_IMAGE_NODE`（前端会话镜像，默认 `node:24-bookworm`）、`SANDBOX_NETWORK_ENABLED`（默认 `false` 即 `--network none`；`true` 使用运行时默认网络，切换后已有容器下次运行自动重建）、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）、`SANDBOX_NPM_CACHE_DIR`（npm 缓存根目录，默认 `data/npm-cache`，按会话子目录挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，留空禁用）。
 
 ### 后端直接托管前端（单服务）
 
@@ -233,16 +233,16 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.100.1） | 通过 |
-| 后端 `cargo test` | **200 项全部通过**：117 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 7 + `ask_user` 12 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 5 + `rest_api` 12 + `sandbox_api` 9 + `static_frontend` 3 |
+| 后端 `cargo test` | **219 项全部通过**：130 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 2 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 14 + `sandbox_api` 9 + `static_frontend` 3 = 219 项 |
 | 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
 | 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
-| 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`（首次约 34 秒，缓存 `node_modules` 后约 2 秒），浏览器自动化验证 iframe 内 React 组件可交互且无控制台错误；共享 npm 缓存挂载实测：全新会话首次预览从约 64 秒降至命中缓存约 6 秒 |
+| 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`（首次约 34 秒，缓存 `node_modules` 后约 2 秒），浏览器自动化验证 iframe 内 React 组件可交互且无控制台错误；会话级 npm 缓存 + 保留 `node_modules` 使同会话二次构建约 2 秒；预览构建结束后自动销毁临时联网容器 |
 | 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 通过：`.py` 运行、`python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **23 个文件 291 项全部通过** |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **25 个文件 304 项全部通过** |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 3 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
-| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **2 passed + 1 skipped**：固定 2048 单组件与多文件 Vite 项目两个 fixture 通过（Node 镜像选择、Vite 构建、方向键合并 / 计分 / 重新开始）；真实模型用例因未启用真实模型跳过，其历史真实模型结果早于本次 `AskUserQuestion` 按需提问流程改造，待启用真实模型后复跑 |
+| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、Vite 构建、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过，其历史真实模型结果早于本次 `AskUserQuestion` 按需提问流程改造，待启用真实模型后复跑 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。本轮真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
 
 ### 后端测试命令
@@ -267,7 +267,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - **工具调用范围与限制**：会话工具在修复复检轮与多轮追问（含追问分派子 Agent）启用；规划前澄清与评审后决策仅声明 `AskUserQuestion`；`dispatch_agent` 每次追问最多 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；沙箱运行时不可用时自动回退模拟执行。
 - **前端本地缓存与远端数据并存**：远端模式下项目 / 会话列表、会话历史在启动与进入会话时从后端恢复，同时仍写入 `localStorage` 作为离线缓存；`user` 消息与运行态由 AG-UI 流式端点统一落库；后端不可用时整条链路回退本地 mock / `localStorage`。
 - **沙箱为演示级隔离**：单会话单容器、无交互式 PTY、命令级白名单，生产使用前需按需加固。
-- **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；同源 iframe 加 `sandbox="allow-scripts allow-same-origin ..."` 以兼容 localStorage 等前端能力，预览由模型生成的代码运行在应用同源下，仅建议在可信环境使用。
+- **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；预览响应带 CSP `sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'`（并追加 `CORS_ORIGIN` 中显式配置的前端来源），iframe 不再授予 `allow-same-origin`；模型生成的页面运行在 opaque origin 下，无法读取主应用存储 / 调用同源 API，localStorage 由注入脚本在内存中模拟（刷新后不保留）。仍建议仅在可信环境运行模型生成代码。
 - **无用户体系与鉴权**：单一工作空间；公网暴露前请增加访问控制。
 - **演示阶段不做兼容性**：`edition = "2024"`、依赖均为最新稳定版，不承诺旧版本工具链兼容。
 

@@ -1064,7 +1064,7 @@ async fn delete_preview(
         }
     }
     let root = preview::preview_root(&st.config, &id);
-    let _ = tokio::fs::remove_dir_all(&root).await;
+    let _ = crate::safe_fs::remove_entry_no_follow(&root);
     if let Ok(mut map) = st.previews.lock() {
         map.remove(&id);
     }
@@ -1091,10 +1091,11 @@ async fn preview_response(st: &AppState, id: &str, requested: &str) -> Response 
     let Some(asset) = preview::asset_for(&st.config, id) else {
         return plain_text(axum::http::StatusCode::NOT_FOUND, "preview not built");
     };
+    let csp = preview::preview_csp(&st.config.cors_origin);
     let rel = requested.trim_start_matches('/');
     if rel.is_empty() {
         if asset.entry == "index.html" {
-            return serve_preview_file(&asset.root, &asset.root.join("index.html")).await;
+            return serve_preview_file(&asset.root, &asset.root.join("index.html"), &csp).await;
         }
         let location = format!(
             "/api/sessions/{id}/preview/{}",
@@ -1117,12 +1118,12 @@ async fn preview_response(st: &AppState, id: &str, requested: &str) -> Response 
         return plain_text(axum::http::StatusCode::NOT_FOUND, "not found");
     };
     if target.is_file() {
-        return serve_preview_file(&asset.root, &target).await;
+        return serve_preview_file(&asset.root, &target, &csp).await;
     }
     if target.is_dir() {
         let index = target.join("index.html");
         if index.is_file() {
-            return serve_preview_file(&asset.root, &index).await;
+            return serve_preview_file(&asset.root, &index, &csp).await;
         }
     }
     // SPA 回退：无扩展名的前端路由回退到入口 HTML；静态资源缺失返回 404。
@@ -1131,13 +1132,17 @@ async fn preview_response(st: &AppState, id: &str, requested: &str) -> Response 
         let entry = preview::resolve_relative_path(&asset.root, &asset.entry)
             .unwrap_or_else(|| asset.root.join("index.html"));
         if entry.is_file() {
-            return serve_preview_file(&asset.root, &entry).await;
+            return serve_preview_file(&asset.root, &entry, &csp).await;
         }
     }
     plain_text(axum::http::StatusCode::NOT_FOUND, "not found")
 }
 
-async fn serve_preview_file(root: &std::path::Path, target: &std::path::Path) -> Response {
+async fn serve_preview_file(
+    root: &std::path::Path,
+    target: &std::path::Path,
+    csp: &str,
+) -> Response {
     let (Ok(root_canon), Ok(target_canon)) = (
         tokio::fs::canonicalize(root).await,
         tokio::fs::canonicalize(target).await,
@@ -1150,7 +1155,16 @@ async fn serve_preview_file(root: &std::path::Path, target: &std::path::Path) ->
     match tokio::fs::read(&target_canon).await {
         Ok(bytes) => {
             let mime = preview::mime_for(&target_canon.to_string_lossy());
-            let mut response = ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response();
+            // HTML 入口注入存储兜底脚本：响应 CSP 以 opaque origin 沙箱运行，localStorage 需内存版实现。
+            let body: Vec<u8> = if mime.starts_with("text/html") {
+                match String::from_utf8(bytes) {
+                    Ok(html) => preview::inject_preview_shim(&html).into_bytes(),
+                    Err(err) => err.into_bytes(),
+                }
+            } else {
+                bytes
+            };
+            let mut response = ([(axum::http::header::CONTENT_TYPE, mime)], body).into_response();
             let headers = response.headers_mut();
             headers.insert(
                 axum::http::header::CACHE_CONTROL,
@@ -1160,6 +1174,29 @@ async fn serve_preview_file(root: &std::path::Path, target: &std::path::Path) ->
                 axum::http::header::X_CONTENT_TYPE_OPTIONS,
                 axum::http::HeaderValue::from_static("nosniff"),
             );
+            if mime.starts_with("text/html") {
+                let csp_value = axum::http::HeaderValue::from_str(csp).unwrap_or_else(|_| {
+                    axum::http::HeaderValue::from_static(
+                        "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'",
+                    )
+                });
+                headers.insert(axum::http::header::CONTENT_SECURITY_POLICY, csp_value);
+                headers.insert(
+                    axum::http::header::REFERRER_POLICY,
+                    axum::http::HeaderValue::from_static("no-referrer"),
+                );
+            } else {
+                // 预览页运行在 opaque origin：Vite 的 module script 以 CORS 模式加载，静态资源需允许跨源读取；
+                // HTML 文档本身不放开 ACAO，避免被跨源页面 fetch 读取。
+                headers.insert(
+                    axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    axum::http::HeaderValue::from_static("*"),
+                );
+                headers.insert(
+                    axum::http::header::HeaderName::from_static("cross-origin-resource-policy"),
+                    axum::http::HeaderValue::from_static("cross-origin"),
+                );
+            }
             response
         }
         Err(_) => plain_text(axum::http::StatusCode::NOT_FOUND, "not found"),

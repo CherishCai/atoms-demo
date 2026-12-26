@@ -15,6 +15,7 @@ use tokio::process::Command;
 
 use crate::config::Config;
 use crate::repo;
+use crate::safe_fs;
 use crate::sandbox::{self, Runtime};
 
 pub const META_FILE: &str = "preview.json";
@@ -115,6 +116,11 @@ pub fn preview_root(config: &Config, session_id: &str) -> PathBuf {
     sandbox::preview_root_dir(config, session_id)
 }
 
+/// 会话在宿主机上的沙箱根目录（所有预览写入 / 读取都必须限制在该目录内）。
+fn session_root(config: &Config, session_id: &str) -> PathBuf {
+    PathBuf::from(sandbox::host_workdir(config, session_id))
+}
+
 pub fn react_app_dir(config: &Config, session_id: &str) -> PathBuf {
     preview_root(config, session_id).join("app")
 }
@@ -131,18 +137,28 @@ fn meta_path(config: &Config, session_id: &str) -> PathBuf {
     preview_root(config, session_id).join(META_FILE)
 }
 
+/// 预览根目录（`.preview`）必须是会话目录内的真实目录链，拒绝符号链接替换。
+fn preview_boundary(config: &Config, session_id: &str) -> Option<PathBuf> {
+    safe_fs::canonical_dir_within_no_symlink(
+        &session_root(config, session_id),
+        &preview_root(config, session_id),
+    )
+}
+
 fn write_meta(config: &Config, session_id: &str, status: &PreviewStatus) {
-    let path = meta_path(config, session_id);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(text) = serde_json::to_string_pretty(status) {
-        let _ = std::fs::write(path, text);
+        let base = session_root(config, session_id);
+        let root = preview_root(config, session_id);
+        if let Err(err) = safe_fs::write_file_under(&base, &root, META_FILE, text.as_bytes()) {
+            tracing::warn!("写入预览状态失败：{err}");
+        }
     }
 }
 
 fn read_meta(config: &Config, session_id: &str) -> Option<PreviewStatus> {
-    let text = std::fs::read_to_string(meta_path(config, session_id)).ok()?;
+    let boundary = preview_boundary(config, session_id)?;
+    let path = safe_fs::canonical_within(&boundary, &meta_path(config, session_id))?;
+    let text = safe_fs::read_to_string_no_follow(&path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -476,13 +492,10 @@ fn write_react_project(
     session_id: &str,
     source_content: &str,
 ) -> Result<(), String> {
+    let base = session_root(config, session_id);
     let app_dir = react_app_dir(config, session_id);
     for (rel, content) in react_project_files(source_content) {
-        let target = app_dir.join(&rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建预览工程失败：{e}"))?;
-        }
-        std::fs::write(&target, content).map_err(|e| format!("写入预览工程失败：{e}"))?;
+        safe_fs::write_file_under(&base, &app_dir, &rel, content.as_bytes())?;
     }
     Ok(())
 }
@@ -532,24 +545,12 @@ async fn run_in_container(
 
 /// 清理上一次构建的产物，但保留 `app/node_modules` 以复用 npm 缓存加速重建。
 fn clean_old_outputs(config: &Config, session_id: &str) -> Result<(), String> {
-    let root = preview_root(config, session_id);
-    std::fs::create_dir_all(&root).map_err(|e| format!("创建预览目录失败：{e}"))?;
-    let _ = std::fs::remove_dir_all(static_dir(config, session_id));
-    let app = react_app_dir(config, session_id);
-    if let Ok(entries) = std::fs::read_dir(&app) {
-        for entry in entries.flatten() {
-            if entry.file_name() == "node_modules" {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                let _ = std::fs::remove_dir_all(path);
-            } else {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-    let _ = std::fs::remove_file(meta_path(config, session_id));
+    let base = session_root(config, session_id);
+    let root = safe_fs::ensure_dir_within(&base, &preview_root(config, session_id))?;
+    let _ = safe_fs::remove_entry_no_follow(&root.join("static"));
+    // 仅保留 node_modules 以便复用缓存；任何被替换为符号链接的目录都会直接失败而不是越界写入。
+    safe_fs::clear_dir_no_follow(&root.join("app"), &["node_modules"])?;
+    let _ = safe_fs::remove_entry_no_follow(&root.join(META_FILE));
     Ok(())
 }
 
@@ -563,14 +564,11 @@ fn write_project_files(
     session_id: &str,
     files: &[(String, String)],
 ) -> Result<(), String> {
+    let base = session_root(config, session_id);
     let app_dir = react_app_dir(config, session_id);
     for (path, content) in files {
         let rel = sandbox::sandbox_rel_path(path);
-        let target = app_dir.join(&rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建预览工程失败：{e}"))?;
-        }
-        std::fs::write(&target, content).map_err(|e| format!("写入预览工程失败：{e}"))?;
+        safe_fs::write_file_under(&base, &app_dir, &rel, content.as_bytes())?;
     }
     Ok(())
 }
@@ -588,14 +586,29 @@ async fn build_in_preview_container(
             Some(container) => container,
             None => return Err("预览容器不可用（运行时未返回容器）".to_string()),
         };
-    run_in_container(runtime, &container, command, BUILD_TIMEOUT).await
+    let result = run_in_container(runtime, &container, command, BUILD_TIMEOUT).await;
+    // 预览构建需要临时开放网络；构建结束后立即销毁容器，避免常驻联网容器被后续命令复用。
+    sandbox::remove_container(runtime, session_id).await;
+    result
+}
+
+/// 路径是普通文件且本身不是符号链接。
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 fn detect_project_output(project_root: &Path) -> Option<PathBuf> {
     ["dist", "build", "out"]
         .iter()
         .map(|name| project_root.join(name))
-        .find(|dir| dir.join("index.html").is_file())
+        .find(|dir| {
+            std::fs::symlink_metadata(dir)
+                .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                .unwrap_or(false)
+                && is_regular_file(&dir.join("index.html"))
+        })
 }
 
 /// 是否 Vite 工程（package.json 依赖 / build 脚本提及 vite，或存在 `vite.config.*`）。
@@ -659,20 +672,14 @@ pub async fn build_preview(
 
     match plan {
         PreviewPlan::Static { entry } => {
+            let base = session_root(config, session_id);
             let dir = static_dir(config, session_id);
             let result = (|| -> Result<String, String> {
-                std::fs::create_dir_all(&dir).map_err(|e| format!("创建预览目录失败：{e}"))?;
                 for (path, content) in files {
                     let rel = sandbox::sandbox_rel_path(path);
-                    let target = dir.join(&rel);
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| format!("创建预览文件目录失败：{e}"))?;
-                    }
-                    std::fs::write(&target, content)
-                        .map_err(|e| format!("写入预览文件失败：{e}"))?;
+                    safe_fs::write_file_under(&base, &dir, &rel, content.as_bytes())?;
                 }
-                if !dir.join(&entry).is_file() {
+                if !is_regular_file(&dir.join(&entry)) {
                     return Err(format!("入口文件不存在：{entry}"));
                 }
                 Ok(format!(
@@ -819,7 +826,7 @@ pub async fn build_preview(
                     PreviewStatus::failed(session_id, rt, err, String::new()),
                 );
             }
-            // 容器内 NPM_CONFIG_CACHE 指向共享挂载 /npm-cache；prefer-offline 优先命中缓存，减少重复下载。
+            // 容器内 NPM_CONFIG_CACHE 指向会话级缓存挂载 /npm-cache；prefer-offline 优先命中缓存，减少重复下载。
             let command = "cd '/workspace/.preview/app' && npm install --no-audit --no-fund --prefer-offline && npm run build";
             let (log, exit_code) = match build_in_preview_container(
                 config, runtime, session_id, files, image, command,
@@ -845,7 +852,7 @@ pub async fn build_preview(
                 );
             }
             let dist = react_dist_dir(config, session_id);
-            if !dist.join("index.html").is_file() {
+            if !is_regular_file(&dist.join("index.html")) {
                 return finish(
                     config,
                     session_id,
@@ -877,8 +884,14 @@ fn find_html_entry(dir: &Path) -> Option<String> {
             return;
         };
         for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() {
+            if file_type.is_dir() {
                 walk(root, &path, depth + 1, found);
             } else if path
                 .extension()
@@ -902,7 +915,9 @@ fn find_html_entry(dir: &Path) -> Option<String> {
 }
 
 /// 定位当前可用的预览产物目录；react 构建产物优先（读取 `preview.json` 的 `out_dir`），其次静态 HTML 目录。
+/// 所有候选根目录与入口文件都会做 canonical 校验，确保解析后仍位于会话沙箱目录内。
 pub fn asset_for(config: &Config, session_id: &str) -> Option<PreviewAsset> {
+    let boundary = preview_boundary(config, session_id)?;
     let meta = read_meta(config, session_id);
     let root_dir = preview_root(config, session_id);
     if let Some(out_dir) = meta
@@ -910,38 +925,128 @@ pub fn asset_for(config: &Config, session_id: &str) -> Option<PreviewAsset> {
         .and_then(|meta| meta.out_dir.as_deref())
         .filter(|out_dir| !out_dir.is_empty())
         && let Some(dir) = resolve_relative_path(&root_dir, out_dir)
-        && dir.join("index.html").is_file()
+        && let Some(canon) = safe_fs::canonical_within(&boundary, &dir)
+        && entry_within(&canon, "index.html")
     {
         return Some(PreviewAsset {
-            root: dir,
+            root: canon,
             entry: "index.html".to_string(),
         });
     }
     let dist = react_dist_dir(config, session_id);
-    if dist.join("index.html").is_file() {
+    if let Some(canon) = safe_fs::canonical_within(&boundary, &dist)
+        && entry_within(&canon, "index.html")
+    {
         return Some(PreviewAsset {
-            root: dist,
+            root: canon,
             entry: "index.html".to_string(),
         });
     }
-    let static_root = static_dir(config, session_id);
+    let static_root = safe_fs::canonical_within(&boundary, &static_dir(config, session_id))?;
     if !static_root.is_dir() {
         return None;
     }
     if let Some(entry) = meta
         .and_then(|meta| meta.entry)
         .filter(|entry| !entry.is_empty())
-        .filter(|entry| static_root.join(sandbox::sandbox_rel_path(entry)).is_file())
+        .filter(|entry| entry_within(&static_root, entry))
     {
         return Some(PreviewAsset {
             root: static_root,
             entry,
         });
     }
-    find_html_entry(&static_root).map(|entry| PreviewAsset {
-        root: static_root,
-        entry,
-    })
+    find_html_entry(&static_root)
+        .filter(|entry| entry_within(&static_root, entry))
+        .map(|entry| PreviewAsset {
+            root: static_root,
+            entry,
+        })
+}
+
+/// 校验相对入口路径解析后仍是 `root`（canonical）内的真实文件。
+fn entry_within(root: &Path, rel: &str) -> bool {
+    let Some(path) = resolve_relative_path(root, rel) else {
+        return false;
+    };
+    safe_fs::canonical_within(root, &path).is_some_and(|canon| canon.is_file())
+}
+
+/// 预览响应 CSP：用 opaque origin 沙箱运行模型生成的页面，禁止其读取主应用存储 / 父页面 DOM。
+/// `frame-ancestors` 允许同源与 `CORS_ORIGIN` 中显式配置的前端来源（前后端分离开发场景）。
+pub fn preview_csp(cors_origin: &str) -> String {
+    let mut csp =
+        String::from("sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'");
+    let trimmed = cors_origin.trim();
+    if trimmed == "*" {
+        csp.push_str(" *");
+    } else {
+        for origin in trimmed.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+            if origin.starts_with("http://") || origin.starts_with("https://") {
+                csp.push(' ');
+                csp.push_str(origin.trim_end_matches('/'));
+            }
+        }
+    }
+    csp
+}
+
+/// 预览页面在 opaque origin 下无法访问 localStorage / sessionStorage，注入内存版兜底实现。
+const PREVIEW_STORAGE_SHIM: &str = r#"<script>/*__atoms_preview_storage_shim__*/(function () {
+  function make() {
+    var m = Object.create(null);
+    return {
+      getItem: function (k) { k = String(k); return k in m ? m[k] : null; },
+      setItem: function (k, v) { m[String(k)] = String(v); },
+      removeItem: function (k) { delete m[String(k)]; },
+      clear: function () { m = Object.create(null); },
+      key: function (i) { var ks = Object.keys(m); return i >= 0 && i < ks.length ? ks[i] : null; },
+      get length() { return Object.keys(m).length; }
+    };
+  }
+  ["localStorage", "sessionStorage"].forEach(function (n) {
+    try { window[n].getItem("__atoms_probe__"); }
+    catch (e) {
+      try { Object.defineProperty(window, n, { configurable: true, value: make() }); } catch (_) {}
+    }
+  });
+})();</script>"#;
+
+/// 找到 `<head ...>` 开标签结束位置（`<header>` 等前缀相似的标签不会误匹配）。
+fn head_open_end(lower: &str) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("<head") {
+        let idx = from + found;
+        let after = idx + 5;
+        match bytes.get(after).copied() {
+            Some(b) if b == b'>' || b == b'/' || b.is_ascii_whitespace() => {
+                return lower[after..].find('>').map(|rel| after + rel + 1);
+            }
+            _ => from = after,
+        }
+    }
+    None
+}
+
+/// 在 HTML 文档最前面的 `<head>`（或 doctype）之后注入存储兜底脚本；重复注入保持幂等。
+pub fn inject_preview_shim(html: &str) -> String {
+    if html.contains("__atoms_preview_storage_shim__") {
+        return html.to_string();
+    }
+    let lower = html.to_ascii_lowercase();
+    let insert_at = head_open_end(&lower)
+        .or_else(|| {
+            lower
+                .find("<!doctype")
+                .and_then(|idx| lower[idx..].find('>').map(|rel| idx + rel + 1))
+        })
+        .unwrap_or(0);
+    let mut out = String::with_capacity(html.len() + PREVIEW_STORAGE_SHIM.len());
+    out.push_str(&html[..insert_at]);
+    out.push_str(PREVIEW_STORAGE_SHIM);
+    out.push_str(&html[insert_at..]);
+    out
 }
 
 /// 读取预览状态：优先内存无状态时的磁盘元数据，磁盘也没有则返回 idle；产物失效时降级为 failed。
@@ -1207,5 +1312,42 @@ mod tests {
             encode_path_for_url("页面/我的 应用.html"),
             "%E9%A1%B5%E9%9D%A2/%E6%88%91%E7%9A%84%20%E5%BA%94%E7%94%A8.html"
         );
+    }
+
+    #[test]
+    fn inject_preview_shim_inserts_after_head_and_is_idempotent() {
+        let html =
+            "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>ok</body></html>";
+        let out = inject_preview_shim(html);
+        assert!(out.contains("<head><script>/*__atoms_preview_storage_shim__*/"));
+        assert!(out.contains("</script><meta charset"));
+        assert_eq!(inject_preview_shim(&out), out);
+
+        let no_head = "<!doctype html><body>ok</body>";
+        let out = inject_preview_shim(no_head);
+        assert!(out.starts_with("<!doctype html><script>"));
+        assert!(out.contains("<body>ok</body>"));
+
+        let plain = "<div>fragment</div>";
+        assert!(inject_preview_shim(plain).starts_with("<script>"));
+
+        // `<header>` 不应被误当成 `<head>`。
+        let header_only = "<!doctype html><html><body><header>title</header></body></html>";
+        let out = inject_preview_shim(header_only);
+        assert!(out.starts_with("<!doctype html><script>"));
+    }
+
+    #[test]
+    fn preview_csp_includes_configured_origins_only() {
+        assert_eq!(
+            preview_csp(""),
+            "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'"
+        );
+        assert_eq!(
+            preview_csp("http://localhost:3000,http://127.0.0.1:3000/"),
+            "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self' http://localhost:3000 http://127.0.0.1:3000"
+        );
+        assert!(preview_csp("*").ends_with("frame-ancestors 'self' *"));
+        assert!(!preview_csp("javascript:alert(1)").contains("javascript"));
     }
 }

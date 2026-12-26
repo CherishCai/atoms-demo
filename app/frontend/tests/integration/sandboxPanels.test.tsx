@@ -399,6 +399,8 @@ describe('PreviewPanel', () => {
     const iframe = await screen.findByTestId('preview-frame');
     expect(screen.getByTestId('preview-status')).toHaveTextContent('预览就绪');
     expect(iframe).toHaveAttribute('title', '应用预览');
+    expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms allow-modals');
+    expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin');
     expect(iframe.getAttribute('srcdoc')).toContain('React 应用预览');
     expect(screen.getByRole('button', { name: '刷新预览' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '新窗口打开预览' })).toBeDisabled();

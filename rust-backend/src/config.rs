@@ -42,7 +42,7 @@ pub struct Config {
     pub sandbox_cpus: String,
     /// 宿主机沙箱工作目录（按会话分子目录挂载到容器 /workspace）。
     pub sandbox_workdir: String,
-    /// 共享 npm 缓存目录（挂载到所有沙箱容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，跨会话复用依赖缓存）。
+    /// npm 缓存根目录（按会话子目录挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，避免跨会话共享可写缓存）。
     pub sandbox_npm_cache_dir: String,
     /// `/api/config` 下发给前端的 AG-UI 端点；托管前端且留空时按请求 Host 自动推导同源端点。
     pub agui_endpoint: String,
@@ -89,7 +89,7 @@ impl Config {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(8080),
             database_url: env_or("DATABASE_URL", "sqlite://data/multiagent.db"),
-            cors_origin: env_or("CORS_ORIGIN", "*"),
+            cors_origin: env_or("CORS_ORIGIN", ""),
             demo_delay_ms: lookup("DEMO_DELAY_MS")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(30),
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 8080);
         assert_eq!(cfg.database_url, "sqlite://data/multiagent.db");
-        assert_eq!(cfg.cors_origin, "*");
+        assert_eq!(cfg.cors_origin, "");
         assert_eq!(cfg.demo_delay_ms, 30);
         assert!(!cfg.llm_enabled);
         assert!(cfg.llm_api_key.is_none());
@@ -192,7 +192,7 @@ mod tests {
             ("SANDBOX_WORKDIR", ""),
         ]);
         assert_eq!(cfg.host, "127.0.0.1");
-        assert_eq!(cfg.cors_origin, "*");
+        assert_eq!(cfg.cors_origin, "");
         assert_eq!(cfg.llm_model, "gpt-4o-mini");
         assert!(cfg.llm_api_key.is_none());
         assert_eq!(cfg.sandbox_workdir, "data/sandboxes");

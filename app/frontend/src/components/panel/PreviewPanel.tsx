@@ -71,7 +71,7 @@ function kindLabel(status: PreviewStatus | null): string {
 }
 
 /**
- * 应用预览面板（路线 A）：打开时自动构建（或复用已构建产物），通过同源 iframe 展示
+ * 应用预览面板（路线 A）：打开时自动构建（或复用已构建产物），通过隔离沙箱 iframe 展示
  * React / 静态 HTML 产物；构建失败展示错误原因与日志，可重试或停止清理。
  */
 export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
@@ -326,7 +326,7 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
             srcDoc={isMock ? mockPreviewHtml() : undefined}
             title="应用预览"
             data-testid="preview-frame"
-            sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups"
+            sandbox="allow-scripts allow-forms allow-modals"
             className="h-full w-full border-0 bg-white"
           />
         )}

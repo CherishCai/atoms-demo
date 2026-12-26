@@ -9,7 +9,7 @@
 - 后端已在 Rust 1.100.1 环境完成编译，`cargo test` 共 151 项全部通过（102 单元 + 8 组集成测试）。
 - 真实模型对接已实跑：通过 OpenAI 兼容接口调用 `deepseek-v4.1-flash`，模型生成任务计划与 4 个交付文件（Python 需求生成 `.py`），无回退 `warning`，生成的脚本在 Podman 沙箱容器中运行成功。
 - 真实容器沙箱已实机通过：Podman + `rust:1-bookworm` 镜像内 `python3`（3.11.2）、`rustc`（1.100.1）、`cargo`（1.100.1）均可用，`.py` 产物按默认命令 `python3 '<path>'` 执行成功，删除会话可回收容器。
-- 前端类型检查通过，`tests/unit` + `tests/integration` 共 23 个文件 268 项全部通过。
+- 前端类型检查通过，`tests/unit` + `tests/integration` 共 25 个文件 304 项全部通过。
 
 ## 2. 验证矩阵
 
@@ -24,10 +24,10 @@
 | 真实容器沙箱 | `ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api run_python_artifact_in_real_container_when_enabled` | 通过（Podman + `rust:1-bookworm`，`.py` 运行、`python3` / `rustc` 检查、容器回收） |
 | 真实模型联调 | OpenAI 兼容接口 + `deepseek-v4.1-flash`，两轮 Python 需求 | 通过：生成 `todo_cli.py`、`scripts/sales_stats.py` 与 `docs/*.md`；脚本在容器内输出正确结果；标题 `source=llm`；无 `warning` / `error` |
 | 前端类型检查 | `pnpm run typecheck` | 通过 |
-| 前端单元 + 集成 | `pnpm exec vitest run tests/unit tests/integration` | 23 个文件 268 项全部通过 |
+| 前端单元 + 集成 | `pnpm exec vitest run tests/unit tests/integration` | 25 个文件 304 项全部通过 |
 | 前端 lint / typecheck / build | `pnpm run lint` / `typecheck` / `build` | 通过 |
 | 前端默认 e2e | `E2E_BASE_URL=http://127.0.0.1:3000 pnpm exec playwright test tests/e2e` | 6 passed + 3 skipped（本地 mock 演示引擎） |
-| 真实后端 Node / 预览 e2e | `E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts` | 2026-12-23 历史记录：2048 单组件、多文件 Vite 项目、真实模型按指定提示词生成并交互预览均通过（早于 `AskUserQuestion` 流程改造）；本轮 mock LLM 复跑状态见 `docs/ACCEPTANCE.md`（2 passed + 1 skipped） |
+| 真实后端 Node / 预览 e2e | `E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts` | 2026-12-23 历史记录：2048 单组件、多文件 Vite 项目、真实模型按指定提示词生成并交互预览均通过（早于 `AskUserQuestion` 流程改造）；本轮 mock LLM 复跑状态见 `docs/ACCEPTANCE.md`（3 passed + 1 skipped） |
 
 ## 3. 自动化覆盖明细
 
@@ -45,7 +45,7 @@
   - `.py` 文件语言推断为 `python`，模拟运行时 `run_started` 命令为 `python3 'scripts/todo.py'` 且运行记录一致；
   - 真实容器分支（默认跳过，`ATOMS_REAL_CONTAINER_TESTS=1` 启用）：真实执行 Python 产物并校验 `rustc` / `python3` 均可用。
 - `src/planner.rs` 单元测试：计划 JSON 解析与角色补全、路径清洗、代码块围栏剥离、占位内容注释语法、纯前端 / React 需求交付路径纠正；`src/preview.rs` 单元测试：预览方案识别（项目 / 组件 / 静态）、URL 编码、路径穿越拒绝、Vite 项目检测。
-- `src/sandbox.rs` 单元测试：`.py` / `.js` 默认命令推导、共享 npm 缓存目录解析；`tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/sandbox_api.rs` 覆盖 REST、AG-UI 事件顺序与回退、清理、错误分支。
+- `src/sandbox.rs` 单元测试：`.py` / `.js` 默认命令推导、会话级 npm 缓存目录解析；`tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/sandbox_api.rs` 覆盖 REST、AG-UI 事件顺序与回退、清理、错误分支。
 - 前端 `tests/unit/aguiClient.test.ts`：新增远端流提前结束且未收到 `session_done` / `error` 时补发 `error` 收尾的用例，避免页面一直等待。
 - 前端 `tests/unit/sandboxClient.test.ts`：`defaultRunCommand` 覆盖 `.py` → `python3 '<path>'`、`.js/.mjs` → `node '<path>'` 与路径穿越清理，`composeRunCommand` 覆盖追加参数与完整命令覆盖。
 - 前端 `tests/integration/sandboxPanels.test.tsx` / `sessionPage.test.tsx`：RunPanel 参数 / 完整命令控件切换、空命令校验、运行中禁用，以及「追加参数运行 / 完整命令覆盖运行」全流程。
