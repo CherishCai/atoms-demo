@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Clapperboard, Gamepad2, Gift, Link2, Presentation, Video } from 'lucide-react';
+import { Clapperboard, Gamepad2, Link2, Presentation, Video } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
 import { AgentOrbit } from '@/components/common/AgentOrbit';
 import { Composer } from '@/components/chat/Composer';
@@ -19,8 +19,8 @@ const TOOLS = ['GitHub', 'Notion', 'Slack', 'Figma', 'Linear', 'Drive'];
 export default function HomePage() {
   const [prompt, setPrompt] = useState('');
   const navigate = useNavigate();
-  const { state, createProject, createSession, addUserMessage } = useWorkspace();
   const { openComingSoon } = useComingSoon();
+  const { state, createProject, createSession, addUserMessage } = useWorkspace();
 
   const activeProject = state.projects.find((p) => p.id === state.active_project_id) ?? state.projects[0];
 
@@ -48,25 +48,6 @@ export default function HomePage() {
         <div className="mx-auto w-full max-w-[820px]">
           <div className="flex flex-col items-center text-center">
             <AgentOrbit className="h-[170px] w-auto sm:h-[200px]" />
-
-            <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => openComingSoon('resources')}
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface px-3.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-secondary"
-              >
-                <Gift className="h-3.5 w-3.5 text-brand" aria-hidden />
-                圣诞礼物小屋
-              </button>
-              <button
-                type="button"
-                onClick={() => openComingSoon('upgrade')}
-                className="inline-flex h-8 items-center gap-1 rounded-full bg-brand px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand-deep"
-              >
-                打开今日礼物
-                <span aria-hidden>→</span>
-              </button>
-            </div>
 
             <h1 className="mt-7 text-balance text-[26px] font-extrabold leading-[1.28] tracking-[-0.02em] text-ink sm:text-[34px]">
               输入想法，产出产品。开始吧，蔡Cherish。

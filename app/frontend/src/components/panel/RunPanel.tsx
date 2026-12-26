@@ -159,7 +159,7 @@ export function RunPanel({ run, fileName, busy, onRerun, onClose, controls }: Ru
               aria-label="运行参数"
               data-testid="run-args-input"
               title={controls.defaultCommand ? `默认命令：${controls.defaultCommand}` : undefined}
-              className="min-w-[180px] flex-1 rounded border border-white/10 bg-[#1e1e1e] px-2 py-1 font-mono-num text-[11.5px] text-[#d4d4d4] placeholder:text-[#7a7a7a] focus:border-[#3b82f6] focus:outline-none disabled:opacity-50"
+              className="min-w-[180px] flex-1 rounded border border-white/10 bg-[#1e1e1e] px-2 py-1 font-mono-num text-[11.5px] text-[#d4d4d4] placeholder:text-[#7a7a7a] focus:border-[#3b82f6] focus:outline-hidden disabled:opacity-50"
             />
           ) : (
             <input
@@ -170,7 +170,7 @@ export function RunPanel({ run, fileName, busy, onRerun, onClose, controls }: Ru
               aria-label="完整运行命令"
               data-testid="run-command-input"
               title={controls.defaultCommand ? `默认命令：${controls.defaultCommand}` : undefined}
-              className="min-w-[180px] flex-1 rounded border border-white/10 bg-[#1e1e1e] px-2 py-1 font-mono-num text-[11.5px] text-[#d4d4d4] placeholder:text-[#7a7a7a] focus:border-[#3b82f6] focus:outline-none disabled:opacity-50"
+              className="min-w-[180px] flex-1 rounded border border-white/10 bg-[#1e1e1e] px-2 py-1 font-mono-num text-[11.5px] text-[#d4d4d4] placeholder:text-[#7a7a7a] focus:border-[#3b82f6] focus:outline-hidden disabled:opacity-50"
             />
           )}
           <button

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type KeyboardEvent } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -122,6 +122,22 @@ export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
       );
     });
 
+  const handleTreeKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const buttons = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>('button'),
+    );
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0) return;
+    event.preventDefault();
+    let next = idx;
+    if (event.key === 'ArrowDown') next = (idx + 1) % buttons.length;
+    else if (event.key === 'ArrowUp') next = (idx - 1 + buttons.length) % buttons.length;
+    else if (event.key === 'Home') next = 0;
+    else next = buttons.length - 1;
+    buttons[next]?.focus();
+  };
+
   return (
     <div
       className="flex h-full min-h-0 w-[196px] shrink-0 flex-col border-r border-black/50 bg-[#181818]"
@@ -136,14 +152,14 @@ export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
           onChange={(e) => setQuery(e.target.value)}
           placeholder="搜索文件"
           aria-label="搜索文件"
-          className="w-full min-w-0 bg-transparent text-[12px] text-[#e0e0e0] outline-none placeholder:text-[#7a7a7a]"
+          className="w-full min-w-0 bg-transparent text-[12px] text-[#e0e0e0] outline-hidden placeholder:text-[#7a7a7a]"
         />
       </div>
       <div className="scroll-dark min-h-0 flex-1 overflow-auto py-1">
         {visible.length === 0 ? (
           <p className="px-3 py-4 text-center text-[12px] text-[#8a8a8a]">没有匹配的文件</p>
         ) : (
-          <ul role="tree" aria-label="工作区文件" className="m-0 list-none p-0">
+          <ul role="tree" aria-label="工作区文件" onKeyDown={handleTreeKeyDown} className="m-0 list-none p-0">
             {renderNodes(visible, 0)}
           </ul>
         )}

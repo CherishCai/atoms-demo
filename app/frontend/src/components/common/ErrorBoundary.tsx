@@ -44,7 +44,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         ref={this.rootRef}
         role="alert"
         tabIndex={-1}
-        className="flex min-h-screen items-center justify-center bg-canvas px-6 outline-none"
+        className="flex min-h-screen items-center justify-center bg-canvas px-6 outline-hidden"
       >
         <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-6 text-center">
           <h1 className="text-lg font-semibold text-ink">页面渲染出现异常</h1>

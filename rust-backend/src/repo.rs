@@ -861,6 +861,9 @@ pub async fn delete_file(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
 
 /// 在已有事务内追加一条文件版本快照：版本号由 `INSERT ... SELECT MAX(version)+1` 原子计算，
 /// 避免并发写入读到相同最大版本号。调用方传入实际落库的正文与字节数。
+/// 每个文件保留的最大历史版本数；超出后删除更早的版本快照，避免版本表无限增长。
+pub const MAX_FILE_VERSIONS_PER_FILE: i64 = 50;
+
 async fn append_file_version_on(
     conn: &mut sqlx::SqliteConnection,
     file_id: &str,
@@ -891,6 +894,13 @@ async fn append_file_version_on(
         .bind(&id)
         .fetch_one(&mut *conn)
         .await?;
+    if version > MAX_FILE_VERSIONS_PER_FILE {
+        sqlx::query("DELETE FROM file_versions WHERE file_id = ? AND version <= ?")
+            .bind(file_id)
+            .bind(version - MAX_FILE_VERSIONS_PER_FILE)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(FileVersionMeta {
         id,
         file_id: file_id.to_string(),

@@ -721,18 +721,33 @@ async fn runtime_config(State(st): State<AppState>, headers: axum::http::HeaderM
     }))
 }
 
-async fn health(State(st): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "status": "ok",
-        "service": "multiagent-backend",
-        "llm_enabled": st.config.llm_enabled,
-        "llm_mode": if st.llm.is_some() { "llm" } else { "mock" },
-        "llm_model": if st.llm.is_some() { Some(st.config.llm_model.clone()) } else { None },
-        "sandbox_runtime": st.runtime.as_str(),
-        "sandbox_image": st.config.sandbox_image,
-        "sandbox_enabled": st.config.sandbox_enabled,
-        "sandbox_network_enabled": st.config.sandbox_network_enabled,
-    }))
+async fn health(State(st): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
+    // 深健康检查：不仅返回服务元信息，还探测一次 SQLite 连通性。
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&st.pool)
+        .await
+        .is_ok();
+    let status = if db_ok { "ok" } else { "degraded" };
+    let code = if db_ok {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(json!({
+            "status": status,
+            "db_ok": db_ok,
+            "service": "multiagent-backend",
+            "llm_enabled": st.config.llm_enabled,
+            "llm_mode": if st.llm.is_some() { "llm" } else { "mock" },
+            "llm_model": if st.llm.is_some() { Some(st.config.llm_model.clone()) } else { None },
+            "sandbox_runtime": st.runtime.as_str(),
+            "sandbox_image": st.config.sandbox_image,
+            "sandbox_enabled": st.config.sandbox_enabled,
+            "sandbox_network_enabled": st.config.sandbox_network_enabled,
+        })),
+    )
 }
 
 // ===================== Sandbox runs / terminal =====================

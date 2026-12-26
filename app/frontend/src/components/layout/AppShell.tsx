@@ -1,24 +1,16 @@
 import { useState, type ReactNode } from 'react';
-import { Heart, Menu, Sparkles } from 'lucide-react';
+import { Menu } from 'lucide-react';
 import { Sidebar } from './Sidebar';
-import { TopBanner } from './TopBanner';
-import { useComingSoon } from '@/components/common/ComingSoon';
 import { useWorkspace } from '@/lib/workspace';
 
-/**
- * Application frame: top promo strip, left navigation, and the main content canvas.
- * The plan/upgrade cluster sits in the top-right of the canvas, matching the reference.
- */
-export function AppShell({ children, hidePlanCluster = false }: { children: ReactNode; hidePlanCluster?: boolean }) {
+/** Application frame: left navigation and the main content canvas. */
+export function AppShell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { openComingSoon } = useComingSoon();
   const { remoteFallback, dismissRemoteFallback } = useWorkspace();
 
   return (
     <div className="flex h-full min-h-screen flex-col bg-canvas">
-      <TopBanner onClaim={() => openComingSoon('upgrade')} />
-
       <div className="flex min-h-0 flex-1">
         <Sidebar
           collapsed={collapsed}
@@ -39,40 +31,7 @@ export function AppShell({ children, hidePlanCluster = false }: { children: Reac
               <Menu className="h-4 w-4" aria-hidden />
             </button>
             <span className="text-[15px] font-extrabold tracking-tight text-ink">Atoms</span>
-            <button
-              type="button"
-              onClick={() => openComingSoon('upgrade')}
-              className="ml-auto inline-flex h-8 items-center gap-1 rounded-full bg-brand px-3 text-[12px] font-semibold text-white transition-colors hover:bg-brand-deep"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden />
-              升级 40% 折扣
-            </button>
           </div>
-
-          {!hidePlanCluster && (
-            <div className="pointer-events-none absolute right-5 top-4 z-20 hidden items-center gap-2 lg:flex">
-              <span className="pointer-events-auto inline-flex h-8 items-center rounded-full border border-line bg-surface px-3 text-[12.5px] font-medium text-ink-muted">
-                免费计划
-              </span>
-              <button
-                type="button"
-                onClick={() => openComingSoon('upgrade')}
-                className="pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full bg-brand px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand-deep"
-              >
-                升级
-                <span className="rounded-full bg-white/20 px-1.5 py-0.5 text-[11px] font-bold">40% 折扣</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => openComingSoon('credits')}
-                className="pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-[12.5px] font-semibold text-ink-muted transition-colors hover:text-brand"
-                aria-label="查看算力额度，当前 15"
-              >
-                <Heart className="h-3.5 w-3.5 text-brand" aria-hidden />
-                <span className="font-mono-num">15</span>
-              </button>
-            </div>
-          )}
 
           {remoteFallback && (
             <div

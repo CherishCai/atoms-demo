@@ -7,6 +7,7 @@ use multiagent_backend::agents;
 use multiagent_backend::build_app;
 use multiagent_backend::config::Config;
 use multiagent_backend::db;
+use multiagent_backend::orchestrator;
 use multiagent_backend::sandbox;
 use multiagent_backend::state::AppState;
 use tracing_subscriber::EnvFilter;
@@ -154,5 +155,10 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    tracing::info!("收到退出信号，正在关闭服务…");
+    let cancelled = orchestrator::cancel_all_active_runs();
+    if cancelled > 0 {
+        tracing::info!("收到退出信号，正在取消 {cancelled} 个进行中的协作运行并关闭服务…");
+    } else {
+        tracing::info!("收到退出信号，正在关闭服务…");
+    }
 }

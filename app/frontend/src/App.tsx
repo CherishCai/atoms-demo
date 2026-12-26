@@ -7,8 +7,6 @@ import { WorkspaceProvider } from '@/lib/workspace';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import PageFallback from '@/components/layout/PageFallback';
-// MODULE_IMPORTS_START
-// MODULE_IMPORTS_END
 
 const Index = lazy(() => import('./pages/Index'));
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
@@ -27,16 +25,12 @@ const AppRoutes = () => (
       <Route path="/settings" element={<SettingsPage />} />
       <Route path="/coming-soon/settings" element={<SettingsPage />} />
       <Route path="/coming-soon/:feature" element={<ComingSoonPage />} />
-      {/* MODULE_ROUTES_START */}
-      {/* MODULE_ROUTES_END */}
     </Routes>
   </Suspense>
 );
 
 const App = () => (
   <QueryClientProvider client={queryClient}>
-    {/* MODULE_PROVIDERS_START */}
-    {/* MODULE_PROVIDERS_END */}
     <TooltipProvider>
       <Toaster />
       <BrowserRouter>
@@ -49,7 +43,6 @@ const App = () => (
         </ErrorBoundary>
       </BrowserRouter>
     </TooltipProvider>
-    {/* MODULE_PROVIDERS_CLOSE */}
   </QueryClientProvider>
 );
 

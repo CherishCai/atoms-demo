@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   backend:
     name: Backend (fmt / clippy / test)
@@ -65,3 +69,14 @@ jobs:
 
       - name: Unit and integration tests
         run: pnpm run test
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Mock E2E
+        run: |
+          pnpm exec vite preview --host 127.0.0.1 --port 4173 --strictPort > /tmp/atoms-preview.log 2>&1 &
+          server_pid=$!
+          trap 'kill $server_pid 2>/dev/null' EXIT
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:4173 >/dev/null && break; sleep 0.5; done
+          E2E_BASE_URL=http://127.0.0.1:4173 pnpm exec playwright test tests/e2e/app.spec.ts

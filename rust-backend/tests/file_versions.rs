@@ -178,3 +178,34 @@ async fn rollback_and_version_lookup_validate_inputs() {
     let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
     assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn file_versions_are_pruned_to_latest_50_per_file() {
+    let t = new_app().await;
+    let (_sid, fid) = setup_file(&t).await;
+
+    for i in 2..=55 {
+        let content = format!("print('v{i}')\n");
+        multiagent_backend::repo::update_file_content_versioned(
+            &t.pool,
+            &fid,
+            &content,
+            content.len() as i64,
+            "done",
+            "tool",
+            "批量更新",
+        )
+        .await
+        .expect("versioned update");
+    }
+
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let versions = parse_json(&body);
+    let list = versions.as_array().expect("versions array");
+    assert_eq!(list.len(), 50);
+    assert_eq!(list[0]["version"], 55);
+    assert_eq!(list[49]["version"], 6);
+    let (_, _, detail) = send(&t.app, req_get(&format!("/api/files/{fid}/versions/55"))).await;
+    assert!(String::from_utf8_lossy(&detail).contains("v55"));
+}

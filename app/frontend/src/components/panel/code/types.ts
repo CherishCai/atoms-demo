@@ -1,0 +1,38 @@
+import type { FileTreeItem } from '@/lib/fileTree';
+import type { FileVersion, FileVersionMeta } from '@/lib/types';
+
+/** One open tab in the code panel (a deliverable file or a tool-call detail). */
+export interface CodeTab {
+  id: string;
+  name: string;
+  path: string;
+  language: string;
+  content: string;
+  /** True while the agent is still writing the file — content updates live. */
+  streaming?: boolean;
+  /** Tool-call and process-step detail tabs are rendered as read-only documents. */
+  kind?: 'file' | 'tool' | 'step';
+}
+
+export interface CodePanelProps {
+  tabs: CodeTab[];
+  activeId: string | null;
+  onSelect: (id: string) => void;
+  onCloseTab: (id: string) => void;
+  onClose: () => void;
+  /** Runs the active file artifact inside the session's sandbox container. */
+  onRun?: (tab: CodeTab) => void;
+  /** True while a sandbox run is in flight (disables the run button). */
+  runBusy?: boolean;
+  /**
+   * All deliverable files of the session shown in the file tree (open tabs are merged in).
+   * When omitted the tree is built from the open file tabs.
+   */
+  files?: FileTreeItem[];
+  /** Opens a file from the tree (adds a tab and focuses it). Falls back to `onSelect`. */
+  onOpenFile?: (id: string) => void;
+  /** Version history callbacks (remote backend or local demo versions). */
+  onListVersions?: (fileId: string) => Promise<FileVersionMeta[]>;
+  onGetVersion?: (fileId: string, version: number) => Promise<FileVersion>;
+  onRollbackVersion?: (fileId: string, version: number) => Promise<FileVersionMeta | void>;
+}

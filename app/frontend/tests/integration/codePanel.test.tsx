@@ -50,6 +50,20 @@ describe('CodePanel', () => {
     expect(screen.getByTestId('code-panel-body')).toHaveTextContent('# 调研报告');
   });
 
+  it('moves between file tabs with arrow keys and roving tabindex', () => {
+    const props = setup();
+    const first = screen.getByRole('tab', { name: /调研报告.md/ });
+    const second = screen.getByRole('tab', { name: /models.rs/ });
+    expect(first).toHaveAttribute('tabindex', '0');
+    expect(second).toHaveAttribute('tabindex', '-1');
+    fireEvent.keyDown(first, { key: 'ArrowRight' });
+    expect(props.onSelect).toHaveBeenCalledWith('fil_2');
+    fireEvent.keyDown(first, { key: 'End' });
+    expect(props.onSelect).toHaveBeenCalledWith('fil_2');
+    fireEvent.keyDown(second, { key: 'Home' });
+    expect(props.onSelect).toHaveBeenCalledWith('fil_1');
+  });
+
   it('selects a tab and closes a tab through callbacks', () => {
     const props = setup();
     fireEvent.click(screen.getByRole('tab', { name: /models.rs/ }));

@@ -1,0 +1,99 @@
+import { Play } from 'lucide-react';
+import type { QueuedMessage } from '@/lib/types';
+import { Composer } from '@/components/chat/Composer';
+import { QueueBar } from '@/components/chat/QueueBar';
+import { aguiSource } from '@/lib/aguiClient';
+
+interface SessionComposerProps {
+  queued: QueuedMessage[];
+  onRemoveQueued: (id: string) => void;
+  unfinishedSteps: boolean;
+  hasWaitingQuestion: boolean;
+  stepCount: number;
+  doneCount: number;
+  onResume: () => void;
+  draft: string;
+  onDraftChange: (value: string) => void;
+  onSubmit: () => void;
+  onStop: () => void;
+  running: boolean;
+  onQueue: () => void;
+  onAttach: () => void;
+  onVoice: () => void;
+  onSingleAgent: () => void;
+  remoteFallback: string | null;
+  activeRunMode: 'remote' | 'mock' | null;
+}
+
+/** Bottom composer area: queue bar, interrupted-run banner, composer and shortcut hint. */
+export function SessionComposer({
+  queued,
+  onRemoveQueued,
+  unfinishedSteps,
+  hasWaitingQuestion,
+  stepCount,
+  doneCount,
+  onResume,
+  draft,
+  onDraftChange,
+  onSubmit,
+  onStop,
+  running,
+  onQueue,
+  onAttach,
+  onVoice,
+  onSingleAgent,
+  remoteFallback,
+  activeRunMode,
+}: SessionComposerProps) {
+  return (
+    <div className="shrink-0 border-t border-line bg-canvas px-4 pb-4 pt-3 sm:px-6">
+      <div className="mx-auto w-full max-w-[760px]">
+        <QueueBar items={queued} onRemove={onRemoveQueued} />
+        {unfinishedSteps && !hasWaitingQuestion && (
+          <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-run/25 bg-run/[0.05] px-3 py-2">
+            <span className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-ink">
+              {aguiSource() === 'remote'
+                ? `本轮协作已中断，还有 ${stepCount - doneCount} 个步骤未完成。`
+                : `上次协作已中断，还有 ${stepCount - doneCount} 个步骤未完成。`}
+            </span>
+            <button
+              type="button"
+              onClick={onResume}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-ink px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" aria-hidden />
+              {aguiSource() === 'remote' ? '重新发起本轮' : '继续任务'}
+            </button>
+          </div>
+        )}
+        <Composer
+          compact
+          value={draft}
+          onChange={onDraftChange}
+          onSubmit={onSubmit}
+          onStop={onStop}
+          running={running}
+          queueMode={running}
+          onQueue={onQueue}
+          onAttach={onAttach}
+          onVoice={onVoice}
+          onSingleAgent={onSingleAgent}
+        />
+        <p className="mt-2 text-center text-[11.5px] text-ink-muted">
+          {running
+            ? '按 Return 将消息加入队列 · 本轮协作结束后自动发送'
+            : `Enter 发送 · Shift + Enter 换行 · ${
+                remoteFallback
+                  ? '后端不可用，回复由本地演示脚本生成（演示结果）'
+                  : activeRunMode === 'mock'
+                    ? '回复由内置演示脚本生成（演示结果）'
+                    : aguiSource() === 'remote'
+                      ? '回复由已连接后端生成'
+                      : '回复由内置演示脚本生成'
+              }`}
+        </p>
+      </div>
+    </div>
+  );
+}

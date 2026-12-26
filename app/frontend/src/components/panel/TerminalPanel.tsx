@@ -203,7 +203,7 @@ export function TerminalPanel({
           placeholder={busy ? '命令执行中…' : '输入命令，例如 ls 或 cat 调研报告.md'}
           aria-label="终端命令输入"
           className={cn(
-            'min-w-0 flex-1 bg-transparent font-mono-num placeholder:text-[#6e7681] focus:outline-none',
+            'min-w-0 flex-1 bg-transparent font-mono-num placeholder:text-[#6e7681] focus:outline-hidden',
             fullscreen ? 'text-[13px] text-[#f3f3f3]' : 'text-[12px] text-[#f3f3f3]',
           )}
           autoComplete="off"

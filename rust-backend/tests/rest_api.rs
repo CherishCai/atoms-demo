@@ -22,6 +22,7 @@ async fn root_and_health_expose_service_metadata() {
     assert_eq!(status, StatusCode::OK);
     let health = parse_json(&body);
     assert_eq!(health["status"], "ok");
+    assert_eq!(health["db_ok"], true);
     assert_eq!(health["service"], "multiagent-backend");
     assert_eq!(health["llm_enabled"], false);
     assert_eq!(health["llm_mode"], "mock");
@@ -827,4 +828,15 @@ async fn cors_defaults_to_same_origin_only() {
         headers.get("access-control-allow-origin").is_none(),
         "default config must not allow cross-origin requests"
     );
+}
+
+#[tokio::test]
+async fn health_reports_degraded_when_database_unavailable() {
+    let t = new_app().await;
+    t.pool.close().await;
+    let (status, _, body) = send(&t.app, req_get("/api/health")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let health = parse_json(&body);
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["db_ok"], false);
 }

@@ -221,7 +221,7 @@ export function ClarificationCard({ question, onAnswer }: ClarificationCardProps
                       }}
                       placeholder="其他（请输入你的想法）"
                       aria-label={`其他答案-${q.id}`}
-                      className="min-w-0 flex-1 bg-transparent text-[13px] text-ink placeholder:text-ink-muted/70 focus:outline-none"
+                      className="min-w-0 flex-1 bg-transparent text-[13px] text-ink placeholder:text-ink-muted/70 focus:outline-hidden"
                     />
                   </div>
                 )}
@@ -332,7 +332,7 @@ export function ClarificationCard({ question, onAnswer }: ClarificationCardProps
                 }}
                 placeholder="其他（请输入你的想法）"
                 aria-label="其他答案"
-                className="min-w-0 flex-1 bg-transparent text-[13px] text-ink placeholder:text-ink-muted/70 focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[13px] text-ink placeholder:text-ink-muted/70 focus:outline-hidden"
               />
             </div>
           )}

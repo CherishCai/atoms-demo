@@ -1,3 +1,4 @@
+import type { KeyboardEvent } from 'react';
 import { FolderOpen, GitBranch, ListTodo, Loader2 } from 'lucide-react';
 import type { FileArtifact, ProcessStep, Session, Task } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -53,20 +54,40 @@ export function InfoPanel({
     files: files.length,
   };
 
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, key: PanelTab) => {
+    const idx = TABS.findIndex((t) => t.key === key);
+    if (idx < 0) return;
+    let next = idx;
+    if (event.key === 'ArrowRight') next = (idx + 1) % TABS.length;
+    else if (event.key === 'ArrowLeft') next = (idx - 1 + TABS.length) % TABS.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const nextKey = TABS[next].key;
+    onTabChange(nextKey);
+    window.setTimeout(() => {
+      document.getElementById(`info-tab-${nextKey}`)?.focus();
+    }, 0);
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       {!hideTabs && (
-        <div className="flex items-center gap-1 border-b border-line px-3 pt-3">
+        <div role="tablist" aria-label="会话信息" className="flex items-center gap-1 border-b border-line px-3 pt-3">
           {TABS.map((t) => {
             const Icon = t.icon;
             const active = tab === t.key;
             return (
               <button
                 key={t.key}
+                id={`info-tab-${t.key}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                tabIndex={active ? 0 : -1}
                 onClick={() => onTabChange(t.key)}
+                onKeyDown={(event) => handleTabKeyDown(event, t.key)}
                 className={cn(
                   'relative inline-flex h-9 items-center gap-1.5 rounded-t-lg px-3 text-[13px] font-semibold transition-colors',
                   active ? 'text-ink' : 'text-ink-muted hover:text-ink',

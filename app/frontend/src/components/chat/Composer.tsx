@@ -88,7 +88,7 @@ export function Composer({
             : '描述你想完成的任务，例如：帮我设计一个多智能体协作工作台初版…'
         }
         className={cn(
-          'block w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-ink placeholder:text-ink-muted/70 focus:outline-none disabled:opacity-60 scroll-thin',
+          'block w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-ink placeholder:text-ink-muted/70 focus:outline-hidden disabled:opacity-60 scroll-thin',
           compact ? 'px-4 pt-3' : 'px-5 pt-5 text-[15px]',
         )}
       />
