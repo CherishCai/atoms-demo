@@ -16,11 +16,6 @@ export const COMING_SOON: Record<string, ComingSoonFeature> = {
     title: '定时任务',
     description: '按计划自动触发多智能体协作，例如每天早晨生成一份行业简报。',
   },
-  invite: {
-    key: 'invite',
-    title: '邀请团队成员',
-    description: '邀请成员加入工作空间，共同查看项目与协作会话。',
-  },
   upgrade: {
     key: 'upgrade',
     title: '升级套餐',

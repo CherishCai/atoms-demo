@@ -4,14 +4,12 @@ import {
   Bell,
   Clock3,
   FolderKanban,
-  Gift,
   Home,
   Layers,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   Settings,
-  Users,
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -132,14 +130,22 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
         aria-label="侧边导航"
       >
         {/* Brand */}
-        <div className={cn('flex h-14 items-center gap-2 px-4', collapsed && 'lg:justify-center lg:px-2')}>
+        <div
+          className={cn(
+            'flex h-14 items-center gap-2 px-4',
+            collapsed && 'lg:h-auto lg:flex-col lg:justify-center lg:gap-2 lg:px-0 lg:py-2.5',
+          )}
+        >
           <button
             type="button"
             onClick={() => navigate('/')}
-            className="flex items-center gap-2 rounded-lg px-1 py-1 text-ink"
+            className={cn(
+              'flex shrink-0 items-center gap-2 rounded-lg px-1 py-1 text-ink',
+              collapsed && 'lg:px-0 lg:py-0',
+            )}
             aria-label="返回首页"
           >
-            <span className="flex h-7 w-7 items-center justify-center rounded-[9px] bg-ink text-white">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] bg-ink text-white">
               <svg viewBox="0 0 24 24" className="h-4 w-4" aria-hidden>
                 <path
                   d="M12 3l7 4v10l-7 4-7-4V7l7-4z"
@@ -177,7 +183,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
           {collapsed && (
             <button
               type="button"
-              className="hidden h-8 w-8 items-center justify-center rounded-lg text-ink-muted hover:bg-sidebar-accent hover:text-ink lg:flex"
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-muted hover:bg-sidebar-accent hover:text-ink lg:flex"
               onClick={onToggleCollapsed}
               aria-label="展开侧边栏"
             >
@@ -343,23 +349,6 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
 
         {/* Footer */}
         <div className={cn('border-t border-line px-3 py-3', collapsed && 'lg:px-2')}>
-          <div className={cn('mb-2.5 rounded-xl border border-line bg-surface p-3', collapsed && 'lg:hidden')}>
-            <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
-              <Gift className="h-4 w-4 text-brand" aria-hidden />
-              邀请团队成员
-            </div>
-            <p className="mt-1 text-[12px] leading-relaxed text-ink-muted">
-              每邀请一位团队成员，即可获得协作额度奖励。
-            </p>
-            <button
-              type="button"
-              onClick={() => openComingSoon('invite')}
-              className="mt-2 inline-flex h-8 items-center gap-1.5 rounded-lg bg-ink px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand"
-            >
-              <Users className="h-3.5 w-3.5" aria-hidden />
-              邀请成员
-            </button>
-          </div>
           <div className={cn('flex items-center gap-2', collapsed && 'lg:flex-col')}>
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-soft text-[12px] font-bold text-brand">
               蔡
