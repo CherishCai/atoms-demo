@@ -4,6 +4,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { WorkspaceProvider } from '@/lib/workspace';
+import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import PageFallback from '@/components/layout/PageFallback';
 // MODULE_IMPORTS_START
@@ -39,11 +40,13 @@ const App = () => (
     <TooltipProvider>
       <Toaster />
       <BrowserRouter>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <AppRoutes />
-          </ComingSoonProvider>
-        </WorkspaceProvider>
+        <ErrorBoundary>
+          <WorkspaceProvider>
+            <ComingSoonProvider>
+              <AppRoutes />
+            </ComingSoonProvider>
+          </WorkspaceProvider>
+        </ErrorBoundary>
       </BrowserRouter>
     </TooltipProvider>
     {/* MODULE_PROVIDERS_CLOSE */}

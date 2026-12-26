@@ -21,6 +21,8 @@ export interface AgUiRunOptions {
   onFallback?: (reason: string) => void;
   /** Called when the remote backend rejects the run as a business error (HTTP 404 / 409) instead of being unreachable. */
   onRemoteRejected?: (status: number, message: string) => void;
+  /** Reports which data source actually produces this run (remote backend or local demo fallback). */
+  onSource?: (source: AgUiSource) => void;
   signal: { cancelled: boolean };
 }
 
@@ -55,6 +57,7 @@ export function aguiSource(): AgUiSource {
 export async function runAgUiSession(opts: AgUiRunOptions): Promise<void> {
   const endpoint = getAgUiEndpoint();
   if (endpoint) {
+    opts.onSource?.('remote');
     let received = false;
     let terminal = false;
     const emit = (event: EngineEvent) => {
@@ -83,6 +86,7 @@ export async function runAgUiSession(opts: AgUiRunOptions): Promise<void> {
       const status = err instanceof RemoteHttpError ? err.status : null;
       if (status === 404) {
         opts.onRemoteRejected?.(404, '远端无此会话，已按本地演示处理');
+        opts.onSource?.('mock');
         await runMockAgUi(opts);
         return;
       }
@@ -104,6 +108,7 @@ export async function runAgUiSession(opts: AgUiRunOptions): Promise<void> {
       opts.onFallback?.(err instanceof Error ? err.message : 'AG-UI 连接失败');
     }
   }
+  opts.onSource?.('mock');
   await runMockAgUi(opts);
 }
 

@@ -8,7 +8,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -621,6 +621,90 @@ async fn ensure_container_with_image(
     Ok(Some(name))
 }
 
+/// 单次命令在宿主机侧保留 / 回传的最大输出字符数；超限后继续排空管道但不再累积或转发，避免内存被打满。
+const MAX_CAPTURED_OUTPUT_CHARS: usize = 64 * 1024;
+
+/// 从管道分块读取输出：既流式发送给前端，又限制累积与发送量；单行超长也不会无界分配，
+/// 超限后继续排空管道（防止子进程阻塞）但不再累积或转发。
+async fn pump_pipe<R: AsyncRead + Unpin>(
+    mut pipe: R,
+    tx: mpsc::Sender<EngineEvent>,
+    kind: String,
+    session_id: String,
+    run_id: String,
+    stream: &'static str,
+) -> String {
+    let mut acc = String::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match pipe.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if truncated {
+            continue;
+        }
+        let mut text = String::new();
+        pending.extend_from_slice(&buf[..n]);
+        loop {
+            match std::str::from_utf8(&pending) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0
+                        && let Ok(prefix) = std::str::from_utf8(&pending[..valid])
+                    {
+                        text.push_str(prefix);
+                    }
+                    match err.error_len() {
+                        Some(bad) => {
+                            text.push('\u{FFFD}');
+                            pending.drain(..valid + bad);
+                        }
+                        None => {
+                            pending.drain(..valid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let len = text.chars().count();
+        if chars + len <= MAX_CAPTURED_OUTPUT_CHARS {
+            acc.push_str(&text);
+            chars += len;
+            let _ = send_chunk(&tx, &kind, &session_id, &run_id, stream, &text).await;
+        } else {
+            let remaining = MAX_CAPTURED_OUTPUT_CHARS.saturating_sub(chars);
+            if remaining > 0 {
+                let clipped: String = text.chars().take(remaining).collect();
+                acc.push_str(&clipped);
+                let _ = send_chunk(&tx, &kind, &session_id, &run_id, stream, &clipped).await;
+            }
+            let notice = format!(
+                "\n[输出超过 {} 字符上限，后续内容已截断]\n",
+                MAX_CAPTURED_OUTPUT_CHARS
+            );
+            acc.push_str(&notice);
+            let _ = send_chunk(&tx, &kind, &session_id, &run_id, stream, &notice).await;
+            truncated = true;
+        }
+    }
+    acc
+}
+
 /// 在容器内执行命令并流式发送 `EngineEvent`（`RunOutput` / `TerminalOutput`）。
 /// 返回 (完整输出, 退出码)。`kind`: `run` | `terminal`。
 #[allow(clippy::too_many_arguments)]
@@ -676,32 +760,20 @@ pub async fn exec_stream(
     let rid = run_id.to_string();
     let k = kind.to_string();
     let out_task = tokio::spawn(async move {
-        let mut acc = String::new();
-        if let Some(pipe) = stdout {
-            let mut lines = BufReader::new(pipe).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let chunk = format!("{line}\n");
-                acc.push_str(&chunk);
-                let _ = send_chunk(&tx_out, &k, &sid, &rid, "stdout", &chunk).await;
-            }
+        match stdout {
+            Some(pipe) => pump_pipe(pipe, tx_out, k, sid, rid, "stdout").await,
+            None => String::new(),
         }
-        acc
     });
     let tx_err = tx.clone();
     let sid2 = session_id.to_string();
     let rid2 = run_id.to_string();
     let k2 = kind.to_string();
     let err_task = tokio::spawn(async move {
-        let mut acc = String::new();
-        if let Some(pipe) = stderr {
-            let mut lines = BufReader::new(pipe).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let chunk = format!("{line}\n");
-                acc.push_str(&chunk);
-                let _ = send_chunk(&tx_err, &k2, &sid2, &rid2, "stderr", &chunk).await;
-            }
+        match stderr {
+            Some(pipe) => pump_pipe(pipe, tx_err, k2, sid2, rid2, "stderr").await,
+            None => String::new(),
         }
-        acc
     });
     let timeout = Duration::from_millis(timeout_ms);
     // 给容器内 timeout 留出 TERM → KILL 的收尾时间，等待其自行返回退出码。
@@ -1378,6 +1450,79 @@ mod tests {
         .await;
         assert_eq!(code, 1);
         assert!(out.contains("build failed"));
+    }
+
+    #[tokio::test]
+    async fn pump_pipe_caps_output_and_keeps_draining() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let producer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for i in 0..200u32 {
+                let line = format!("line {i:04} {}\n", "x".repeat(500));
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (tx, mut rx) = mpsc::channel::<EngineEvent>(256);
+        let consumer = tokio::spawn(async move {
+            let mut events = 0usize;
+            while rx.recv().await.is_some() {
+                events += 1;
+            }
+            events
+        });
+        let acc = pump_pipe(
+            reader,
+            tx,
+            "run".to_string(),
+            "ses_t".to_string(),
+            "run_t".to_string(),
+            "stdout",
+        )
+        .await;
+        producer.await.expect("producer");
+        let events = consumer.await.expect("consumer");
+        assert!(acc.chars().count() <= MAX_CAPTURED_OUTPUT_CHARS + 100);
+        assert!(
+            acc.contains("上限"),
+            "large output should carry truncation notice"
+        );
+        assert!(
+            events > 0 && events < 200,
+            "streaming should stop after cap, events={events}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_pipe_caps_unterminated_single_line_and_keeps_draining() {
+        let (mut writer, reader) = tokio::io::duplex(512);
+        let producer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for _ in 0..50 {
+                if writer.write_all(&vec![b'x'; 4096]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = writer.shutdown().await;
+            true
+        });
+        let (tx, rx) = mpsc::channel::<EngineEvent>(64);
+        // 丢弃接收端使 send_chunk 立即返回 Err，避免通道满阻塞测试。
+        drop(rx);
+        let acc = pump_pipe(
+            reader,
+            tx,
+            "run".to_string(),
+            "ses_t".to_string(),
+            "run_u".to_string(),
+            "stdout",
+        )
+        .await;
+        let completed = producer.await.expect("producer");
+        assert!(completed, "pump should drain the whole pipe");
+        assert!(acc.chars().count() <= MAX_CAPTURED_OUTPUT_CHARS + 100);
+        assert!(acc.contains("上限"));
     }
 
     #[tokio::test]

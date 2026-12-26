@@ -24,6 +24,7 @@ import type {
   SessionStatus,
   Task,
   TerminalLine,
+  ToolCall,
   WorkspaceState,
 } from './types';
 import { loadState, saveState } from './store';
@@ -83,7 +84,7 @@ type Action =
   | { type: 'close_editor' }
   | { type: 'close_file_tab'; fileId: string }
   | { type: 'set_active_file'; fileId: string }
-  | { type: 'clear_terminal' }
+  | { type: 'clear_terminal'; sessionId?: string }
   | { type: 'interrupt_session'; sessionId: string };
 
 /** Upserts a file artifact by id. */
@@ -134,9 +135,11 @@ function appendTerminal(
   );
 }
 
-function closeOpenTerminalLines(list: TerminalLine[]): TerminalLine[] {
-  if (!list.some((l) => l.open)) return list;
-  return list.map((l) => (l.open ? { ...l, open: false } : l));
+function closeOpenTerminalLines(list: TerminalLine[], sessionId?: string): TerminalLine[] {
+  const shouldClose = (line: TerminalLine) =>
+    line.open && (!sessionId || line.session_id === sessionId);
+  if (!list.some(shouldClose)) return list;
+  return list.map((line) => (shouldClose(line) ? { ...line, open: false } : line));
 }
 
 function upsertBySeq<T extends { id: string; seq: number }>(list: T[], item: T): T[] {
@@ -177,6 +180,37 @@ function makeLocalFileVersion(
     summary,
     created_at: nowIso(),
   };
+}
+
+function settleTool(tool: ToolCall, at: string): ToolCall {
+  return tool.status === 'running'
+    ? { ...tool, status: 'error' as const, finished_at: tool.finished_at ?? at }
+    : tool;
+}
+
+/** Settle leftover running tools (top-level and tool segments) after an interrupted / errored / finished run. */
+function settleMessageTools(message: Message, at: string): Message {
+  const tools = message.tools?.map((tool) => settleTool(tool, at));
+  const segments = message.segments?.map((segment) =>
+    segment.type === 'tool' && segment.tool
+      ? { ...segment, tool: settleTool(segment.tool, at) }
+      : segment,
+  );
+  if (tools === message.tools && segments === message.segments) return message;
+  return { ...message, tools, segments };
+}
+
+function settleRunningRuns(runs: RunRecord[] | undefined, sessionId: string, at: string): RunRecord[] | undefined {
+  if (!runs) return runs;
+  let changed = false;
+  const next = runs.map((run) => {
+    if (run.session_id === sessionId && run.status === 'running') {
+      changed = true;
+      return { ...run, status: 'failed' as const, finished_at: run.finished_at ?? at };
+    }
+    return run;
+  });
+  return changed ? next : runs;
 }
 
 function reducer(state: WorkspaceState, action: Action): WorkspaceState {
@@ -385,8 +419,17 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       return { ...state, editor: { ...editor, active_file_id: action.fileId } };
     }
     case 'clear_terminal':
-      return { ...state, terminal: [] };
+      return action.sessionId
+        ? {
+            ...state,
+            // 同时清理旧版本遗留的无归属终端行，避免它们无法清除且跨会话可见。
+            terminal: (state.terminal ?? []).filter(
+              (line) => Boolean(line.session_id) && line.session_id !== action.sessionId,
+            ),
+          }
+        : { ...state, terminal: [] };
     case 'interrupt_session': {
+      const now = nowIso();
       return {
         ...state,
         files: state.files.map((f) =>
@@ -395,24 +438,26 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
             : f,
         ),
         sessions: state.sessions.map((s) =>
-          s.id === action.sessionId ? { ...s, status: 'done', updated_at: nowIso() } : s,
+          s.id === action.sessionId ? { ...s, status: 'done', updated_at: now } : s,
         ),
         messages: state.messages.map((m) => {
           if (m.session_id !== action.sessionId) return m;
-          if (m.status === 'streaming') return { ...m, status: 'done' as const };
-          if (m.kind === 'question' && m.question?.status === 'waiting') {
-            return { ...m, question: { ...m.question, status: 'skipped' as const } };
+          let next = settleMessageTools(m, now);
+          if (next.status === 'streaming') next = { ...next, status: 'done' as const };
+          if (next.kind === 'question' && next.question?.status === 'waiting') {
+            next = { ...next, question: { ...next.question, status: 'skipped' as const } };
           }
-          return m;
+          return next;
         }),
+        runs: settleRunningRuns(state.runs, action.sessionId, now),
         tasks: state.tasks.map((t) =>
           t.session_id === action.sessionId && t.status === 'in_progress'
-            ? { ...t, status: 'pending', updated_at: nowIso() }
+            ? { ...t, status: 'pending', updated_at: now }
             : t,
         ),
         steps: state.steps.map((s) =>
           s.session_id === action.sessionId && s.status === 'in_progress'
-            ? { ...s, status: 'pending', updated_at: nowIso() }
+            ? { ...s, status: 'pending', updated_at: now }
             : s,
         ),
       };
@@ -621,19 +666,12 @@ function applyEngineEvent(
     case 'run_output': {
       const list = state.runs ?? [];
       const existing = list.find((r) => r.id === event.run_id);
-      // The run is always present after `run_started`; synthesize a record if output arrives alone.
-      const run: RunRecord = existing
-        ? { ...existing, output: (existing.output ?? '') + event.delta }
-        : {
-            id: event.run_id,
-            session_id: state.active_session_id ?? '',
-            command: '',
-            status: 'running',
-            output: event.delta,
-            runtime: 'simulated',
-            created_at: nowIso(),
-          };
-      return { ...state, runs: upsertRun(list, run) };
+      // 事件本身不带 session_id：只有已登记的运行才追加输出，避免把无法归属的增量串到当前活动会话。
+      if (!existing) return state;
+      return {
+        ...state,
+        runs: upsertRun(list, { ...existing, output: (existing.output ?? '') + event.delta }),
+      };
     }
     case 'run_finished':
       return { ...state, runs: upsertRun(state.runs ?? [], event.run) };
@@ -648,8 +686,12 @@ function applyEngineEvent(
         ),
       };
     case 'terminal_done':
-      return { ...state, terminal: closeOpenTerminalLines(state.terminal ?? []) };
-    case 'session_done':
+      return {
+        ...state,
+        terminal: closeOpenTerminalLines(state.terminal ?? [], event.session_id),
+      };
+    case 'session_done': {
+      const now = nowIso();
       return {
         ...state,
         files: state.files.map((f) =>
@@ -657,10 +699,15 @@ function applyEngineEvent(
             ? { ...f, status: 'done' as const }
             : f,
         ),
+        messages: state.messages.map((m) =>
+          m.session_id === event.session_id ? settleMessageTools(m, now) : m,
+        ),
+        runs: settleRunningRuns(state.runs, event.session_id, now),
         sessions: state.sessions.map((s) =>
-          s.id === event.session_id ? { ...s, status: 'done', updated_at: nowIso() } : s,
+          s.id === event.session_id ? { ...s, status: 'done', updated_at: now } : s,
         ),
       };
+    }
     case 'warning':
       // 非终止告警不改变任何状态（提示由 WorkspaceProvider 的 applyEngineEvent 以 toast 呈现）。
       return state;
@@ -668,6 +715,14 @@ function applyEngineEvent(
       // 带 session_id 时只收尾出错的那个会话（其他运行中的会话不受影响）；旧事件缺省时保持全局收尾。
       const target = event.session_id;
       const affects = (sessionId: string) => !target || sessionId === target;
+      const now = nowIso();
+      const runs = state.runs
+        ? state.runs.map((run) =>
+            affects(run.session_id) && run.status === 'running'
+              ? { ...run, status: 'failed' as const, finished_at: run.finished_at ?? now }
+              : run,
+          )
+        : state.runs;
       return {
         ...state,
         files: state.files.map((f) =>
@@ -675,23 +730,25 @@ function applyEngineEvent(
         ),
         messages: state.messages.map((m) => {
           if (!affects(m.session_id)) return m;
-          if (m.status === 'streaming') return { ...m, status: 'error' as const };
-          if (m.kind === 'question' && m.question?.status === 'waiting') {
-            return { ...m, question: { ...m.question, status: 'skipped' as const } };
+          let next = settleMessageTools(m, now);
+          if (next.status === 'streaming') next = { ...next, status: 'error' as const };
+          if (next.kind === 'question' && next.question?.status === 'waiting') {
+            next = { ...next, question: { ...next.question, status: 'skipped' as const } };
           }
-          return m;
+          return next;
         }),
+        runs,
         sessions: state.sessions.map((s) =>
-          affects(s.id) && s.status === 'running' ? { ...s, status: 'done', updated_at: nowIso() } : s,
+          affects(s.id) && s.status === 'running' ? { ...s, status: 'done', updated_at: now } : s,
         ),
         tasks: state.tasks.map((t) =>
           affects(t.session_id) && t.status === 'in_progress'
-            ? { ...t, status: 'pending', updated_at: nowIso() }
+            ? { ...t, status: 'pending', updated_at: now }
             : t,
         ),
         steps: state.steps.map((s) =>
           affects(s.session_id) && s.status === 'in_progress'
-            ? { ...s, status: 'pending', updated_at: nowIso() }
+            ? { ...s, status: 'pending', updated_at: now }
             : s,
         ),
       };
@@ -728,7 +785,8 @@ interface WorkspaceContextValue {
   closeEditor: () => void;
   closeFileTab: (fileId: string) => void;
   setActiveFile: (fileId: string) => void;
-  clearTerminal: () => void;
+  /** Clears terminal lines; pass a sessionId to clear only that session. */
+  clearTerminal: (sessionId?: string) => void;
   interruptSession: (sessionId: string) => void;
   /** 远端后端不可用时的回退原因（用于提示条）；为 null 表示未回退。 */
   remoteFallback: string | null;
@@ -831,6 +889,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (!isRemoteDataEnabled() || !remoteOperational()) return false;
       try {
         await loadSessionIntoStore(sessionId);
+        setRemoteFallback(null);
         return true;
       } catch (err) {
         if (isRemoteNotFound(err)) return false;
@@ -854,6 +913,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     try {
       const [projects, sessions] = await Promise.all([listProjectsRemote(), listSessionsRemote()]);
       dispatch({ type: 'hydrate_remote', projects, sessions });
+      setRemoteFallback(null);
     } catch (err) {
       const reason = remoteErrorMessage(err);
       markBackendDegraded(reason);
@@ -1077,8 +1137,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'set_active_file', fileId });
   }, []);
 
-  const clearTerminal = useCallback(() => {
-    dispatch({ type: 'clear_terminal' });
+  const clearTerminal = useCallback((sessionId?: string) => {
+    dispatch({ type: 'clear_terminal', sessionId });
   }, []);
 
   const interruptSession = useCallback((sessionId: string) => {

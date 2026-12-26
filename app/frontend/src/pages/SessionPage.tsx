@@ -127,6 +127,8 @@ export default function SessionPage() {
     setActiveFile,
     clearTerminal,
     notifyRemoteFallback,
+    dismissRemoteFallback,
+    remoteFallback,
     refreshSession,
     waitForRemoteWrites,
     remoteLoading,
@@ -137,6 +139,7 @@ export default function SessionPage() {
   const { openComingSoon } = useComingSoon();
 
   const [draft, setDraft] = useState('');
+  const [activeRunMode, setActiveRunMode] = useState<'remote' | 'mock' | null>(null);
   const [tab, setTab] = useState<PanelTab>('process');
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(true);
@@ -292,6 +295,10 @@ export default function SessionPage() {
               // 404 / 409 是业务错误（会话不存在 / 正在运行），不是「后端不可用」：只 toast 提示原因。
               toast(status === 409 ? '会话正在运行' : '远端无此会话', { description: message });
             },
+            onSource: (source) => {
+              setActiveRunMode(source);
+              if (source === 'remote') dismissRemoteFallback();
+            },
             signal,
           });
         })
@@ -307,7 +314,7 @@ export default function SessionPage() {
           }
         });
     },
-    [sessionId, applyEngineEvent, handleBackendFallback, waitForRemoteWrites, clearActiveRunSession],
+    [sessionId, applyEngineEvent, handleBackendFallback, waitForRemoteWrites, clearActiveRunSession, dismissRemoteFallback],
   );
 
   const startRun = useCallback(
@@ -1216,7 +1223,7 @@ export default function SessionPage() {
                 terminalBusy={terminalBusy}
                 terminalFileNames={terminalFileNames}
                 onTerminalSubmit={handleTerminalSubmit}
-                onTerminalClear={clearTerminal}
+                onTerminalClear={() => clearTerminal(sessionId)}
                 fullscreen={dockFullscreen}
                 onToggleFullscreen={() => setDockFullscreen((v) => !v)}
               />
@@ -1258,7 +1265,15 @@ export default function SessionPage() {
                 <p className="mt-2 text-center text-[11.5px] text-ink-muted">
                   {running
                     ? '按 Return 将消息加入队列 · 本轮协作结束后自动发送'
-                    : 'Enter 发送 · Shift + Enter 换行 · 回复由内置演示脚本生成'}
+                    : `Enter 发送 · Shift + Enter 换行 · ${
+                        remoteFallback
+                          ? '后端不可用，回复由本地演示脚本生成（演示结果）'
+                          : activeRunMode === 'mock'
+                            ? '回复由内置演示脚本生成（演示结果）'
+                            : aguiSource() === 'remote'
+                              ? '回复由已连接后端生成'
+                              : '回复由内置演示脚本生成'
+                      }`}
                 </p>
               </div>
             </div>

@@ -2,7 +2,7 @@
 
 > **一句话说明**：这是一个「Rust + React 的多智能体协作工作台」——输入一句需求，5 个角色（主控 Mike、调研、写作、编码 Alex、评审）分步骤协作产出代码、文件与报告，并在内置代码面板/运行终端里查看与运行结果。
 >
-> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（219 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）已实测通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片（演示模式保留固定模板与关键词路由；本轮真实模型 `AskUserQuestion` / `dispatch_agent` 由 FakeLlm 集成测试覆盖，真实模型端到端复跑使用 mock LLM，见第 3 节）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
+> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（222 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）已实测通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片（演示模式保留固定模板与关键词路由；本轮真实模型 `AskUserQuestion` / `dispatch_agent` 由 FakeLlm 集成测试覆盖，真实模型端到端复跑使用 mock LLM，见第 3 节）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
 
 ---
 
@@ -152,7 +152,7 @@ cargo run
 | `pnpm run lint` | 通过 |
 | `pnpm run typecheck` | 通过 |
 | `pnpm run build` | 通过 |
-| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **25 个文件 304/304 通过** |
+| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **26 个文件 312/312 通过** |
 | 端到端测试（`pnpm run test:e2e`，Playwright，默认 6 条 mock 用例） | 通过（6 passed + 3 skipped；首次需 `pnpm exec playwright install chromium`） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：2048 单组件 fixture、多文件 Vite 项目 fixture 与静态预览隔离 fixture（opaque origin / 模块脚本 / localStorage 兜底 / 父页面隔离）通过；真实模型用例因未启用真实模型跳过（用例已改为适配按需 `AskUserQuestion` 卡片，不再假设固定模板；其历史真实模型结果早于本次流程改造，待启用真实模型后复跑） |
 
@@ -160,7 +160,7 @@ cargo run
 | 检查项 | 状态 |
 | --- | --- |
 | `cargo build` / `cargo run` | Rust 1.100.1 环境编译通过并实机启动（监听 8080） |
-| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：130 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 2 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 14 + `sandbox_api` 9 + `static_frontend` 3 = 219 项** |
+| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：133 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 2 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 14 + `sandbox_api` 9 + `static_frontend` 3 = 222 项** |
 | Agent 独立历史 / 追问分派 / AskUserQuestion | 通过：`agent_history` 仅含目标角色轨迹；`follow_up_dispatch` 覆盖消息顺序（主控工作消息 → 指派卡片 → 子 Agent → 主控汇总最后创建）、嵌套 `parent_ref`、子 Agent 工具集仅 4 个、非法角色 / 超限（3 次）错误、取消回收（任务 `pending` + `result="已取消"`、指派卡片 `cancelled`）；`ask_user` 覆盖多问题卡片 `answers`（`selected_option_ids` 与别名）、校验失败 400 不唤醒、旧单问题兼容；`llm_artifacts` 覆盖首轮 `AskUserQuestion` 按需提问 / 不提问无卡片、评审决策 `skip` / `fix` / 非法 JSON 回退与角色历史注入 |
 | 前端多问题卡片 | 通过：`chatCards.test.tsx` 覆盖多问题单选 / 多选 / 选项说明 / 自定义 / 提交载荷 / 已回答摘要 / 倒计时过期与旧单问题渲染回归，`remoteData` 透传 `answers` |
 | 沙箱镜像选择（前端需求 → Node 镜像） | 通过：单元 + 集成测试覆盖前端首条消息选 `node:24-bookworm`、其它需求 / 无消息用默认镜像、后续追问不改变会话镜像；Node 镜像失败自动回退默认镜像 |

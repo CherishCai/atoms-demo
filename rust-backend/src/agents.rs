@@ -20,40 +20,48 @@ pub async fn collect_text_with_retry(
 ) -> std::result::Result<String, String> {
     let mut last_err = String::new();
     for attempt in 0..2 {
-        let call = tokio::time::timeout(
-            LLM_REQUEST_TIMEOUT,
-            client.generate_content(request.clone(), false),
-        )
-        .await;
-        match call {
-            Ok(Ok(mut stream)) => {
-                let mut acc = String::new();
-                let mut stream_err: Option<String> = None;
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(response) => {
-                            if let Some(content) = response.content {
-                                for part in content.parts.iter() {
-                                    if let Some(text) = part.text() {
-                                        acc.push_str(text);
-                                    }
+        // 单次尝试的总截止时间覆盖「发起请求 + 读完整个流」；流中途超时也会保留已生成内容，与流式路径一致。
+        let deadline = tokio::time::Instant::now() + LLM_REQUEST_TIMEOUT;
+        let mut acc = String::new();
+        let mut failed = false;
+        match tokio::time::timeout_at(deadline, client.generate_content(request.clone(), false))
+            .await
+        {
+            Ok(Ok(mut stream)) => loop {
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(Ok(response))) => {
+                        if let Some(content) = response.content {
+                            for part in content.parts.iter() {
+                                if let Some(text) = part.text() {
+                                    acc.push_str(text);
                                 }
                             }
                         }
-                        Err(err) => {
-                            stream_err = Some(err.to_string());
-                            break;
-                        }
+                    }
+                    Ok(Some(Err(err))) => {
+                        last_err = err.to_string();
+                        failed = true;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        last_err = llm_timeout_message();
+                        failed = true;
+                        break;
                     }
                 }
-                match stream_err {
-                    None => return Ok(acc),
-                    Some(_) if !acc.trim().is_empty() => return Ok(acc),
-                    Some(err) => last_err = err,
-                }
+            },
+            Ok(Err(err)) => {
+                last_err = err.to_string();
+                failed = true;
             }
-            Ok(Err(err)) => last_err = err.to_string(),
-            Err(_) => last_err = llm_timeout_message(),
+            Err(_) => {
+                last_err = llm_timeout_message();
+                failed = true;
+            }
+        }
+        if !failed || !acc.trim().is_empty() {
+            return Ok(acc);
         }
         if attempt == 0 {
             tracing::warn!("模型调用失败，重试一次：{last_err}");

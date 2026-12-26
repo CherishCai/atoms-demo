@@ -14,10 +14,12 @@
 
 ## 2. 对话与消息体验
 
-- **时间线**：展示用户消息、主控与子 Agent 回复、嵌套「子任务回复」、活动卡片（「已处理 N 个步骤」折叠 / 展开）、指派卡片与工具调用卡片；每个 Agent 输出框按发生顺序交错渲染 `thinking`（思考过程，可折叠，完成后自动收起）→ `message`（正文）→ `tool`（工具卡片），不再把正文固定压在前部、工具全部堆到末尾。
+- **时间线**：展示用户消息、主控与子 Agent 回复、嵌套「子任务回复」、活动卡片（「已处理 N 个步骤」折叠 / 展开）、指派卡片与工具调用卡片；中断 / 错误 / 会话结束时自动把遗留 running 的工具与运行结算为错误 / 失败，避免一直转圈；每个 Agent 输出框按发生顺序交错渲染 `thinking`（思考过程，可折叠，完成后自动收起）→ `message`（正文）→ `tool`（工具卡片），不再把正文固定压在前部、工具全部堆到末尾。
 - **消息操作**：消息复制、重新发送。
 - **消息队列**：协作进行中继续输入，输入框提示「按 Return 将消息加入队列」，队列显示「队列 (N)」，本轮结束后自动发送。
 - **指派卡片**：主控 → 调研 / 写作 / 编码 / 评审，状态为「待接手 / 已接手 / 已完成 / 已取消」（`pending | accepted | done | cancelled`；追问分派被取消时标记为 `cancelled`，对应任务回落 `pending` 且 `result = "已取消"`）。
+- **终端**：清空仅作用于当前会话的终端记录；无法归属到已登记运行的 `run_output` 增量会被忽略，避免串到其他会话。
+- **错误边界**：应用根部包裹路由级 ErrorBoundary，渲染异常显示可重置 / 重新加载的提示页而非白屏；页脚按实际数据源标注「后端生成」或「演示脚本生成（演示结果）」。
 - **工具调用卡片**：显示动作、目标、入参（可展开）、结果与状态；按时间线出现在对应消息段落之间（单条卡片可展开）；`write_file` 卡片可跳转代码面板查看。单条消息过程超过 3 次工具调用时，仅展示前 3 次及其间过程，其余折叠为「显示 N 个更多 / 收起」，最终回复始终可见。历史消息无分段数据时按「工具在前、正文在后」回退渲染。
 - **继续任务**：本地演示模式下从中断处继续，从首个未完成步骤续跑，已完成的任务 / 文件不重复产出；远端模式下按钮为「重新发起本轮」（发起新一轮，不传续跑参数）。
 
@@ -54,6 +56,7 @@
   - 等待中的提问标记为 `skipped`；
   - 追问分派被取消时：子 Agent 嵌套消息以 `error` 收尾、任务回落 `pending` 且 `result` 记为「已取消」、指派卡片标记 `cancelled`（不标记 `done`）。
 - **启动回收**：后端启动时执行 `recover_stale_running_sessions`，回收上次进程异常退出残留的 `running` 会话，避免新消息被「会话正在运行」卡住。
+- **输出与超时上限**：单条沙箱命令在宿主机侧每条输出流（stdout / stderr）最多保留 / 转发 64K 字符，预览构建输出最多保留末尾 256KB，超限后继续排空管道并附加截断提示；非流式模型收集的总超时覆盖「发起请求 + 读完整个流」（120 秒），避免上游挂起。
 - **工具循环上限**：单轮最多 256 轮模型调用、最多 256 次工具调用；达到任一上限时立即停止，发送 `warning`（以「工具调用已终止：…」开头）并在回复末尾追加引用块说明终止原因，随后正常发出 `message_end` / `session_done`（或进入回退文案）。
 - **前端流式收尾兜底**：远端流若提前结束且未收到 `session_done` / `error`，前端补发带 `session_id` 的 `error` 事件收束运行状态，避免页面一直等待。
 
@@ -233,14 +236,14 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.100.1） | 通过 |
-| 后端 `cargo test` | **219 项全部通过**：130 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 2 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 14 + `sandbox_api` 9 + `static_frontend` 3 = 219 项 |
+| 后端 `cargo test` | **222 项全部通过**：133 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 2 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 14 + `sandbox_api` 9 + `static_frontend` 3 = 222 项 |
 | 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
 | 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
 | 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`（首次约 34 秒，缓存 `node_modules` 后约 2 秒），浏览器自动化验证 iframe 内 React 组件可交互且无控制台错误；会话级 npm 缓存 + 保留 `node_modules` 使同会话二次构建约 2 秒；预览构建结束后自动销毁临时联网容器 |
 | 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 通过：`.py` 运行、`python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **25 个文件 304 项全部通过** |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **26 个文件 312 项全部通过** |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 3 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、Vite 构建、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过，其历史真实模型结果早于本次 `AskUserQuestion` 按需提问流程改造，待启用真实模型后复跑 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。本轮真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |

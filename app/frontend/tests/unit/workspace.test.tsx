@@ -514,6 +514,33 @@ describe('workspace applyEngineEvent', () => {
     expect(lines.every((l) => !l.open)).toBe(true);
   });
 
+  it('only closes open terminal lines for the session in terminal_done', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_demo',
+        stream: 'stdout',
+        delta: 'demo\n',
+      });
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_other',
+        stream: 'stdout',
+        delta: 'other\n',
+      });
+      result.current.applyEngineEvent({
+        type: 'terminal_done',
+        session_id: 'ses_demo',
+        command: 'ls',
+        exit_code: 0,
+      });
+    });
+    const lines = result.current.state.terminal ?? [];
+    expect(lines.find((l) => l.session_id === 'ses_demo')?.open).toBe(false);
+    expect(lines.find((l) => l.session_id === 'ses_other')?.open).toBe(true);
+  });
+
   it('settles sessions, files, tasks and steps on session_done / error / interrupt', () => {
     const { result } = renderHook(() => useWorkspace(), { wrapper });
     act(() => {
@@ -720,5 +747,197 @@ describe('workspace applyEngineEvent', () => {
     });
     const detail = await result.current.getFileVersion(fileId, 4);
     expect(detail.content).toBe(seededV1.content);
+  });
+});
+
+describe('workspace 阶段 1 回归：收尾与隔离', () => {
+  it('settles running tools and runs on interrupt without touching other sessions', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let sessionId = '';
+    act(() => {
+      const project = result.current.createProject('收尾测试', '');
+      const session = result.current.createSession(project.id, '测试会话', 'running');
+      sessionId = session.id;
+      result.current.applyEngineEvent({
+        type: 'message_start',
+        message: {
+          id: 'msg_settle',
+          session_id: sessionId,
+          seq: 1,
+          role: 'agent',
+          agent_id: 'lead',
+          content: '',
+          status: 'streaming',
+          created_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'tool_update',
+        message_id: 'msg_settle',
+        tool: {
+          id: 'tool_running',
+          name: 'run_command',
+          action: '运行命令',
+          target: 'python3 app.py',
+          status: 'running',
+          started_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'run_started',
+        run: {
+          id: 'run_settle',
+          session_id: sessionId,
+          command: 'python3 app.py',
+          status: 'running',
+          output: '',
+          runtime: 'podman',
+          created_at: ts,
+        },
+      });
+      // 另一个会话的运行不应被本次中断影响。
+      result.current.applyEngineEvent({
+        type: 'run_started',
+        run: {
+          id: 'run_other',
+          session_id: 'ses_other',
+          command: 'echo other',
+          status: 'running',
+          output: '',
+          runtime: 'podman',
+          created_at: ts,
+        },
+      });
+    });
+    act(() => result.current.interruptSession(sessionId));
+
+    const message = result.current.state.messages.find((m) => m.id === 'msg_settle')!;
+    expect(message.status).toBe('done');
+    expect(message.tools?.[0].status).toBe('error');
+    expect(message.tools?.[0].finished_at).toBeTruthy();
+    const toolSegment = message.segments?.find((seg) => seg.type === 'tool');
+    expect(toolSegment?.tool?.status).toBe('error');
+    expect(result.current.state.runs?.find((r) => r.id === 'run_settle')).toMatchObject({
+      status: 'failed',
+    });
+    expect(result.current.state.runs?.find((r) => r.id === 'run_other')?.status).toBe('running');
+  });
+
+  it('settles tools and runs only for the errored session', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let sessionId = '';
+    act(() => {
+      const project = result.current.createProject('错误收尾', '');
+      sessionId = result.current.createSession(project.id, '出错会话', 'running').id;
+      result.current.applyEngineEvent({
+        type: 'message_start',
+        message: {
+          id: 'msg_err',
+          session_id: sessionId,
+          seq: 1,
+          role: 'agent',
+          agent_id: 'lead',
+          content: '',
+          status: 'streaming',
+          created_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'tool_update',
+        message_id: 'msg_err',
+        tool: {
+          id: 'tool_err',
+          name: 'read_file',
+          action: '读取文件',
+          target: 'a.md',
+          status: 'running',
+          started_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'run_started',
+        run: {
+          id: 'run_err',
+          session_id: sessionId,
+          command: 'python3 app.py',
+          status: 'running',
+          output: '',
+          runtime: 'podman',
+          created_at: ts,
+        },
+      });
+    });
+    act(() => result.current.applyEngineEvent({ type: 'error', message: 'boom', session_id: sessionId }));
+    const message = result.current.state.messages.find((m) => m.id === 'msg_err')!;
+    expect(message.status).toBe('error');
+    expect(message.tools?.[0].status).toBe('error');
+    expect(result.current.state.runs?.find((r) => r.id === 'run_err')?.status).toBe('failed');
+  });
+
+  it('settles running runs on session_done without touching other sessions', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let sessionId = '';
+    act(() => {
+      const project = result.current.createProject('结束结算', '');
+      sessionId = result.current.createSession(project.id, '结束结算会话', 'running').id;
+      for (const [id, sid] of [
+        ['run_done_target', sessionId],
+        ['run_done_other', 'ses_other'],
+      ] as const) {
+        result.current.applyEngineEvent({
+          type: 'run_started',
+          run: {
+            id,
+            session_id: sid,
+            command: 'python3 app.py',
+            status: 'running',
+            output: '',
+            runtime: 'podman',
+            created_at: ts,
+          },
+        });
+      }
+    });
+    act(() => result.current.applyEngineEvent({ type: 'session_done', session_id: sessionId }));
+    expect(result.current.state.runs?.find((r) => r.id === 'run_done_target')?.status).toBe('failed');
+    expect(result.current.state.runs?.find((r) => r.id === 'run_done_other')?.status).toBe('running');
+  });
+
+  it('ignores unattributable run_output events instead of attaching them to the active session', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const before = result.current.state.runs;
+    act(() =>
+      result.current.applyEngineEvent({
+        type: 'run_output',
+        run_id: 'run_unknown',
+        stream: 'stdout',
+        delta: 'orphan\n',
+      }),
+    );
+    expect(result.current.state.runs).toBe(before);
+  });
+
+  it('clears terminal lines per session when a session id is given', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_demo',
+        stream: 'stdout',
+        delta: 'demo\n',
+      });
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_other',
+        stream: 'stdout',
+        delta: 'other\n',
+      });
+    });
+    expect(result.current.state.terminal).toHaveLength(2);
+    act(() => result.current.clearTerminal('ses_demo'));
+    expect(result.current.state.terminal).toHaveLength(1);
+    expect(result.current.state.terminal[0].session_id).toBe('ses_other');
+    act(() => result.current.clearTerminal());
+    expect(result.current.state.terminal).toEqual([]);
   });
 });

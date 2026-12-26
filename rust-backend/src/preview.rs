@@ -511,6 +511,45 @@ fn truncate_log(log: &str) -> String {
     format!("…（日志已截断，仅显示末尾 {LOG_TAIL_CHARS} 字符）\n{tail}")
 }
 
+/// 预览构建输出在宿主机侧保留的最大字节数；超限后继续排空管道但不累积，防止内存被打满。
+const MAX_BUILD_OUTPUT_BYTES: usize = 256 * 1024;
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n <= cap {
+                    out.extend_from_slice(&buf[..n]);
+                } else {
+                    truncated = true;
+                    // 保留末尾内容（构建报错通常在最后），丢弃更早的部分。
+                    let keep = n.min(cap);
+                    let overflow = (out.len() + keep).saturating_sub(cap);
+                    if overflow >= out.len() {
+                        out.clear();
+                    } else {
+                        out.drain(..overflow);
+                    }
+                    out.extend_from_slice(&buf[n - keep..n]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    (out, truncated)
+}
+
 async fn run_in_container(
     runtime: Runtime,
     container: &str,
@@ -523,23 +562,57 @@ async fn run_in_container(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("无法执行 {}：{e}", runtime.as_str()))?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let mut log = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut out_task = tokio::spawn(read_capped(
+        child.stdout.take().expect("stdout piped"),
+        MAX_BUILD_OUTPUT_BYTES,
+    ));
+    let mut err_task = tokio::spawn(read_capped(
+        child.stderr.take().expect("stderr piped"),
+        MAX_BUILD_OUTPUT_BYTES,
+    ));
+    let out_abort = out_task.abort_handle();
+    let err_abort = err_task.abort_handle();
+    let collect = async {
+        let status = child.wait().await;
+        let out = (&mut out_task).await.unwrap_or_default();
+        let err = (&mut err_task).await.unwrap_or_default();
+        (status, out, err)
+    };
+    // 超时覆盖子进程退出与管道读取完成（防止孙进程继承管道导致读取永久阻塞）。
+    match tokio::time::timeout(timeout, collect).await {
+        Ok((Ok(status), (stdout, out_truncated), (stderr, err_truncated))) => {
+            let mut log = String::from_utf8_lossy(&stdout).to_string();
+            let stderr = String::from_utf8_lossy(&stderr);
             if !stderr.trim().is_empty() {
                 if !log.is_empty() && !log.ends_with('\n') {
                     log.push('\n');
                 }
                 log.push_str(&stderr);
             }
-            Ok((log, output.status.code().unwrap_or(1) as i64))
+            if out_truncated || err_truncated {
+                log.push_str(&format!(
+                    "\n[构建输出超过 {} KB 上限，仅保留末尾内容]\n",
+                    MAX_BUILD_OUTPUT_BYTES / 1024
+                ));
+            }
+            Ok((log, status.code().unwrap_or(1) as i64))
         }
-        Ok(Err(e)) => Err(format!("执行构建命令失败：{e}")),
-        Err(_) => Err(format!("预览构建超时（{} 秒）", timeout.as_secs())),
+        Ok((Err(e), _, _)) => {
+            let _ = child.kill().await;
+            out_abort.abort();
+            err_abort.abort();
+            Err(format!("执行构建命令失败：{e}"))
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            out_abort.abort();
+            err_abort.abort();
+            Err(format!("预览构建超时（{} 秒）", timeout.as_secs()))
+        }
     }
 }
 
@@ -1335,6 +1408,17 @@ mod tests {
         let header_only = "<!doctype html><html><body><header>title</header></body></html>";
         let out = inject_preview_shim(header_only);
         assert!(out.starts_with("<!doctype html><script>"));
+    }
+
+    #[tokio::test]
+    async fn read_capped_truncates_large_build_output() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let (bytes, truncated) = read_capped(std::io::Cursor::new(data.clone()), 100).await;
+        assert_eq!(bytes, &data[data.len() - 100..]);
+        assert!(truncated);
+        let (bytes, truncated) = read_capped(std::io::Cursor::new(b"hello".to_vec()), 100).await;
+        assert_eq!(bytes, b"hello");
+        assert!(!truncated);
     }
 
     #[test]
