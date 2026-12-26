@@ -69,6 +69,23 @@ pub fn declarations() -> ToolDeclarations {
         }),
     );
     tools.insert(
+        "edit_file".to_string(),
+        json!({
+            "name": "edit_file",
+            "description": "对工作区已有文件做精确片段替换（优先于整文件 write_file，适合小改动）。old_string 必须与当前文件内容完全一致且默认只能出现一次。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "相对于工作区的已有文件路径" },
+                    "old_string": { "type": "string", "description": "要被替换的原始片段（包含足够上下文以唯一定位）" },
+                    "new_string": { "type": "string", "description": "替换后的新片段" },
+                    "replace_all": { "type": "boolean", "description": "可选：为 true 时替换全部匹配（默认 false，要求唯一匹配）" }
+                },
+                "required": ["path", "old_string", "new_string"]
+            }
+        }),
+    );
+    tools.insert(
         "run_command".to_string(),
         json!({
             "name": "run_command",
@@ -164,6 +181,7 @@ pub fn action_label(name: &str) -> &'static str {
         "list_files" => "列出文件",
         "read_file" => "读取文件",
         "write_file" => "写入文件",
+        "edit_file" => "编辑文件",
         "run_command" => "运行命令",
         "dispatch_agent" => "分派任务",
         "AskUserQuestion" => "询问用户",
@@ -175,7 +193,7 @@ pub fn action_label(name: &str) -> &'static str {
 pub fn target_for(name: &str, args: &Value) -> String {
     match name {
         "list_files" => "workspace".to_string(),
-        "read_file" | "write_file" => args
+        "read_file" | "write_file" | "edit_file" => args
             .get("path")
             .and_then(Value::as_str)
             .map(str::to_string)
@@ -219,6 +237,15 @@ pub fn input_preview(name: &str, args: &Value) -> String {
             .map(str::to_string)
     {
         obj.insert("content".to_string(), json!(clip_chars(&content, 600)));
+    }
+    if name == "edit_file"
+        && let Some(obj) = shown.as_object_mut()
+    {
+        for key in ["old_string", "new_string"] {
+            if let Some(text) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+                obj.insert(key.to_string(), json!(clip_chars(&text, 600)));
+            }
+        }
     }
     if name == "dispatch_agent"
         && let Some(obj) = shown.as_object_mut()
@@ -299,9 +326,10 @@ pub async fn execute(
         "list_files" => list_files(pool, session_id).await,
         "read_file" => read_file(pool, session_id, args).await,
         "write_file" => write_file(pool, session_id, agent_id, task_id, args).await,
+        "edit_file" => edit_file(pool, session_id, args).await,
         "run_command" => run_command(pool, config, runtime, session_id, args).await,
         other => ToolResult::err(format!(
-            "未知工具：{other}（可用：list_files / read_file / write_file / run_command）"
+            "未知工具：{other}（可用：list_files / read_file / write_file / edit_file / run_command）"
         )),
     }
 }
@@ -460,6 +488,85 @@ async fn write_file(
     }
 }
 
+async fn edit_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolResult {
+    let Some(raw_path) = string_arg(args, "path") else {
+        return ToolResult::err("缺少参数 path");
+    };
+    let Some(old_string) = args.get("old_string").and_then(Value::as_str) else {
+        return ToolResult::err("缺少参数 old_string");
+    };
+    let Some(new_string) = args.get("new_string").and_then(Value::as_str) else {
+        return ToolResult::err("缺少参数 new_string");
+    };
+    if old_string.is_empty() {
+        return ToolResult::err("old_string 不能为空");
+    }
+    if old_string == new_string {
+        return ToolResult::err("old_string 与 new_string 相同，未做修改");
+    }
+    let Some(path) = planner::sanitize_rel_path(&raw_path) else {
+        return ToolResult::err("文件路径无效（不能为空或仅包含 .. / 非法字符）");
+    };
+    let files = match repo::list_files(pool, session_id).await {
+        Ok(files) => files,
+        Err(err) => return ToolResult::err(format!("读取文件失败：{err}")),
+    };
+    let Some(existing) = files.into_iter().find(|f| f.path == path) else {
+        return ToolResult::err(format!("文件不存在：{path}（新建文件请使用 write_file）"));
+    };
+    let replace_all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let occurrences = existing.content.matches(old_string).count();
+    if occurrences == 0 {
+        return ToolResult::err(format!(
+            "在 {path} 中未找到 old_string（请先 read_file 核对精确内容与空白）"
+        ));
+    }
+    if occurrences > 1 && !replace_all {
+        return ToolResult::err(format!(
+            "old_string 在 {path} 中出现了 {occurrences} 次；请补充上下文使其唯一，或设置 replace_all=true"
+        ));
+    }
+    let new_content = if replace_all {
+        existing.content.replace(old_string, new_string)
+    } else {
+        existing.content.replacen(old_string, new_string, 1)
+    };
+    if new_content.chars().count() > MAX_FILE_CHARS {
+        return ToolResult::err(format!("文件内容过大（最多 {MAX_FILE_CHARS} 字符）"));
+    }
+    let size_bytes = repo::byte_len(&new_content);
+    if let Err(err) = repo::update_file_content_versioned(
+        pool,
+        &existing.id,
+        &new_content,
+        size_bytes,
+        "done",
+        "tool",
+        "模型通过 edit_file 编辑文件",
+    )
+    .await
+    {
+        return ToolResult::err(format!("更新文件失败：{err}"));
+    }
+    let mut updated = existing;
+    updated.content = new_content;
+    updated.size_bytes = size_bytes;
+    updated.status = "done".to_string();
+    let mut result = ToolResult::ok(format!(
+        "已编辑文件 {path}（替换 {} 处，{} 字符，{} 字节）",
+        occurrences,
+        updated.content.chars().count(),
+        size_bytes
+    ));
+    result
+        .events
+        .push(EngineEvent::FileUpdate { file: updated });
+    result
+}
+
 async fn run_command(
     pool: &SqlitePool,
     config: &Config,
@@ -526,7 +633,9 @@ mod tests {
     #[test]
     fn tool_sets_are_scoped_by_role_and_stage() {
         let session = declarations();
-        assert_eq!(session.len(), 4);
+        assert_eq!(session.len(), 5);
+        assert!(session.contains_key("edit_file"));
+        assert_eq!(action_label("edit_file"), "编辑文件");
         let lead = follow_up_lead_declarations();
         assert!(lead.contains_key("dispatch_agent"));
         assert!(lead.contains_key("AskUserQuestion"));

@@ -39,7 +39,7 @@
 
 - 同一会话再次发送消息时走「后续追问」流程：主控结合历史对话（含提问卡片问答摘要）、已产出文件摘要与任务列表（历史上下文 ≤ 6000 字符）回复。
 - 不重跑提问 / 拆解 / 产物生成流程，不新增过程步骤，会话标题保持不变。
-- 真实模型在追问中可调用 4 个会话工具（`list_files` / `read_file` / `write_file` / `run_command`）读取或修改文件、在沙箱中运行命令验证；主控另可调用 `dispatch_agent`（每次追问最多 3 次）按需分派子 Agent（子 Agent 仅具备 4 个会话工具，不可再次分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。
+- 真实模型在追问中可调用 5 个会话工具（`list_files` / `read_file` / `write_file` / `edit_file` / `run_command`）读取或修改文件、在沙箱中运行命令验证；主控另可调用 `dispatch_agent`（每次追问最多 3 次）按需分派子 Agent（子 Agent 仅具备 5 个会话工具，不可再次分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。
 - **追问分派**：`dispatch_agent` 或演示模式关键词路由（优先级 `coder → reviewer → research → writer`）命中时，复用任务 + 指派卡片 + 子 Agent 嵌套消息流程（`task_update` / `assignment_update` / 嵌套 `parent_ref` 消息），子 Agent 结果以 `FunctionResponse` 回填主控；主控汇总消息在最后一个分派完成后新建，保证时间线顺序为「主控工作消息 → 指派卡片 → 子 Agent 消息 → 主控汇总消息」。未命中 / 未分派时为单条主控回复。取消分派时子 Agent 消息以 `error` 收尾、任务回落 `pending`（`result = "已取消"`）、指派卡片标记 `cancelled`。
 - **各 Agent 独立历史上下文**：真实模型模式下每个角色模型的请求都注入该角色自身的历史工作轨迹（原始需求、历次任务说明、该角色回复、工具调用摘要、产出文件清单；总长 ≤4000 字、最多最近 6 个任务，子 Agent 之间互不可见；见 `rust-backend/src/agent_history.rs`），主控追问使用会话级历史。
 - 「已中断」提示只针对最近一轮未完成步骤：若之后已有来自其它轮次的已完成正式回复（`normal` / `summary` / `dispatch`），提示自动隐藏；同轮消息不参与覆盖判定（前端实现见 `app/frontend/src/lib/sessionSteps.ts`）。
@@ -65,7 +65,7 @@
 - 深色代码查看器：文件目录树（搜索、展开 / 收起）、行号、多语言语法高亮（Rust / TypeScript / JavaScript / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）。
 - 格式化代码、自动换行、复制 / 下载、行数显示。
 - Markdown 文件支持「源码 / 预览」切换。
-- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在 `localStorage` 中记录版本，示例会话预置两版调研报告便于体验。
+- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` / `edit_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在 `localStorage` 中记录版本，示例会话预置两版调研报告便于体验。
 - 流式写入时自动滚动；可从文件面板「在代码面板打开」、工具卡片「在代码面板查看 →」或点击步骤标题打开。
 - 支持「运行当前文件」，运行输出在底部运行面板流式追加。
 
@@ -162,10 +162,10 @@
 ### Tools 工具调用
 
 - 真实模型通过 OpenAI 兼容 function calling 提供工具，声明见 `rust-backend/src/agent_tools.rs`（多问题卡片校验与格式化见 `src/ask_user.rs`，角色历史见 `src/agent_history.rs`）：
-  - 会话工具（修复复检轮、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）；
-  - `dispatch_agent`（仅主控追问声明）：参数 `agent`（research / writer / coder / reviewer）+ `title` + `description`，建任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅用 4 个会话工具并注入自身历史，结果回填主控；每次追问最多 3 次，非法角色 / 参数 / 超限返回错误结果；
+  - 会话工具（修复复检轮、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`edit_file`（对已有文件按 `old_string` / `new_string` 精确替换，默认要求唯一匹配否则报错并提示补充上下文或 `replace_all=true`，版本化落库并推送 `file_update` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）；
+  - `dispatch_agent`（仅主控追问声明）：参数 `agent`（research / writer / coder / reviewer）+ `title` + `description`，建任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅用 5 个会话工具并注入自身历史，结果回填主控；每次追问最多 3 次，非法角色 / 参数 / 超限返回错误结果；
   - `AskUserQuestion`（仅主控声明，规划前澄清 / 评审后决策 / 追问可用）：1–4 题、每题 2–4 个非空选项，支持 `multiSelect` 与自定义输入；发布多问题提问卡片并回填逐题答案，不渲染工具卡片；每次工具循环最多 2 次（评审后决策循环最多 1 次）。
-- 工具集按阶段与角色收敛：子 Agent 仅 4 个会话工具，主控追问为 6 个工具（4 会话 + `dispatch_agent` + `AskUserQuestion`），规划前澄清与评审后决策仅 `AskUserQuestion`；未声明的工具调用只返回错误 `FunctionResponse`，不执行也不生成工具卡片。
+- 工具集按阶段与角色收敛：子 Agent 仅 5 个会话工具，主控追问为 7 个工具（5 会话 + `dispatch_agent` + `AskUserQuestion`），规划前澄清与评审后决策仅 `AskUserQuestion`；未声明的工具调用只返回错误 `FunctionResponse`，不执行也不生成工具卡片。
 - 每次会话工具调用先以 `running` 广播工具卡片，执行后更新为 `done` / `error` 并保存入参、输出与耗时；结果以 `FunctionResponse` 回传模型继续推理。（`dispatch_agent` 同样以工具卡片展示，`AskUserQuestion` 只产生提问卡片。）
 - 各 Agent 模型请求注入自身历史工作轨迹（`agent_history`：任务 / 回复 / 工具 / 文件 / 原始需求，≤4000 字、最近 6 任务；子 Agent 互不可见）；主控追问使用会话级历史（≤6000 字，含提问卡片摘要）。
 - 首轮调研 / 写作 / 编码 / 评审阶段保持一次性文本与文件生成流程，不调用会话工具。
@@ -195,7 +195,7 @@
 
 ```
 atoms-demo/
-├── app/frontend/              # 前端（React 18 + Vite 5 + TypeScript + Tailwind + shadcn/ui）
+├── app/frontend/              # 前端（React 19 + Vite 7 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui）
 │   ├── src/
 │   │   ├── pages/             # HomePage / SessionPage / ProjectsPage / SettingsPage / ComingSoonPage
 │   │   ├── components/        # chat（时间线、消息气泡、卡片、输入栏）、panel（信息面板、代码面板、运行 / 终端 / 预览停靠区）、layout、common、ui
@@ -236,7 +236,7 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.100.1） | 通过 |
-| 后端 `cargo test` | **224 项全部通过**：133 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 15 + `sandbox_api` 9 + `static_frontend` 3 = 224 项 |
+| 后端 `cargo test` | **225 项全部通过**：133 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 15 + `sandbox_api` 9 + `static_frontend` 3 = 225 项 |
 | 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
 | 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
 | 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`（首次约 34 秒，缓存 `node_modules` 后约 2 秒），浏览器自动化验证 iframe 内 React 组件可交互且无控制台错误；会话级 npm 缓存 + 保留 `node_modules` 使同会话二次构建约 2 秒；预览构建结束后自动销毁临时联网容器 |

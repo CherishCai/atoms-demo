@@ -190,6 +190,23 @@ pub fn request_cancel(session_id: &str) -> bool {
     true
 }
 
+/// 等待当前所有活动运行收尾（最多 `timeout`）；无活动运行或全部退出返回 true。
+pub async fn wait_for_all_active_runs(timeout: std::time::Duration) -> bool {
+    let mut dones: Vec<tokio::sync::watch::Receiver<bool>> = {
+        let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+        runs.values().map(|run| run.done.clone()).collect()
+    };
+    if dones.is_empty() {
+        return true;
+    }
+    let wait_all = async {
+        for done in &mut dones {
+            let _ = done.wait_for(|finished| *finished).await;
+        }
+    };
+    tokio::time::timeout(timeout, wait_all).await.is_ok()
+}
+
 /// 取消所有活动运行（进程优雅退出时调用），返回触发取消的运行数量。
 pub fn cancel_all_active_runs() -> usize {
     let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());

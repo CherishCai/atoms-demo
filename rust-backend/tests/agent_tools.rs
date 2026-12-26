@@ -595,3 +595,74 @@ async fn thinking_message_and_tools_are_ordered_and_persisted_as_segments() {
     assert!(pos("tool") < pos("message"), "segments: {kinds:?}");
     assert_eq!(segments[pos("thinking")]["content"], "先写文件再回复");
 }
+
+#[tokio::test]
+async fn edit_file_tool_replaces_unique_snippet_and_records_version() {
+    let t = new_app().await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({
+                "name": "main.py",
+                "path": "scripts/main.py",
+                "content": "def greet():\n    return 'hello'\n\ndef bye():\n    return 'bye'\n"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let fid = str_field(&parse_json(&body), "id");
+
+    let args = json!({
+        "path": "scripts/main.py",
+        "old_string": "return 'hello'",
+        "new_string": "return 'hi'"
+    });
+    let result = multiagent_backend::agent_tools::execute(
+        &t.pool,
+        &test_config(),
+        Runtime::Simulated,
+        &sid,
+        "lead",
+        None,
+        "edit_file",
+        &args,
+    )
+    .await;
+    assert!(result.ok, "edit_file failed: {}", result.output);
+    assert!(result.output.contains("替换 1 处"));
+    assert_eq!(result.events.len(), 1);
+
+    let files = multiagent_backend::repo::list_files(&t.pool, &sid)
+        .await
+        .expect("list files");
+    let file = files.iter().find(|f| f.id == fid).expect("file");
+    assert!(file.content.contains("return 'hi'"));
+    assert!(file.content.contains("return 'bye'"));
+    let versions = multiagent_backend::repo::list_file_versions(&t.pool, &fid)
+        .await
+        .expect("versions");
+    assert_eq!(versions.len(), 2);
+
+    // 多处匹配默认拒绝，避免误改。
+    let ambiguous = multiagent_backend::agent_tools::execute(
+        &t.pool,
+        &test_config(),
+        Runtime::Simulated,
+        &sid,
+        "lead",
+        None,
+        "edit_file",
+        &json!({
+            "path": "scripts/main.py",
+            "old_string": "return ",
+            "new_string": "return  "
+        }),
+    )
+    .await;
+    assert!(!ambiguous.ok);
+    assert!(ambiguous.output.contains("出现了"));
+}

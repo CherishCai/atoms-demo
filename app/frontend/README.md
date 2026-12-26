@@ -1,6 +1,6 @@
 # Atoms 多智能体工作台前端
 
-React 18 + Vite 5 + TypeScript + Tailwind + shadcn/ui 前端，支持本地演示（内置 mock AG-UI + `localStorage`）与远端 Rust 后端两种数据源。
+React 19 + Vite 7 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui 前端，支持本地演示（内置 mock AG-UI + `localStorage`）与远端 Rust 后端两种数据源。
 
 ## 常用命令
 

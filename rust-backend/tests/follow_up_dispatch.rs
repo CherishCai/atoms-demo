@@ -383,7 +383,13 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
             .any(|n| n == "AskUserQuestion")
     );
     assert!(sub_reqs.len() >= 2, "coder writes file then replies");
-    let mut expected_sub_tools = vec!["list_files", "read_file", "run_command", "write_file"];
+    let mut expected_sub_tools = vec![
+        "edit_file",
+        "list_files",
+        "read_file",
+        "run_command",
+        "write_file",
+    ];
     expected_sub_tools.sort();
     for req in &sub_reqs {
         let mut names = req.tool_names.clone();

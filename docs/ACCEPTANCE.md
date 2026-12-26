@@ -2,7 +2,7 @@
 
 > **一句话说明**：这是一个「Rust + React 的多智能体协作工作台」——输入一句需求，5 个角色（主控 Mike、调研、写作、编码 Alex、评审）分步骤协作产出代码、文件与报告，并在内置代码面板/运行终端里查看与运行结果。
 >
-> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（224 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）已实测通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片（演示模式保留固定模板与关键词路由；本轮真实模型 `AskUserQuestion` / `dispatch_agent` 由 FakeLlm 集成测试覆盖，真实模型端到端复跑使用 mock LLM，见第 3 节）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
+> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（225 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）已实测通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片（演示模式保留固定模板与关键词路由；本轮真实模型 `AskUserQuestion` / `dispatch_agent` 由 FakeLlm 集成测试覆盖，真实模型端到端复跑使用 mock LLM，见第 3 节）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
 
 ---
 
@@ -26,7 +26,7 @@
 - **指派卡片**：显示「主控 Mike → 调研 / 写作 / 编码 / 评审」，角色状态有 **待接手 / 已接手 / 已完成 / 已取消**（取消分派时标记 `cancelled`，任务回落 `pending` 且 `result = "已取消"`）。
 - **工具调用卡片**：按「思考（可折叠）→ 消息 → 工具」的真实发生顺序交错展示；点击工具卡片可展开入参/结果。
 - **嵌套回复**：子任务结果以「子任务回复」形式嵌套展示，层级清晰。
-- **工具调用（真实模型）**：在修复复检轮、后续追问与追问分派子 Agent 中，真实模型可自主调用 `list_files` / `read_file` / `write_file` / `run_command`（子 Agent 仅此 4 个会话工具；主控追问另可用 `dispatch_agent` 与 `AskUserQuestion`）；工具卡片实时从「执行中」变为「完成 / 失败」，展开可看入参与结果；`write_file` 的改动会同步刷新代码面板，`run_command` 在会话沙箱容器中真实执行（受终端白名单限制）。
+- **工具调用（真实模型）**：在修复复检轮、后续追问与追问分派子 Agent 中，真实模型可自主调用 `list_files` / `read_file` / `write_file` / `edit_file` / `run_command`（子 Agent 仅此 5 个会话工具；主控追问另可用 `dispatch_agent` 与 `AskUserQuestion`）；工具卡片实时从「执行中」变为「完成 / 失败」，展开可看入参与结果；`write_file` 的改动会同步刷新代码面板，`run_command` 在会话沙箱容器中真实执行（受终端白名单限制）。
 
 ### ③ 页头操作：中断、继续、刷新恢复、导出
 - **中断**：协作进行中点停止，顶部显示「已中断」；远端模式下同时调用 `POST /api/sessions/{id}/interrupt` 取消后端运行并立即回收会话状态，可马上继续发送新消息（仅显式停止会取消运行；刷新页面 / 断开流不会中断后台轮次，会自动重连并续听输出；后端重启时自动回收残留 `running` 会话）。
@@ -116,7 +116,7 @@ cargo run
 
 > 失败回退：计划 JSON 解析失败回退演示计划、单个文件生成失败写入对应语言注释的占位内容、阶段调用失败回退演示文案，以上均发送非终止 `warning`（前端 toast 轻提示，整轮仍可完成）；仅致命错误才终止会话并回收状态。`/api/health` 的 `llm_mode` 可确认当前是否真实模式。
 >
-> 工具调用：真实模型在修复复检轮、多轮追问与追问分派子 Agent 中通过 OpenAI function calling 使用 `list_files` / `read_file` / `write_file` / `run_command` 四个会话工具；主控追问另可用 `dispatch_agent`（每次追问最多分派 3 次，产生任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅 4 个会话工具且不可再分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。最多 256 轮模型调用 / 256 次工具调用；达到任一上限会发送 `warning` 并以 toast「工具调用已终止」提示原因，同时在回复末尾追加终止说明后正常结束；`write_file` 落库并推送文件事件，`run_command` 在会话沙箱容器中执行（受终端白名单限制，容器不可用时回退模拟执行），工具结果以 `FunctionResponse` 回传模型。各角色模型请求注入自身历史工作轨迹（`agent_history`，≤4000 字、最近 6 个任务，子 Agent 互不可见）；首轮调研 / 写作 / 编码 / 评审阶段仍为一次性生成，不调用会话工具。
+> 工具调用：真实模型在修复复检轮、多轮追问与追问分派子 Agent 中通过 OpenAI function calling 使用 `list_files` / `read_file` / `write_file` / `edit_file` / `run_command` 五个会话工具；主控追问另可用 `dispatch_agent`（每次追问最多分派 3 次，产生任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅 5 个会话工具且不可再分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。最多 256 轮模型调用 / 256 次工具调用；达到任一上限会发送 `warning` 并以 toast「工具调用已终止」提示原因，同时在回复末尾追加终止说明后正常结束；`write_file` 落库并推送文件事件，`run_command` 在会话沙箱容器中执行（受终端白名单限制，容器不可用时回退模拟执行），工具结果以 `FunctionResponse` 回传模型。各角色模型请求注入自身历史工作轨迹（`agent_history`，≤4000 字、最近 6 个任务，子 Agent 互不可见）；首轮调研 / 写作 / 编码 / 评审阶段仍为一次性生成，不调用会话工具。
 >
 > 提问交互：演示模式保留首轮两张固定单问题模板卡片并等待用户选择（最长 60 秒；`demo_delay_ms=0` 的全速演示/测试模式自动按默认选项继续），选中的初版方向会写入规划提示词；第二张卡片选「只记录问题，暂不修复」或「先交付」时跳过修复复检轮。真实模型模式改为主控按需调用 `AskUserQuestion` 发多问题卡片（1–4 题、单选 / 多选 / 自定义，答案提交 `POST /api/messages/{id}/answer` 的 `answers` 数组，规范字段 `selected_option_ids`；每次工具循环最多 2 次，评审后决策循环最多 1 次），评审后在内部工具循环中解析决策 JSON `{"action":"fix"|"skip","note":"..."}`（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON / 失败发 `warning` 并按 `fix` 继续）。同一会话继续发消息走主控结合上下文的追问回复（真实模型可 `dispatch_agent` 分派并产生任务 / 指派卡片 / 子 Agent 消息与产物文件，演示模式按关键词路由分派），不重跑两轮编排的提问 / 拆解流程。
 >
@@ -160,7 +160,7 @@ cargo run
 | 检查项 | 状态 |
 | --- | --- |
 | `cargo build` / `cargo run` | Rust 1.100.1 环境编译通过并实机启动（监听 8080） |
-| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：133 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 15 + `sandbox_api` 9 + `static_frontend` 3 = 224 项** |
+| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：133 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 15 + `sandbox_api` 9 + `static_frontend` 3 = 225 项** |
 | Agent 独立历史 / 追问分派 / AskUserQuestion | 通过：`agent_history` 仅含目标角色轨迹；`follow_up_dispatch` 覆盖消息顺序（主控工作消息 → 指派卡片 → 子 Agent → 主控汇总最后创建）、嵌套 `parent_ref`、子 Agent 工具集仅 4 个、非法角色 / 超限（3 次）错误、取消回收（任务 `pending` + `result="已取消"`、指派卡片 `cancelled`）；`ask_user` 覆盖多问题卡片 `answers`（`selected_option_ids` 与别名）、校验失败 400 不唤醒、旧单问题兼容；`llm_artifacts` 覆盖首轮 `AskUserQuestion` 按需提问 / 不提问无卡片、评审决策 `skip` / `fix` / 非法 JSON 回退与角色历史注入 |
 | 前端多问题卡片 | 通过：`chatCards.test.tsx` 覆盖多问题单选 / 多选 / 选项说明 / 自定义 / 提交载荷 / 已回答摘要 / 倒计时过期与旧单问题渲染回归，`remoteData` 透传 `answers` |
 | 沙箱镜像选择（前端需求 → Node 镜像） | 通过：单元 + 集成测试覆盖前端首条消息选 `node:24-bookworm`、其它需求 / 无消息用默认镜像、后续追问不改变会话镜像；Node 镜像失败自动回退默认镜像 |

@@ -10,6 +10,7 @@ use multiagent_backend::db;
 use multiagent_backend::orchestrator;
 use multiagent_backend::sandbox;
 use multiagent_backend::state::AppState;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -157,7 +158,10 @@ async fn shutdown_signal() {
     }
     let cancelled = orchestrator::cancel_all_active_runs();
     if cancelled > 0 {
-        tracing::info!("收到退出信号，正在取消 {cancelled} 个进行中的协作运行并关闭服务…");
+        tracing::info!("收到退出信号，正在取消 {cancelled} 个进行中的协作运行并等待收尾…");
+        if !orchestrator::wait_for_all_active_runs(Duration::from_secs(5)).await {
+            tracing::warn!("仍有协作运行未在 5 秒内退出，继续关闭服务");
+        }
     } else {
         tracing::info!("收到退出信号，正在关闭服务…");
     }

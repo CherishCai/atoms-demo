@@ -2,8 +2,7 @@ import path from 'node:path';
 import react from '@vitejs/plugin-react-swc';
 import { defineConfig } from 'vitest/config';
 
-// Dedicated Vitest config: the app's vite.config.ts carries preview/platform plugins
-// that must not run inside the test runner.
+// Dedicated Vitest config: keep tests isolated from app build plugins.
 export default defineConfig({
   plugins: [react()],
   resolve: {

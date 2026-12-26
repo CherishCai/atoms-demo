@@ -13,7 +13,7 @@ use hub::{EventHub, wait_cancel};
 use hub::{MAX_HUB_EVENTS, subscribe_hub};
 pub use hub::{
     RunAlreadyActive, attach_session_events, cancel_all_active_runs, request_cancel,
-    wait_for_run_exit,
+    wait_for_all_active_runs, wait_for_run_exit,
 };
 pub use run::{
     recover_after_failure, recover_stale_running_sessions, run_session_events, run_session_stream,

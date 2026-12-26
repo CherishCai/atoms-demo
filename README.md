@@ -31,13 +31,14 @@
 
 ### 3. 真实模型 Tools 工具调用
 
-修复复检轮、多轮追问与追问分派子 Agent 通过 OpenAI 兼容 Function Calling 向模型提供 4 个会话工具，模型可自主读写工作区文件并在沙箱中执行命令验证；主控追问另可调用 `dispatch_agent`（按需分派子 Agent，每次追问最多 3 次，子 Agent 仅具备 4 个会话工具）与 `AskUserQuestion`（按需发多问题卡片，每次工具循环最多 2 次，评审后决策循环最多 1 次）：
+修复复检轮、多轮追问与追问分派子 Agent 通过 OpenAI 兼容 Function Calling 向模型提供 5 个会话工具，模型可自主读写/局部编辑工作区文件并在沙箱中执行命令验证；主控追问另可调用 `dispatch_agent`（按需分派子 Agent，每次追问最多 3 次，子 Agent 仅具备 5 个会话工具）与 `AskUserQuestion`（按需发多问题卡片，每次工具循环最多 2 次，评审后决策循环最多 1 次）：
 
 | 工具 | 作用 |
 |------|------|
 | `list_files` | 列出工作区文件（路径、语言、大小、摘要） |
 | `read_file` | 读取文件内容 |
 | `write_file` | 创建或覆盖文件（路径清洗，落库并刷新代码面板） |
+| `edit_file` | 对已有文件做精确片段替换（默认要求唯一匹配，支持 `replace_all`，更新版本并刷新代码面板） |
 | `run_command` | 在会话沙箱容器 `/workspace` 执行命令（终端白名单限制，输出与退出码回传模型） |
 | `dispatch_agent` | 仅主控追问可用：把任务分派给指定子 Agent（建任务 / 指派卡片 / 嵌套子 Agent 消息，结果回填主控） |
 | `AskUserQuestion` | 仅主控可用：发布 1–4 题多问题卡片并等待作答（不渲染工具卡片） |
@@ -230,7 +231,7 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 
 **当前验证状态（2026-12-24）**
 
-- 后端：`cargo test` **224 项全部通过**（133 单元 + `agent_history` 1 + `agent_tools` 5 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 15 + `sandbox_api` 9 + `static_frontend` 3 = 224 项）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；会话级 npm 缓存 + 保留 `node_modules` 后同会话二次预览约 2 秒（预览构建结束后立即销毁临时联网容器）；历史实测中真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过，早于本次 `AskUserQuestion` 流程改造）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖；Agent 独立历史、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `agent_history` / `follow_up_dispatch` / `ask_user` / `llm_artifacts` 集成测试覆盖（真实模型 `AskUserQuestion` / `dispatch_agent` 本轮由 FakeLlm 测试覆盖）。
+- 后端：`cargo test` **225 项全部通过**（133 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 6 + `rest_api` 15 + `sandbox_api` 9 + `static_frontend` 3 = 225 项）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；会话级 npm 缓存 + 保留 `node_modules` 后同会话二次预览约 2 秒（预览构建结束后立即销毁临时联网容器）；历史实测中真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过，早于本次 `AskUserQuestion` 流程改造）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖；Agent 独立历史、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `agent_history` / `follow_up_dispatch` / `ask_user` / `llm_artifacts` 集成测试覆盖（真实模型 `AskUserQuestion` / `dispatch_agent` 本轮由 FakeLlm 测试覆盖）。
 - 前端：`lint` / `typecheck` / `build` 通过；Vitest 单元 + 集成 **26 个文件 313 项全部通过**；Playwright 默认 mock 用例 **6/6** 通过（`tests/e2e/app.spec.ts`，本地演示引擎；真实后端用例在默认套件中跳过）；真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`）本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、完整多文件 Vite 项目与静态预览隔离（opaque origin、模块脚本、localStorage 兜底、父页面隔离）三个 fixture 通过，真实模型用例因未启用真实模型跳过（该用例已按按需 `AskUserQuestion` 流程改写，不再假设固定模板卡片；历史真实模型运行早于本次流程改造）。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 历史实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）为流程改造前实测；交互式 `AskUserQuestion` 与追问 `dispatch_agent` 分派在本轮由 FakeLlm 集成测试覆盖，真实模型端到端复跑待启用 `LLM_API_KEY` 后补测。
 
