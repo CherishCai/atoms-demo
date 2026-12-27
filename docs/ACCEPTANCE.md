@@ -2,7 +2,7 @@
 
 > **一句话说明**：这是一个「Rust + React 的多智能体协作工作台」——输入一句需求，5 个角色（主控 Mike、调研、写作、编码 Alex、评审）分步骤协作产出代码、文件与报告，并在内置代码面板/运行终端里查看与运行结果。
 >
-> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（本轮集成后 284 项通过，CI 固定 Rust 1.95.0），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）历史实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络，新增只读根文件系统/`tmpfs`、工作区磁盘保护与预览网络配置（集成分支已在本机 Podman 6.2.0 上用 `rust:1-bookworm` 与 `node:24-slim` 分别复跑真实容器测试与预览 e2e：3 passed + 1 skipped，真实模型用例无密钥跳过）；可选 `API_TOKEN` 访问令牌鉴权与 `RATE_LIMIT_PER_MINUTE` 限流已启用；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）已实机复跑通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
+> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（本轮集成后 290 项通过，CI 固定 Rust 1.95.0），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）历史实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络，新增只读根文件系统/`tmpfs`、工作区磁盘保护与预览网络配置（集成分支已在本机 Podman 6.2.0 上用 `rust:1-bookworm` 与 `node:24-slim` 分别复跑真实容器测试与预览 e2e：3 passed + 1 skipped，真实模型用例无密钥跳过）；可选 `API_TOKEN` 访问令牌鉴权与 `RATE_LIMIT_PER_MINUTE` 限流已启用；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）已实机复跑通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片；5 个预置 Agent 的系统提示词可在设置页编辑并持久化到 SQLite（`agent_prompts`，迁移 `0011`）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
 
 ---
 
@@ -68,8 +68,11 @@
 - 页面区块：
   - **当前状态**：当前数据模式（本地演示 / 远端后端）、远端数据同步开关、当前 AG-UI 端点、后端基址、配置来源。
   - **后端连接**：`后端地址` 输入（占位 `http://127.0.0.1:8080`），按钮 **测试连接** / **保存并应用** / **恢复默认**。
+  - **访问令牌**：掩码 `API Token` 输入，按钮 **保存令牌** / **清除令牌**。
+  - **Agent 系统提示词**：主控调度 / 调研 / 写作 / 编码 / 评审 5 个角色各一个文本框（`aria-label` 如「主控调度 系统提示词」），显示「默认 / 已自定义」状态、有未保存修改提示与逐角色 **保存** / **恢复默认** 按钮；保存后提示「Agent 系统提示词已保存」，恢复默认提示「已恢复默认系统提示词」；加载失败显示原因与 **重新加载**，保存失败显示后端原因。本地演示模式显示先连接后端的提示且不请求接口。
   - 测试成功会显示后端返回的 `llm_mode`、`sandbox_runtime` 等信息；失败会显示原因与 `cargo run` 提示。
 - 配置生效优先级：**本地覆盖（浏览器存储） > 后端 `/api/config` > 构建时环境变量 > 本地演示**。保存即生效，恢复默认会提示「已恢复默认配置」。
+- Agent 提示词验收（需远端后端）：在「Agent 系统提示词」中把「主控调度」改为新内容 → **保存** → 状态变为「已自定义」；刷新页面后仍保持自定义内容；点击 **恢复默认** → 状态回到「默认」且内容还原内置提示词。真实模型模式下后续模型调用立即使用新提示词（后端测试 `tests/agent_prompts_api.rs` 与 `tests/llm_artifacts.rs::custom_agent_prompts_override_defaults_in_llm_requests` 覆盖）。
 
 ### ⑧ 窄视口（887px）
 将窗口缩到约 887px 宽：
@@ -93,7 +96,7 @@ cp .env.example .env
 cargo run
 ```
 - 默认监听 `http://127.0.0.1:8080`。
-- 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0010）。
+- 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0011）。
 - 访问控制（可选）：在 `.env` 设置 `API_TOKEN` 后所有 `/api/*` 需 `Authorization: Bearer <token>`（公开端点见 `rust-backend/docs/API.md`）；`RATE_LIMIT_PER_MINUTE`（默认 0）可开启按 IP 限流。
 - 健康检查：访问 `GET /api/health`，返回 `llm_mode`（mock / llm）、`llm_model`、`sandbox_runtime`、`sandbox_image`、`sandbox_enabled` 等。
 - 单服务模式（后端直接托管前端）：在 `app/frontend` 执行 `pnpm run build` 后重启后端，访问 `http://127.0.0.1:8080/` 即可看到前端页面；SPA 路由回退 `index.html`，`/api/*` 保持 API，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可覆盖构建产物目录（默认 `../app/frontend/dist`）。
@@ -154,7 +157,7 @@ cargo run
 | `pnpm run lint` | 通过 |
 | `pnpm run typecheck` | 通过 |
 | `pnpm run build` | 通过 |
-| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **34 个文件 393/393 通过** |
+| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **34 个文件 398/398 通过**（含代码面板编辑保存、Agent 系统提示词配置） |
 | 端到端测试（`pnpm run test:e2e`，Playwright，默认 6 条 mock 用例） | 通过（6 passed + 4 skipped；`react-preview.spec.ts` 4 项需 `E2E_REAL_BACKEND=1`；首次需 `pnpm exec playwright install chromium`） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：2048 单组件 fixture、多文件 Vite 项目 fixture 与静态预览隔离 fixture（opaque origin / 模块脚本 / localStorage 兜底 / 父页面隔离）通过；真实模型用例因未启用真实模型跳过（用例已改为适配按需 `AskUserQuestion` 卡片，不再假设固定模板；其历史真实模型结果早于本次流程改造，待启用真实模型后复跑） |
 
@@ -163,7 +166,7 @@ cargo run
 | --- | --- |
 | `cargo build` / `cargo run` | Rust 1.95.0（CI 固定）与 1.100.1 环境编译通过；MSRV `cargo +1.95.0 check --locked --all-targets` 通过 |
 | `cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` | 通过 |
-| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：172 单元 + 集成 112 项（`agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 5 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 19 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4）= 284 项** |
+| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：172 单元 + 集成 118 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 5 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 20 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4）= 290 项** |
 | Agent 独立历史 / 追问分派 / AskUserQuestion | 通过：`agent_history` 仅含目标角色轨迹；`follow_up_dispatch` 覆盖消息顺序（主控工作消息 → 指派卡片 → 子 Agent → 主控汇总最后创建）、嵌套 `parent_ref`、子 Agent 工具集仅 5 个、非法角色 / 超限（3 次）错误、取消回收（任务 `pending` + `result="已取消"`、指派卡片 `cancelled`）；`ask_user` 覆盖多问题卡片 `answers`（`selected_option_ids` 与别名）、校验失败 400 不唤醒、旧单问题兼容；`llm_artifacts` 覆盖首轮 `AskUserQuestion` 按需提问 / 不提问无卡片、评审决策 `skip` / `fix` / 非法 JSON 回退与角色历史注入 |
 | 前端多问题卡片 | 通过：`chatCards.test.tsx` 覆盖多问题单选 / 多选 / 选项说明 / 自定义 / 提交载荷 / 已回答摘要 / 倒计时过期与旧单问题渲染回归，`remoteData` 透传 `answers` |
 | 沙箱镜像选择（前端需求 → Node 镜像） | 通过：单元 + 集成测试覆盖前端首条消息选 `node:24-bookworm`、其它需求 / 无消息用默认镜像、后续追问不改变会话镜像；Node 镜像失败自动回退默认镜像 |

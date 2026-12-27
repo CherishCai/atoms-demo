@@ -162,7 +162,7 @@ impl RunContext {
         kind: Option<&str>,
         extra_context: &str,
     ) -> Result<String, String> {
-        let system = agents::instruction_for(role_id);
+        let system = agents::resolve_instruction(&self.pool, role_id).await;
         // 注入该角色自身的历史工作轨迹（历史为空时保持原提示词不变）。
         let history =
             crate::agent_history::build_agent_history(&self.pool, &self.session_id, role_id).await;
@@ -189,7 +189,7 @@ impl RunContext {
                 history_block
             )
         };
-        self.stream_llm_request(client, model, msg, system, &user_prompt, kind)
+        self.stream_llm_request(client, model, msg, &system, &user_prompt, kind)
             .await
     }
 
@@ -1046,7 +1046,7 @@ impl RunContext {
             TextBackend::Llm { client, model } => {
                 let system = format!(
                     "{}\n\n这是同一会话中的后续追问。请结合历史对话与已产出文件直接回答用户，不要重新执行整套提问确认与任务拆解流程；简单问题直接回复即可，如果用户需要修改代码、运行验证、写文档或需要评审，请按需调用 dispatch_agent 把任务分派给对应的子 Agent（每次追问最多分派 3 次），等子 Agent 返回结果后再向用户汇总最终答复；如果缺少确实影响答复的关键信息，可以调用 AskUserQuestion 向用户确认（每次追问最多 2 次），不要为了确认而确认。\n你可以使用工具完成用户请求：list_files / read_file 查看工作区文件，write_file 创建或修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证，并在最终回复中说明改动与结果。",
-                    agents::instruction_for("lead")
+                    agents::resolve_instruction(&self.pool, "lead").await
                 );
                 match self
                     .stream_llm_with_tools(

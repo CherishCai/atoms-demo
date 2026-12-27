@@ -17,6 +17,7 @@
 ### 1. 多智能体协作与交互式提问
 
 - **主控 + 4 个子 Agent**：主控 Mike 负责理解需求、拆解任务、分派给调研 / 写作 / 编码 / 评审子 Agent 并汇总结果，全程以 AG-UI 事件流实时推送到时间线。
+- **可编辑 Agent 系统提示词**：在连接设置页「Agent 系统提示词」区块可修改主控调度 / 调研 / 写作 / 编码 / 评审 5 个角色的系统提示词，持久化到后端 SQLite，支持逐角色保存与恢复默认，真实模型模式后续模型调用立即生效（接口见 `/api/settings/agent-prompts`）。
 - **提问卡片**：主控在关键节点发出单选 / 多选 / 自定义输入 / 全部跳过的追问卡片（60 秒倒计时）；远端模式下编排会真实等待用户作答（`POST /api/messages/{id}/answer`），用户选择直接影响初版方向与是否执行修复复检轮。真实模型模式首轮两处固定提问改由主控按需调用 `AskUserQuestion` 发出多问题卡片（1–4 题），演示模式保留固定模板。
 - **协作可视化**：每个 Agent 输出框按时间顺序交错渲染「思考过程（可折叠）→ 消息 → 工具调用卡片」，嵌套子任务回复、活动步骤折叠、指派卡片（待接手 / 已接手 / 已完成 / 已取消）与右侧任务 / 文件 / 步骤面板。
 - **项目与会话**：项目切换、会话历史、标题自动生成、消息复制 / 重新发送与消息队列等完整能力见 [docs/FEATURES.md](docs/FEATURES.md)。
@@ -101,7 +102,7 @@ cargo run                 # 首次会拉取依赖并编译
 
 - 默认监听 `http://127.0.0.1:8080`；健康检查：`curl http://127.0.0.1:8080/api/health`（返回 `llm_mode: "mock" | "llm"`、`sandbox_runtime` 等）。
 - **直接托管前端**：前端执行 `pnpm run build` 后，若 `../app/frontend/dist/index.html` 存在，后端会自动托管前端构建产物：`GET /` 返回页面、前端路由回退 `index.html`、`/api/*` 保持 REST / SSE，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可指定其他目录（默认 `../app/frontend/dist`，从仓库根目录启动时也兼容 `app/frontend/dist`）；找不到 `index.html` 时 `GET /` 退回服务信息 JSON。
-- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0010`）。
+- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0011`）。
 - 生产构建：`cargo build --release && ./target/release/multiagent-backend`。
 - 完整环境变量见 `rust-backend/.env.example` 与 `rust-backend/README.md`。
 
@@ -233,8 +234,8 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 
 **当前验证状态（2026-12-27）**
 
-- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **284 项全部通过**（172 单元 + 集成 112 项：`agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 5 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 19 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4 = 112 项），Rust 1.95.0 MSRV `cargo +1.95.0 check --locked --all-targets` 通过；CI 固定 Rust 1.95.0；本轮新增后端加固（流式写文件取消与节流、`/api/health/live` + 健康检查缓存、SQLite `busy_timeout`/`synchronous`、可选 `API_TOKEN` 鉴权与限流、只读容器/磁盘保护/预览网络配置）均通过单元与集成测试；真实容器分支已在本机 Podman 6.2.0 + `rust:1-bookworm` 复跑通过（`ATOMS_REAL_CONTAINER_TESTS=1` 1 项通过，验证新只读根文件系统下 `.py` 运行）；真实后端预览 e2e 复跑 **3 passed + 1 skipped**（两个 Vite 构建 fixture 与静态隔离 fixture 通过，真实模型用例因未设置 `LLM_API_KEY` 跳过；本次使用本地已有 `node:24-slim`，本机 Podman VM 代理配置导致默认 `node:24-bookworm` 无法拉取）。
-- 前端：`lint`（覆盖 `src` / `tests` / 配置文件的 ESLint）、`typecheck`（含 `tests` 与配置文件）、`build` 通过；Vitest 单元 + 集成 **34 个文件 393 项全部通过**（新增 Markdown raw HTML/危险链接加固、访问令牌设置与注入测试）；Playwright 默认 mock 用例本轮复跑 **6/6**（`tests/e2e/app.spec.ts`，本地演示引擎）；真实后端 Node / 预览 e2e 本轮复跑 **3 passed + 1 skipped**（见上）。
+- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **290 项全部通过**（172 单元 + 集成 118 项：`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 5 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 20 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4 = 118 项，含 Agent 系统提示词配置接口、边界校验、文件库重启持久化与覆盖生效测试），Rust 1.95.0 MSRV `cargo +1.95.0 check --locked --all-targets` 通过；CI 固定 Rust 1.95.0；真实容器分支已在本机 Podman 6.2.0 + `rust:1-bookworm` 复跑通过（`ATOMS_REAL_CONTAINER_TESTS=1` 1 项通过，验证新只读根文件系统下 `.py` 运行）；真实后端预览 e2e 复跑 **3 passed + 1 skipped**（两个 Vite 构建 fixture 与静态隔离 fixture 通过，真实模型用例因未设置 `LLM_API_KEY` 跳过；本次使用本地已有 `node:24-slim`，本机 Podman VM 代理配置导致默认 `node:24-bookworm` 无法拉取）。
+- 前端：`lint`（覆盖 `src` / `tests` / 配置文件的 ESLint）、`typecheck`（含 `tests` 与配置文件）、`build` 通过；Vitest 单元 + 集成 **34 个文件 398 项全部通过**（含代码面板编辑保存与手动版本、Agent 系统提示词设置页编辑 / 保存 / 恢复默认 / 失败重试 / 连接与令牌切换自动重载测试）；Playwright 默认 mock 用例 **6/6**（`tests/e2e/app.spec.ts`，本地演示引擎）；真实后端 Node / 预览 e2e 历史复跑 **3 passed + 1 skipped**（见上）。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 历史实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）为流程改造前实测；交互式 `AskUserQuestion` 与追问 `dispatch_agent` 分派在本轮由 FakeLlm 集成测试覆盖，真实模型端到端复跑待启用 `LLM_API_KEY` 后补测。
 
 更详细的测试覆盖与验收步骤见 [docs/FEATURES.md](docs/FEATURES.md) 与 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。

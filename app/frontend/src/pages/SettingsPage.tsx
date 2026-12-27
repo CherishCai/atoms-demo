@@ -11,6 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
+import { AgentPromptsSection } from '@/components/settings/AgentPromptsSection';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -470,6 +471,9 @@ export default function SettingsPage() {
             </div>
           </div>
         </section>
+
+        {/* Agent 系统提示词 */}
+        <AgentPromptsSection />
       </div>
     </AppShell>
   );

@@ -140,12 +140,13 @@ impl RunContext {
                     role_id,
                 )
                 .await;
+                let role_prompt = agents::resolve_instruction(&self.pool, role_id).await;
                 let mut cancel = self.cancel.clone();
                 let generation = tokio::select! {
                     res = planner::generate_deliverable_content(
                         client,
                         model,
-                        role_id,
+                        &role_prompt,
                         &self.prompt,
                         plan,
                         deliverable,
@@ -213,7 +214,7 @@ impl RunContext {
 write_file 创建或覆盖文件，edit_file 修改已有文件，run_command 在会话沙箱容器中执行命令验证（受终端白名单限制）。\
 必须用 write_file 把所有指定交付文件写入工作区，路径必须与计划一致；可按需创建额外支撑文件。\
 完成后用简洁中文总结产出与验证结果。",
-            agents::instruction_for(role_id),
+            agents::resolve_instruction(&self.pool, role_id).await,
             crate::orchestrator::stage_label(stage)
         );
         let history =
@@ -679,9 +680,10 @@ pub(super) async fn execute_run(
     let plans = match &ctx.backend {
         TextBackend::Llm { client, model } => {
             let fallback = mock::plan_from_prompt(&prompt);
+            let lead_prompt = agents::resolve_instruction(&ctx.pool, "lead").await;
             let mut cancel = ctx.cancel.clone();
             let plan_result = tokio::select! {
-                res = planner::plan_with_llm(client, model, &prompt, &confirmed, fallback) => res,
+                res = planner::plan_with_llm(client, model, &lead_prompt, &prompt, &confirmed, fallback) => res,
                 _ = wait_cancel(&mut cancel) => return Ok(()),
             };
             match plan_result {
@@ -1131,7 +1133,7 @@ pub(super) async fn execute_run(
                 let fix_task_id = ctx.tasks[fix_idx].id.clone();
                 let system = format!(
                     "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / read_file 查看工作区文件，edit_file 对已有交付文件做精确修改（优先），write_file 覆盖或新增文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修复结果必须写回会话产物文件（修改会立即持久化并记录版本），不要只在回复文字里描述改法；修改文件后请用 run_command 验证，并用简洁中文说明修改了哪些文件与验证结果。",
-                    agents::instruction_for("coder")
+                    agents::resolve_instruction(&ctx.pool, "coder").await
                 );
                 // 编码修复阶段注入 coder 自身的历史工作轨迹。
                 let history =
@@ -1249,7 +1251,7 @@ pub(super) async fn execute_run(
             TextBackend::Llm { client, model } => {
                 let system = format!(
                     "{}\n\n你现在作为评审 Agent 复检编码 Agent 的修复结果。你可以使用工具：list_files / read_file 查看最新工作区文件内容，run_command 执行验证命令（受终端白名单限制）；如复检发现仍有关键问题，可用 write_file / edit_file 更新评审报告文件。请用简洁中文给出复检结论（已修复项与遗留问题）。",
-                    agents::instruction_for("reviewer")
+                    agents::resolve_instruction(&ctx.pool, "reviewer").await
                 );
                 let history = crate::agent_history::build_agent_history(
                     &ctx.pool,

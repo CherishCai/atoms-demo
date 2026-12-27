@@ -3,10 +3,11 @@ mod preview;
 mod projects;
 mod records;
 mod runtime;
+mod settings;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 
 use crate::state::AppState;
 
@@ -28,6 +29,7 @@ use self::records::{
 use self::runtime::{
     health, health_live, list_runs, run_session_artifact, runtime_config, terminal_command,
 };
+use self::settings::{list_agent_prompts, reset_agent_prompt, update_agent_prompt};
 
 /// `/api` 下的全部路由。
 pub fn api_router() -> Router<AppState> {
@@ -37,6 +39,12 @@ pub fn api_router() -> Router<AppState> {
         .route("/agents", get(list_agents))
         // 运行时配置：前端启动时读取（AGUI_ENDPOINT 留空表示使用本地 mock 数据源）
         .route("/config", get(runtime_config))
+        // 平台系统配置：可编辑的各 Agent 角色系统提示词
+        .route("/settings/agent-prompts", get(list_agent_prompts))
+        .route(
+            "/settings/agent-prompts/{id}",
+            put(update_agent_prompt).delete(reset_agent_prompt),
+        )
         // Projects
         .route("/projects", get(list_projects).post(create_project))
         .route(

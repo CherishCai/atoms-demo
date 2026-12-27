@@ -309,7 +309,7 @@ impl RunContext {
             .store(agent_tools::MAX_ASK_USER, Ordering::SeqCst);
         let system = format!(
             "{}\n\n【需求澄清阶段】在拆解任务前，如果需求存在确实影响方案的关键歧义，可调用 AskUserQuestion（每次 1-4 个问题，最多 2 次提问）；如果信息足够明确，不要提问，直接回复“可以开始拆解”。不要为了确认而确认。",
-            agents::instruction_for("lead")
+            agents::resolve_instruction(&self.pool, "lead").await
         );
         let user = format!("用户需求：{}", self.prompt);
         let msg = match self
@@ -384,7 +384,7 @@ impl RunContext {
     ) -> bool {
         let system = format!(
             "{}\n\n【评审后的修复决策】评审已完成。如果存在需要用户取舍的待改进项，可调用一次 AskUserQuestion 向用户确认是否立即修复；确认后（或不提问）最终只输出一个 JSON 对象：{{\"action\":\"fix\"|\"skip\",\"note\":\"...\"}}。action=fix 表示安排编码 Agent 修复并复检，skip 表示暂不修复。",
-            agents::instruction_for("lead")
+            agents::resolve_instruction(&self.pool, "lead").await
         );
         let user = format!(
             "用户需求：{}\n\n评审结论：\n{}\n\n前序产出摘要：\n{}",

@@ -42,6 +42,7 @@
 | `ProcessStep` | `id, session_id, seq, key(decompose\|dispatch\|execute\|review\|summarize), title, detail, agent_id, status, created_at, updated_at` |
 | `RunRecord` | `id, session_id, file_id?, command, status(running\|success\|failed), output, exit_code?, container_id?, runtime(podman\|docker\|simulated), created_at, finished_at?` |
 | `AgentRole` | `id, name, personName?, role, description, accent, status` |
+| `AgentPromptEntry` | `id, name, role, description, default_prompt, prompt, customized, updated_at?`（平台系统配置中的 Agent 系统提示词：内置默认值 + 当前生效值） |
 
 预置 Agent：`lead`（主控调度 Mike）、`research`（调研）、`writer`（写作）、`coder`（编码 Alex）、`reviewer`（评审）。
 
@@ -124,6 +125,16 @@
 | GET | `/api/health/live` | 轻量存活探针：不访问数据库，返回 `{"status":"ok"}` |
 | GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
 | GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`。`AGUI_ENDPOINT` 优先取环境变量显式配置；留空且后端托管前端时按请求 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`；留空且未托管前端时为 `""`（前端使用本地 mock 数据源） |
+
+### 平台系统配置 Agent 系统提示词
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/settings/agent-prompts` | 列出 5 个预置 Agent 的系统提示词（按 `lead / research / writer / coder / reviewer` 顺序），每项含内置默认值 `default_prompt`、当前生效值 `prompt`、是否已自定义 `customized` 与自定义更新时间 `updated_at?` |
+| PUT | `/api/settings/agent-prompts/{id}` | 保存角色的系统提示词 `{prompt}`，返回更新后的 `AgentPromptEntry`；`prompt` 去首尾空白后为空、超过 8000 个 Unicode 字符、缺失 `prompt` 或请求体非法 JSON 统一返回 `400` JSON 错误（`{"error":...}`），未知角色返回 `404`；提交内容等于内置默认提示词时自动清除自定义覆盖（`customized=false`） |
+| DELETE | `/api/settings/agent-prompts/{id}` | 清除角色自定义提示词并恢复内置默认值（幂等），返回恢复后的 `AgentPromptEntry`；未知角色返回 `404` |
+
+说明：自定义值持久化在 SQLite `agent_prompts` 表（迁移 `0011`），未配置或读取失败时回退 `rust-backend/src/agents.rs` 的内置默认提示词；编排在首轮澄清 / 任务规划 / 评审决策 / 追问与分派 / 修复复检 / 交付文件生成等各角色模型调用前实时读取当前生效值，保存后后续模型调用立即生效。该接口与其它 `/api/*` 一样在启用 `API_TOKEN` 时受鉴权保护。
 
 ### 项目 Projects
 

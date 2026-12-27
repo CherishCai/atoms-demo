@@ -152,13 +152,28 @@ pub fn instructions() -> Vec<(&'static str, &'static str, &'static str)> {
     ]
 }
 
-/// 按角色 id 取系统提示词（真实模型模式下作为 system 消息）。
+/// 按角色 id 取内置系统提示词（平台未自定义时使用）。
 pub fn instruction_for(role_id: &str) -> &'static str {
     instructions()
         .into_iter()
         .find(|(id, _, _)| *id == role_id)
         .map(|(_, _, instruction)| instruction)
         .unwrap_or("你是多智能体工作台中的协作 Agent，请用简洁的中文回复。")
+}
+
+/// 平台系统配置允许编辑的系统提示词最大字符数（按 Unicode 字符计）。
+pub const MAX_INSTRUCTION_CHARS: usize = 8000;
+
+/// 按角色 id 解析当前生效的系统提示词：优先平台系统配置中的自定义值，未配置或读取失败时回退内置默认值。
+pub async fn resolve_instruction(pool: &sqlx::SqlitePool, role_id: &str) -> String {
+    match crate::repo::get_agent_prompt(pool, role_id).await {
+        Ok(Some(prompt)) if !prompt.trim().is_empty() => prompt,
+        Ok(_) => instruction_for(role_id).to_string(),
+        Err(err) => {
+            tracing::warn!("读取 Agent 系统提示词失败，回退内置默认提示词（{role_id}）：{err}");
+            instruction_for(role_id).to_string()
+        }
+    }
 }
 
 /// 真实模型启用时构建 adk-rust 的 OpenAI 兼容客户端（`LLM_ENABLED=true` 且提供 `LLM_API_KEY`）。

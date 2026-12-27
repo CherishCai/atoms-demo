@@ -29,6 +29,7 @@ pub fn byte_len(text: &str) -> i64 {
     text.len() as i64
 }
 
+mod agent_prompts;
 mod files;
 mod messages;
 mod projects;
@@ -37,6 +38,7 @@ mod sessions;
 mod steps;
 mod tasks;
 
+pub use agent_prompts::*;
 pub use files::*;
 pub use messages::*;
 pub use projects::*;

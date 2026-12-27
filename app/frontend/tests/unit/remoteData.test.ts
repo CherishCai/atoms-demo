@@ -10,6 +10,7 @@ import {
   isRemoteConflict,
   isRemoteDataEnabled,
   isRemoteNotFound,
+  listAgentPrompts,
   listProjects,
   listSessions,
   markBackendDegraded,
@@ -20,7 +21,9 @@ import {
   remoteOperational,
   RemoteError,
   REQUEST_TIMEOUT_MS,
+  resetAgentPrompt,
   resetRemoteState,
+  updateAgentPrompt,
   updateProject,
   updateSession,
 } from '@/lib/remoteData';
@@ -227,6 +230,37 @@ describe('remoteData REST mapping', () => {
       project_id: 'prj_local',
       title: '会话',
     });
+  });
+
+  it('lists, updates and resets agent prompts via settings endpoints', async () => {
+    const entry = {
+      id: 'lead',
+      name: '主控调度',
+      role: 'Lead Orchestrator',
+      description: '主控',
+      default_prompt: '默认提示词',
+      prompt: '自定义提示词',
+      customized: true,
+      updated_at: ts,
+    };
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse([entry]))
+      .mockResolvedValueOnce(jsonResponse(entry))
+      .mockResolvedValueOnce(jsonResponse({ ...entry, prompt: '默认提示词', customized: false, updated_at: null }));
+
+    expect(await listAgentPrompts()).toEqual([entry]);
+    expect((await updateAgentPrompt('lead', '自定义提示词')).prompt).toBe('自定义提示词');
+    expect((await resetAgentPrompt('lead')).customized).toBe(false);
+
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/settings/agent-prompts`);
+    expect(calls[0].init?.method).toBeUndefined();
+    expect(calls[1].url).toBe(`${BASE}/api/settings/agent-prompts/lead`);
+    expect(calls[1].init?.method).toBe('PUT');
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ prompt: '自定义提示词' });
+    expect(calls[2].url).toBe(`${BASE}/api/settings/agent-prompts/lead`);
+    expect(calls[2].init?.method).toBe('DELETE');
   });
 
   it('posts interrupt requests for running sessions', async () => {

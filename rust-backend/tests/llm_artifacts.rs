@@ -11,6 +11,7 @@ use std::sync::Arc;
 use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
 use axum::http::{Method, StatusCode};
 use common::*;
+use multiagent_backend::agents;
 use multiagent_backend::build_app;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
@@ -35,6 +36,8 @@ struct FakeLlm {
     mode: FakeMode,
     /// 记录每次请求的 user 文本，供多轮追问断言上下文是否注入。
     captured: std::sync::Mutex<Vec<String>>,
+    /// 记录每次请求的 system 文本，供系统提示词覆盖断言。
+    captured_systems: std::sync::Mutex<Vec<String>>,
 }
 
 impl FakeLlm {
@@ -42,11 +45,19 @@ impl FakeLlm {
         Self {
             mode,
             captured: std::sync::Mutex::new(Vec::new()),
+            captured_systems: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     fn captured_user_prompts(&self) -> Vec<String> {
         self.captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn captured_system_prompts(&self) -> Vec<String> {
+        self.captured_systems
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -183,6 +194,10 @@ impl Llm for FakeLlm {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(user_text);
+        self.captured_systems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(system.clone());
 
         // 首轮澄清阶段 / 评审决策阶段按约定标记直接返回固定文本。
         if system.contains("【需求澄清阶段】") {
@@ -522,6 +537,70 @@ async fn llm_generates_plan_and_python_artifact_end_to_end() {
     let session: Value = parse_json(&body);
     assert_eq!(session["status"], "done");
     assert_eq!(session["title"], "Python 待办管理器");
+}
+
+#[tokio::test]
+async fn custom_agent_prompts_override_defaults_in_llm_requests() {
+    let (t, fake) = new_llm_app_tracked(FakeMode::Normal).await;
+    let lead_prompt = "自定义主控提示词-LEAD-1";
+    let research_prompt = "自定义调研提示词-RESEARCH-1";
+    let coder_prompt = "自定义编码提示词-CODER-1";
+    for (id, prompt) in [
+        ("lead", lead_prompt),
+        ("research", research_prompt),
+        ("coder", coder_prompt),
+    ] {
+        let (status, _, body) = send(
+            &t.app,
+            req_json(
+                Method::PUT,
+                &format!("/api/settings/agent-prompts/{id}"),
+                &json!({ "prompt": prompt }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "save {id} failed: {body:?}");
+    }
+
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    assert_eq!(
+        event_names(&frames).last().map(String::as_str),
+        Some("session_done")
+    );
+
+    let systems = fake.captured_system_prompts();
+    assert!(
+        systems
+            .iter()
+            .any(|s| s.contains(lead_prompt) && s.contains("【需求澄清阶段】")),
+        "lead clarify prompt should use override: {systems:#?}"
+    );
+    assert!(
+        systems
+            .iter()
+            .any(|s| s.contains(lead_prompt) && s.contains("只输出一个 JSON 对象")),
+        "lead planning prompt should use override: {systems:#?}"
+    );
+    assert!(
+        systems
+            .iter()
+            .any(|s| s.contains(research_prompt) && s.contains("docs/research.md")),
+        "research deliverable prompt should use override: {systems:#?}"
+    );
+    assert!(
+        systems
+            .iter()
+            .any(|s| s.contains(coder_prompt) && s.contains("scripts/todo.py")),
+        "coder deliverable prompt should use override: {systems:#?}"
+    );
+    // 未自定义的角色继续使用内置默认提示词。
+    assert!(
+        systems.iter().any(|s| {
+            s.contains(agents::instruction_for("writer")) && s.contains("docs/usage.md")
+        }),
+        "writer should still use default prompt: {systems:#?}"
+    );
 }
 
 #[tokio::test]

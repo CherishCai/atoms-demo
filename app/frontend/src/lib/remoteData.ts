@@ -523,6 +523,36 @@ export function listSteps(sessionId: string): Promise<ProcessStep[]> {
   return request<ProcessStep[]>(`/sessions/${encodeURIComponent(sessionId)}/steps`);
 }
 
+// ===================== 平台系统配置：Agent 系统提示词 =====================
+
+export interface AgentPromptEntry {
+  id: string;
+  name: string;
+  role: string;
+  description: string;
+  default_prompt: string;
+  prompt: string;
+  customized: boolean;
+  updated_at: string | null;
+}
+
+export function listAgentPrompts(): Promise<AgentPromptEntry[]> {
+  return request<AgentPromptEntry[]>('/settings/agent-prompts');
+}
+
+export function updateAgentPrompt(id: string, prompt: string): Promise<AgentPromptEntry> {
+  return request<AgentPromptEntry>(`/settings/agent-prompts/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ prompt }),
+  });
+}
+
+export function resetAgentPrompt(id: string): Promise<AgentPromptEntry> {
+  return request<AgentPromptEntry>(`/settings/agent-prompts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
 // ===================== Sandbox runs =====================
 
 export function listRuns(sessionId: string): Promise<RunRecord[]> {

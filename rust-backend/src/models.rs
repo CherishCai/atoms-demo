@@ -457,3 +457,22 @@ pub struct RunCommandRequest {
 pub struct TerminalRequest {
     pub command: String,
 }
+
+/// 平台系统配置：单个 Agent 角色的系统提示词（含内置默认值与当前生效值）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentPromptEntry {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub description: String,
+    pub default_prompt: String,
+    pub prompt: String,
+    pub customized: bool,
+    pub updated_at: Option<String>,
+}
+
+/// 更新 Agent 系统提示词请求。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpdateAgentPrompt {
+    pub prompt: String,
+}

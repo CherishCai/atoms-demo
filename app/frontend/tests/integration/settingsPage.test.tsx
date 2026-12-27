@@ -5,7 +5,7 @@ import SettingsPage from '@/pages/SettingsPage';
 import { WorkspaceProvider } from '@/lib/workspace';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import { CONNECTION_OVERRIDE_KEY, resetConnectionOverrideCache, saveConnectionOverride } from '@/lib/config';
-import { resetRemoteState } from '@/lib/remoteData';
+import { resetRemoteState, type AgentPromptEntry } from '@/lib/remoteData';
 import { AUTH_TOKEN_KEY, resetAuthTokenCache } from '@/lib/authToken';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -13,6 +13,74 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+const DEFAULT_PROMPTS: AgentPromptEntry[] = [
+  {
+    id: 'lead',
+    name: '主控调度',
+    role: 'Lead Orchestrator',
+    description: '理解需求、拆解任务并分派给子 Agent。',
+    default_prompt: '你是主控调度 Agent。',
+    prompt: '你是主控调度 Agent。',
+    customized: false,
+    updated_at: null,
+  },
+  {
+    id: 'research',
+    name: '调研',
+    role: 'Researcher',
+    description: '收集背景信息与风险。',
+    default_prompt: '你是调研 Agent。',
+    prompt: '你是调研 Agent。',
+    customized: false,
+    updated_at: null,
+  },
+  {
+    id: 'writer',
+    name: '写作',
+    role: 'Writer',
+    description: '撰写文档与方案。',
+    default_prompt: '你是写作 Agent。',
+    prompt: '你是写作 Agent。',
+    customized: false,
+    updated_at: null,
+  },
+  {
+    id: 'coder',
+    name: '编码',
+    role: 'Engineer',
+    description: '产出工程代码与脚本。',
+    default_prompt: '你是编码 Agent。',
+    prompt: '你是编码 Agent。',
+    customized: false,
+    updated_at: null,
+  },
+  {
+    id: 'reviewer',
+    name: '评审',
+    role: 'Reviewer',
+    description: '检查产出质量与风险。',
+    default_prompt: '你是评审 Agent。',
+    prompt: '你是评审 Agent。',
+    customized: false,
+    updated_at: null,
+  },
+];
+
+function clonePrompts(): AgentPromptEntry[] {
+  return DEFAULT_PROMPTS.map((item) => ({ ...item }));
+}
+
+/** 远端工作区水合所需的公共接口响应；其它请求返回 null 交给用例处理。 */
+function workspaceResponse(url: string): Response | null {
+  if (url.endsWith('/api/health')) {
+    return jsonResponse({ status: 'ok', service: 'multiagent-backend' });
+  }
+  if (url.endsWith('/api/projects') || url.endsWith('/api/sessions')) {
+    return jsonResponse([]);
+  }
+  return null;
 }
 
 function renderSettings() {
@@ -215,5 +283,185 @@ describe('SettingsPage connection settings', () => {
     await waitFor(() => {
       expect(main.getByTestId('connection-mode')).toHaveTextContent('本地演示（mock）');
     });
+  });
+
+  it('shows the agent prompt section with a local mock hint and does not fetch prompts', () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    const main = renderSettings();
+
+    expect(main.getByRole('heading', { name: 'Agent 系统提示词' })).toBeInTheDocument();
+    expect(main.getByTestId('agent-prompts-local-hint')).toHaveTextContent('本地演示模式');
+    expect(main.queryByLabelText('主控调度 系统提示词')).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reloads agent prompts after saving the backend connection or changing the API token', async () => {
+    let promptGets = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      const common = workspaceResponse(url);
+      if (common) return common;
+      if (url.endsWith('/api/settings/agent-prompts')) {
+        promptGets += 1;
+        return jsonResponse(clonePrompts());
+      }
+      return jsonResponse({ error: { code: 'not_found', message: `unexpected ${url}` } }, 404);
+    });
+
+    const main = renderSettings();
+    expect(main.getByTestId('agent-prompts-local-hint')).toBeInTheDocument();
+    expect(promptGets).toBe(0);
+
+    fireEvent.change(main.getByLabelText('后端地址'), {
+      target: { value: 'http://127.0.0.1:8080' },
+    });
+    fireEvent.click(main.getByRole('button', { name: '保存并应用' }));
+    const textarea = (await main.findByLabelText('主控调度 系统提示词')) as HTMLTextAreaElement;
+    await waitFor(() => expect(promptGets).toBe(1));
+    expect(textarea.value).toBe('你是主控调度 Agent。');
+
+    fireEvent.change(main.getByLabelText('API Token'), { target: { value: 'token-2' } });
+    fireEvent.click(main.getByRole('button', { name: '保存令牌' }));
+    await waitFor(() => expect(promptGets).toBeGreaterThanOrEqual(2));
+    expect(fetchMock).toHaveBeenCalled();
+  });
+
+  it('loads, saves and resets agent prompts in remote mode', async () => {
+    let prompts = clonePrompts();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const common = workspaceResponse(url);
+      if (common) return common;
+      if (url.endsWith('/api/settings/agent-prompts') && method === 'GET') {
+        return jsonResponse(prompts);
+      }
+      if (url.endsWith('/api/settings/agent-prompts/lead') && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { prompt: string };
+        const current = prompts.find((item) => item.id === 'lead')!;
+        const updated: AgentPromptEntry = {
+          ...current,
+          prompt: body.prompt.trim(),
+          customized: true,
+          updated_at: '2026-12-27T00:00:00.000Z',
+        };
+        prompts = prompts.map((item) => (item.id === 'lead' ? updated : item));
+        return jsonResponse(updated);
+      }
+      if (url.endsWith('/api/settings/agent-prompts/lead') && method === 'DELETE') {
+        const current = prompts.find((item) => item.id === 'lead')!;
+        const reset: AgentPromptEntry = {
+          ...current,
+          prompt: current.default_prompt,
+          customized: false,
+          updated_at: null,
+        };
+        prompts = prompts.map((item) => (item.id === 'lead' ? reset : item));
+        return jsonResponse(reset);
+      }
+      return jsonResponse({ error: { code: 'not_found', message: `unexpected ${method} ${url}` } }, 404);
+    });
+
+    saveConnectionOverride('http://127.0.0.1:8080');
+    const main = renderSettings();
+
+    const textarea = (await main.findByLabelText('主控调度 系统提示词')) as HTMLTextAreaElement;
+    expect(textarea.value).toBe('你是主控调度 Agent。');
+    expect(main.getByTestId('agent-prompt-status-lead')).toHaveTextContent('默认');
+    expect(main.getByLabelText('调研 系统提示词')).toBeInTheDocument();
+    expect(main.getByLabelText('写作 系统提示词')).toBeInTheDocument();
+    expect(main.getByLabelText('编码 系统提示词')).toBeInTheDocument();
+    expect(main.getByLabelText('评审 系统提示词')).toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: '新的主控提示词' } });
+    expect(main.getByText('有未保存的修改')).toBeInTheDocument();
+    const saveButton = main.getByRole('button', { name: '保存 主控调度 系统提示词' });
+    expect(saveButton).not.toBeDisabled();
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(main.getByTestId('agent-prompt-status-lead')).toHaveTextContent('已自定义');
+    });
+    expect(textarea.value).toBe('新的主控提示词');
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          String(url).endsWith('/api/settings/agent-prompts/lead') &&
+          (init as RequestInit | undefined)?.method === 'PUT' &&
+          (init as RequestInit | undefined)?.body === JSON.stringify({ prompt: '新的主控提示词' }),
+      ),
+    ).toBe(true);
+
+    const resetButton = main.getByRole('button', { name: '恢复 主控调度 默认提示词' });
+    expect(resetButton).not.toBeDisabled();
+    fireEvent.click(resetButton);
+
+    await waitFor(() => {
+      expect(main.getByTestId('agent-prompt-status-lead')).toHaveTextContent('默认');
+    });
+    expect(textarea.value).toBe('你是主控调度 Agent。');
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          String(url).endsWith('/api/settings/agent-prompts/lead') &&
+          (init as RequestInit | undefined)?.method === 'DELETE',
+      ),
+    ).toBe(true);
+  });
+
+  it('shows agent prompt load failure with retry and save failure reason', async () => {
+    let failLoad = true;
+    let failSave = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const common = workspaceResponse(url);
+      if (common) return common;
+      if (url.endsWith('/api/settings/agent-prompts') && method === 'GET') {
+        if (failLoad) {
+          return jsonResponse({ error: { code: 'internal_error', message: '服务不可用' } }, 500);
+        }
+        return jsonResponse(clonePrompts());
+      }
+      if (url.endsWith('/api/settings/agent-prompts/research') && method === 'PUT') {
+        if (failSave) {
+          return jsonResponse({ error: { code: 'internal_error', message: '保存被拒绝' } }, 500);
+        }
+        const current = clonePrompts().find((item) => item.id === 'research')!;
+        const body = JSON.parse(String(init?.body)) as { prompt: string };
+        return jsonResponse({
+          ...current,
+          prompt: body.prompt,
+          customized: true,
+          updated_at: '2026-12-27T00:00:00.000Z',
+        });
+      }
+      return jsonResponse({ error: { code: 'not_found', message: `unexpected ${method} ${url}` } }, 404);
+    });
+
+    saveConnectionOverride('http://127.0.0.1:8080');
+    const main = renderSettings();
+
+    expect(await main.findByRole('alert')).toHaveTextContent('加载 Agent 系统提示词失败：服务不可用');
+    failLoad = false;
+    fireEvent.click(main.getByRole('button', { name: '重新加载' }));
+
+    const textarea = (await main.findByLabelText('调研 系统提示词')) as HTMLTextAreaElement;
+    const card = main.getByTestId('agent-prompt-research');
+    const saveButton = within(card).getByRole('button', { name: '保存 调研 系统提示词' });
+
+    fireEvent.change(textarea, { target: { value: '   ' } });
+    expect(within(card).getByText('系统提示词不能为空')).toBeInTheDocument();
+    expect(saveButton).toBeDisabled();
+
+    fireEvent.change(textarea, { target: { value: '新的调研提示词' } });
+    expect(saveButton).not.toBeDisabled();
+    failSave = true;
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(within(card).getByRole('alert')).toHaveTextContent('保存被拒绝');
+    });
+    expect(main.getByTestId('agent-prompt-status-research')).toHaveTextContent('默认');
   });
 });

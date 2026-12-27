@@ -10,7 +10,6 @@ use std::sync::Arc;
 use adk_rust::prelude::{Content, Llm, LlmRequest};
 use serde::Deserialize;
 
-use crate::agents;
 use crate::mock::{Deliverable, TaskPlan};
 use crate::repo::language_from_name;
 
@@ -377,11 +376,13 @@ pub fn ensure_frontend_deliverable(plans: &mut [TaskPlan], prompt: &str) {
 pub async fn plan_with_llm(
     client: &Arc<dyn Llm>,
     model: &str,
+    role_prompt: &str,
     prompt: &str,
     direction: &str,
     fallback: Vec<TaskPlan>,
 ) -> Result<Vec<TaskPlan>, String> {
-    let system = "你是多智能体协作工作台的主控调度 Agent。请根据用户需求规划 4 个任务，分别由 research（调研）、\
+    let system = format!(
+        "{}\n\n【任务规划】请根据用户需求规划 4 个任务，分别由 research（调研）、\
 writer（写作）、coder（编码）、reviewer（评审）各负责一个，并按此顺序输出。\n\
 每个任务要附带 1–5 个可交付文件（deliverables 数组，第一个为主交付文件）：\n\
 - research：调研报告（Markdown），可按需补充调研笔记；\n\
@@ -391,7 +392,9 @@ writer（写作）、coder（编码）、reviewer（评审）各负责一个，�
 若用户要求 React / 前端页面 / 小游戏，coder 交付文件中必须包含自包含的单文件 React 组件（主文件路径用 `src/App.tsx`，不要用 .rs / .py / .html），组件需可直接用 Vite 构建预览。\n\
 文件路径必须是相对路径（例如 docs/research.md、app/main.py）。\n\
 只输出一个 JSON 对象，不要解释，不要 Markdown 代码块，格式为：\n\
-{\"tasks\":[{\"agent\":\"research\",\"title\":\"...\",\"description\":\"...\",\"deliverables\":[{\"path\":\"...\",\"summary\":\"...\"}]}, ...]}";
+{{\"tasks\":[{{\"agent\":\"research\",\"title\":\"...\",\"description\":\"...\",\"deliverables\":[{{\"path\":\"...\",\"summary\":\"...\"}}]}}, ...]}}",
+        role_prompt.trim()
+    );
     let user = if direction.trim().is_empty() {
         format!("用户需求：{prompt}\n\n请输出这 4 个任务的任务计划 JSON。")
     } else {
@@ -438,7 +441,7 @@ fn ui_react_hint(prompt: &str, path: &str) -> bool {
 pub async fn generate_deliverable_content(
     client: &Arc<dyn Llm>,
     model: &str,
-    role_id: &str,
+    role_prompt: &str,
     prompt: &str,
     plan: &TaskPlan,
     deliverable: &Deliverable,
@@ -457,10 +460,7 @@ pub async fn generate_deliverable_content(
     let system = format!(
         "{}\n\n你当前负责产出文件 `{}`（{}）。{}\n只输出文件内容本身，不要开场白或“以下是…”之类文字。\n\
 内容要精炼、可直接使用，不要冗长铺陈：Markdown 文档控制在 120 行以内；源码文件完整可运行且不超过 200 行。",
-        agents::instruction_for(role_id),
-        deliverable.path,
-        language,
-        format_hint
+        role_prompt, deliverable.path, language, format_hint
     );
     let context_block = if context.trim().is_empty() {
         "（无）".to_string()
