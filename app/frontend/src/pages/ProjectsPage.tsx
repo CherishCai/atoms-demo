@@ -7,16 +7,12 @@ import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { toast } from '@/components/ui/sonner';
+import {
+  CreateProjectDialog,
+  DeleteProjectDialog,
+  DeleteSessionDialog,
+} from './projects/ProjectDialogs';
 
 export default function ProjectsPage() {
   const navigate = useNavigate();
@@ -459,125 +455,26 @@ export default function ProjectsPage() {
         </div>
       </div>
 
-      {/* Create project dialog */}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="max-w-md rounded-2xl border-line bg-surface">
-          <DialogHeader className="text-left">
-            <DialogTitle className="text-[18px] font-bold text-ink">新建项目</DialogTitle>
-            <DialogDescription className="text-[13.5px] leading-relaxed text-ink-muted">
-              给项目起一个名字，并简单描述目标，方便后续按项目查找会话。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3">
-            <div>
-              <label htmlFor="project-name" className="mb-1.5 block text-[12.5px] font-semibold text-ink">
-                项目名称
-              </label>
-              <Input
-                id="project-name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="例如：AI 多智能体工程"
-                maxLength={40}
-                className="h-10 rounded-xl border-line bg-canvas text-[14px] focus-visible:ring-brand"
-                onKeyDown={(e) => e.key === 'Enter' && handleCreate()}
-              />
-            </div>
-            <div>
-              <label htmlFor="project-desc" className="mb-1.5 block text-[12.5px] font-semibold text-ink">
-                项目说明（可选）
-              </label>
-              <Textarea
-                id="project-desc"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="这个项目要达成什么目标？"
-                rows={3}
-                maxLength={160}
-                className="resize-none rounded-xl border-line bg-canvas text-[14px] focus-visible:ring-brand"
-              />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setDialogOpen(false)}
-              className="h-9 rounded-full border-line !bg-transparent text-ink hover:!bg-secondary"
-            >
-              取消
-            </Button>
-            <Button
-              type="button"
-              onClick={handleCreate}
-              className="h-9 rounded-full bg-ink px-5 text-[13px] font-semibold text-white hover:bg-brand"
-            >
-              创建项目
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Delete confirmation */}
-      <Dialog open={pendingDelete !== null} onOpenChange={(open) => !open && setPendingDelete(null)}>
-        <DialogContent className="max-w-sm rounded-2xl border-line bg-surface">
-          <DialogHeader className="text-left">
-            <DialogTitle className="text-[17px] font-bold text-ink">删除项目？</DialogTitle>
-            <DialogDescription className="text-[13.5px] leading-relaxed text-ink-muted">
-              项目下的会话、消息、任务与文件会一并删除，且无法恢复。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setPendingDelete(null)}
-              className="h-9 rounded-full border-line !bg-transparent text-ink hover:!bg-secondary"
-            >
-              保留项目
-            </Button>
-            <Button
-              type="button"
-              onClick={handleDelete}
-              className="h-9 rounded-full bg-destructive px-5 text-[13px] font-semibold text-white hover:bg-destructive/90"
-            >
-              确认删除
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Session delete confirmation (replaces native confirm) */}
-      <Dialog
+      <CreateProjectDialog
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        name={name}
+        onNameChange={setName}
+        description={description}
+        onDescriptionChange={setDescription}
+        onCreate={handleCreate}
+      />
+      <DeleteProjectDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => !open && setPendingDelete(null)}
+        onConfirm={handleDelete}
+      />
+      <DeleteSessionDialog
         open={pendingDeleteSession !== null}
         onOpenChange={(open) => !open && setPendingDeleteSession(null)}
-      >
-        <DialogContent className="max-w-sm rounded-2xl border-line bg-surface">
-          <DialogHeader className="text-left">
-            <DialogTitle className="text-[17px] font-bold text-ink">删除会话？</DialogTitle>
-            <DialogDescription className="text-[13.5px] leading-relaxed text-ink-muted">
-              「{pendingDeleteSession?.title}」下的消息、任务、产出文件与运行记录会一并删除，且无法恢复。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setPendingDeleteSession(null)}
-              className="h-9 rounded-full border-line !bg-transparent text-ink hover:!bg-secondary"
-            >
-              保留会话
-            </Button>
-            <Button
-              type="button"
-              onClick={handleDeleteSession}
-              className="h-9 rounded-full bg-destructive px-5 text-[13px] font-semibold text-white hover:bg-destructive/90"
-            >
-              确认删除
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        title={pendingDeleteSession?.title ?? ''}
+        onConfirm={handleDeleteSession}
+      />
     </AppShell>
   );
 }
