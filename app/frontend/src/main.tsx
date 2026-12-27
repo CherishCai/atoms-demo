@@ -8,7 +8,9 @@ const RUNTIME_CONFIG_TIMEOUT_MS = 3000;
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
-      console.warn(`Runtime configuration load timed out after ${timeoutMs}ms, rendering with defaults`);
+      if (import.meta.env.DEV) {
+        console.warn(`Runtime configuration load timed out after ${timeoutMs}ms, rendering with defaults`);
+      }
       resolve(undefined);
     }, timeoutMs);
     promise.then(
@@ -28,12 +30,13 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | und
 async function initializeApp() {
   try {
     await withTimeout(loadRuntimeConfig(), RUNTIME_CONFIG_TIMEOUT_MS);
-    console.log('Runtime configuration loaded successfully');
   } catch (error) {
-    console.warn(
-      'Failed to load runtime configuration, using defaults:',
-      error
-    );
+    if (import.meta.env.DEV) {
+      console.warn(
+        'Failed to load runtime configuration, using defaults:',
+        error
+      );
+    }
   }
 
   // Render the app

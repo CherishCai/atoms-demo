@@ -24,7 +24,9 @@ export async function loadRuntimeConfig(): Promise<void> {
       }
     }
   } catch (error) {
-    console.warn('Failed to load runtime config, using defaults:', error);
+    if (import.meta.env.DEV) {
+      console.warn('Failed to load runtime config, using defaults:', error);
+    }
   } finally {
     configLoading = false;
   }

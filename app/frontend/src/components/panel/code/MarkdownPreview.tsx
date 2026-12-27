@@ -12,6 +12,7 @@ export function MarkdownPreview({ content }: MarkdownPreviewProps) {
         <Markdown
           options={{
             forceBlock: true,
+            disableParsingRawHTML: true,
             overrides: {
               h1: { component: 'h1', props: { className: 'mb-2 mt-1 text-[20px] font-bold text-white' } },
               h2: { component: 'h2', props: { className: 'mb-1.5 mt-4 text-[16px] font-bold text-[#dcdcaa]' } },
