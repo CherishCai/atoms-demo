@@ -35,4 +35,6 @@ export interface CodePanelProps {
   onListVersions?: (fileId: string) => Promise<FileVersionMeta[]>;
   onGetVersion?: (fileId: string, version: number) => Promise<FileVersion>;
   onRollbackVersion?: (fileId: string, version: number) => Promise<FileVersionMeta | void>;
+  /** Saves manual edits for a file artifact (appends a version snapshot). */
+  onSaveContent?: (fileId: string, content: string) => Promise<FileVersionMeta | void>;
 }

@@ -56,6 +56,12 @@ test.describe('多智能体协作工作台主流程', () => {
     await expect(codePanel.getByRole('heading', { name: '调研报告' })).toBeVisible();
     await codePanel.getByRole('button', { name: '源码' }).click();
 
+    // Manual edit & save updates the file content and records a new version.
+    await codePanel.getByRole('button', { name: '编辑文件' }).click();
+    await codePanel.getByLabel('编辑文件内容').fill('# 调研报告\n\n已手动编辑');
+    await codePanel.getByRole('button', { name: '保存文件内容' }).click();
+    await expect(codePanel.getByTestId('code-panel-body')).toContainText('已手动编辑');
+
     // Run the file inside the sandbox (mock stream when no container runtime is available).
     await codePanel.getByRole('button', { name: '运行当前文件' }).click();
     const dock = page.getByTestId('sandbox-dock');
@@ -103,6 +109,7 @@ test.describe('多智能体协作工作台主流程', () => {
     await page.reload();
     await expect(page.getByRole('heading', { name: '多智能体协作初版方案' })).toBeVisible();
     await expect(page.getByTestId('code-panel')).toBeVisible();
+    await expect(page.getByTestId('code-panel-body')).toContainText('已手动编辑');
     await page.getByRole('button', { name: '打开终端' }).click();
     await expect(page.getByTestId('terminal-output')).toContainText('docs/调研报告.md');
 

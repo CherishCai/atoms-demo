@@ -126,6 +126,21 @@ pub struct RollbackFileResponse {
     pub version: FileVersionMeta,
 }
 
+/// 手动编辑保存文件：整体替换正文，并追加一条版本快照。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpdateFileRequest {
+    pub content: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+/// 手动编辑保存结果：更新后的文件与本次保存产生的版本记录。
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateFileResponse {
+    pub file: FileArtifact,
+    pub version: FileVersionMeta,
+}
+
 /// 与前端 `ProcessStep` 对齐。key: decompose | dispatch | execute | review | summarize
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct ProcessStep {

@@ -209,3 +209,126 @@ async fn file_versions_are_pruned_to_latest_50_per_file() {
     let (_, _, detail) = send(&t.app, req_get(&format!("/api/files/{fid}/versions/55"))).await;
     assert!(String::from_utf8_lossy(&detail).contains("v55"));
 }
+
+#[tokio::test]
+async fn patch_file_saves_manual_edit_with_user_version_and_validates_input() {
+    let t = new_app().await;
+    let (_sid, fid) = setup_file(&t).await;
+
+    // 手动编辑保存：替换正文、更新大小并追加 user 版本（v2）。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/files/{fid}"),
+            &json!({ "content": "print('edited')\n" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let saved = parse_json(&body);
+    assert_eq!(saved["file"]["content"], "print('edited')\n");
+    assert_eq!(saved["file"]["size_bytes"], 16);
+    assert_eq!(saved["file"]["status"], "done");
+    assert_eq!(saved["version"]["version"], 2);
+    assert_eq!(saved["version"]["source"], "user");
+    assert_eq!(saved["version"]["summary"], "手动编辑保存");
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    let versions = parse_json(&body);
+    let list = versions.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["version"], 2);
+    assert_eq!(list[0]["source"], "user");
+
+    // 与当前内容相同时返回 400，不追加重复版本。
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/files/{fid}"),
+            &json!({ "content": "print('edited')\n" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 流式生成中的文件拒绝手动覆盖（409），避免与模型写入竞争。
+    multiagent_backend::repo::update_file_content(&t.pool, &fid, "partial", 7, "streaming")
+        .await
+        .expect("mark streaming");
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/files/{fid}"),
+            &json!({ "content": "overwrite during streaming\n" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}"))).await;
+    assert_eq!(parse_json(&body)["status"], "streaming");
+    assert_eq!(parse_json(&body)["content"], "partial");
+    // 恢复 done 状态后继续编辑。
+    multiagent_backend::repo::update_file_content(&t.pool, &fid, "print('edited')\n", 16, "done")
+        .await
+        .expect("restore done");
+
+    // 自定义摘要写入版本记录；回滚后仍可再次编辑保存。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/files/{fid}"),
+            &json!({ "content": "print('v3')\n", "summary": "补充日志输出" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let saved_v3 = parse_json(&body);
+    assert_eq!(saved_v3["version"]["version"], 3);
+    assert_eq!(saved_v3["version"]["summary"], "补充日志输出");
+
+    // 不存在的文件返回 404。
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            "/api/files/fil_missing",
+            &json!({ "content": "x" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn patch_file_rejects_content_over_editable_limit() {
+    let t = new_app().await;
+    let (_sid, fid) = setup_file(&t).await;
+    let huge = "x".repeat(500_001);
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/files/{fid}"),
+            &json!({ "content": huge }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let payload = parse_json(&body);
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("500000"),
+        "unexpected error message: {payload}"
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+}

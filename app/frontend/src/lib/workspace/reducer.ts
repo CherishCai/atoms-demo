@@ -55,6 +55,7 @@ export type Action =
   | { type: 'remove_queued'; id: string }
   | { type: 'engine_event'; event: EngineEvent; recordVersions?: boolean }
   | { type: 'apply_file_rollback'; file: FileArtifact; version?: FileVersion }
+  | { type: 'apply_file_save'; file: FileArtifact; version?: FileVersion }
   | { type: 'open_file'; sessionId: string; fileId: string }
   | { type: 'close_editor' }
   | { type: 'close_file_tab'; fileId: string }
@@ -294,6 +295,18 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
     case 'engine_event':
       return applyEngineEvent(state, action.event, action.recordVersions ?? false);
     case 'apply_file_rollback': {
+      const versions = state.file_versions ?? [];
+      const nextVersions =
+        action.version && !versions.some((v) => v.id === action.version!.id)
+          ? [...versions, action.version]
+          : versions;
+      return {
+        ...state,
+        files: upsertFile(state.files, action.file),
+        file_versions: nextVersions,
+      };
+    }
+    case 'apply_file_save': {
       const versions = state.file_versions ?? [];
       const nextVersions =
         action.version && !versions.some((v) => v.id === action.version!.id)

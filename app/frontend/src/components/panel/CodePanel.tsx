@@ -8,6 +8,7 @@ import { PanelActions } from './code/PanelActions';
 import { EditorToolbar } from './code/EditorToolbar';
 import { SourceCodeView } from './code/SourceCodeView';
 import { MarkdownPreview } from './code/MarkdownPreview';
+import { CodeEditor } from './code/CodeEditor';
 import { DiffView } from './code/DiffView';
 import { FileHistoryPanel } from './code/FileHistoryPanel';
 import { useFileHistory } from './code/useFileHistory';
@@ -17,6 +18,8 @@ export type { CodeTab } from './code/types';
 
 /** Matches the Tailwind `lg` breakpoint: below it the panel is a fixed overlay covering the page. */
 const MOBILE_CODE_PANEL_QUERY = '(max-width: 1023px)';
+/** 与后端手动保存上限一致，提交前提前提示避免大内容无效请求。 */
+const MAX_EDITABLE_FILE_CHARS = 500_000;
 
 function useIsMobileCodePanel(): boolean {
   const [isMobile, setIsMobile] = useState(() => {
@@ -69,12 +72,17 @@ export function CodePanel({
   onListVersions,
   onGetVersion,
   onRollbackVersion,
+  onSaveContent,
 }: CodePanelProps) {
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
   const [view, setView] = useState<'source' | 'preview'>('source');
   const [formatted, setFormatted] = useState(false);
   const [wrap, setWrap] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const isMobile = useIsMobileCodePanel();
   const overlayActive = fullscreen || isMobile;
   const panelRef = useRef<HTMLDivElement>(null);
@@ -83,6 +91,10 @@ export function CodePanel({
   fullscreenRef.current = fullscreen;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const activeIdRef = useRef(active?.id);
+  activeIdRef.current = active?.id;
+  /** 编辑会话令牌：切换文件 / 重新进入或取消编辑后自增，用于丢弃异步保存的过期回调。 */
+  const editTokenRef = useRef(0);
 
   // Files for the tree: session deliverables merged with open file tabs (tool / step tabs excluded).
   const treeFiles = useMemo<FileTreeItem[]>(() => {
@@ -126,9 +138,30 @@ export function CodePanel({
   const lines = useMemo(() => (active ? displayContent.split('\n') : []), [active, displayContent]);
 
   useEffect(() => {
+    editTokenRef.current += 1;
     setView('source');
     setFormatted(false);
+    setEditing(false);
+    setDraft('');
+    setSaving(false);
+    setSaveError(null);
   }, [active?.id]);
+
+  // 文件进入流式写入或切换为只读页签时，放弃编辑态，避免覆盖模型输出。
+  const canEdit =
+    !!active &&
+    !!onSaveContent &&
+    (active.kind ?? 'file') === 'file' &&
+    !active.streaming;
+  useEffect(() => {
+    if (!canEdit && editing) {
+      editTokenRef.current += 1;
+      setEditing(false);
+      setDraft('');
+      setSaving(false);
+      setSaveError(null);
+    }
+  }, [canEdit, editing]);
 
   // Fullscreen and the narrow-view overlay behave as a modal dialog: Esc exits,
   // Tab stays inside the panel, and focus returns to the previous control on close.
@@ -199,6 +232,9 @@ export function CodePanel({
     },
   });
 
+  const dirty = editing && !!active && draft !== active.content;
+  const effectiveContent = editing ? draft : displayContent;
+
   const handleTreeOpen = (id: string) => {
     if (onOpenFile) onOpenFile(id);
     else onSelect(id);
@@ -208,6 +244,52 @@ export function CodePanel({
     if (!formattable) return;
     setFormatted((v) => !v);
     if (showPreview) setView('source');
+  };
+
+  const startEdit = () => {
+    if (!canEdit || !active) return;
+    editTokenRef.current += 1;
+    setDraft(active.content);
+    setEditing(true);
+    setFormatted(false);
+    setView('source');
+    setSaveError(null);
+    history.closeHistory();
+  };
+
+  const cancelEdit = () => {
+    if (saving) return;
+    editTokenRef.current += 1;
+    setEditing(false);
+    setDraft('');
+    setSaveError(null);
+  };
+
+  const saveEdit = async () => {
+    if (!active || !onSaveContent || !dirty || saving) return;
+    if (draft.length > MAX_EDITABLE_FILE_CHARS) {
+      setSaveError(`文件内容过大（最多 ${MAX_EDITABLE_FILE_CHARS} 字符）`);
+      return;
+    }
+    const fileId = active.id;
+    const token = editTokenRef.current;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSaveContent(fileId, draft);
+      if (editTokenRef.current === token && activeIdRef.current === fileId) {
+        setEditing(false);
+        setDraft('');
+      }
+    } catch (err) {
+      if (editTokenRef.current === token && activeIdRef.current === fileId) {
+        setSaveError(err instanceof Error ? err.message : '保存失败');
+      }
+    } finally {
+      if (editTokenRef.current === token) {
+        setSaving(false);
+      }
+    }
   };
 
   return (
@@ -235,9 +317,9 @@ export function CodePanel({
         />
         <PanelActions
           active={active}
-          displayContent={displayContent}
+          displayContent={effectiveContent}
           onRun={onRun}
-          runBusy={runBusy}
+          runBusy={runBusy || editing}
           fullscreen={fullscreen}
           onToggleFullscreen={() => setFullscreen((v) => !v)}
           onClose={onClose}
@@ -254,13 +336,21 @@ export function CodePanel({
             <>
               <EditorToolbar
                 active={active}
-                displayContent={displayContent}
+                displayContent={effectiveContent}
                 formatted={formatted}
                 wrap={wrap}
                 view={view}
                 historyOpen={history.historyOpen}
                 showHistory={!!onListVersions && (active.kind ?? 'file') === 'file'}
                 formattable={formattable}
+                canEdit={canEdit}
+                editing={editing}
+                dirty={dirty}
+                saving={saving}
+                saveError={saveError}
+                onStartEdit={startEdit}
+                onSaveEdit={() => void saveEdit()}
+                onCancelEdit={cancelEdit}
                 onToggleHistory={() => void history.toggleHistory()}
                 onToggleFormat={toggleFormat}
                 onToggleWrap={() => setWrap((v) => !v)}
@@ -277,7 +367,15 @@ export function CodePanel({
                 className="scroll-dark min-h-0 flex-1 overflow-auto"
                 data-testid="code-panel-body"
               >
-                {history.showDiff && history.versionDetail ? (
+                {editing && active ? (
+                  <CodeEditor
+                    value={draft}
+                    onChange={setDraft}
+                    onSave={() => void saveEdit()}
+                    wrap={wrap}
+                    readOnly={saving}
+                  />
+                ) : history.showDiff && history.versionDetail ? (
                   <DiffView
                     compareVersion={history.compareVersion ?? 0}
                     diffResult={history.diffResult}

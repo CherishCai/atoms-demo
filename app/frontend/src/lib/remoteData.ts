@@ -504,6 +504,19 @@ export function rollbackFileVersion(fileId: string, version: number): Promise<Ro
   });
 }
 
+export interface UpdateFileResult {
+  file: FileArtifact;
+  version: FileVersionMeta;
+}
+
+/** 保存代码面板的手动编辑（后端替换正文并追加 `user` 版本快照）。 */
+export function updateFileContent(fileId: string, content: string): Promise<UpdateFileResult> {
+  return request<UpdateFileResult>(`/files/${encodeURIComponent(fileId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ content }),
+  });
+}
+
 // ===================== Process steps =====================
 
 export function listSteps(sessionId: string): Promise<ProcessStep[]> {

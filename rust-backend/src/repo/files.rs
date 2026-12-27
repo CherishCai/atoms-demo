@@ -303,6 +303,80 @@ pub async fn get_file_version(
     .ok_or_else(|| AppError::NotFound(format!("file {file_id} version {version} not found")))
 }
 
+/// 代码面板手动编辑允许的最大字符数（与模型工具写文件上限保持一致）。
+pub const MAX_EDITABLE_FILE_CHARS: usize = 500_000;
+
+/// 手动编辑保存：在单个写事务内校验状态与内容、替换正文并追加一条 `user` 版本快照。
+/// 文件正在生成中（`streaming`）或内容未变化时分别返回 409 / 400；查询与更新在同一事务内完成，
+/// 并用带状态 / 内容条件的 UPDATE 防止覆盖并发流式写入。
+pub async fn update_file_content_by_user(
+    pool: &SqlitePool,
+    file_id: &str,
+    content: &str,
+    summary: Option<&str>,
+) -> Result<(FileArtifact, FileVersionMeta), AppError> {
+    if content.chars().count() > MAX_EDITABLE_FILE_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "文件内容过大（最多 {MAX_EDITABLE_FILE_CHARS} 字符）"
+        )));
+    }
+    let size_bytes = byte_len(content);
+    let summary = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("手动编辑保存");
+    let mut tx = pool.begin().await?;
+    let file = sqlx::query_as::<_, FileArtifact>(
+        "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
+         FROM file_artifacts WHERE id = ?",
+    )
+    .bind(file_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("file {file_id} not found")))?;
+    if file.status == "streaming" {
+        return Err(AppError::Conflict(
+            "文件正在生成中，请等待生成结束后再保存".into(),
+        ));
+    }
+    if file.content == content {
+        return Err(AppError::BadRequest("文件内容未变化".into()));
+    }
+    let updated = sqlx::query(
+        "UPDATE file_artifacts SET content = ?, size_bytes = ?, status = 'done' \
+         WHERE id = ? AND status != 'streaming' AND content != ?",
+    )
+    .bind(content)
+    .bind(size_bytes)
+    .bind(file_id)
+    .bind(content)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "文件已被其他操作修改或正在生成，请刷新后重试".into(),
+        ));
+    }
+    let meta = append_file_version_on(
+        &mut tx,
+        file_id,
+        &file.session_id,
+        content,
+        size_bytes,
+        "user",
+        summary,
+    )
+    .await?;
+    tx.commit().await?;
+    let file = FileArtifact {
+        content: content.to_string(),
+        size_bytes,
+        status: "done".into(),
+        ..file
+    };
+    Ok((file, meta))
+}
+
 /// 回滚文件到历史版本：恢复该版本正文，并追加一条 `rollback` 版本记录（非破坏性）。
 pub async fn rollback_file_version(
     pool: &SqlitePool,

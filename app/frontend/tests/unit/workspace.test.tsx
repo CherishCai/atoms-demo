@@ -804,6 +804,30 @@ describe('workspace applyEngineEvent', () => {
     const detail = await result.current.getFileVersion(fileId, 4);
     expect(detail.content).toBe(seededV1.content);
   });
+
+  it('saves manual code-panel edits as a new local user version', async () => {
+    window.localStorage.clear();
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    const fileId = 'fil_demo_research';
+    const original = result.current.state.files.find((f) => f.id === fileId)!;
+    const edited = `${original.content}\n手动补充一行`;
+    let savedMeta: FileVersionMeta | undefined;
+    await act(async () => {
+      savedMeta = await result.current.saveFileContent(fileId, edited);
+    });
+    expect(savedMeta).toMatchObject({ source: 'user', summary: '手动编辑保存' });
+    const current = result.current.state.files.find((f) => f.id === fileId)!;
+    expect(current.content).toBe(edited);
+    expect(current.size_bytes).toBe(new TextEncoder().encode(edited).length);
+    const versions = await result.current.listFileVersions(fileId);
+    expect(versions[0]).toMatchObject({
+      version: savedMeta!.version,
+      source: 'user',
+      summary: '手动编辑保存',
+    });
+    const detail = await result.current.getFileVersion(fileId, savedMeta!.version);
+    expect(detail.content).toBe(edited);
+  });
 });
 
 describe('workspace 阶段 1 回归：收尾与隔离', () => {

@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CodePanel, type CodeTab } from '@/components/panel/CodePanel';
 
@@ -288,5 +289,145 @@ describe('CodePanel', () => {
         writable: true,
       });
     }
+  });
+});
+
+describe('CodePanel editing', () => {
+  it('edits and saves the active file through onSaveContent', async () => {
+    const onSaveContent = vi.fn().mockResolvedValue(undefined);
+    setup({ onSaveContent });
+
+    expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    const editor = screen.getByLabelText('编辑文件内容');
+    expect(editor).toHaveValue(tabs[0].content);
+    expect(screen.getByRole('button', { name: '保存文件内容' })).toBeDisabled();
+
+    const updated = '# 调研报告\n\n## 背景\n已手动更新';
+    fireEvent.change(editor, { target: { value: updated } });
+    expect(screen.getByTestId('code-editor-dirty')).toHaveTextContent('未保存');
+    expect(screen.getByRole('button', { name: '运行当前文件' })).toBeDisabled();
+    const save = screen.getByRole('button', { name: '保存文件内容' });
+    expect(save).not.toBeDisabled();
+    fireEvent.click(save);
+
+    await waitFor(() => expect(onSaveContent).toHaveBeenCalledWith('fil_1', updated));
+    await waitFor(() =>
+      expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('supports Cmd/Ctrl+S to save and Cancel to discard edits', async () => {
+    const onSaveContent = vi.fn().mockResolvedValue(undefined);
+    setup({ onSaveContent });
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    const editor = screen.getByLabelText('编辑文件内容');
+    fireEvent.change(editor, { target: { value: 'changed' } });
+    fireEvent.keyDown(editor, { key: 's', metaKey: true });
+    await waitFor(() => expect(onSaveContent).toHaveBeenCalledWith('fil_1', 'changed'));
+    await waitFor(() =>
+      expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    const secondEditor = screen.getByLabelText('编辑文件内容');
+    fireEvent.change(secondEditor, { target: { value: 'discarded' } });
+    fireEvent.click(screen.getByRole('button', { name: '取消编辑' }));
+    expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
+    expect(screen.getByTestId('code-panel-body')).toHaveTextContent('# 调研报告');
+    expect(onSaveContent).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the editor open and shows the error when saving fails', async () => {
+    const onSaveContent = vi.fn().mockRejectedValue(new Error('保存失败：磁盘只读'));
+    setup({ onSaveContent });
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    fireEvent.change(screen.getByLabelText('编辑文件内容'), { target: { value: 'v2' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存文件内容' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('保存失败：磁盘只读');
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('v2');
+  });
+
+  it('hides the edit button for streaming files or when no save callback is provided', () => {
+    setup({ onSaveContent: vi.fn() });
+    expect(screen.getByRole('button', { name: '编辑文件' })).toBeInTheDocument();
+    cleanup();
+
+    const streamingTab: CodeTab = { ...tabs[0], streaming: true };
+    render(
+      <CodePanel
+        tabs={[streamingTab]}
+        activeId={streamingTab.id}
+        onSelect={vi.fn()}
+        onCloseTab={vi.fn()}
+        onClose={vi.fn()}
+        onSaveContent={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: '编辑文件' })).not.toBeInTheDocument();
+    cleanup();
+
+    render(
+      <CodePanel
+        tabs={tabs}
+        activeId={tabs[0].id}
+        onSelect={vi.fn()}
+        onCloseTab={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: '编辑文件' })).not.toBeInTheDocument();
+  });
+});
+
+function StatefulCodePanel({
+  onSaveContent,
+}: {
+  onSaveContent: (fileId: string, content: string) => Promise<void>;
+}) {
+  const [activeId, setActiveId] = useState('fil_1');
+  return (
+    <CodePanel
+      tabs={tabs}
+      activeId={activeId}
+      onSelect={setActiveId}
+      onCloseTab={vi.fn()}
+      onClose={vi.fn()}
+      onSaveContent={onSaveContent}
+    />
+  );
+}
+
+describe('CodePanel async save guards', () => {
+  it('makes the editor read-only while saving and keeps another file opened mid-save intact', async () => {
+    let resolveSave!: () => void;
+    const onSaveContent = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    render(<StatefulCodePanel onSaveContent={onSaveContent} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    const editor = screen.getByLabelText('编辑文件内容');
+    fireEvent.change(editor, { target: { value: 'changed while saving' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存文件内容' }));
+    expect(editor).toHaveAttribute('readonly');
+    expect(screen.getByRole('button', { name: '取消编辑' })).toBeDisabled();
+
+    // 保存请求尚未返回时切到另一个文件，随后完成保存：不得把新文件重置/写坏。
+    fireEvent.click(screen.getByRole('tab', { name: /models.rs/ }));
+    await waitFor(() =>
+      expect(screen.getByTestId('code-panel-body')).toHaveTextContent('pub struct Task'),
+    );
+    await act(async () => {
+      resolveSave();
+    });
+    expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
+    expect(screen.getByTestId('code-panel-body')).toHaveTextContent('pub struct Task');
+    expect(screen.getByRole('button', { name: '编辑文件' })).toBeInTheDocument();
+    expect(onSaveContent).toHaveBeenCalledWith('fil_1', 'changed while saving');
   });
 });

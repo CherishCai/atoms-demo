@@ -55,6 +55,7 @@ export default function SessionPage() {
     listFileVersions,
     getFileVersion,
     rollbackFileVersion,
+    saveFileContent,
   } = useWorkspace();
   const { openComingSoon } = useComingSoon();
 
@@ -582,6 +583,7 @@ export default function SessionPage() {
                 onListVersions={listFileVersions}
                 onGetVersion={getFileVersion}
                 onRollbackVersion={rollbackFileVersion}
+                onSaveContent={saveFileContent}
               />
             </aside>
           )}

@@ -93,6 +93,8 @@ interface WorkspaceContextValue {
   getFileVersion: (fileId: string, version: number) => Promise<FileVersion>;
   /** 回滚文件到指定版本（非破坏性：追加新版本并更新文件内容），返回本次回滚产生的版本元数据。 */
   rollbackFileVersion: (fileId: string, version: number) => Promise<FileVersionMeta>;
+  /** 代码面板手动编辑保存：更新文件正文并追加一条 `user` 版本快照。 */
+  saveFileContent: (fileId: string, content: string) => Promise<FileVersionMeta>;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -113,11 +115,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     refreshRemoteWorkspace,
     waitForRemoteWrites,
   } = useRemoteSync(dispatch);
-  const { listFileVersions, getFileVersion, rollbackFileVersion } = useFileVersionActions({
-    stateRef,
-    dispatch,
-    notifyRemoteFallback,
-  });
+  const { listFileVersions, getFileVersion, rollbackFileVersion, saveFileContent } =
+    useFileVersionActions({
+      stateRef,
+      dispatch,
+      notifyRemoteFallback,
+    });
 
   const saveTimerRef = useRef<number | null>(null);
   const persist = useCallback(() => {
@@ -383,6 +386,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       listFileVersions,
       getFileVersion,
       rollbackFileVersion,
+      saveFileContent,
     }),
     [
       state,
@@ -414,6 +418,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       listFileVersions,
       getFileVersion,
       rollbackFileVersion,
+      saveFileContent,
     ],
   );
 

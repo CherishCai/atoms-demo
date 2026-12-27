@@ -1,4 +1,15 @@
-import { ChevronRight, Eye, Hash, History, Loader2, Wand2, WrapText } from 'lucide-react';
+import {
+  ChevronRight,
+  Eye,
+  Hash,
+  History,
+  Loader2,
+  Pencil,
+  Save,
+  Wand2,
+  WrapText,
+  X,
+} from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { languageLabel } from '@/lib/highlight';
 import type { CodeTab } from './types';
@@ -17,6 +28,14 @@ interface EditorToolbarProps {
   historyOpen: boolean;
   showHistory: boolean;
   formattable: boolean;
+  canEdit: boolean;
+  editing: boolean;
+  dirty: boolean;
+  saving: boolean;
+  saveError?: string | null;
+  onStartEdit: () => void;
+  onSaveEdit: () => void;
+  onCancelEdit: () => void;
   onToggleHistory: () => void;
   onToggleFormat: () => void;
   onToggleWrap: () => void;
@@ -34,6 +53,14 @@ export function EditorToolbar({
   historyOpen,
   showHistory,
   formattable,
+  canEdit,
+  editing,
+  dirty,
+  saving,
+  saveError,
+  onStartEdit,
+  onSaveEdit,
+  onCancelEdit,
   onToggleHistory,
   onToggleFormat,
   onToggleWrap,
@@ -66,7 +93,62 @@ export function EditorToolbar({
         </span>
       )}
       <div className="ml-auto flex items-center gap-1">
-        {showHistory && (
+        {canEdit && !editing && (
+          <button
+            type="button"
+            onClick={onStartEdit}
+            aria-label="编辑文件"
+            title="编辑当前文件内容（保存后记录新版本）"
+            className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white"
+          >
+            <Pencil className="h-3 w-3" aria-hidden />
+            编辑
+          </button>
+        )}
+        {editing && (
+          <>
+            {dirty && (
+              <span
+                className="rounded-full bg-[#f59e0b]/20 px-2 py-0.5 text-[11px] font-medium text-[#fbbf24]"
+                data-testid="code-editor-dirty"
+              >
+                未保存
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={onSaveEdit}
+              disabled={!dirty || saving}
+              aria-label="保存文件内容"
+              title="保存修改（Ctrl/Cmd + S）"
+              className="inline-flex h-6 items-center gap-1 rounded bg-[#3b82f6] px-2 text-[11px] font-semibold text-white transition-colors hover:bg-[#2f6fd8] disabled:opacity-40"
+            >
+              {saving ? (
+                <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+              ) : (
+                <Save className="h-3 w-3" aria-hidden />
+              )}
+              保存
+            </button>
+            <button
+              type="button"
+              onClick={onCancelEdit}
+              disabled={saving}
+              aria-label="取消编辑"
+              title="放弃未保存修改"
+              className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40"
+            >
+              <X className="h-3 w-3" aria-hidden />
+              取消
+            </button>
+          </>
+        )}
+        {saveError && (
+          <span className="max-w-[220px] truncate text-[11px] text-[#f48771]" role="alert" title={saveError}>
+            {saveError}
+          </span>
+        )}
+        {!editing && showHistory && (
           <button
             type="button"
             onClick={onToggleHistory}
@@ -85,7 +167,7 @@ export function EditorToolbar({
             历史版本
           </button>
         )}
-        {formattable && (
+        {!editing && formattable && (
           <button
             type="button"
             onClick={onToggleFormat}
@@ -121,7 +203,7 @@ export function EditorToolbar({
           {lineCountOf(displayContent)}
         </span>
       </div>
-      {isMarkdown && (
+      {isMarkdown && !editing && (
         <div className="flex items-center rounded-md border border-white/10 p-0.5 text-[11px]">
           <button
             type="button"

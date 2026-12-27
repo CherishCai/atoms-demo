@@ -4,7 +4,8 @@ use axum::extract::{Path, State};
 use crate::error::AppError;
 use crate::models::{
     CreateFile, CreateMessage, CreateTask, FileArtifact, FileVersion, FileVersionMeta, Message,
-    ProcessStep, RollbackFileRequest, RollbackFileResponse, Task, UpdateMessage, UpdateTask,
+    ProcessStep, RollbackFileRequest, RollbackFileResponse, Task, UpdateFileRequest,
+    UpdateFileResponse, UpdateMessage, UpdateTask,
 };
 use crate::repo;
 use crate::state::AppState;
@@ -103,6 +104,18 @@ pub(super) async fn get_file(
     Path(id): Path<String>,
 ) -> Result<Json<FileArtifact>, AppError> {
     Ok(Json(repo::get_file(&st.pool, &id).await?))
+}
+
+/// `PATCH /api/files/{id}`：代码面板手动编辑保存（替换正文并追加 `user` 版本快照）。
+pub(super) async fn update_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateFileRequest>,
+) -> Result<Json<UpdateFileResponse>, AppError> {
+    let (file, version) =
+        repo::update_file_content_by_user(&st.pool, &id, &body.content, body.summary.as_deref())
+            .await?;
+    Ok(Json(UpdateFileResponse { file, version }))
 }
 
 pub(super) async fn delete_file(

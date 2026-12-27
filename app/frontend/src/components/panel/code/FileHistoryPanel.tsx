@@ -8,6 +8,7 @@ const SOURCE_LABELS: Record<string, string> = {
   api: '接口创建',
   model: '模型生成',
   tool: '工具修改',
+  user: '手动编辑',
   rollback: '回滚',
   recovery: '中断回收',
   initial: '初始版本',

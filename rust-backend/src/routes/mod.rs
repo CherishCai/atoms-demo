@@ -5,6 +5,7 @@ mod records;
 mod runtime;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, patch, post};
 
 use crate::state::AppState;
@@ -22,7 +23,7 @@ use self::projects::{
 use self::records::{
     create_file, create_message, create_task, delete_file, delete_message, delete_step,
     delete_task, get_file, get_file_version, list_file_versions, list_files, list_messages,
-    list_steps, list_tasks, rollback_file, update_message, update_task,
+    list_steps, list_tasks, rollback_file, update_file, update_message, update_task,
 };
 use self::runtime::{
     health, health_live, list_runs, run_session_artifact, runtime_config, terminal_command,
@@ -83,7 +84,14 @@ pub fn api_router() -> Router<AppState> {
         .route("/tasks/{id}", patch(update_task).delete(delete_task))
         // Files
         .route("/sessions/{id}/files", get(list_files).post(create_file))
-        .route("/files/{id}", get(get_file).delete(delete_file))
+        .route(
+            "/files/{id}",
+            get(get_file)
+                .patch(update_file)
+                .delete(delete_file)
+                // 手动编辑正文上限 50 万字符（多字节 UTF-8 + JSON 转义可能超过默认 2MB 限制）。
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         // 文件版本历史：列表 / 指定版本正文 / 回滚（回滚会追加新版本，非破坏性）
         .route("/files/{id}/versions", get(list_file_versions))
         .route("/files/{id}/versions/{version}", get(get_file_version))

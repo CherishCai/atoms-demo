@@ -1,6 +1,7 @@
 import { useCallback, type Dispatch } from 'react';
 import type { FileArtifact, FileVersion, FileVersionMeta, WorkspaceState } from '../types';
 import {
+  RemoteError,
   getFileVersion as getFileVersionRemote,
   isRemoteDataEnabled,
   isRemoteNotFound,
@@ -9,7 +10,9 @@ import {
   remoteErrorMessage,
   remoteOperational,
   rollbackFileVersion as rollbackFileVersionRemote,
+  updateFileContent as updateFileContentRemote,
 } from '../remoteData';
+import { byteLength } from '../format';
 import { makeLocalFileVersion, nextLocalFileVersion, type Action } from './reducer';
 
 interface FileVersionActionsOptions {
@@ -119,5 +122,54 @@ export function useFileVersionActions({
     [notifyRemoteFallback, dispatch, stateRef],
   );
 
-  return { listFileVersions, getFileVersion, rollbackFileVersion };
+  const saveFileContent = useCallback(
+    async (fileId: string, content: string): Promise<FileVersionMeta> => {
+      if (isRemoteDataEnabled() && remoteOperational()) {
+        try {
+          const result = await updateFileContentRemote(fileId, content);
+          // 同步把本次保存产生的版本写入本地缓存，降级到本地后历史版本仍完整。
+          const remoteVersion: FileVersion = {
+            ...result.version,
+            session_id: result.file.session_id,
+            content,
+          };
+          dispatch({ type: 'apply_file_save', file: result.file, version: remoteVersion });
+          return result.version;
+        } catch (err) {
+          // 仅网络错误或 5xx 判定后端降级；4xx（内容未变化 / 正在生成 / 鉴权等）属于业务错误，直接反馈。
+          const status = err instanceof RemoteError ? err.status : undefined;
+          if (status === undefined || status >= 500) {
+            const reason = remoteErrorMessage(err);
+            markBackendDegraded(reason);
+            notifyRemoteFallback(reason);
+          }
+          throw err;
+        }
+      }
+      const currentState = stateRef.current;
+      const current = currentState.files.find((f) => f.id === fileId);
+      if (!current) throw new Error('文件不存在');
+      if (current.content === content) throw new Error('文件内容未变化');
+      const sizeBytes = byteLength(content);
+      const updated: FileArtifact = {
+        ...current,
+        content,
+        size_bytes: sizeBytes,
+        status: 'done',
+      };
+      const nextVersion = makeLocalFileVersion(
+        updated,
+        nextLocalFileVersion(currentState.file_versions ?? [], fileId),
+        content,
+        sizeBytes,
+        'user',
+        '手动编辑保存',
+      );
+      dispatch({ type: 'apply_file_save', file: updated, version: nextVersion });
+      return nextVersion;
+    },
+    [notifyRemoteFallback, dispatch, stateRef],
+  );
+
+  return { listFileVersions, getFileVersion, rollbackFileVersion, saveFileContent };
 }

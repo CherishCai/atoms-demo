@@ -105,6 +105,13 @@ export function useFileHistory({
     setVersionDetail(null);
   };
 
+  const closeHistory = () => {
+    setHistoryOpen(false);
+    setCompareVersion(null);
+    setVersionDetail(null);
+    setConfirmRollback(null);
+  };
+
   const doRollback = async (version: number) => {
     if (!active || !onRollbackVersion) return;
     const fileId = active.id;
@@ -162,6 +169,7 @@ export function useFileHistory({
     toggleHistory,
     toggleCompare,
     exitCompare,
+    closeHistory,
     setConfirmRollback,
     doRollback,
   };

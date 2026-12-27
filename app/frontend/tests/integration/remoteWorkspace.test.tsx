@@ -107,6 +107,7 @@ interface BackendState {
   projects: Project[];
   sessions: Session[];
   healthy: boolean;
+  filePatchStatus?: number;
 }
 
 /** Minimal in-memory REST backend mirroring rust-backend routes. */
@@ -115,6 +116,7 @@ function mockBackend(initial: Partial<BackendState> = {}) {
     projects: initial.projects ?? [],
     sessions: initial.sessions ?? [],
     healthy: initial.healthy ?? true,
+    filePatchStatus: initial.filePatchStatus,
   };
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
   const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -182,6 +184,41 @@ function mockBackend(initial: Partial<BackendState> = {}) {
     if (path === '/api/sessions/ses_remote/messages') return json([message]);
     if (path === '/api/sessions/ses_remote/tasks') return json([task]);
     if (path === '/api/sessions/ses_remote/files') return json([file]);
+    if (path.startsWith('/api/files/') && method === 'PATCH') {
+      const status = state.filePatchStatus ?? 200;
+      if (status >= 400) {
+        return json(
+          {
+            error: {
+              code: status === 409 ? 'conflict' : 'bad_request',
+              message: status === 409 ? '文件正在生成中' : '业务校验失败',
+            },
+          },
+          status,
+        );
+      }
+      const id = path.split('/').pop()!;
+      const content = String(body?.content ?? '');
+      const updated: FileArtifact = {
+        ...file,
+        id,
+        content,
+        size_bytes: new TextEncoder().encode(content).length,
+        status: 'done',
+      };
+      return json({
+        file: updated,
+        version: {
+          id: 'filv_saved_2',
+          file_id: id,
+          version: 2,
+          size_bytes: updated.size_bytes,
+          source: 'user',
+          summary: '手动编辑保存',
+          created_at: ts,
+        },
+      });
+    }
     if (path === '/api/sessions/ses_remote/steps') return json([step]);
     if (path === '/api/sessions/ses_remote/runs') return json([run]);
     if (path.endsWith('/messages') || path.endsWith('/tasks') || path.endsWith('/files')) {
@@ -556,5 +593,82 @@ describe('SessionPage remote reconnect on refresh', () => {
     await waitFor(() => expect(screen.queryByText('协作中')).not.toBeInTheDocument());
     expect(streamCalls).toBeGreaterThanOrEqual(2);
     expect(calls.some((c) => c.path.endsWith('/interrupt'))).toBe(false);
+  });
+});
+
+describe('remote file save degradation rules', () => {
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('saves through PATCH and caches the returned user version locally', async () => {
+    const { calls } = mockBackend({ projects: [project], sessions: [session] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    await act(async () => {
+      await result.current.saveFileContent(file.id, '远端手动编辑\n');
+    });
+    expect(calls.some((c) => c.method === 'PATCH' && c.path === `/api/files/${file.id}`)).toBe(true);
+    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe('远端手动编辑\n');
+    expect(
+      (result.current.state.file_versions ?? []).some(
+        (v) => v.file_id === file.id && v.source === 'user' && v.content === '远端手动编辑\n',
+      ),
+    ).toBe(true);
+    expect(result.current.remoteFallback).toBeNull();
+  });
+
+  it('does not degrade the backend on 4xx business errors', async () => {
+    const { calls } = mockBackend({
+      projects: [project],
+      sessions: [session],
+      filePatchStatus: 409,
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    await act(async () => {
+      await expect(result.current.saveFileContent(file.id, 'new')).rejects.toThrow(/文件正在生成中/);
+    });
+    expect(result.current.remoteFallback).toBeNull();
+    // 仍保持远端可用：再次保存会继续发起 PATCH，而不是转本地保存。
+    const before = calls.filter((c) => c.method === 'PATCH').length;
+    await act(async () => {
+      await expect(result.current.saveFileContent(file.id, 'new2')).rejects.toThrow();
+    });
+    expect(calls.filter((c) => c.method === 'PATCH').length).toBe(before + 1);
+    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe(file.content);
+  });
+
+  it('degrades to local mode when the save request fails with 5xx', async () => {
+    mockBackend({
+      projects: [project],
+      sessions: [session],
+      filePatchStatus: 500,
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    await act(async () => {
+      await expect(result.current.saveFileContent(file.id, 'new')).rejects.toThrow();
+    });
+    await waitFor(() => expect(result.current.remoteFallback).not.toBeNull());
   });
 });

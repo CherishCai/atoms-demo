@@ -113,4 +113,26 @@ describe('CodePanel file version history', () => {
     );
     expect(screen.queryByRole('button', { name: '查看历史版本' })).not.toBeInTheDocument();
   });
+
+  it('closes the version history drawer when entering edit mode', async () => {
+    const onListVersions = vi.fn().mockResolvedValue(meta);
+    render(
+      <CodePanel
+        tabs={tabs}
+        activeId="fil_v"
+        onSelect={vi.fn()}
+        onCloseTab={vi.fn()}
+        onClose={vi.fn()}
+        onListVersions={onListVersions}
+        onSaveContent={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '查看历史版本' }));
+    await waitFor(() => expect(onListVersions).toHaveBeenCalledWith('fil_v'));
+    expect(screen.getByTestId('file-history-panel')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    expect(screen.queryByTestId('file-history-panel')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('编辑文件内容')).toBeInTheDocument();
+  });
 });
