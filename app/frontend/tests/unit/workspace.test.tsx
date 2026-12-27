@@ -402,7 +402,12 @@ describe('workspace applyEngineEvent', () => {
         delta: 'Finished\n',
       });
     });
-    let run = result.current.state.runs?.find((r) => r.id === 'run_1')!;
+    const findRun = () => {
+      const found = result.current.state.runs?.find((r) => r.id === 'run_1');
+      if (!found) throw new Error('run_1 not found');
+      return found;
+    };
+    let run = findRun();
     expect(run.status).toBe('running');
     expect(run.output).toBe('Compiling\nFinished\n');
     let terminal = result.current.state.terminal ?? [];
@@ -420,7 +425,7 @@ describe('workspace applyEngineEvent', () => {
         run: { ...run, status: 'success', exit_code: 0, finished_at: ts },
       });
     });
-    run = result.current.state.runs?.find((r) => r.id === 'run_1')!;
+    run = findRun();
     expect(run.status).toBe('success');
     expect(run.exit_code).toBe(0);
     terminal = result.current.state.terminal ?? [];
@@ -985,7 +990,7 @@ describe('workspace 阶段 1 回归：收尾与隔离', () => {
     expect(result.current.state.terminal).toHaveLength(2);
     act(() => result.current.clearTerminal('ses_demo'));
     expect(result.current.state.terminal).toHaveLength(1);
-    expect(result.current.state.terminal[0].session_id).toBe('ses_other');
+    expect(result.current.state.terminal?.[0]?.session_id).toBe('ses_other');
     act(() => result.current.clearTerminal());
     expect(result.current.state.terminal).toEqual([]);
   });

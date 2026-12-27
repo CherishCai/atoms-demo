@@ -3,7 +3,6 @@ import { clearState, loadState, saveState, STORAGE_KEY } from '@/lib/store';
 import type { WorkspaceState } from '@/lib/types';
 
 function rawState(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
-  const ts = new Date().toISOString();
   return {
     version: 1,
     projects: [],
@@ -180,10 +179,10 @@ describe('store', () => {
     expect(loaded.steps[0].status).toBe('pending');
     expect(loaded.files[0].status).toBe('done');
     expect(loaded.queued).toEqual([]);
-    expect(loaded.runs[0].status).toBe('failed');
-    expect(loaded.runs[0].exit_code).toBe(130);
-    expect(loaded.runs[0].finished_at).toBeTruthy();
-    expect(loaded.terminal[0].open).toBe(false);
+    expect(loaded.runs?.[0]?.status).toBe('failed');
+    expect(loaded.runs?.[0]?.exit_code).toBe(130);
+    expect(loaded.runs?.[0]?.finished_at).toBeTruthy();
+    expect(loaded.terminal?.[0]?.open).toBe(false);
     expect(loaded.editor).toBeNull();
   });
 

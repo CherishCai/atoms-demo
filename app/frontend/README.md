@@ -6,7 +6,7 @@ React 19 + Vite 7 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui 前端�
 
 ```bash
 pnpm install
-pnpm run dev          # http://localhost:3000
+pnpm run dev          # http://127.0.0.1:3000
 pnpm run build        # 产出 dist/，可由后端直接托管
 pnpm run preview
 pnpm run lint

@@ -1,11 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const STORAGE_KEY = 'atoms.multiagent.v1';
-
 /** Fresh workspace state: clear persisted data, reload and wait for the app shell. */
 async function resetWorkspace(page: Page, path = '/') {
   await page.goto(path);
-  await page.evaluate((key) => window.localStorage.clear(), STORAGE_KEY);
+  await page.evaluate(() => window.localStorage.clear());
   await page.goto(path);
   await expect(page.locator('body')).toBeVisible();
 }

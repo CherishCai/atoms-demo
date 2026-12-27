@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "AI Agent 多智能体工作台后端：adk-rust + axum + SQLite（sqlx），提供 REST CRUD 与 SSE 流式协作接口。默认内置演示编排，可通过环境变量切换到真实大模型（adk-rust OpenAI 兼容接口）。"
-license = "MIT"
+license = "Apache-2.0"
 
 [dependencies]
 # Agent Development Kit（zavora-ai）。启用 openai 特性以使用 OpenAI 兼容的 Chat Completions 客户端。
@@ -12,7 +12,7 @@ license = "MIT"
 adk-rust = { version = "3.1.0", features = ["openai"] }
 
 axum = "0.8"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "fs", "process", "net", "signal"] }
 tower-http = { version = "0.7", features = ["cors", "trace", "fs"] }
 
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono", "json"] }
@@ -36,6 +36,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.release]
 opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [dev-dependencies]
 # 集成测试使用 tower 的 `ServiceExt::oneshot` 直接驱动 axum Router（无需监听端口）。

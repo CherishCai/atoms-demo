@@ -121,13 +121,13 @@ LLM_MODEL=gpt-4o-mini
 ```bash
 cd app/frontend
 pnpm install          # 首次安装依赖
-pnpm run dev          # 默认 http://localhost:3000
+pnpm run dev          # 默认 http://127.0.0.1:3000
 ```
 
 - **单服务模式（后端托管前端）**：`pnpm run build` 产出 `dist/`，启动后端后直接访问 `http://127.0.0.1:8080/`，不需要另行启动 Vite；后端会自动托管 `dist/` 并下发同源 AG-UI 端点。
 - **前后端分离开发**：`pnpm run dev` 默认走 Vite 开发服务器；未配置端点时使用内置演示脚本与本地 mock AG-UI 事件流，数据保存在浏览器 `localStorage`。
 - 其他脚本：`pnpm run build`（生产构建到 `dist/`）、`pnpm run preview`（本地预览）、`pnpm run lint`、`pnpm run typecheck`、`pnpm run test`、`pnpm run test:e2e`。
-- 前端端口相关环境变量：`VITE_PORT`（开发服务器端口，默认 `3000`，已监听 `0.0.0.0`）、`BACKEND_PORT`（Vite `/api` 代理目标端口，默认 `8080`，与后端默认端口一致）。
+- 前端端口相关环境变量：`VITE_PORT`（开发服务器端口，默认 `3000`）、`VITE_HOST`（开发服务器监听地址，默认 `127.0.0.1`；需要局域网 / 容器访问时设为 `0.0.0.0`）、`BACKEND_PORT`（Vite `/api` 代理目标端口，默认 `8080`，与后端默认端口一致）。
 
 ### 3. 连接前后端
 
@@ -198,10 +198,10 @@ server {
 
 ```bash
 cd app/frontend
-sudo env PATH="$PATH" VITE_PORT=80 BACKEND_PORT=8080 pnpm dev
+sudo env PATH="$PATH" VITE_HOST=0.0.0.0 VITE_PORT=80 BACKEND_PORT=8080 pnpm dev
 ```
 
-此时后端 `.env` 需显式设置 `AGUI_ENDPOINT=http://<浏览器访问地址>/api/ag-ui`（如 `http://localhost/api/ag-ui` 或 `http://192.168.1.10/api/ag-ui`），Vite 监听 `0.0.0.0:80` 并把 `/api` 代理到 `127.0.0.1:8080`。
+此时后端 `.env` 需显式设置 `AGUI_ENDPOINT=http://<浏览器访问地址>/api/ag-ui`（如 `http://localhost/api/ag-ui` 或 `http://192.168.1.10/api/ag-ui`），Vite 通过 `VITE_HOST=0.0.0.0` 监听 `0.0.0.0:80` 并把 `/api` 代理到 `127.0.0.1:8080`。
 
 > 说明：要让其它机器直接访问后端 `8080`，将 `.env` 的 `HOST` 改为 `0.0.0.0` 并按需配置 `CORS_ORIGIN`（默认留空仅同源；`*` 仅限本地开发）；当前无鉴权，公网暴露前请加访问控制，预览 iframe 虽已按 CSP sandbox 隔离仍建议仅在可信环境运行模型生成代码。前端若部署在独立静态托管平台，构建时设置 `VITE_AGUI_ENDPOINT=https://<后端公网地址>/api/ag-ui`，并把该静态站点来源加入 `CORS_ORIGIN`。
 
@@ -229,10 +229,10 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
   pnpm exec playwright test tests/e2e/react-preview.spec.ts
 ```
 
-**当前验证状态（2026-12-24）**
+**当前验证状态（2026-12-27）**
 
-- 后端：`cargo test` **236 项全部通过**（142 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 7 + `rest_api` 16 + `sandbox_api` 9 + `static_frontend` 3 = 236 项）；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；会话级 npm 缓存 + 保留 `node_modules` 后同会话二次预览约十余秒（含临时联网容器重建，构建本身约 1~2 秒；预览构建结束后立即销毁容器）；历史实测中真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过，早于本次 `AskUserQuestion` 流程改造）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖；Agent 独立历史、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `agent_history` / `follow_up_dispatch` / `ask_user` / `llm_artifacts` 集成测试覆盖（真实模型 `AskUserQuestion` / `dispatch_agent` 本轮由 FakeLlm 测试覆盖）。
-- 前端：`lint` / `typecheck` / `build` 通过；Vitest 单元 + 集成 **26 个文件 316 项全部通过**；Playwright 默认 mock 用例 **6/6** 通过（`tests/e2e/app.spec.ts`，本地演示引擎；真实后端用例在默认套件中跳过）；真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`）本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、完整多文件 Vite 项目与静态预览隔离（opaque origin、模块脚本、localStorage 兜底、父页面隔离）三个 fixture 通过，真实模型用例因未启用真实模型跳过（该用例已按按需 `AskUserQuestion` 流程改写，不再假设固定模板卡片；历史真实模型运行早于本次流程改造）。
+- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **236 项全部通过**（142 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 7 + `rest_api` 16 + `sandbox_api` 9 + `static_frontend` 3 = 236 项），Rust 1.95.0 MSRV `cargo +1.95.0 check --locked --all-targets` 通过；CI 固定 Rust 1.95.0；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；会话级 npm 缓存 + 保留 `node_modules` 后同会话二次预览约十余秒（含临时联网容器重建，构建本身约 1~2 秒；预览构建结束后立即销毁容器）；历史实测中真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过，早于本次 `AskUserQuestion` 流程改造）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖；Agent 独立历史、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `agent_history` / `follow_up_dispatch` / `ask_user` / `llm_artifacts` 集成测试覆盖（真实模型 `AskUserQuestion` / `dispatch_agent` 本轮由 FakeLlm 测试覆盖）。
+- 前端：`lint`（覆盖 `src` / `tests` / 配置文件的 ESLint）、`typecheck`（含 `tests` 与配置文件）、`build` 通过；Vitest 单元 + 集成 **26 个文件 316 项全部通过**；Playwright 默认 mock 用例 **6/6** 通过（`tests/e2e/app.spec.ts`，本地演示引擎；真实后端用例在默认套件中跳过）；真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`）本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、完整多文件 Vite 项目与静态预览隔离（opaque origin、模块脚本、localStorage 兜底、父页面隔离）三个 fixture 通过，真实模型用例因未启用真实模型跳过（该用例已按按需 `AskUserQuestion` 流程改写，不再假设固定模板卡片；历史真实模型运行早于本次流程改造）。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 历史实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）为流程改造前实测；交互式 `AskUserQuestion` 与追问 `dispatch_agent` 分派在本轮由 FakeLlm 集成测试覆盖，真实模型端到端复跑待启用 `LLM_API_KEY` 后补测。
 
 更详细的测试覆盖与验收步骤见 [docs/FEATURES.md](docs/FEATURES.md) 与 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。

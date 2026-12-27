@@ -36,5 +36,20 @@ export default tseslint.config(
       'no-redeclare': 'off',
       '@typescript-eslint/no-redeclare': 'error',
     },
+  },
+  {
+    files: ['tests/**/*.{ts,tsx}'],
+    languageOptions: {
+      globals: { ...globals.browser, ...globals.node },
+    },
+    rules: {
+      'react-refresh/only-export-components': 'off',
+    },
+  },
+  {
+    files: ['*.config.ts'],
+    languageOptions: {
+      globals: globals.node,
+    },
   }
 );

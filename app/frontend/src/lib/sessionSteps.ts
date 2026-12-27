@@ -5,12 +5,16 @@ export function latestStepUpdatedAt(steps: ProcessStep[]): string {
   return steps.reduce((max, step) => (step.updated_at > max ? step.updated_at : max), '');
 }
 
-/** 步骤所属的运行 id：`stp_<runId>_<key>` → `<runId>`。 */
-export function stepRunId(steps: ProcessStep[]): string {
-  const id = steps[0]?.id ?? '';
+/** 步骤 id 所属的运行 id：`stp_<runId>_<key>` → `<runId>`。 */
+export function stepRunIdOf(id: string): string {
   const cut = id.lastIndexOf('_');
   if (cut <= 0) return '';
   return id.slice(0, cut).replace(/^stp_/, '');
+}
+
+/** 步骤所属的运行 id：`stp_<runId>_<key>` → `<runId>`。 */
+export function stepRunId(steps: ProcessStep[]): string {
+  return stepRunIdOf(steps[0]?.id ?? '');
 }
 
 /**

@@ -21,7 +21,7 @@
 | `adk-rust` | `3.1.0`，`features = ["openai"]` | 3.1.0 | 启用 `openai` 特性使用 `OpenAICompatible` 客户端 |
 | `axum` | `0.8` | 0.8.9 | 路由路径参数改为 `/{id}` 语法（axum 0.8 起不再使用 `:id`） |
 | `sqlx` | `0.9` | 0.9.1 | `runtime-tokio` + `sqlite`（含 bundled）+ `migrate` + `chrono` + `json`（`Message` 的 `question/assignment/tools` 使用 `#[sqlx(json(nullable))]`） |
-| `tokio` | `1` | 1.55.0 | `features = ["full"]` |
+| `tokio` | `1` | 1.55.0 | `features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "fs", "process", "net", "signal"]`（按需启用，不再使用 `full`） |
 | `tower-http` | `0.7` | 0.7.1 | `cors`、`trace` |
 | `serde` | `1` | 1.0.230 | `derive` |
 | `serde_json` | `1` | 1.0.157 | |

@@ -152,9 +152,9 @@ pub fn parse_sse(text: &str) -> Vec<SseFrame> {
             continue;
         }
         let joined = data_lines.join("\n");
-        if let Ok(data) = serde_json::from_str::<Value>(&joined) {
-            frames.push(SseFrame { event, data });
-        }
+        let data = serde_json::from_str::<Value>(&joined)
+            .unwrap_or_else(|err| panic!("SSE data 帧不是合法 JSON: {err}: {joined}"));
+        frames.push(SseFrame { event, data });
     }
     frames
 }

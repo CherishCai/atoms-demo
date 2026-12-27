@@ -26,7 +26,7 @@
 | 前端类型检查 | `pnpm run typecheck` | 通过 |
 | 前端单元 + 集成 | `pnpm exec vitest run tests/unit tests/integration` | 25 个文件 304 项全部通过 |
 | 前端 lint / typecheck / build | `pnpm run lint` / `typecheck` / `build` | 通过 |
-| 前端默认 e2e | `E2E_BASE_URL=http://127.0.0.1:3000 pnpm exec playwright test tests/e2e` | 6 passed + 3 skipped（本地 mock 演示引擎） |
+| 前端默认 e2e | `E2E_BASE_URL=http://127.0.0.1:3000 pnpm exec playwright test tests/e2e` | 6 passed + 3 skipped（2026-12-23 历史快照；当前为 6 passed + 4 skipped，见 `docs/ACCEPTANCE.md`） |
 | 真实后端 Node / 预览 e2e | `E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts` | 2026-12-23 历史记录：2048 单组件、多文件 Vite 项目、真实模型按指定提示词生成并交互预览均通过（早于 `AskUserQuestion` 流程改造）；本轮 mock LLM 复跑状态见 `docs/ACCEPTANCE.md`（3 passed + 1 skipped） |
 
 ## 3. 自动化覆盖明细

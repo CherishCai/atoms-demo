@@ -62,7 +62,7 @@ describe('demoEngine pure helpers', () => {
     expect(q.status).toBe('waiting');
     expect(q.allow_custom).toBe(true);
     expect(q.auto_continue_at).toBe(autoContinueAt);
-    expect(q.options.map((o) => o.id)).toEqual(['opt_runnable', 'opt_prototype', 'opt_frontend']);
+    expect(q.options?.map((o) => o.id)).toEqual(['opt_runnable', 'opt_prototype', 'opt_frontend']);
     expect(q.prompt).toContain('做一个多智能体协作工作台');
     expect(q.selected_option_id).toBeUndefined();
   });
@@ -76,7 +76,7 @@ describe('demoEngine pure helpers', () => {
     const q = buildFollowUpClarification('2026-01-01T00:01:00.000Z');
     expect(q.status).toBe('waiting');
     expect(q.allow_custom).toBe(true);
-    expect(q.options.map((o) => o.id)).toEqual(['opt_fix', 'opt_note', 'opt_ship']);
+    expect(q.options?.map((o) => o.id)).toEqual(['opt_fix', 'opt_note', 'opt_ship']);
     expect(q.prompt).toContain('2 个待改进项');
   });
 });

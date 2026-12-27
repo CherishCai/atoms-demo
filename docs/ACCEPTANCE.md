@@ -101,7 +101,7 @@ cargo run
 任选其一：
 1. **单服务（推荐）**：执行 `cd app/frontend && pnpm run build` 后直接访问 `http://127.0.0.1:8080/`，后端托管 `dist/` 并在 `AGUI_ENDPOINT` 留空时自动下发同源 `<当前访问地址>/api/ag-ui`，无需额外配置；
 2. 前后端分离时打开前端 `/settings`，在「后端地址」填入 `http://127.0.0.1:8080`，点 **测试连接** → **保存并应用**；
-3. 或启动前端前设置环境变量 `VITE_AGUI_ENDPOINT=http://127.0.0.1:8080`（可选 `VITE_API_BASE_URL`）。
+3. 或启动前端前设置环境变量 `VITE_AGUI_ENDPOINT=http://127.0.0.1:8080/api/ag-ui`（可选 `VITE_API_BASE_URL`）。
 
 > 后端不可用时前端会自动回退本地演示，并在顶部提示「后端不可用，已回退本地演示」。
 
@@ -154,13 +154,14 @@ cargo run
 | `pnpm run typecheck` | 通过 |
 | `pnpm run build` | 通过 |
 | 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **26 个文件 316/316 通过** |
-| 端到端测试（`pnpm run test:e2e`，Playwright，默认 6 条 mock 用例） | 通过（6 passed + 3 skipped；首次需 `pnpm exec playwright install chromium`） |
+| 端到端测试（`pnpm run test:e2e`，Playwright，默认 6 条 mock 用例） | 通过（6 passed + 4 skipped；`react-preview.spec.ts` 4 项需 `E2E_REAL_BACKEND=1`；首次需 `pnpm exec playwright install chromium`） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：2048 单组件 fixture、多文件 Vite 项目 fixture 与静态预览隔离 fixture（opaque origin / 模块脚本 / localStorage 兜底 / 父页面隔离）通过；真实模型用例因未启用真实模型跳过（用例已改为适配按需 `AskUserQuestion` 卡片，不再假设固定模板；其历史真实模型结果早于本次流程改造，待启用真实模型后复跑） |
 
 ### 后端（已编译并实跑）
 | 检查项 | 状态 |
 | --- | --- |
-| `cargo build` / `cargo run` | Rust 1.100.1 环境编译通过并实机启动（监听 8080） |
+| `cargo build` / `cargo run` | Rust 1.100.1 环境编译通过并实机启动（监听 8080）；Rust 1.95.0 MSRV `cargo +1.95.0 check --locked --all-targets` 通过 |
+| `cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` | 通过 |
 | 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：142 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 7 + `rest_api` 16 + `sandbox_api` 9 + `static_frontend` 3 = 236 项** |
 | Agent 独立历史 / 追问分派 / AskUserQuestion | 通过：`agent_history` 仅含目标角色轨迹；`follow_up_dispatch` 覆盖消息顺序（主控工作消息 → 指派卡片 → 子 Agent → 主控汇总最后创建）、嵌套 `parent_ref`、子 Agent 工具集仅 5 个、非法角色 / 超限（3 次）错误、取消回收（任务 `pending` + `result="已取消"`、指派卡片 `cancelled`）；`ask_user` 覆盖多问题卡片 `answers`（`selected_option_ids` 与别名）、校验失败 400 不唤醒、旧单问题兼容；`llm_artifacts` 覆盖首轮 `AskUserQuestion` 按需提问 / 不提问无卡片、评审决策 `skip` / `fix` / 非法 JSON 回退与角色历史注入 |
 | 前端多问题卡片 | 通过：`chatCards.test.tsx` 覆盖多问题单选 / 多选 / 选项说明 / 自定义 / 提交载荷 / 已回答摘要 / 倒计时过期与旧单问题渲染回归，`remoteData` 透传 `answers` |

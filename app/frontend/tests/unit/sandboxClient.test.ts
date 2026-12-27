@@ -125,7 +125,7 @@ describe('runArtifact (mock stream)', () => {
   });
 
   async function runToCompletion(
-    opts: Parameters<typeof runArtifact>[0],
+    opts: Omit<Parameters<typeof runArtifact>[0], 'emit'>,
   ): Promise<EngineEvent[]> {
     const events: EngineEvent[] = [];
     const promise = runArtifact({ ...opts, emit: (e) => events.push(e) });

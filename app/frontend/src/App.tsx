@@ -1,7 +1,6 @@
 import { Suspense, lazy } from 'react';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { WorkspaceProvider } from '@/lib/workspace';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
@@ -13,8 +12,6 @@ const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
 const SessionPage = lazy(() => import('./pages/SessionPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const ComingSoonPage = lazy(() => import('./pages/ComingSoonPage'));
-
-const queryClient = new QueryClient();
 
 const AppRoutes = () => (
   <Suspense fallback={<PageFallback />}>
@@ -30,20 +27,18 @@ const AppRoutes = () => (
 );
 
 const App = () => (
-  <QueryClientProvider client={queryClient}>
-    <TooltipProvider>
-      <Toaster />
-      <BrowserRouter>
-        <ErrorBoundary>
-          <WorkspaceProvider>
-            <ComingSoonProvider>
-              <AppRoutes />
-            </ComingSoonProvider>
-          </WorkspaceProvider>
-        </ErrorBoundary>
-      </BrowserRouter>
-    </TooltipProvider>
-  </QueryClientProvider>
+  <TooltipProvider>
+    <Toaster />
+    <BrowserRouter>
+      <ErrorBoundary>
+        <WorkspaceProvider>
+          <ComingSoonProvider>
+            <AppRoutes />
+          </ComingSoonProvider>
+        </WorkspaceProvider>
+      </ErrorBoundary>
+    </BrowserRouter>
+  </TooltipProvider>
 );
 
 export default App;

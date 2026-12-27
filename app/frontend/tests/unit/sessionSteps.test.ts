@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { hasCompletedReplyAfterSteps, hasUnfinishedSteps, latestStepUpdatedAt, stepRunId } from '@/lib/sessionSteps';
+import { hasCompletedReplyAfterSteps, hasUnfinishedSteps, latestStepUpdatedAt, stepRunId, stepRunIdOf } from '@/lib/sessionSteps';
 import type { Message, ProcessStep } from '@/lib/types';
 
-function step(key: string, status: ProcessStep['status'], updated_at: string): ProcessStep {
+function step(key: ProcessStep['key'], status: ProcessStep['status'], updated_at: string): ProcessStep {
   return {
     id: `stp_run1_${key}`,
     session_id: 'ses_1',
@@ -27,12 +27,7 @@ function message(overrides: Partial<Message>): Message {
     content: '回复',
     status: 'done',
     kind: 'normal',
-    task_ref: null,
     run_ref: 'run_1',
-    question: null,
-    assignment: null,
-    tools: null,
-    parent_ref: null,
     created_at: '2026-01-01T00:00:00.000Z',
     ...overrides,
   };
@@ -52,6 +47,9 @@ describe('sessionSteps', () => {
     expect(latestStepUpdatedAt([])).toBe('');
     expect(stepRunId(unfinished)).toBe('run1');
     expect(stepRunId([])).toBe('');
+    expect(stepRunIdOf('stp_run_abc_decompose')).toBe('run_abc');
+    expect(stepRunIdOf('stp_run2_review')).toBe('run2');
+    expect(stepRunIdOf('malformed')).toBe('');
   });
 
   it('shows interrupted state for stale unfinished steps without a newer reply', () => {

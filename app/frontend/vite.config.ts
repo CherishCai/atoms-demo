@@ -11,7 +11,7 @@ export default defineConfig(() => ({
     },
   },
   server: {
-    host: '0.0.0.0', // Listen on all network interfaces.
+    host: process.env.VITE_HOST || '127.0.0.1',
     port: parseInt(process.env.VITE_PORT || '3000'),
     proxy: {
       '/api': {
