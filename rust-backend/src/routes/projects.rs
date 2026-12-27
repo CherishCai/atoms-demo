@@ -56,9 +56,7 @@ pub(super) async fn delete_project(
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
     // 先取会话列表用于回收沙箱容器，再级联删除数据。
-    let sessions = repo::list_sessions(&st.pool, Some(&id))
-        .await
-        .unwrap_or_default();
+    let sessions = repo::list_sessions(&st.pool, Some(&id)).await?;
     let has_building = {
         let previews = st.previews.lock().unwrap_or_else(|e| e.into_inner());
         sessions.iter().any(|session| {

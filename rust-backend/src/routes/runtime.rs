@@ -4,7 +4,8 @@ use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use std::convert::Infallible;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::error::AppError;
 use crate::models::{RunCommandRequest, RunRecord, TerminalRequest};
@@ -86,16 +87,52 @@ pub(super) async fn runtime_config(
     }))
 }
 
-pub(super) async fn health(State(st): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
+/// `PRAGMA quick_check` 结果缓存时长：避免前端 / 监控轮询 `GET /api/health` 时每次请求都全量扫描 SQLite 文件。
+const QUICK_CHECK_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct QuickCheckCache {
+    checked_at: Instant,
+    db_ok: bool,
+}
+
+static QUICK_CHECK_CACHE: OnceLock<tokio::sync::Mutex<Option<QuickCheckCache>>> = OnceLock::new();
+
+/// 带短 TTL 缓存的数据库完整性快速检查；连接池已关闭时直接判定不可用，避免命中旧缓存。
+async fn db_quick_check_ok(pool: &sqlx::SqlitePool) -> bool {
+    if pool.is_closed() {
+        return false;
+    }
+    let cache = QUICK_CHECK_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some(entry) = *guard
+        && entry.checked_at.elapsed() < QUICK_CHECK_TTL
+    {
+        return entry.db_ok;
+    }
     // 深健康检查：带超时执行 SQLite 文件完整性快速检查（PRAGMA quick_check），避免仅验证连接可用。
     let db_ok = matches!(
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            sqlx::query_scalar::<_, String>("PRAGMA quick_check").fetch_one(&st.pool),
+            Duration::from_secs(2),
+            sqlx::query_scalar::<_, String>("PRAGMA quick_check").fetch_one(pool),
         )
         .await,
         Ok(Ok(check)) if check == "ok"
     );
+    *guard = Some(QuickCheckCache {
+        checked_at: Instant::now(),
+        db_ok,
+    });
+    db_ok
+}
+
+/// `GET /api/health/live`：仅验证服务进程存活，不访问数据库，供容器 / 负载均衡探针使用。
+pub(super) async fn health_live() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+pub(super) async fn health(State(st): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
+    let db_ok = db_quick_check_ok(&st.pool).await;
     let status = if db_ok { "ok" } else { "degraded" };
     let code = if db_ok {
         axum::http::StatusCode::OK

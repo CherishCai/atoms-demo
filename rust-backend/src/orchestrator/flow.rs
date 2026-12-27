@@ -18,6 +18,7 @@ use crate::planner;
 use crate::repo::{self, byte_len, new_id, now_iso};
 use crate::sandbox::Runtime;
 
+use super::context::ProgressTracker;
 use super::hub::{EventHub, wait_cancel};
 use super::{
     RunContext, TextBackend, agent_label, chunk_delay, clip_text, split_chunks, step_defs,
@@ -57,13 +58,26 @@ impl RunContext {
         })
         .await;
         let mut acc = String::new();
+        let mut tracker = ProgressTracker::default();
         // 模型生成的文件通常远长于演示文案：按长度放大分块，避免逐字推送拖慢整轮协作。
         let chunk_base = (d.content.chars().count() / 160).clamp(4, 48);
         for (i, chunk) in split_chunks(&d.content, chunk_base).into_iter().enumerate() {
+            if self.is_cancelled() {
+                break;
+            }
             acc.push_str(&chunk);
-            let _ =
-                repo::update_file_content(&self.pool, &file.id, &acc, byte_len(&acc), "streaming")
-                    .await;
+            tracker.add_chars(chunk.chars().count());
+            if tracker.should_flush() {
+                let _ = repo::update_file_content(
+                    &self.pool,
+                    &file.id,
+                    &acc,
+                    byte_len(&acc),
+                    "streaming",
+                )
+                .await;
+                tracker.mark_flushed();
+            }
             self.emit(EngineEvent::FileDelta {
                 file_id: file.id.clone(),
                 delta: chunk,
@@ -73,6 +87,16 @@ impl RunContext {
             if dly > 0 {
                 self.sleep_or_cancel(Duration::from_millis(dly)).await;
             }
+            if self.is_cancelled() {
+                break;
+            }
+        }
+        if self.is_cancelled() {
+            // 取消时把已累积内容以 streaming 落库，留给恢复流程收尾；不写 done 版本 / FileUpdate 事件。
+            let _ =
+                repo::update_file_content(&self.pool, &file.id, &acc, byte_len(&acc), "streaming")
+                    .await;
+            return Ok(());
         }
         let size = byte_len(&acc);
         let _ = repo::update_file_content_versioned(
@@ -1145,4 +1169,155 @@ pub(super) async fn execute_run(
     })
     .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    use sqlx::SqlitePool;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    use super::*;
+    use crate::orchestrator::{RunContext, TextBackend};
+
+    async fn streaming_test_pool() -> SqlitePool {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .expect("valid sqlite url")
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("connect in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+        sqlx::query(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES ('prj_t', 't', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert project");
+        sqlx::query(
+            "INSERT INTO sessions (id, project_id, title, status, created_at, updated_at) VALUES ('ses_t', 'prj_t', 't', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert session");
+        sqlx::query(
+            "INSERT INTO tasks (id, session_id, seq, title, description, assignee_agent_id, status, created_at, updated_at) VALUES ('tsk_t', 'ses_t', 1, 't', 't', 'writer', 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert task");
+        pool
+    }
+
+    fn test_context(pool: SqlitePool, cancel: watch::Receiver<bool>, delay_ms: u64) -> RunContext {
+        RunContext {
+            pool,
+            hub: EventHub::new(),
+            delay_ms,
+            session_id: "ses_t".to_string(),
+            prompt: String::new(),
+            steps: Vec::new(),
+            tasks: Vec::new(),
+            backend: TextBackend::Mock,
+            config: Config::from_lookup(|_| None),
+            runtime: Runtime::Simulated,
+            cancel,
+            segments: Mutex::new(HashMap::new()),
+            run_id: "run_t".to_string(),
+            dispatches: AtomicUsize::new(0),
+            asks: AtomicUsize::new(0),
+            ask_limit: AtomicUsize::new(agent_tools::MAX_ASK_USER),
+            asked_outputs: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_file_stops_on_cancel_and_leaves_streaming_file_without_done_event() {
+        let pool = streaming_test_pool().await;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let ctx = test_context(pool.clone(), cancel_rx, 20);
+        let deliverable = mock::Deliverable {
+            name: "调研报告.md".to_string(),
+            path: "docs/调研报告.md".to_string(),
+            summary: "调研结论".to_string(),
+            content: "多智能体协作调研报告正文-".repeat(40),
+        };
+
+        // 收到首个 file_delta 后立即请求取消，模拟运行中被中断。
+        let hub = Arc::clone(&ctx.hub);
+        let watcher = tokio::spawn(async move {
+            loop {
+                let (events, _, _, _) = hub.snapshot();
+                if events
+                    .iter()
+                    .any(|event| matches!(event, EngineEvent::FileDelta { .. }))
+                {
+                    let _ = cancel_tx.send(true);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            ctx.stream_file("tsk_t", "writer", &deliverable),
+        )
+        .await
+        .expect("stream_file must stop promptly after cancellation")
+        .expect("stream_file result");
+        watcher.await.expect("cancel watcher");
+
+        let (events, _, _, _) = ctx.hub.snapshot();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::FileUpdate { .. })),
+            "cancelled stream must not emit file_update: {events:?}"
+        );
+        let deltas: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::FileDelta { delta, .. } => Some(delta.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !deltas.is_empty(),
+            "expected at least one delta before cancellation"
+        );
+        assert!(
+            deltas.len() < 100,
+            "streaming must stop after cancellation, got {} deltas",
+            deltas.len()
+        );
+
+        let files = repo::list_files(&pool, "ses_t").await.expect("list files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].status, "streaming",
+            "cancelled stream must leave the file streaming for recovery"
+        );
+        assert_eq!(
+            files[0].content,
+            deltas.concat(),
+            "persisted streaming content must match emitted deltas"
+        );
+        let versions = repo::list_file_versions(&pool, &files[0].id)
+            .await
+            .expect("list versions");
+        assert!(
+            versions.is_empty(),
+            "cancelled stream must not persist a done version: {versions:?}"
+        );
+    }
 }

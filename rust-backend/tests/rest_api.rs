@@ -842,6 +842,48 @@ async fn health_reports_degraded_when_database_unavailable() {
 }
 
 #[tokio::test]
+async fn health_live_endpoint_reports_ok_without_database_access() {
+    let t = new_app().await;
+
+    // 存活探针：数据库可用时返回 200 {"status":"ok"}。
+    let (status, _, body) = send(&t.app, req_get("/api/health/live")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body), json!({ "status": "ok" }));
+
+    // 数据库不可用时存活探针仍应返回 ok（不访问数据库）。
+    t.pool.close().await;
+    let (status, _, body) = send(&t.app, req_get("/api/health/live")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body), json!({ "status": "ok" }));
+
+    // 同时深健康检查仍能感知数据库不可用。
+    let (status, _, body) = send(&t.app, req_get("/api/health")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(parse_json(&body)["status"], "degraded");
+}
+
+#[tokio::test]
+async fn health_keeps_contract_across_repeated_calls() {
+    let t = new_app().await;
+    let (status, _, first_body) = send(&t.app, req_get("/api/health")).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = parse_json(&first_body);
+    assert_eq!(first["status"], "ok");
+    assert_eq!(first["db_ok"], true);
+    assert_eq!(first["service"], "multiagent-backend");
+
+    // 短 TTL 缓存下重复调用保持相同响应契约。
+    let (status, _, second_body) = send(&t.app, req_get("/api/health")).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = parse_json(&second_body);
+    assert_eq!(second["status"], "ok");
+    assert_eq!(second["db_ok"], true);
+    assert_eq!(second["service"], "multiagent-backend");
+    assert!(second["llm_model"].is_null());
+    assert_eq!(second["sandbox_runtime"], "simulated");
+}
+
+#[tokio::test]
 async fn delete_session_returns_conflict_while_session_lock_is_held() {
     let t = new_app().await;
     let (_, _, body) = send(

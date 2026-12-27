@@ -24,12 +24,15 @@ use self::records::{
     delete_task, get_file, get_file_version, list_file_versions, list_files, list_messages,
     list_steps, list_tasks, rollback_file, update_message, update_task,
 };
-use self::runtime::{health, list_runs, run_session_artifact, runtime_config, terminal_command};
+use self::runtime::{
+    health, health_live, list_runs, run_session_artifact, runtime_config, terminal_command,
+};
 
 /// `/api` 下的全部路由。
 pub fn api_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
+        .route("/health/live", get(health_live))
         .route("/agents", get(list_agents))
         // 运行时配置：前端启动时读取（AGUI_ENDPOINT 留空表示使用本地 mock 数据源）
         .route("/config", get(runtime_config))
