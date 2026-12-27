@@ -98,6 +98,21 @@ pub(super) async fn pump_pipe<R: AsyncRead + Unpin>(
     acc
 }
 
+/// 管道读取任务守卫：`exec_stream` future 被取消 / 提前返回时自动中止后台读取任务，避免任务泄漏。
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 终止并回收 CLI 子进程，避免留下僵尸进程（kill 内部包含 wait，同样加超时兜底）。
+async fn kill_and_reap(child: &mut tokio::process::Child) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
 /// 在容器内执行命令并流式发送 `EngineEvent`（`RunOutput` / `TerminalOutput`）。
 /// 返回 (完整输出, 退出码)。`kind`: `run` | `terminal`。
 #[allow(clippy::too_many_arguments)]
@@ -135,8 +150,11 @@ pub async fn exec_stream(
             "-c",
             command,
         ])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // 取消 / drop future 时终止并回收 CLI 子进程，不再让容器内命令继续运行。
+        .kill_on_drop(true)
         .spawn()
     {
         Ok(c) => c,
@@ -168,21 +186,21 @@ pub async fn exec_stream(
             None => String::new(),
         }
     });
+    // 任何提前返回 / future 被取消时，守卫都会中止上面的管道读取任务；子进程由 kill_on_drop 回收。
+    let _out_guard = AbortOnDrop(out_task.abort_handle());
+    let _err_guard = AbortOnDrop(err_task.abort_handle());
     let timeout = Duration::from_millis(timeout_ms);
     // 给容器内 timeout 留出 TERM → KILL 的收尾时间，等待其自行返回退出码。
     let wait_limit = Duration::from_secs(inner_secs + 3);
     let code = match tokio::time::timeout(wait_limit, child.wait()).await {
         Ok(Ok(s)) => s.code().unwrap_or(1) as i64,
         Ok(Err(_)) => {
-            let _ = child.kill().await;
-            // 回收子进程，避免留下僵尸进程。
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            kill_and_reap(&mut child).await;
             return ("命令执行失败".into(), 1);
         }
         Err(_) => {
-            let _ = child.kill().await;
             // 兜底：容器内 timeout 未生效（如镜像缺少 timeout）时至少回收 CLI 子进程。
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            kill_and_reap(&mut child).await;
             let msg = format!("命令超时（超过 {} ms），已终止。\n", timeout.as_millis());
             let _ = send_chunk(&tx, kind, session_id, run_id, "stderr", &msg).await;
             return (msg, 124);

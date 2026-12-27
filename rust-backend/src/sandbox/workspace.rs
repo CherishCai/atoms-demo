@@ -52,4 +52,7 @@ pub fn remove_session_workdir(config: &Config, session_id: &str) {
     if let Some(cache_dir) = host_npm_cache_dir(config, session_id) {
         let _ = crate::safe_fs::remove_entry_no_follow(std::path::Path::new(&cache_dir));
     }
+    // 清理会话产物清单，避免删除会话后残留元数据。
+    let _ =
+        crate::safe_fs::remove_entry_no_follow(&crate::sandbox::manifest_path(config, session_id));
 }

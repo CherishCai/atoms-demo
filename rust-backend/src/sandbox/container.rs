@@ -11,11 +11,180 @@ use crate::config::Config;
 use super::command::sandbox_rel_path;
 use super::runtime::Runtime;
 
-fn container_name(session_id: &str) -> String {
-    format!(
-        "atoms-sbx-{}",
-        session_id.replace(|c: char| !c.is_ascii_alphanumeric(), "")
-    )
+/// 对会话 id 做稳定哈希（FNV-1a 64 位）并取高 32 位，返回 8 位十六进制字符串。
+/// 不依赖进程随机种子，保证同一会话在重启后映射到同一容器名。
+fn stable_hash_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", (hash >> 32) as u32)
+}
+
+/// 容器名：`atoms-sbx-{仅含字母数字的会话前缀}-{Session id 的 8 位稳定哈希}`。
+///
+/// 只保留字母数字会让 `a_b` 与 `ab` 等不同会话 id 映射到同名容器并复用彼此的 `/workspace`；
+/// 附加会话 id 的稳定短哈希后，只要哈希不同就不会碰撞（前缀同时限制长度，避免容器名过长）。
+pub(super) fn container_name(session_id: &str) -> String {
+    let sanitized: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(32)
+        .collect();
+    let prefix = if sanitized.is_empty() {
+        "s"
+    } else {
+        sanitized.as_str()
+    };
+    format!("atoms-sbx-{prefix}-{}", stable_hash_hex(session_id))
+}
+
+/// 容器复用校验所需的标签集合（创建容器时写入，复用时逐项比对）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ContainerFingerprint {
+    pub(super) image: String,
+    pub(super) network: String,
+    pub(super) npm_cache: String,
+    pub(super) proxy_cleared: String,
+    pub(super) session: String,
+    pub(super) workdir: String,
+}
+
+impl ContainerFingerprint {
+    fn new(
+        image: &str,
+        network_mode: &str,
+        npm_cache: &str,
+        proxy_cleared: &str,
+        session_id: &str,
+        workdir: &str,
+    ) -> Self {
+        Self {
+            image: image.to_string(),
+            network: network_mode.to_string(),
+            npm_cache: npm_cache.to_string(),
+            proxy_cleared: proxy_cleared.to_string(),
+            session: session_id.to_string(),
+            workdir: workdir.to_string(),
+        }
+    }
+
+    /// 创建容器时传给运行时的 `--label` 参数。
+    pub(super) fn label_args(&self) -> Vec<String> {
+        vec![
+            "--label".to_string(),
+            format!("atoms.image={}", self.image),
+            "--label".to_string(),
+            format!("atoms.network={}", self.network),
+            "--label".to_string(),
+            format!("atoms.npm_cache={}", self.npm_cache),
+            "--label".to_string(),
+            format!("atoms.proxy_cleared={}", self.proxy_cleared),
+            "--label".to_string(),
+            format!("atoms.session={}", self.session),
+            "--label".to_string(),
+            format!("atoms.workdir={}", self.workdir),
+        ]
+    }
+}
+
+/// 会话产物清单文件路径：置于沙箱工作根目录的 `.manifests/` 下（不在容器挂载目录内，
+/// 容器进程无法读写），用于记录上一次写入 `/workspace` 的会话产物路径。
+pub(super) fn manifest_path(config: &Config, session_id: &str) -> std::path::PathBuf {
+    absolute_host_path(&config.sandbox_workdir)
+        .join(".manifests")
+        .join(format!("{}.json", container_name(session_id)))
+}
+
+/// 读取上次会话产物清单；文件缺失 / 损坏 / 含非法路径时忽略对应项。
+pub(super) fn read_manifest(path: &std::path::Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) else {
+        tracing::warn!("会话产物清单损坏，忽略：{}", path.display());
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .map(|entry| sandbox_rel_path(&entry))
+        .filter(|entry| !entry.is_empty() && entry != "artifact.txt")
+        .collect()
+}
+
+/// 原子写入会话产物清单（先写临时文件再 rename）。
+pub(super) fn write_manifest(path: &std::path::Path, entries: &[String]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建会话产物清单目录失败（{}）：{e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let payload = serde_json::to_string(entries).map_err(|e| format!("序列化清单失败：{e}"))?;
+    std::fs::write(&tmp, payload).map_err(|e| format!("写入清单失败（{}）：{e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("替换清单失败（{}）：{e}", path.display()))
+}
+
+/// 只删除上一次清单中记录、但本次已不在会话文件集合里的产物文件。
+/// 容器内命令生成的其它文件（touch / tee / 构建产物等）不受影响，`.preview` 目录始终保留。
+/// 删除不跟随符号链接（只移除链接本身），并清理因此变空的旧目录。
+pub(super) fn remove_stale_manifest_entries(
+    root: &std::path::Path,
+    previous: &[String],
+    current: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let mut stale: Vec<&String> = previous
+        .iter()
+        .filter(|path| !current.contains(*path))
+        .collect();
+    // 深路径先删，便于随后清理空父目录。
+    stale.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+    for rel in stale {
+        let rel = sandbox_rel_path(rel);
+        if rel.is_empty()
+            || rel == "artifact.txt"
+            || rel == ".preview"
+            || rel.starts_with(".preview/")
+        {
+            continue;
+        }
+        let target = root.join(&rel);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                let _ = crate::safe_fs::remove_entry_no_follow(&target);
+            }
+            Ok(meta) if meta.is_dir() => {
+                // 容器可能在旧产物路径上创建了目录；仅当为空目录时移除，避免误删容器生成内容。
+                let empty = std::fs::read_dir(&target)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                if empty {
+                    let _ = std::fs::remove_dir(&target);
+                } else {
+                    tracing::warn!(
+                        "旧会话产物路径已是非空目录，保留不删除：{}",
+                        target.display()
+                    );
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        let mut parent = target.parent();
+        while let Some(dir) = parent {
+            if dir == root || !dir.starts_with(root) {
+                break;
+            }
+            let empty = std::fs::read_dir(dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if !empty || std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            parent = dir.parent();
+        }
+    }
+    Ok(())
 }
 
 fn absolute_host_path(raw: &str) -> std::path::PathBuf {
@@ -222,15 +391,53 @@ async fn ensure_container_with_image(
         .iter()
         .map(|(path, _)| sandbox_rel_path(path))
         .collect();
+    let writable_paths: Vec<String> = normalized_paths
+        .iter()
+        .filter(|rel| !has_child_conflict(rel, &normalized_paths))
+        .cloned()
+        .collect();
+    let current_set: std::collections::HashSet<String> = writable_paths.iter().cloned().collect();
+    // 只清理上一次清单记录、本次已删除 / 改名的会话产物；容器内命令生成的文件与 `.preview`
+    // 目录不会被误删，且删除不跟随符号链接。
+    let manifest = manifest_path(config, session_id);
+    let previous_entries = read_manifest(&manifest);
+    remove_stale_manifest_entries(&host_root, &previous_entries, &current_set)
+        .map_err(|e| format!("清理会话旧文件失败: {e}"))?;
+    let mut written_paths: Vec<String> = Vec::new();
     for ((_, content), rel) in files.iter().zip(normalized_paths.iter()) {
         if has_child_conflict(rel, &normalized_paths) {
             tracing::warn!("会话 {session_id} 文件路径与目录冲突，跳过文件：{rel}");
             continue;
         }
+        // 需要的目录路径若被旧文件 / 符号链接占据，先移除该条目（不跟随链接）再重建目录。
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.len() > 1 {
+            let mut ancestor = host_root.clone();
+            for dir in &parts[..parts.len() - 1] {
+                ancestor.push(dir);
+                match std::fs::symlink_metadata(&ancestor) {
+                    Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => {
+                        crate::safe_fs::remove_entry_no_follow(&ancestor)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 旧产物路径若被容器改成了目录（非符号链接），需先移除才能写入同名文件。
+        let target = host_root.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            crate::safe_fs::remove_entry_no_follow(&target)?;
+        }
         crate::safe_fs::write_file_under(&host_root, &host_root, rel, content.as_bytes())
             .map_err(|e| format!("写入会话产物失败: {e}"))?;
+        written_paths.push(rel.clone());
     }
-    // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存 / 预览清代理标记是否与当前配置一致。
+    write_manifest(&manifest, &written_paths)?;
+    // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存 /
+    // 预览清代理标记 / 会话归属标签是否与当前配置一致。
     let network_mode = if network_enabled {
         "default"
     } else {
@@ -242,6 +449,17 @@ async fn ensure_container_with_image(
         std::fs::create_dir_all(dir).map_err(|e| format!("创建共享 npm 缓存目录失败: {e}"))?;
     }
     let cache_label_value = npm_cache_dir.as_deref().unwrap_or("");
+    let workdir_label_value = absolute_host_path(&config.sandbox_workdir)
+        .to_string_lossy()
+        .into_owned();
+    let expected_fingerprint = ContainerFingerprint::new(
+        image,
+        network_mode,
+        cache_label_value,
+        proxy_cleared_label_value,
+        session_id,
+        &workdir_label_value,
+    );
     let running = Command::new(bin)
         .args(["inspect", "-f", "{{.State.Running}}", name.as_str()])
         .output()
@@ -251,25 +469,28 @@ async fn ensure_container_with_image(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false);
     if running {
-        let current_image = container_label(bin, &name, "atoms.image").await;
-        let current_network = container_label(bin, &name, "atoms.network").await;
-        let current_cache = container_label(bin, &name, "atoms.npm_cache").await;
-        let current_proxy_cleared = container_label(bin, &name, "atoms.proxy_cleared").await;
-        if current_image == image
-            && current_network == network_mode
-            && current_cache == cache_label_value
-            && current_proxy_cleared == proxy_cleared_label_value
-        {
+        let current = ContainerFingerprint {
+            image: container_label(bin, &name, "atoms.image").await,
+            network: container_label(bin, &name, "atoms.network").await,
+            npm_cache: container_label(bin, &name, "atoms.npm_cache").await,
+            proxy_cleared: container_label(bin, &name, "atoms.proxy_cleared").await,
+            session: container_label(bin, &name, "atoms.session").await,
+            workdir: container_label(bin, &name, "atoms.workdir").await,
+        };
+        if current == expected_fingerprint {
             return Ok(Some(name));
         }
         tracing::info!(
-            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?} / npm 缓存 {:?} / 预览清代理 {:?}，期望 {image} / {network_mode} / {:?} / {:?}），重建容器",
-            current_image,
-            current_network,
-            current_cache,
-            current_proxy_cleared,
+            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?} / npm 缓存 {:?} / 预览清代理 {:?} / 会话 {:?} / 工作目录 {:?}，期望 {image} / {network_mode} / {:?} / {:?} / {session_id} / {:?}），重建容器",
+            current.image,
+            current.network,
+            current.npm_cache,
+            current.proxy_cleared,
+            current.session,
+            current.workdir,
             cache_label_value,
-            proxy_cleared_label_value
+            proxy_cleared_label_value,
+            workdir_label_value
         );
     }
     // 清理已停止或配置不一致的同名容器后重新创建。
@@ -281,61 +502,49 @@ async fn ensure_container_with_image(
     let cache_mount = npm_cache_dir
         .as_deref()
         .map(|dir| format!("{dir}:/npm-cache"));
-    let image_label = format!("atoms.image={image}");
-    let network_label = format!("atoms.network={network_mode}");
-    let cache_label = format!("atoms.npm_cache={cache_label_value}");
-    let proxy_cleared_label = format!("atoms.proxy_cleared={proxy_cleared_label_value}");
-    let workdir_label_value = absolute_host_path(&config.sandbox_workdir)
-        .to_string_lossy()
-        .into_owned();
-    let workdir_label = format!("atoms.workdir={workdir_label_value}");
-    let mut args: Vec<&str> = vec![
-        "run",
-        "-d",
-        "--name",
-        name.as_str(),
-        "--workdir",
-        "/workspace",
-        "-v",
-        mount.as_str(),
-        "--memory",
-        config.sandbox_memory.as_str(),
-        "--cpus",
-        config.sandbox_cpus.as_str(),
-        "--pids-limit",
-        "256",
-        "--cap-drop=ALL",
+    let mut args: Vec<String> = vec![
+        "run".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        name.clone(),
+        "--workdir".to_string(),
+        "/workspace".to_string(),
+        "-v".to_string(),
+        mount,
+        "--memory".to_string(),
+        config.sandbox_memory.clone(),
+        "--cpus".to_string(),
+        config.sandbox_cpus.clone(),
+        "--pids-limit".to_string(),
+        "256".to_string(),
+        "--cap-drop=ALL".to_string(),
         // 保留最小文件权限能力：Linux rootful 且后端以非 root 用户运行时，容器 root 需越过绑定挂载目录的
         // 宿主属主权限才能写入 /workspace 与 npm 缓存；其余能力（NET_RAW / SYS_ADMIN / SETUID 等）保持丢弃。
-        "--cap-add=DAC_OVERRIDE",
-        "--cap-add=FOWNER",
-        "--security-opt=no-new-privileges",
+        "--cap-add=DAC_OVERRIDE".to_string(),
+        "--cap-add=FOWNER".to_string(),
+        "--security-opt=no-new-privileges".to_string(),
     ];
     if let Some(cache_mount) = cache_mount.as_deref() {
-        args.extend(["-v", cache_mount, "--env", "NPM_CONFIG_CACHE=/npm-cache"]);
+        args.extend([
+            "-v".to_string(),
+            cache_mount.to_string(),
+            "--env".to_string(),
+            "NPM_CONFIG_CACHE=/npm-cache".to_string(),
+        ]);
     }
     if network_enabled {
-        args.extend_from_slice(PREVIEW_CLEAR_PROXY_ARGS);
+        args.extend(PREVIEW_CLEAR_PROXY_ARGS.iter().map(|arg| arg.to_string()));
     }
     if network_mode == "none" {
-        args.extend(["--network", "none"]);
+        args.extend(["--network".to_string(), "none".to_string()]);
     }
+    args.push("--label".to_string());
+    args.push("atoms.sandbox=1".to_string());
+    args.extend(expected_fingerprint.label_args());
     args.extend([
-        "--label",
-        "atoms.sandbox=1",
-        "--label",
-        image_label.as_str(),
-        "--label",
-        network_label.as_str(),
-        "--label",
-        cache_label.as_str(),
-        "--label",
-        proxy_cleared_label.as_str(),
-        "--label",
-        workdir_label.as_str(),
-        image,
-        "sleep",
-        "infinity",
+        image.to_string(),
+        "sleep".to_string(),
+        "infinity".to_string(),
     ]);
     let output = Command::new(bin)
         .args(&args)

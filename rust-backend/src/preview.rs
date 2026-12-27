@@ -453,16 +453,35 @@ mod tests {
     }
 
     #[test]
-    fn preview_csp_includes_configured_origins_only() {
-        assert_eq!(
-            preview_csp(""),
-            "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'"
+    fn preview_csp_has_conservative_resource_limits_and_keeps_frame_ancestors() {
+        let csp = preview_csp("");
+        assert!(
+            csp.starts_with("sandbox allow-scripts allow-forms allow-modals;"),
+            "sandbox behavior must stay unchanged: {csp}"
         );
-        assert_eq!(
-            preview_csp("http://localhost:3000,http://127.0.0.1:3000/"),
-            "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self' http://localhost:3000 http://127.0.0.1:3000"
+        for directive in [
+            "default-src 'self' data: blob:",
+            "script-src 'self' 'unsafe-inline'",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data: blob:",
+            "font-src 'self' data:",
+            "connect-src 'self'",
+            "form-action 'none'",
+            "base-uri 'self'",
+            "object-src 'none'",
+        ] {
+            assert!(csp.contains(directive), "missing `{directive}` in {csp}");
+        }
+        assert!(csp.ends_with("frame-ancestors 'self'"), "csp={csp}");
+
+        let with_origins = preview_csp("http://localhost:3000,http://127.0.0.1:3000/");
+        assert!(
+            with_origins
+                .ends_with("frame-ancestors 'self' http://localhost:3000 http://127.0.0.1:3000")
         );
         assert!(preview_csp("*").ends_with("frame-ancestors 'self' *"));
-        assert!(!preview_csp("javascript:alert(1)").contains("javascript"));
+        let invalid = preview_csp("javascript:alert(1)");
+        assert!(!invalid.contains("javascript"));
+        assert!(invalid.ends_with("frame-ancestors 'self'"));
     }
 }

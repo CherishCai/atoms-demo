@@ -172,8 +172,15 @@ async fn static_html_preview_builds_serves_and_cleans_up() {
     assert_eq!(status, StatusCode::OK);
     assert!(header_str(&headers, "content-type").starts_with("text/html"));
     assert_eq!(header_str(&headers, "cache-control"), "no-store");
-    assert!(header_str(&headers, "content-security-policy").contains("sandbox allow-scripts"));
-    assert!(header_str(&headers, "content-security-policy").contains("frame-ancestors 'self'"));
+    let csp = header_str(&headers, "content-security-policy");
+    assert!(csp.contains("sandbox allow-scripts"));
+    assert!(csp.contains("frame-ancestors 'self'"));
+    assert!(csp.contains("default-src 'self' data: blob:"));
+    assert!(csp.contains("script-src 'self' 'unsafe-inline'"));
+    assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+    assert!(csp.contains("img-src 'self' data: blob:"));
+    assert!(csp.contains("connect-src 'self'"));
+    assert!(csp.contains("object-src 'none'"));
     assert!(
         header_str(&headers, "access-control-allow-origin").is_empty(),
         "HTML document should not expose wildcard CORS"

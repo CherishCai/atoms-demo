@@ -373,6 +373,182 @@ mod tests {
     }
 
     #[test]
+    fn container_name_has_stable_hash_to_prevent_sanitized_id_collisions() {
+        let a = container_name("a_b");
+        let b = container_name("ab");
+        assert_ne!(
+            a, b,
+            "ids that sanitize to the same prefix must not reuse a container"
+        );
+        assert_ne!(container_name("ses-a"), container_name("ses_a"));
+        assert_eq!(container_name("a_b"), container_name("a_b"));
+        assert!(a.starts_with("atoms-sbx-ab-"), "unexpected name: {a}");
+        let suffix = a.strip_prefix("atoms-sbx-ab-").unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        // 纯符号 id 仍有合法前缀，且不同 id 的哈希不同。
+        let symbols_a = container_name("__--__");
+        let symbols_b = container_name("____");
+        assert!(symbols_a.starts_with("atoms-sbx-s-"));
+        assert_ne!(symbols_a, symbols_b);
+    }
+
+    #[test]
+    fn container_fingerprint_validates_session_and_all_reuse_labels() {
+        let expected = ContainerFingerprint {
+            image: "node:24-bookworm".to_string(),
+            network: "default".to_string(),
+            npm_cache: "/cache/ses_a".to_string(),
+            proxy_cleared: "1".to_string(),
+            session: "ses_a".to_string(),
+            workdir: "/host/sandboxes".to_string(),
+        };
+        let labels = expected.label_args();
+        assert!(labels.chunks(2).all(|pair| pair[0] == "--label"));
+        for label in [
+            "atoms.image=node:24-bookworm",
+            "atoms.network=default",
+            "atoms.npm_cache=/cache/ses_a",
+            "atoms.proxy_cleared=1",
+            "atoms.session=ses_a",
+            "atoms.workdir=/host/sandboxes",
+        ] {
+            assert!(
+                labels.iter().any(|item| item == label),
+                "missing label {label}"
+            );
+        }
+        assert_eq!(expected.clone(), expected);
+
+        let mut changed = expected.clone();
+        changed.image = "rust:1-bookworm".to_string();
+        assert_ne!(changed, expected);
+        let mut changed = expected.clone();
+        changed.network = "none".to_string();
+        assert_ne!(changed, expected);
+        let mut changed = expected.clone();
+        changed.npm_cache.clear();
+        assert_ne!(changed, expected);
+        let mut changed = expected.clone();
+        changed.proxy_cleared.clear();
+        assert_ne!(changed, expected);
+        let mut changed = expected.clone();
+        changed.session = "ses_b".to_string();
+        assert_ne!(
+            changed, expected,
+            "atoms.session mismatch must force rebuild"
+        );
+        let mut changed = expected.clone();
+        changed.workdir = "/other/sandboxes".to_string();
+        assert_ne!(
+            changed, expected,
+            "atoms.workdir mismatch must force rebuild"
+        );
+    }
+
+    #[test]
+    fn manifest_cleanup_removes_only_previously_written_stale_artifacts() {
+        let root = std::env::temp_dir().join(format!("atoms-cleanup-{}", crate::repo::new_id("t")));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("old_dir/nested")).unwrap();
+        std::fs::create_dir_all(root.join(".preview/static")).unwrap();
+        std::fs::create_dir_all(root.join("kept_dir")).unwrap();
+        std::fs::write(root.join("keep.txt"), "keep").unwrap();
+        std::fs::write(root.join("stale.txt"), "stale").unwrap();
+        std::fs::write(root.join("src/main.rs"), "main").unwrap();
+        std::fs::write(root.join("src/removed.rs"), "stale").unwrap();
+        std::fs::write(root.join("old_dir/nested/old.txt"), "stale").unwrap();
+        std::fs::write(root.join(".preview/static/index.html"), "preview").unwrap();
+        std::fs::write(root.join("kept_dir/old.txt"), "stale").unwrap();
+        // 容器内命令生成、从未写入清单的文件不能被误删。
+        std::fs::write(root.join("generated.txt"), "runtime").unwrap();
+        std::fs::write(root.join("kept_dir/runtime.log"), "runtime").unwrap();
+
+        let previous: Vec<String> = [
+            "keep.txt",
+            "stale.txt",
+            "src/removed.rs",
+            "old_dir/nested/old.txt",
+            "kept_dir/old.txt",
+        ]
+        .iter()
+        .map(|path| path.to_string())
+        .collect();
+        let current: std::collections::HashSet<String> = ["keep.txt", "src/main.rs"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        remove_stale_manifest_entries(&root, &previous, &current).expect("cleanup stale files");
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert!(root.join("src/main.rs").is_file());
+        assert!(!root.join("stale.txt").exists());
+        assert!(!root.join("src/removed.rs").exists());
+        assert!(!root.join("old_dir").exists());
+        assert!(
+            root.join(".preview/static/index.html").is_file(),
+            ".preview directory must be preserved"
+        );
+        assert!(root.join("generated.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(root.join("kept_dir/runtime.log")).unwrap(),
+            "runtime"
+        );
+        assert!(!root.join("kept_dir/old.txt").exists());
+        assert!(root.join("kept_dir").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_roundtrip_ignores_corrupted_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "atoms-manifest-{}/session.json",
+            crate::repo::new_id("t")
+        ));
+        write_manifest(&path, &["a/b.txt".to_string(), "c.txt".to_string()]).unwrap();
+        assert_eq!(read_manifest(&path), vec!["a/b.txt", "c.txt"]);
+        std::fs::write(&path, "not-json").unwrap();
+        assert!(read_manifest(&path).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_cleanup_removes_symlinks_without_touching_targets() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "atoms-cleanup-symlink-{}",
+            crate::repo::new_id("t")
+        ));
+        let root = base.join("session");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outside.join("dir")).unwrap();
+        std::fs::write(outside.join("victim.txt"), "original").unwrap();
+        std::fs::write(outside.join("dir/keep.txt"), "original-dir").unwrap();
+        symlink(&outside, root.join("linked_dir")).unwrap();
+        symlink(outside.join("victim.txt"), root.join("linked_file")).unwrap();
+
+        let previous = vec!["linked_dir".to_string(), "linked_file".to_string()];
+        let current = std::collections::HashSet::new();
+        remove_stale_manifest_entries(&root, &previous, &current).expect("cleanup symlinks");
+        assert!(!root.join("linked_dir").exists());
+        assert!(!root.join("linked_file").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "original"
+        );
+        assert!(
+            outside.join("dir/keep.txt").is_file(),
+            "symlink targets outside the session must not be modified"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn network_mode_label_defaults_to_none_and_follows_config() {
         assert_eq!(network_mode_label(&config_from(&[])), "none");
         assert_eq!(

@@ -114,9 +114,29 @@ fn entry_within(root: &Path, rel: &str) -> bool {
 
 /// 预览响应 CSP：用 opaque origin 沙箱运行模型生成的页面，禁止其读取主应用存储 / 父页面 DOM。
 /// `frame-ancestors` 允许同源与 `CORS_ORIGIN` 中显式配置的前端来源（前后端分离开发场景）。
+///
+/// 资源限制（保守）：
+/// - `default-src 'self' data: blob:` 作为兜底，只允许预览自身来源与内联 data/blob 资源；
+/// - `script-src 'self' 'unsafe-inline'`：允许预览同源的 Vite module script 与注入的内联存储兜底脚本
+///   （CSP 的 `'self'` 使用响应 URL 的 origin，即使文档被 `sandbox` 置为 opaque origin 仍可匹配自身资源）；
+/// - `style-src 'self' 'unsafe-inline'`：允许 Vite 生成的样式表和页面内联样式；
+/// - `connect-src 'self'` 禁止页面向外部发起 fetch / XHR / WebSocket 等连接；
+/// - `img-src 'self' data: blob:`、`font-src 'self' data:` 限制图片与字体来源；
+/// - `object-src 'none'` 禁用插件对象。
 pub fn preview_csp(cors_origin: &str) -> String {
-    let mut csp =
-        String::from("sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'");
+    let mut csp = String::from(
+        "sandbox allow-scripts allow-forms allow-modals; \
+         default-src 'self' data: blob:; \
+         script-src 'self' 'unsafe-inline'; \
+         style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob:; \
+         font-src 'self' data:; \
+         connect-src 'self'; \
+         form-action 'none'; \
+         base-uri 'self'; \
+         object-src 'none'; \
+         frame-ancestors 'self'",
+    );
     let trimmed = cors_origin.trim();
     if trimmed == "*" {
         csp.push_str(" *");
