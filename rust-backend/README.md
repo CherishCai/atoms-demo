@@ -51,7 +51,8 @@ rust-backend/
 │   ├── 0006_run_records.sql       # run_records（沙箱运行记录：命令、状态、输出、退出码、容器 id）
 │   ├── 0007_message_segments.sql  # messages.segments（思考 / 消息 / 工具的有序过程分段）
 │   ├── 0008_message_seq_unique.sql # messages(session_id, seq) 唯一索引
-│   └── 0009_file_versions.sql     # file_versions（文件版本快照与回滚）
+│   ├── 0009_file_versions.sql     # file_versions（文件版本快照与回滚）
+│   └── 0010_indexes.sql           # file_versions / run_records / file_artifacts 补充索引
 ├── docs/API.md                    # 接口清单与 curl 示例
 └── src/
     ├── main.rs                    # 入口：配置、CORS、路由、优雅退出、模式切换、沙箱运行时检测
@@ -101,7 +102,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                                    # 142 单元 + 12 组集成测试（94 项，合计 236 项；内存 SQLite、FakeLlm、模拟沙箱）
+cargo test                                    # 169 单元 + 13 组集成测试（107 项，合计 276 项；内存 SQLite、FakeLlm、模拟沙箱）
 # 可选：真实容器分支（需要 podman/docker 与 SANDBOX_IMAGE，默认 rust:1-bookworm）
 ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
   run_python_artifact_in_real_container_when_enabled -- --nocapture
@@ -124,6 +125,8 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `PORT` | `8080` | 监听端口 |
 | `DATABASE_URL` | `sqlite://data/multiagent.db` | SQLite 位置；可用 `sqlite::memory:` 做临时演示 |
 | `CORS_ORIGIN` | 空 | 允许的前端来源，多个用逗号分隔；留空仅同源访问，`*` 仅建议本地开发 |
+| `API_TOKEN` | 空 | 可选访问令牌；留空关闭鉴权，设置后除公开端点（`GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检及预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...`）外所有 `/api/*` 需 `Authorization: Bearer <token>` |
+| `RATE_LIMIT_PER_MINUTE` | `0` | 每个客户端 IP 每分钟允许的 `/api/*` 请求数；`0` 不限制，超限返回 429；内存固定窗口，最多跟踪 4096 个客户端键 |
 | `DEMO_DELAY_MS` | `30` | 流式分块基准间隔（毫秒），演示与真实模型共用；`0` 为瞬时 |
 | `LLM_ENABLED` | `false` | `false`：内置演示编排；`true`：调用真实模型（OpenAI 兼容接口） |
 | `LLM_API_KEY` | 空 | 真实模型 API Key（`LLM_ENABLED=true` 时必填） |
@@ -140,6 +143,11 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `SANDBOX_CPUS` | `1` | 容器 CPU 限制 |
 | `SANDBOX_WORKDIR` | `data/sandboxes` | 会话产物挂载目录（每会话一个子目录，挂载到容器 `/workspace`） |
 | `SANDBOX_NPM_CACHE_DIR` | `data/npm-cache` | npm 缓存根目录（按会话子目录挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`；留空禁用） |
+| `SANDBOX_READ_ONLY_ROOT` | `true` | 容器是否使用只读根文件系统（`--read-only`）；开启时额外挂载 `tmpfs /tmp` 并设置 `HOME=/tmp`、`CARGO_HOME=/tmp/cargo` |
+| `SANDBOX_TMPFS_SIZE` | `64m` | 只读根模式下 `/tmp` tmpfs 大小上限 |
+| `SANDBOX_DISK_LIMIT_MB` | `512` | 真实运行时单会话工作区体积上限（MB），超限时拒绝执行命令；`0` 关闭（预览构建路径目前不在该检查内） |
+| `SANDBOX_PREVIEW_NETWORK` | 空 | 预览/联网容器使用的 `--network` 值；留空使用运行时默认网络，可设为 `none` 或预创建的专用网络名（需真实容器验证） |
+| `SANDBOX_NPM_IGNORE_SCRIPTS` | `false` | 为预览 `npm install` 追加 `--ignore-scripts`（可能影响 esbuild 等原生二进制安装后脚本） |
 | `FRONTEND_DIST` | `../app/frontend/dist` | 前端构建产物目录（`pnpm run build` 的 `dist/`）；存在 `index.html` 时由后端直接托管页面与 SPA 路由（默认值从仓库根目录启动时也兼容 `app/frontend/dist`） |
 | `AGUI_ENDPOINT` | 空 | `GET /api/config` 下发给前端的 AG-UI 端点。留空且后端托管前端时，按请求 `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`，公网反代无需配置；未托管前端时留空表示前端使用本地 mock。显式设置（直连后端 `http://127.0.0.1:8080/api/ag-ui`，或 Vite / nginx 代理 `http://<访问地址>/api/ag-ui`）时始终优先 |
 | `RUST_LOG` | `multiagent_backend=info` | 日志级别 |
@@ -311,7 +319,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 **隔离与限制**
 
-- 容器以 `--memory`、`--cpus`、`--pids-limit 256`、`--cap-drop=ALL` 并仅保留 `DAC_OVERRIDE` / `FOWNER`（兼容 Linux rootful 下绑定挂载写入）、`--security-opt=no-new-privileges`、`sleep infinity` 启动，容器名带 `atoms.sandbox=1`、`atoms.image`、`atoms.network`、`atoms.npm_cache`、`atoms.proxy_cleared`、`atoms.workdir` 标签；会话级 npm 缓存目录挂载到 `/npm-cache` 并设置 `NPM_CONFIG_CACHE=/npm-cache`；默认 `--network none` 禁网，`SANDBOX_NETWORK_ENABLED=true` 时不加 `--network none`（使用运行时默认网络，可出站请求、不发布入站端口）；预览构建临时启用网络并显式清空 Podman / 系统注入的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写）等代理变量，`atoms.proxy_cleared=1` 标签用于让旧容器自动重建，构建结束后立即销毁容器；
+- 容器以 `--memory`、`--cpus`、`--pids-limit 256`、`--cap-drop=ALL` 并仅保留 `DAC_OVERRIDE` / `FOWNER`（兼容 Linux rootful 下绑定挂载写入）、`--security-opt=no-new-privileges`、`sleep infinity` 启动；默认 `SANDBOX_READ_ONLY_ROOT=true` 时追加 `--read-only`、`--tmpfs /tmp:rw,size=<SANDBOX_TMPFS_SIZE>,mode=1777`、`--env HOME=/tmp`、`--env CARGO_HOME=/tmp/cargo`；容器名带 `atoms.sandbox=1`、`atoms.hardened`、`atoms.image`、`atoms.network`、`atoms.npm_cache`、`atoms.proxy_cleared`、`atoms.workdir` 标签；会话级 npm 缓存目录挂载到 `/npm-cache` 并设置 `NPM_CONFIG_CACHE=/npm-cache`；默认 `--network none` 禁网；预览构建（始终）与普通运行 / 终端（`SANDBOX_NETWORK_ENABLED=true` 时）走联网路径，默认使用运行时默认网络（可出站请求、不发布入站端口），若配置了 `SANDBOX_PREVIEW_NETWORK` 则两类联网容器都使用该 `--network` 值；真实运行时命令执行前按 `SANDBOX_DISK_LIMIT_MB` 检查会话工作区体积；预览构建临时启用网络并显式清空 Podman / 系统注入的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写）等代理变量，`atoms.proxy_cleared=1` 标签用于让旧容器自动重建，构建结束后立即销毁容器；
 - 沙箱命令每条输出流（stdout / stderr）在宿主机侧最多保留 / 转发 64K 字符，预览构建输出最多保留末尾 256KB，超限后继续排空管道并附加截断提示；预览构建内 `npm install` 固定 `--loglevel=error --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=2000 --fetch-timeout=20000` 避免网络不可用时长挂起，构建超时时会尽量回收已产生的部分输出并写入错误信息；同一批会话文件中若文件路径同时是目录前缀（如 `.tmp` 与 `.tmp/x`），写入挂载目录与预览工程时跳过冲突文件；非流式模型收集的总超时覆盖发起请求与读完整个流（120 秒）；
 - 单条命令超时 `SANDBOX_TIMEOUT_MS`（默认 20 s），超时强制终止并返回退出码 `124`；
 - 终端 / 运行共用命令白名单校验（按 shell 语义拆分：`;` / `&&` / `||` / `|` / `&`（后台）与换行分段，引号与反斜杠转义内的分隔符视为参数，`2>&1` / `&>` 等重定向不拆分，支持 `VAR=value` 命令前缀；每段跳过环境变量前缀后校验首词，`env` 会递归校验其后的嵌套命令；默认 Rust 产物 `/tmp/app` 仅允许在同一条命令中紧跟 `rustc -o /tmp/app` 构建后执行，不接受其他路径直接执行；`sh`/`bash` 等 shell 解释器不在白名单内；`rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式、`$(...)` / 反引号 / 进程替换、`find -exec` / `-delete`、`sed` 的 `e` 执行命令 / `-f` 脚本文件与 `LD_PRELOAD` / `NODE_OPTIONS` / `BASH_ENV` / `RUSTC_WRAPPER` / `PYTHONPATH` / `GIT_EXTERNAL_DIFF` 等危险环境变量直接拒绝并返回 400；`POST /run`、`POST /terminal` 与 `run_command` 工具共用这套规则）；白名单为「首词过滤 + 黑名单 + 替换 / 嵌套拦截 + 容器隔离（默认 `--network none`，可选默认网络 / `--pids-limit` / 资源限制）」的多层防护，单用户演示期可接受，多人共享环境建议改为命令模板白名单；
@@ -332,7 +340,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 ## 数据表
 
-见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`、`0007_message_segments.sql`、`0008_message_seq_unique.sql`、`0009_file_versions.sql`：
+见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`、`0007_message_segments.sql`、`0008_message_seq_unique.sql`、`0009_file_versions.sql`、`0010_indexes.sql`：
 `projects`、`sessions`、`messages`（含 `kind`、`task_ref`、`run_ref`、`question`、`assignment`、`tools`、`parent_ref`）、`tasks`、`file_artifacts`（含 `agent_id`、`status`：streaming / done）、`file_versions`（文件版本快照：版本号、正文、来源、摘要）、`process_steps`、`run_records`（沙箱运行记录）；`messages.segments` 存储思考 / 消息 / 工具的有序过程分段（JSON）。
 外键均为 `ON DELETE CASCADE`（文件到任务、运行记录到文件为 `SET NULL`），删除项目/会话会级联清理子表并回收容器。
 
@@ -342,11 +350,11 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 ## 说明与边界
 
-- 初版没有用户体系与鉴权：所有项目/会话属于单一工作空间；上生产前请按需增加鉴权与按用户隔离。
+- 可选单令牌访问控制（`API_TOKEN` + `RATE_LIMIT_PER_MINUTE`，默认关闭）：所有项目/会话仍属于单一工作空间，无多用户体系与项目级权限；公网部署请开启令牌或前置反向代理鉴权，并注意预览 iframe 静态资源按高熵会话 id 公开读取的例外。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
-- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（236 项）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）已实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载与沙箱网络开关逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖。
+- 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（本轮集成后 276 项；CI 固定 Rust 1.95.0）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）已实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载与沙箱网络开关逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖。
 - 真实模型模式首轮固定生成 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），首轮生成阶段不调用会话工具；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；追问子 Agent 分派上限 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
 - `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；沙箱运行时不可用时工具命令回退模拟执行。
 - 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。
-- 沙箱是单会话单容器、命令级白名单的轻量实现：不提供交互式 PTY（终端是一次命令一次 SSE 流）、不做镜像预热与并发排队，生产使用前请按需加固（如 rootless 运行时、只读挂载、更严格的 seccomp 与配额）。
+- 沙箱是单会话单容器、命令级白名单的轻量实现：已支持只读根文件系统、`tmpfs`、能力裁剪、资源限制与工作区磁盘保护，但仍不提供交互式 PTY（终端是一次命令一次 SSE 流）、不做镜像预热与并发排队；生产使用前请按需进一步加固（如 rootless 运行时、更严格的 seccomp、磁盘级配额；预览构建路径暂未纳入 `SANDBOX_DISK_LIMIT_MB` 检查）。

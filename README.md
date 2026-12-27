@@ -101,9 +101,11 @@ cargo run                 # 首次会拉取依赖并编译
 
 - 默认监听 `http://127.0.0.1:8080`；健康检查：`curl http://127.0.0.1:8080/api/health`（返回 `llm_mode: "mock" | "llm"`、`sandbox_runtime` 等）。
 - **直接托管前端**：前端执行 `pnpm run build` 后，若 `../app/frontend/dist/index.html` 存在，后端会自动托管前端构建产物：`GET /` 返回页面、前端路由回退 `index.html`、`/api/*` 保持 REST / SSE，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可指定其他目录（默认 `../app/frontend/dist`，从仓库根目录启动时也兼容 `app/frontend/dist`）；找不到 `index.html` 时 `GET /` 退回服务信息 JSON。
-- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0009`）。
+- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0010`）。
 - 生产构建：`cargo build --release && ./target/release/multiagent-backend`。
 - 完整环境变量见 `rust-backend/.env.example` 与 `rust-backend/README.md`。
+
+**启用访问控制（可选）**：在 `.env` 设置 `API_TOKEN=<长随机令牌>` 后，除 `GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检以及预览 iframe 的只读静态资源 `GET /api/sessions/{id}/preview/...` 外，所有 `/api/*` 请求必须携带 `Authorization: Bearer <token>`（未设置时保持本地演示无需令牌）；前端可在「连接设置」中保存同一令牌，自动注入请求头。`RATE_LIMIT_PER_MINUTE`（默认 `0` 关闭）可开启按客户端 IP 的固定窗口限流，超限返回 429。
 
 **接入真实大模型**：在 `rust-backend/.env` 中设置（`rust-backend/.env` 已被 git 忽略，不要把 API Key 提交或写入仓库）：
 
@@ -114,7 +116,7 @@ LLM_BASE_URL=https://api.openai.com/v1   # 不带 /chat/completions 后缀
 LLM_MODEL=gpt-4o-mini
 ```
 
-**启用容器沙箱**：安装 podman / docker 并拉取镜像（`podman pull rust:1-bookworm node:24-bookworm`，或 `docker pull` 对应镜像），`.env` 保持 `SANDBOX_ENABLED=true`、`SANDBOX_RUNTIME=auto` 即可；前端需求会话使用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），其余使用 `SANDBOX_IMAGE`（默认 `rust:1-bookworm`）；沙箱默认 `--network none` 禁止网络，需要联网（如访问外部 API）时在 `.env` 设置 `SANDBOX_NETWORK_ENABLED=true`（使用运行时默认网络，仍不发布入站端口）；应用预览的 React 构建会自动为会话容器启用默认网络以执行 `npm install`（随后普通运行 / 终端会按全局配置自动重建为 `--network none`）；`SANDBOX_ENABLED=false` 或运行时不可用时自动回退模拟运行。
+**启用容器沙箱**：安装 podman / docker 并拉取镜像（`podman pull rust:1-bookworm node:24-bookworm`，或 `docker pull` 对应镜像），`.env` 保持 `SANDBOX_ENABLED=true`、`SANDBOX_RUNTIME=auto` 即可；前端需求会话使用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），其余使用 `SANDBOX_IMAGE`（默认 `rust:1-bookworm`）；沙箱默认 `--network none` 禁止网络，需要联网（如访问外部 API）时在 `.env` 设置 `SANDBOX_NETWORK_ENABLED=true`（使用运行时默认网络，仍不发布入站端口）；应用预览的 React 构建会自动为会话容器启用默认网络以执行 `npm install`（随后普通运行 / 终端会按全局配置自动重建为 `--network none`）；`SANDBOX_ENABLED=false` 或运行时不可用时自动回退模拟运行。容器默认以只读根文件系统 + `tmpfs /tmp` 运行（`SANDBOX_READ_ONLY_ROOT=true`、`SANDBOX_TMPFS_SIZE=64m`），并按 `SANDBOX_DISK_LIMIT_MB`（默认 512，0 关闭）在真实运行时执行命令前限制会话工作区体积；`SANDBOX_PREVIEW_NETWORK` 可指定预览容器使用的专用网络（留空为运行时默认网络，设为 `none` 可禁用预览联网），`SANDBOX_NPM_IGNORE_SCRIPTS=true` 可为 `npm install` 追加 `--ignore-scripts`（部分依赖原生二进制安装可能受影响）。只读根文件系统与专用网络需在真实 podman/docker 环境进一步验证。
 
 ### 2. 启动前端
 
@@ -127,7 +129,7 @@ pnpm run dev          # 默认 http://127.0.0.1:3000
 - **单服务模式（后端托管前端）**：`pnpm run build` 产出 `dist/`，启动后端后直接访问 `http://127.0.0.1:8080/`，不需要另行启动 Vite；后端会自动托管 `dist/` 并下发同源 AG-UI 端点。
 - **前后端分离开发**：`pnpm run dev` 默认走 Vite 开发服务器；未配置端点时使用内置演示脚本与本地 mock AG-UI 事件流，数据保存在浏览器 `localStorage`。
 - 其他脚本：`pnpm run build`（生产构建到 `dist/`）、`pnpm run preview`（本地预览）、`pnpm run lint`、`pnpm run typecheck`、`pnpm run test`、`pnpm run test:e2e`。
-- 前端端口相关环境变量：`VITE_PORT`（开发服务器端口，默认 `3000`）、`VITE_HOST`（开发服务器监听地址，默认 `127.0.0.1`；需要局域网 / 容器访问时设为 `0.0.0.0`）、`BACKEND_PORT`（Vite `/api` 代理目标端口，默认 `8080`，与后端默认端口一致）。
+- 前端端口相关环境变量：`VITE_PORT`（开发服务器端口，默认 `3000`）、`VITE_HOST`（开发服务器监听地址，默认 `127.0.0.1`；需要局域网 / 容器访问时设为 `0.0.0.0`）、`BACKEND_PORT`（Vite `/api` 代理目标端口，默认 `8080`，与后端默认端口一致）、`VITE_USE_POLLING=1`（按需开启开发文件监听 polling，默认关闭）。
 
 ### 3. 连接前后端
 
@@ -203,7 +205,7 @@ sudo env PATH="$PATH" VITE_HOST=0.0.0.0 VITE_PORT=80 BACKEND_PORT=8080 pnpm dev
 
 此时后端 `.env` 需显式设置 `AGUI_ENDPOINT=http://<浏览器访问地址>/api/ag-ui`（如 `http://localhost/api/ag-ui` 或 `http://192.168.1.10/api/ag-ui`），Vite 通过 `VITE_HOST=0.0.0.0` 监听 `0.0.0.0:80` 并把 `/api` 代理到 `127.0.0.1:8080`。
 
-> 说明：要让其它机器直接访问后端 `8080`，将 `.env` 的 `HOST` 改为 `0.0.0.0` 并按需配置 `CORS_ORIGIN`（默认留空仅同源；`*` 仅限本地开发）；当前无鉴权，公网暴露前请加访问控制，预览 iframe 虽已按 CSP sandbox 隔离仍建议仅在可信环境运行模型生成代码。前端若部署在独立静态托管平台，构建时设置 `VITE_AGUI_ENDPOINT=https://<后端公网地址>/api/ag-ui`，并把该静态站点来源加入 `CORS_ORIGIN`。
+> 说明：要让其它机器直接访问后端 `8080`，将 `.env` 的 `HOST` 改为 `0.0.0.0` 并按需配置 `CORS_ORIGIN`（默认留空仅同源；`*` 仅限本地开发）；默认关闭鉴权，公网暴露前请设置 `API_TOKEN`（并可开启 `RATE_LIMIT_PER_MINUTE`）或在前置反向代理加访问控制。预览 iframe 静态资源在开启 `API_TOKEN` 后仍按高熵会话 id 公开读取（iframe 导航无法附带 Authorization 头；内容经 CSP sandbox 隔离），对预览内容有保密要求时请通过反代保护或关闭预览；仍建议仅在可信环境运行模型生成代码。前端若部署在独立静态托管平台，构建时设置 `VITE_AGUI_ENDPOINT=https://<后端公网地址>/api/ag-ui`，并把该静态站点来源加入 `CORS_ORIGIN`。
 
 ## 测试与验证
 
@@ -231,8 +233,8 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 
 **当前验证状态（2026-12-27）**
 
-- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **236 项全部通过**（142 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 7 + `rest_api` 16 + `sandbox_api` 9 + `static_frontend` 3 = 236 项），Rust 1.95.0 MSRV `cargo +1.95.0 check --locked --all-targets` 通过；CI 固定 Rust 1.95.0；真实容器分支（Podman + `rust:1-bookworm`）实机通过；后端直接托管 `dist/` 已实测（根路径 / SPA 回退 / 静态资源 / 未知 API JSON 404 / 同源 AG-UI 端点推导）；应用预览路线 A 实机通过（Podman + Node 镜像内 `npm install && vite build`，单组件模板与完整多文件 Vite 项目均可构建（类型检查失败时回退 `vite build`），构建产物同源托管；会话级 npm 缓存 + 保留 `node_modules` 后同会话二次预览约十余秒（含临时联网容器重建，构建本身约 1~2 秒；预览构建结束后立即销毁容器）；历史实测中真实模型按 2048 提示词生成并在浏览器 e2e 中交互验证通过，早于本次 `AskUserQuestion` 流程改造）；前端需求会话选择 Node 镜像与沙箱网络开关已由单元 / 集成测试覆盖；Agent 独立历史、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `agent_history` / `follow_up_dispatch` / `ask_user` / `llm_artifacts` 集成测试覆盖（真实模型 `AskUserQuestion` / `dispatch_agent` 本轮由 FakeLlm 测试覆盖）。
-- 前端：`lint`（覆盖 `src` / `tests` / 配置文件的 ESLint）、`typecheck`（含 `tests` 与配置文件）、`build` 通过；Vitest 单元 + 集成 **26 个文件 316 项全部通过**；Playwright 默认 mock 用例 **6/6** 通过（`tests/e2e/app.spec.ts`，本地演示引擎；真实后端用例在默认套件中跳过）；真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`）本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、完整多文件 Vite 项目与静态预览隔离（opaque origin、模块脚本、localStorage 兜底、父页面隔离）三个 fixture 通过，真实模型用例因未启用真实模型跳过（该用例已按按需 `AskUserQuestion` 流程改写，不再假设固定模板卡片；历史真实模型运行早于本次流程改造）。
+- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **276 项全部通过**（169 单元 + 集成 107 项：`agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4 = 107 项），Rust 1.95.0 MSRV `cargo +1.95.0 check --locked --all-targets` 通过；CI 固定 Rust 1.95.0；本轮新增后端加固（流式写文件取消与节流、`/api/health/live` + 健康检查缓存、SQLite `busy_timeout`/`synchronous`、可选 `API_TOKEN` 鉴权与限流、只读容器/磁盘保护/预览网络配置）均通过单元与集成测试；真实容器分支已在本机 Podman 6.2.0 + `rust:1-bookworm` 复跑通过（`ATOMS_REAL_CONTAINER_TESTS=1` 1 项通过，验证新只读根文件系统下 `.py` 运行）；真实后端预览 e2e 复跑 **3 passed + 1 skipped**（两个 Vite 构建 fixture 与静态隔离 fixture 通过，真实模型用例因未设置 `LLM_API_KEY` 跳过；本次使用本地已有 `node:24-slim`，本机 Podman VM 代理配置导致默认 `node:24-bookworm` 无法拉取）。
+- 前端：`lint`（覆盖 `src` / `tests` / 配置文件的 ESLint）、`typecheck`（含 `tests` 与配置文件）、`build` 通过；Vitest 单元 + 集成 **34 个文件 383 项全部通过**（新增 Markdown raw HTML/危险链接加固、访问令牌设置与注入测试）；Playwright 默认 mock 用例本轮复跑 **6/6**（`tests/e2e/app.spec.ts`，本地演示引擎）；真实后端 Node / 预览 e2e 本轮复跑 **3 passed + 1 skipped**（见上）。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 历史实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）为流程改造前实测；交互式 `AskUserQuestion` 与追问 `dispatch_agent` 分派在本轮由 FakeLlm 集成测试覆盖，真实模型端到端复跑待启用 `LLM_API_KEY` 后补测。
 
 更详细的测试覆盖与验收步骤见 [docs/FEATURES.md](docs/FEATURES.md) 与 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。

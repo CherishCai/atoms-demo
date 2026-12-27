@@ -144,6 +144,16 @@ jobs:
             exit 1
           fi
 
+  docker:
+    name: Docker image build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build runtime image
+        run: docker build -t atoms-demo:ci .
+
   audit:
     name: Security audit (dependencies)
     runs-on: ubuntu-latest

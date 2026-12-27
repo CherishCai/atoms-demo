@@ -12,9 +12,19 @@
 | HTTP | code | 含义 |
 |------|------|------|
 | 400 | `bad_request` | 参数缺失或取值非法 |
+| 401 | `unauthorized` | 已启用 `API_TOKEN` 但缺少或无效的访问令牌 |
 | 404 | `not_found` | 资源不存在 |
 | 409 | `conflict` | 会话正在运行中，不能重复发起 |
+| 429 | `rate_limited` | 超过 `RATE_LIMIT_PER_MINUTE` 限流阈值 |
 | 500 | `internal_error` | 数据库等内部错误 |
+
+**访问控制（可选）**：设置 `API_TOKEN` 后，除以下公开端点外，所有 `/api/*` 请求必须携带 `Authorization: Bearer <token>`（常量时间比较）：
+
+- `GET` / `HEAD` `/api/health`、`/api/health/live`、`/api/config`；
+- `OPTIONS` 跨域预检；
+- `GET` / `HEAD` `/api/sessions/{id}/preview/` 与 `/api/sessions/{id}/preview/{*path}`（预览 iframe 只读静态资源；iframe 导航无法附加 Authorization 头，内容经 CSP sandbox 隔离并按高熵会话 id 作为能力凭证；预览状态 `GET /api/sessions/{id}/preview` 与 `POST` / `DELETE` 仍需令牌）。
+
+`RATE_LIMIT_PER_MINUTE>0` 时按客户端 IP 做 60 秒固定窗口限流（优先 `ConnectInfo`，否则合法 `X-Forwarded-For` 首个 IP），除 `OPTIONS` 预检外所有 `/api/*` 请求（含健康检查与公开预览静态资源）均计入窗口，最多跟踪 4096 个客户端键。前端可在「连接设置」保存同名 `API_TOKEN` 并自动注入请求头。
 
 > 路径参数说明：服务基于 **axum 0.8**，路由路径参数使用 `{id}` 语法（axum 0.8 起不再支持 `:id`）。下文表格统一写作 `/api/projects/{id}` 等形式。
 
@@ -110,7 +120,8 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/` | 后端托管前端时返回 `dist/index.html`（SPA 路由同样回退到页面）；未找到前端产物时返回服务信息 JSON（`service` / `version` / `api_base`） |
-| GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true,"sandbox_network_enabled":false}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`） |
+| GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true,"sandbox_network_enabled":false}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`）；`PRAGMA quick_check` 结果缓存 30 秒，连接池关闭时立即返回 503 `degraded` |
+| GET | `/api/health/live` | 轻量存活探针：不访问数据库，返回 `{"status":"ok"}` |
 | GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
 | GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`。`AGUI_ENDPOINT` 优先取环境变量显式配置；留空且后端托管前端时按请求 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`；留空且未托管前端时为 `""`（前端使用本地 mock 数据源） |
 
@@ -209,7 +220,7 @@
 - **目标文件**：`file_id` 省略时取会话下第一个 `language=rust` 的产物，否则取最后一个产物；会话没有产物返回 `400`，`file_id` 不存在返回 `404`。
 - **默认命令**：`command` 省略时按文件类型推导，命令使用产物在容器 `/workspace` 下的完整相对路径（与写入路径一致，例如 `docs/调研报告.md`、`scripts/sales_stats.py`）——`.py` → `python3 '<path>'`；`.js` / `.mjs` / `.cjs` → `node '<path>'`；`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`。命令超过 400 字符返回 `400`。
 - **默认镜像与执行方式**：`SANDBOX_IMAGE` 默认 `rust:1-bookworm`（官方 Rust 镜像，自带 `python3`、`rustc`、`cargo`）；会话首条用户消息命中前端关键词（`前端 / react / vue / 页面 / 界面 / 组件 / node / javascript / typescript / html / css` 等）时改选 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），Node 镜像不可用时回退默认镜像；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH。
-- **容器隔离**：每个会话一个容器（`atoms-sbx-<session_id 字母数字>`），把会话全部文本产物按原始相对路径（保留中文与空格文件名，剔除 `..` 等路径穿越）写入宿主机目录（`SANDBOX_WORKDIR/<session_id>`）并挂载到容器 `/workspace`，以 `--memory`、`--cpus`、`--pids-limit 256` 运行 `sleep infinity`；默认加 `--network none` 禁网，`SANDBOX_NETWORK_ENABLED=true` 时改用运行时默认网络（可出站请求、不发布入站端口）；容器带 `atoms.image` / `atoms.network` 标签，镜像或网络模式变化时自动重建，不存在或已停止时自动创建。
+- **容器隔离**：每个会话一个容器（`atoms-sbx-<session_id 字母数字>`），把会话全部文本产物按原始相对路径（保留中文与空格文件名，剔除 `..` 等路径穿越）写入宿主机目录（`SANDBOX_WORKDIR/<session_id>`）并挂载到容器 `/workspace`，以 `--memory`、`--cpus`、`--pids-limit 256`、`--cap-drop=ALL`（仅保留 `DAC_OVERRIDE` / `FOWNER`）、`--security-opt=no-new-privileges` 运行 `sleep infinity`；默认 `SANDBOX_READ_ONLY_ROOT=true` 时追加 `--read-only`、`--tmpfs /tmp:rw,size=<SANDBOX_TMPFS_SIZE>,mode=1777`、`HOME=/tmp`、`CARGO_HOME=/tmp/cargo`；默认加 `--network none` 禁网，`SANDBOX_NETWORK_ENABLED=true` 时改用运行时默认网络（可出站请求、不发布入站端口），配置 `SANDBOX_PREVIEW_NETWORK` 时使用指定网络；真实运行时命令执行前按 `SANDBOX_DISK_LIMIT_MB` 检查工作区体积；容器带 `atoms.hardened` / `atoms.image` / `atoms.network` / `atoms.npm_cache` / `atoms.proxy_cleared` / `atoms.workdir` 标签，配置变化时自动重建，不存在或已停止时自动创建。
 - **运行时回退**：`SANDBOX_RUNTIME=auto` 优先 `podman`、回退 `docker`；都不可用或容器启动失败（例如镜像未拉取）时不报错中断，而是回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧保持一致。
 - **终端 / 运行校验**：命令不能为空、最多 400 字符；`/run`、`/terminal` 与 `run_command` 工具共用 `validate_terminal_command`。按 shell 语义解析组合命令（`;` / `&&` / `||` / `|` / `&` 后台 / 换行分段，引号与反斜杠转义内的分隔符属于参数，`2>&1` / `&>` 重定向不拆分，支持 `VAR=value` 前缀），每段首词需在允许列表内（`ls/cat/pwd/echo/whoami/id/uname/head/tail/wc/grep/sed/find/env/date/tree/file/stat/df/du/free/ps/which/rustc/cargo/node/npm/pnpm/npx/python/python3/go/sqlite3/git/jq/diff/cmp/sort/uniq/cut/tr/tee/nl/seq/basename/dirname/realpath/readlink/printf/touch/mkdir/patch/gcc/g++/clang/javac/java/true/false`，**不含 `sh`/`bash` 等 shell 解释器、`cp`/`mv` 与 `make`**）；`env` 会递归校验嵌套命令，默认 Rust 产物 `/tmp/app` 仅允许在同一条命令中紧跟 `rustc -o /tmp/app` 构建后执行，不接受其他相对 / 绝对可执行路径；包含 `rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式、`$(...)` / 反引号 / 进程替换、`find -exec` / `-delete`、`sed` 的 `e` 执行命令 / `-f` 脚本文件或 `LD_PRELOAD` / `NODE_OPTIONS` / `BASH_ENV` / `RUSTC_WRAPPER` / `PYTHONPATH` / `GIT_EXTERNAL_DIFF` 等危险环境变量直接返回 `400 {"error":{"code":"bad_request","message":"..."}}`。白名单是「首词级过滤 + 危险模式黑名单 + 替换 / 嵌套拦截 + 容器隔离（默认 `--network none`，可选 `SANDBOX_NETWORK_ENABLED=true` 使用默认网络；`--pids-limit`/`--memory`/`--cpus`）」的多层防护，单用户演示期可接受；面向多人共享环境时应改为命令模板白名单。
 - **超时**：单条命令超过 `SANDBOX_TIMEOUT_MS`（默认 20000 ms）会被终止（`kill` 后再 `wait` 回收子进程），输出追加超时说明，退出码 `124`。
@@ -232,7 +243,7 @@
 - **完整前端项目构建**：把会话文件按相对路径复制到 `<SANDBOX_WORKDIR>/<session>/.preview/app`（若同时存在 `.tmp` 文件与 `.tmp/*` 子路径，跳过冲突文件），在 `package.json` 所在目录执行 `npm install`（`--no-audit --no-fund --prefer-offline --loglevel=error --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=2000 --fetch-timeout=20000`）与 `npm run build`；若 `npm run build` 失败（如生成项目把测试文件纳入 `tsc --noEmit`）且检测到 Vite 依赖 / `vite.config.*`，自动回退执行 `./node_modules/.bin/vite build`（跳过类型检查），两次日志均保留；构建后检查 `dist` / `build` / `out` 下的 `index.html`，并将输出目录（相对 `.preview/`）记录到 `PreviewStatus.out_dir`。
 - **React 模板构建**：内置 Vite 5 + React 18 模板（`package.json`、`vite.config.ts` 使用 `base: './'` 与 `outDir: 'dist'`、`index.html`、`src/main.tsx`、`src/index.css`、`src/App.tsx` 壳），组件写入 `src/GeneratedApp.tsx`（无 `export default` 时自动识别 PascalCase 组件并补默认导出，缺失的相对 CSS 导入补空文件）。工程写入宿主机 `<SANDBOX_WORKDIR>/<session>/.preview/app`，在会话容器内执行 `cd /workspace/.preview/app && npm install`（同上参数）`&& npm run build`，产物为 `.preview/app/dist`。
 - **会话级 npm 缓存**：宿主机 `SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`，相对路径按后端工作目录解析为绝对路径）按会话创建 `<根目录>/<session_id>`，以 `-v <dir>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到沙箱容器；配合 `--prefer-offline` 加速同会话重建并避免跨会话污染；留空禁用缓存挂载。缓存路径记入容器标签 `atoms.npm_cache`，配置变化时容器自动重建。
-- **预览场景网络**：React 构建会通过 `ensure_preview_container` 强制使用运行时默认网络（`atoms.network=default`，容器带 `--network` 默认网络）以便 `npm install` 拉取依赖，不受全局 `SANDBOX_NETWORK_ENABLED=false` 限制；容器创建时显式传入 `--env HTTP_PROXY= --env HTTPS_PROXY= --env ALL_PROXY=`（及小写）清空 Podman / 系统注入的代理变量，并以 `atoms.proxy_cleared=1` 标签让未清代理的旧容器自动重建；后续普通运行 / 终端再次使用该容器时若与全局网络配置不一致会自动重建回 `--network none`。构建超时 240 秒，`kill_on_drop` 回收子进程，日志保留末尾 6000 字符；超时错误会附带已产生的部分构建输出，构建结果写入后端日志（失败为 warn）。
+- **预览场景网络**：React 构建会通过 `ensure_preview_container` 启用网络以便 `npm install` 拉取依赖，不受全局 `SANDBOX_NETWORK_ENABLED=false` 限制；`SANDBOX_PREVIEW_NETWORK` 留空时使用运行时默认网络（容器标签 `atoms.network=default`），设置后使用指定 `--network` 值（如 `none` 或预创建的专用网络名，标签 `net:<name>`）；`SANDBOX_NPM_IGNORE_SCRIPTS=true` 会为 `npm install` 追加 `--ignore-scripts`；容器创建时显式传入 `--env HTTP_PROXY= --env HTTPS_PROXY= --env ALL_PROXY=`（及小写）清空 Podman / 系统注入的代理变量，并以 `atoms.proxy_cleared=1` 标签让未清代理的旧容器自动重建；后续普通运行 / 终端再次使用该容器时若与全局网络配置不一致会自动重建回 `--network none`。构建超时 240 秒，`kill_on_drop` 回收子进程，日志保留末尾 6000 字符；超时错误会附带已产生的部分构建输出，构建结果写入后端日志（失败为 warn）。
 - **静态 HTML 预览**：会话文件复制到 `<session>/.preview/static`（保留相对路径并剔除路径穿越），不依赖容器，模拟运行时也可用。
 - **缓存与状态**：重新构建会清理 `static/`、`app/dist`、`app/src` 与模板文件，但保留 `app/node_modules` 复用 npm 缓存（实测首次约 86~96 秒，二次含容器重建约 13 秒、构建本身约 1~2 秒）；最终状态写入 `.preview/preview.json`，服务重启后 `GET` 回退读取磁盘状态（`building` 降级为 `idle`，产物缺失时 `ready` 降级为 `failed`）。
 - **模拟运行时**：检测到 React 组件但运行时为 `simulated` 时返回 `failed`，错误说明无法执行 `npm install / vite build` 并提示启用 Podman / Docker 或提供静态 HTML 产物。
