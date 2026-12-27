@@ -1173,6 +1173,17 @@ async fn start_preview(
             guard.armed = false;
             return;
         }
+        if status.status == "failed" {
+            let error = status.error.as_deref().unwrap_or("未知错误");
+            let summary: String = error.chars().take(500).collect();
+            tracing::warn!("会话 {session_id} 预览构建失败：{summary}");
+        } else {
+            tracing::info!(
+                "会话 {session_id} 预览构建完成：kind={} entry={}",
+                status.kind,
+                status.entry.as_deref().unwrap_or("")
+            );
+        }
         if let Ok(mut map) = previews.lock() {
             map.insert(session_id.clone(), status);
             guard.armed = false;

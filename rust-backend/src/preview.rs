@@ -21,6 +21,8 @@ use crate::sandbox::{self, Runtime};
 pub const META_FILE: &str = "preview.json";
 /// `npm install && npm run build` 的最长等待时间。
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(240);
+/// 预览构建内 `npm install` 的公共参数：限制重试次数与单次请求超时，避免网络不可用时长时间挂起。
+const NPM_INSTALL_FLAGS: &str = "--no-audit --no-fund --prefer-offline --loglevel=error --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=2000 --fetch-timeout=20000";
 const LOG_TAIL_CHARS: usize = 6000;
 
 /// 预览状态：`status` 为 `idle | building | ready | failed`，`kind` 为 `react | static | ""`。
@@ -624,9 +626,34 @@ async fn run_in_container(
         Err(_) => {
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            // 尽量回收已产生的输出再取消读取任务，让超时错误带上可诊断日志。
+            let stdout = tokio::time::timeout(Duration::from_secs(2), &mut out_task)
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .map(|(bytes, _)| String::from_utf8_lossy(&bytes).to_string())
+                .unwrap_or_default();
+            let stderr = tokio::time::timeout(Duration::from_secs(2), &mut err_task)
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .map(|(bytes, _)| String::from_utf8_lossy(&bytes).to_string())
+                .unwrap_or_default();
             out_abort.abort();
             err_abort.abort();
-            Err(format!("预览构建超时（{} 秒）", timeout.as_secs()))
+            let message = format!("预览构建超时（{} 秒）", timeout.as_secs());
+            let mut log = stdout;
+            if !stderr.trim().is_empty() {
+                if !log.is_empty() && !log.ends_with('\n') {
+                    log.push('\n');
+                }
+                log.push_str(&stderr);
+            }
+            if log.trim().is_empty() {
+                Err(message)
+            } else {
+                Err(format!("{message}\n{}", truncate_log(&log)))
+            }
         }
     }
 }
@@ -654,9 +681,16 @@ fn write_project_files(
 ) -> Result<(), String> {
     let base = session_root(config, session_id);
     let app_dir = react_app_dir(config, session_id);
-    for (path, content) in files {
-        let rel = sandbox::sandbox_rel_path(path);
-        safe_fs::write_file_under(&base, &app_dir, &rel, content.as_bytes())?;
+    let normalized: Vec<String> = files
+        .iter()
+        .map(|(path, _)| sandbox::sandbox_rel_path(path))
+        .collect();
+    for ((_, content), rel) in files.iter().zip(normalized.iter()) {
+        if sandbox::has_child_conflict(rel, &normalized) {
+            tracing::warn!("会话 {session_id} 预览文件路径与目录冲突，跳过文件：{rel}");
+            continue;
+        }
+        safe_fs::write_file_under(&base, &app_dir, rel, content.as_bytes())?;
     }
     Ok(())
 }
@@ -762,10 +796,19 @@ pub async fn build_preview(
         PreviewPlan::Static { entry } => {
             let base = session_root(config, session_id);
             let dir = static_dir(config, session_id);
+            let normalized: Vec<String> = files
+                .iter()
+                .map(|(path, _)| sandbox::sandbox_rel_path(path))
+                .collect();
             let result = (|| -> Result<String, String> {
-                for (path, content) in files {
-                    let rel = sandbox::sandbox_rel_path(path);
-                    safe_fs::write_file_under(&base, &dir, &rel, content.as_bytes())?;
+                for ((_, content), rel) in files.iter().zip(normalized.iter()) {
+                    if sandbox::has_child_conflict(rel, &normalized) {
+                        tracing::warn!(
+                            "会话 {session_id} 静态预览文件路径与目录冲突，跳过文件：{rel}"
+                        );
+                        continue;
+                    }
+                    safe_fs::write_file_under(&base, &dir, rel, content.as_bytes())?;
                 }
                 if !is_regular_file(&dir.join(&entry)) {
                     return Err(format!("入口文件不存在：{entry}"));
@@ -816,7 +859,7 @@ pub async fn build_preview(
                 format!("/workspace/.preview/app/{root}")
             };
             let command = format!(
-                "cd {} && npm install --no-audit --no-fund --prefer-offline && npm run build",
+                "cd {} && npm install {NPM_INSTALL_FLAGS} && npm run build",
                 shell_quote(&container_dir)
             );
             let (mut log, mut exit_code) = match build_in_preview_container(
@@ -915,9 +958,11 @@ pub async fn build_preview(
                 );
             }
             // 容器内 NPM_CONFIG_CACHE 指向会话级缓存挂载 /npm-cache；prefer-offline 优先命中缓存，减少重复下载。
-            let command = "cd '/workspace/.preview/app' && npm install --no-audit --no-fund --prefer-offline && npm run build";
+            let command = format!(
+                "cd '/workspace/.preview/app' && npm install {NPM_INSTALL_FLAGS} && npm run build"
+            );
             let (log, exit_code) = match build_in_preview_container(
-                config, runtime, session_id, files, image, command,
+                config, runtime, session_id, files, image, &command,
             )
             .await
             {
@@ -1230,6 +1275,59 @@ mod tests {
             .iter()
             .map(|(p, c)| ((*p).to_string(), (*c).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn write_project_files_skips_file_that_conflicts_with_child_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "atoms-preview-conflict-{}",
+            crate::repo::new_id("t")
+        ));
+        let config = Config::from_lookup(|key| {
+            (key == "SANDBOX_WORKDIR").then(|| dir.to_string_lossy().into_owned())
+        });
+        let files = pairs(&[
+            (".tmp", "430"),
+            (".tmp/ssr-entry.tsx", "export {};"),
+            (
+                "src/App.tsx",
+                "export default function App() { return <div/>; }",
+            ),
+            ("package.json", r#"{"scripts":{"build":"vite build"}}"#),
+        ]);
+        write_project_files(&config, "ses_conflict", &files).expect("write project files");
+        let app_dir = react_app_dir(&config, "ses_conflict");
+        assert!(app_dir.join(".tmp/ssr-entry.tsx").is_file());
+        assert!(app_dir.join("src/App.tsx").is_file());
+        assert!(app_dir.join("package.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn static_preview_skips_file_that_conflicts_with_child_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "atoms-preview-static-conflict-{}",
+            crate::repo::new_id("t")
+        ));
+        let config = Config::from_lookup(|key| {
+            (key == "SANDBOX_WORKDIR").then(|| dir.to_string_lossy().into_owned())
+        });
+        let files = pairs(&[(".tmp", "430"), (".tmp/page.html", "<h1>static ok</h1>")]);
+        let status = build_preview(
+            &config,
+            sandbox::Runtime::Simulated,
+            "ses_static_conflict",
+            &files,
+            "rust:1-bookworm",
+        )
+        .await;
+        assert_eq!(status.status, "ready", "{:?}", status.error);
+        assert!(
+            static_dir(&config, "ses_static_conflict")
+                .join(".tmp/page.html")
+                .is_file()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

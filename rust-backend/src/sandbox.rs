@@ -728,6 +728,33 @@ fn network_mode_label(config: &Config) -> &'static str {
     }
 }
 
+/// 同一批会话文件中，若某个文件路径同时是另一路径的目录前缀（如 `.tmp` 与 `.tmp/x`），
+/// 文件系统无法同时容纳二者；写入 / 挂载时跳过这个冲突文件路径，保留更深层文件。
+pub fn has_child_conflict(rel: &str, normalized_paths: &[String]) -> bool {
+    normalized_paths.iter().any(|other| {
+        other.len() > rel.len()
+            && other.starts_with(rel)
+            && other.as_bytes().get(rel.len()) == Some(&b'/')
+    })
+}
+
+/// 预览容器需要临时联网拉取 npm 依赖；显式清空 Podman / 系统注入的代理变量，
+/// 避免失效代理导致 `npm install` 长时间重试直至 240 秒超时。
+const PREVIEW_CLEAR_PROXY_ARGS: &[&str] = &[
+    "--env",
+    "HTTP_PROXY=",
+    "--env",
+    "HTTPS_PROXY=",
+    "--env",
+    "ALL_PROXY=",
+    "--env",
+    "http_proxy=",
+    "--env",
+    "https_proxy=",
+    "--env",
+    "all_proxy=",
+];
+
 async fn container_label(bin: &str, name: &str, label: &str) -> String {
     let format = format!(r#"{{{{index .Config.Labels "{label}"}}}}"#);
     Command::new(bin)
@@ -852,17 +879,25 @@ async fn ensure_container_with_image(
     std::fs::create_dir_all(&host_root).map_err(|e| format!("创建沙箱目录失败: {e}"))?;
     // 把会话产物写入宿主机挂载目录（保留原始相对路径与中文文件名，避免不同目录下的同名文件互相覆盖）；
     // 使用安全写入拒绝通过符号链接写到宿主机其他位置。
-    for (path, content) in files {
-        let rel = sandbox_rel_path(path);
-        crate::safe_fs::write_file_under(&host_root, &host_root, &rel, content.as_bytes())
+    let normalized_paths: Vec<String> = files
+        .iter()
+        .map(|(path, _)| sandbox_rel_path(path))
+        .collect();
+    for ((_, content), rel) in files.iter().zip(normalized_paths.iter()) {
+        if has_child_conflict(rel, &normalized_paths) {
+            tracing::warn!("会话 {session_id} 文件路径与目录冲突，跳过文件：{rel}");
+            continue;
+        }
+        crate::safe_fs::write_file_under(&host_root, &host_root, rel, content.as_bytes())
             .map_err(|e| format!("写入会话产物失败: {e}"))?;
     }
-    // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存是否与当前配置一致。
+    // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存 / 预览清代理标记是否与当前配置一致。
     let network_mode = if network_enabled {
         "default"
     } else {
         network_mode_label(config)
     };
+    let proxy_cleared_label_value = if network_enabled { "1" } else { "" };
     let npm_cache_dir = host_npm_cache_dir(config, session_id);
     if let Some(dir) = npm_cache_dir.as_deref() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建共享 npm 缓存目录失败: {e}"))?;
@@ -880,18 +915,22 @@ async fn ensure_container_with_image(
         let current_image = container_label(bin, &name, "atoms.image").await;
         let current_network = container_label(bin, &name, "atoms.network").await;
         let current_cache = container_label(bin, &name, "atoms.npm_cache").await;
+        let current_proxy_cleared = container_label(bin, &name, "atoms.proxy_cleared").await;
         if current_image == image
             && current_network == network_mode
             && current_cache == cache_label_value
+            && current_proxy_cleared == proxy_cleared_label_value
         {
             return Ok(Some(name));
         }
         tracing::info!(
-            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?} / npm 缓存 {:?}，期望 {image} / {network_mode} / {:?}），重建容器",
+            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?} / npm 缓存 {:?} / 预览清代理 {:?}，期望 {image} / {network_mode} / {:?} / {:?}），重建容器",
             current_image,
             current_network,
             current_cache,
-            cache_label_value
+            current_proxy_cleared,
+            cache_label_value,
+            proxy_cleared_label_value
         );
     }
     // 清理已停止或配置不一致的同名容器后重新创建。
@@ -906,6 +945,7 @@ async fn ensure_container_with_image(
     let image_label = format!("atoms.image={image}");
     let network_label = format!("atoms.network={network_mode}");
     let cache_label = format!("atoms.npm_cache={cache_label_value}");
+    let proxy_cleared_label = format!("atoms.proxy_cleared={proxy_cleared_label_value}");
     let workdir_label_value = absolute_host_path(&config.sandbox_workdir)
         .to_string_lossy()
         .into_owned();
@@ -935,6 +975,9 @@ async fn ensure_container_with_image(
     if let Some(cache_mount) = cache_mount.as_deref() {
         args.extend(["-v", cache_mount, "--env", "NPM_CONFIG_CACHE=/npm-cache"]);
     }
+    if network_enabled {
+        args.extend_from_slice(PREVIEW_CLEAR_PROXY_ARGS);
+    }
     if network_mode == "none" {
         args.extend(["--network", "none"]);
     }
@@ -947,6 +990,8 @@ async fn ensure_container_with_image(
         network_label.as_str(),
         "--label",
         cache_label.as_str(),
+        "--label",
+        proxy_cleared_label.as_str(),
         "--label",
         workdir_label.as_str(),
         image,
@@ -1690,6 +1735,38 @@ mod tests {
             image_for_prompt(&no_node, "帮我写一个前端页面"),
             "rust:1-bookworm"
         );
+    }
+
+    #[test]
+    fn preview_container_clears_injected_proxies() {
+        for key in [
+            "HTTP_PROXY=",
+            "HTTPS_PROXY=",
+            "ALL_PROXY=",
+            "http_proxy=",
+            "https_proxy=",
+            "all_proxy=",
+        ] {
+            assert!(PREVIEW_CLEAR_PROXY_ARGS.contains(&key), "missing {key}");
+        }
+        assert!(
+            PREVIEW_CLEAR_PROXY_ARGS
+                .chunks(2)
+                .all(|pair| pair[0] == "--env" && pair[1].ends_with('='))
+        );
+    }
+
+    #[test]
+    fn has_child_conflict_detects_file_vs_directory_paths() {
+        let paths = vec![
+            ".tmp".to_string(),
+            ".tmp/ssr-entry.tsx".to_string(),
+            "src/main.tsx".to_string(),
+        ];
+        assert!(has_child_conflict(".tmp", &paths));
+        assert!(!has_child_conflict(".tmp/ssr-entry.tsx", &paths));
+        assert!(has_child_conflict("src", &paths));
+        assert!(!has_child_conflict("src/main", &paths));
     }
 
     #[test]
