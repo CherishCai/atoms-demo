@@ -23,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 与 rust-backend/rust-toolchain.toml（channel 1.95.0）保持一致。
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt, clippy
@@ -41,7 +42,7 @@ jobs:
         run: cargo test --locked
 
   frontend:
-    name: Frontend (lint / typecheck / build / test)
+    name: Frontend (lint / typecheck / build / test / e2e)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -50,9 +51,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 版本来自 app/frontend/package.json 的 packageManager 字段（pnpm@12.21.0）。
       - uses: pnpm/action-setup@v4
         with:
-          version: 12.21.0
+          package_json_file: app/frontend/package.json
 
       - uses: actions/setup-node@v4
         with:
@@ -84,16 +86,90 @@ jobs:
       - name: Install Playwright Chromium
         run: pnpm exec playwright install --with-deps chromium
 
+      # playwright.config.ts 的 webServer 会自动启动 `vite preview`（127.0.0.1:4173）。
       - name: Mock E2E
+        run: pnpm exec playwright test tests/e2e/app.spec.ts
+
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: |
+            app/frontend/test-results
+            app/frontend/playwright-report
+          if-no-files-found: ignore
+          retention-days: 7
+
+  container:
+    name: Real container sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: rust-backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-backend
+
+      # ubuntu-latest 预装 Docker，runner 用户可直接访问 docker.sock，无需 sudo/privileged。
+      - name: Pull sandbox images
         run: |
-          pnpm exec vite preview --host 127.0.0.1 --port 4173 --strictPort > /tmp/atoms-preview.log 2>&1 &
-          server_pid=$!
-          trap 'kill $server_pid 2>/dev/null || true; wait $server_pid 2>/dev/null || true' EXIT
-          for i in $(seq 1 40); do
-            if curl -sf http://127.0.0.1:4173 >/dev/null; then break; fi
-            sleep 0.5
-          done
-          if ! curl -sf http://127.0.0.1:4173 >/dev/null; then
-            echo "vite preview failed to start"; cat /tmp/atoms-preview.log; exit 1
+          docker pull rust:1-bookworm
+          docker pull node:24-bookworm
+
+      - name: Real container sandbox test
+        env:
+          ATOMS_REAL_CONTAINER_TESTS: "1"
+          SANDBOX_RUNTIME: docker
+          SANDBOX_IMAGE: rust:1-bookworm
+        run: |
+          # sandbox_api 使用 `image inspect` 探测镜像（podman / docker 均支持）；
+          # 若镜像缺失会打印 skip 并返回 0，这里显式检查防止真实用例被静默跳过。
+          set +e
+          output="$(cargo test --locked --test sandbox_api run_python_artifact_in_real_container_when_enabled -- --nocapture 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
           fi
-          E2E_BASE_URL=http://127.0.0.1:4173 pnpm exec playwright test tests/e2e/app.spec.ts
+          if printf '%s\n' "$output" | grep -q '^skip:'; then
+            echo "real container test was skipped unexpectedly" >&2
+            exit 1
+          fi
+
+  audit:
+    name: Security audit (dependencies)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: app/frontend/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+
+      # 仅报告 high 及以上漏洞；审计失败会显式使该 job 变红，便于及时处理。
+      - name: pnpm audit (high and above)
+        working-directory: app/frontend
+        run: pnpm audit --audit-level high
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: cargo audit
+        working-directory: rust-backend
+        run: cargo audit

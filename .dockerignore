@@ -1,0 +1,17 @@
+.git
+.github
+.worktrees
+.atoms
+.DS_Store
+**/node_modules
+**/dist
+**/target
+**/.env
+**/.env.*
+**/*.log
+**/.vite
+app/frontend/test-results
+app/frontend/playwright-report
+rust-backend/data
+data
+docs

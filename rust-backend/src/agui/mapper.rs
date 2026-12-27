@@ -384,10 +384,8 @@ impl AgUiMapper {
     fn on_step_update(&mut self, out: &mut Vec<Event>, step: &ProcessStep) {
         let name = format!("{}:{}", step.key, step.title);
         match step.status.as_str() {
-            "in_progress" => {
-                if self.started && self.open_steps.insert(name.clone()) {
-                    out.push(Event::step_started(name.clone()));
-                }
+            "in_progress" if self.started && self.open_steps.insert(name.clone()) => {
+                out.push(Event::step_started(name.clone()));
             }
             "done" if self.open_steps.remove(&name) => {
                 out.push(Event::step_finished(name.clone()));

@@ -655,7 +655,7 @@ async fn run_python_artifact_in_real_container_when_enabled() {
         return;
     }
     let image_ok = std::process::Command::new(runtime.as_str())
-        .args(["image", "exists", &config.sandbox_image])
+        .args(["image", "inspect", &config.sandbox_image])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
