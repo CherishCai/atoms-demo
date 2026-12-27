@@ -84,14 +84,21 @@ export function useSandboxActions({
   const runFile = useCallback(
     (file: FileArtifact, command?: string) => {
       const signal = { cancelled: false };
+      const fullCommand = command ?? defaultRunCommand(file);
       runSignalRef.current = signal;
       setRunBusy(true);
       setMobilePanel(null);
-      setDockTab('run');
+      setDockTab('terminal');
+      applyEngineEvent({
+        type: 'terminal_output',
+        session_id: sessionId,
+        stream: 'input',
+        delta: `$ ${fullCommand}\n`,
+      });
       void runArtifact({
         sessionId,
         file,
-        command,
+        command: fullCommand,
         emit: applyEngineEvent,
         onFallback: handleBackendFallback,
         onRemoteRejected: (status: number, message: string) => {

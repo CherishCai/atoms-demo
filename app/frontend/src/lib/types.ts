@@ -219,7 +219,7 @@ export interface RunRecord {
   output: string;
   exit_code?: number | null;
   container_id?: string | null;
-  /** `podman` | `docker` | `simulated` */
+  /** `podman` | `docker` | `simulated` | `rejected` */
   runtime: string;
   created_at: string;
   finished_at?: string | null;
@@ -284,7 +284,7 @@ export interface WorkspaceState {
   queued: QueuedMessage[];
   /** Code panel (file tabs + active file); `null` when closed. */
   editor?: EditorState | null;
-  /** Sandbox run records (latest runs shown in the run output panel). */
+  /** Sandbox run records (the latest run feeds the terminal run status bar and rerun). */
   runs?: RunRecord[];
   /** Terminal transcript lines (persisted so a refresh keeps the output). */
   terminal?: TerminalLine[];

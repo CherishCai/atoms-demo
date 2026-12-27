@@ -283,7 +283,7 @@ async fn run_artifact_validation_errors() {
             .contains("fil_missing")
     );
 
-    // 命令过长（> 400 字符）→ 400
+    // 命令过长（> 400 字符）→ 400（与终端校验一致）
     let long = "echo ".to_string() + &"x".repeat(401);
     let (status, _, body) = send(
         &t.app,
@@ -295,7 +295,58 @@ async fn run_artifact_validation_errors() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(parse_json(&body)["error"]["message"], "command too long");
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "命令过长（最多 400 字符）"
+    );
+
+    // 运行接口与终端共享白名单 / 黑名单校验。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({ "command": "curl http://example.com" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let msg = parse_json(&body)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(msg.contains("`curl`"), "unexpected message: {msg}");
+    assert!(msg.contains("不在白名单内"));
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({ "command": "rm -rf /" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "该命令被沙箱安全策略禁止"
+    );
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({ "command": "echo $(curl http://example.com)" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        parse_json(&body)["error"]["message"],
+        "命令包含不允许的命令替换"
+    );
 }
 
 #[tokio::test]
@@ -544,8 +595,12 @@ async fn run_artifact_derives_python_command_in_simulated_runtime() {
         .filter_map(|f| f.data["value"]["delta"].as_str())
         .collect();
     assert!(
-        output.contains("$ python3 'scripts/todo.py'"),
+        output.contains("[simulated]"),
         "unexpected output: {output}"
+    );
+    assert!(
+        !output.contains("$ python3"),
+        "run output should not duplicate the prompt line: {output}"
     );
 
     let finished = frames

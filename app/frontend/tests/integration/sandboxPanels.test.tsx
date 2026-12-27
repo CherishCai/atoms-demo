@@ -1,6 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { RunPanel } from '@/components/panel/RunPanel';
 import { TerminalPanel } from '@/components/panel/TerminalPanel';
 import { SandboxDock } from '@/components/panel/SandboxDock';
 import { PreviewPanel } from '@/components/panel/PreviewPanel';
@@ -31,75 +30,98 @@ const lines: TerminalLine[] = [
   { id: 't3', stream: 'stderr', text: 'oops\n' },
 ];
 
-describe('RunPanel', () => {
-  it('shows success status, exit code, sandbox label and output', () => {
-    render(<RunPanel run={run()} fileName="调研报告.md" onClose={vi.fn()} onRerun={vi.fn()} />);
-    expect(screen.getByTestId('run-status')).toHaveTextContent('运行成功 · 退出码 0');
-    expect(screen.getByTestId('run-sandbox')).toHaveTextContent('Podman 容器 · atoms-sbx-sesdemo');
-    expect(screen.getByTestId('run-output')).toHaveTextContent('3 调研报告.md');
-    expect(screen.getByText('调研报告.md')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '重新运行' })).toBeEnabled();
-  });
+const terminalBase = {
+  lines,
+  runtimeLabel: 'Podman 容器 · atoms-sbx-sesdemo',
+  onSubmit: vi.fn(),
+  onClear: vi.fn(),
+  onClose: vi.fn(),
+};
 
-  it('shows running state and disables rerun', () => {
-    render(<RunPanel run={run({ status: 'running', output: '', exit_code: null })} onClose={vi.fn()} onRerun={vi.fn()} />);
-    expect(screen.getByTestId('run-status')).toHaveTextContent('运行中…');
-    expect(screen.getByRole('button', { name: '重新运行' })).toBeDisabled();
-  });
+const runControlBase = {
+  defaultCommand: "python3 'scripts/todo.py'",
+  mode: 'args' as const,
+  onModeChange: vi.fn(),
+  args: '',
+  onArgsChange: vi.fn(),
+  command: '',
+  onCommandChange: vi.fn(),
+  onRun: vi.fn(),
+};
 
-  it('shows failed state with the exit code and a simulated label', () => {
+describe('TerminalPanel run output and command controls', () => {
+  it('shows success status, exit code, file name, runtime and merged output', () => {
+    const onRerun = vi.fn();
+    const runLines: TerminalLine[] = [
+      { id: 'r1', stream: 'input', text: "$ wc -l '调研报告.md'\n" },
+      { id: 'r2', stream: 'stdout', text: '3 调研报告.md\n# 调研报告\n' },
+      { id: 'r3', stream: 'system', text: '运行成功 · 退出码 0\n' },
+    ];
     render(
-      <RunPanel
-        run={run({ status: 'failed', exit_code: 1, runtime: 'simulated', container_id: null })}
-        onClose={vi.fn()}
+      <TerminalPanel
+        {...terminalBase}
+        lines={runLines}
+        run={run()}
+        runFileName="调研报告.md"
+        onRerun={onRerun}
       />,
     );
-    expect(screen.getByTestId('run-status')).toHaveTextContent('运行失败 · 退出码 1');
-    expect(screen.getByTestId('run-sandbox')).toHaveTextContent('模拟运行（未检测到 podman / docker）');
-    expect(screen.queryByRole('button', { name: '重新运行' })).not.toBeInTheDocument();
-  });
-
-  it('shows empty and busy hints, and wires close/rerun callbacks', () => {
-    const onClose = vi.fn();
-    const onRerun = vi.fn();
-    const { rerender } = render(
-      <RunPanel run={null} busy={false} onClose={onClose} onRerun={onRerun} />,
-    );
-    expect(screen.getByTestId('run-output')).toHaveTextContent('尚未运行');
-    expect(screen.getByTestId('run-sandbox')).toHaveTextContent('Podman 容器 · 等待创建');
-
-    rerender(<RunPanel run={null} busy onClose={onClose} onRerun={onRerun} />);
-    expect(screen.getByText('正在准备沙箱容器并启动运行…')).toBeInTheDocument();
-    expect(screen.getByTestId('run-status')).toHaveTextContent('运行中…');
-
-    fireEvent.click(screen.getByRole('button', { name: '关闭运行面板' }));
-    expect(onClose).toHaveBeenCalled();
-    rerender(<RunPanel run={run()} onClose={onClose} onRerun={onRerun} />);
+    expect(screen.getByTestId('run-status')).toHaveTextContent('运行成功 · 退出码 0');
+    expect(screen.getByTestId('terminal-runtime')).toHaveTextContent('Podman 容器 · atoms-sbx-sesdemo');
+    expect(screen.getByTestId('terminal-output')).toHaveTextContent('3 调研报告.md');
+    expect(screen.getByText('调研报告.md')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '重新运行' }));
     expect(onRerun).toHaveBeenCalled();
   });
-});
 
-describe('RunPanel command controls', () => {
-  const base = {
-    defaultCommand: "python3 'scripts/todo.py'",
-    mode: 'args' as const,
-    onModeChange: vi.fn(),
-    args: '',
-    onArgsChange: vi.fn(),
-    command: '',
-    onCommandChange: vi.fn(),
-    onRun: vi.fn(),
-  };
+  it('shows running state and disables rerun, prompt input and run controls', () => {
+    render(
+      <TerminalPanel
+        {...terminalBase}
+        run={run({ status: 'running', output: '', exit_code: null })}
+        onRerun={vi.fn()}
+        runControls={runControlBase}
+      />,
+    );
+    expect(screen.getByTestId('run-status')).toHaveTextContent('运行中…');
+    expect(screen.getByRole('button', { name: '重新运行' })).toBeDisabled();
+    const input = screen.getByLabelText('终端命令输入');
+    expect(input).toBeDisabled();
+    expect(input).toHaveAttribute('placeholder', '运行中…');
+    expect(screen.getByRole('button', { name: '按当前设置运行' })).toBeDisabled();
+  });
+
+  it('shows failed state with the exit code and a simulated runtime label', () => {
+    render(
+      <TerminalPanel
+        {...terminalBase}
+        runtimeLabel="模拟运行（未检测到 podman / docker）"
+        run={run({ status: 'failed', exit_code: 1, runtime: 'simulated', container_id: null })}
+      />,
+    );
+    expect(screen.getByTestId('run-status')).toHaveTextContent('运行失败 · 退出码 1');
+    expect(screen.getByTestId('terminal-runtime')).toHaveTextContent('模拟运行（未检测到 podman / docker）');
+    expect(screen.queryByRole('button', { name: '重新运行' })).not.toBeInTheDocument();
+  });
+
+  it('shows a busy run status before run_started and hides it when idle', () => {
+    const { rerender } = render(<TerminalPanel {...terminalBase} lines={[]} runBusy />);
+    expect(screen.getByTestId('run-status')).toHaveTextContent('运行中…');
+    expect(screen.getByTestId('terminal-output')).toHaveTextContent('已连接到会话沙箱容器');
+
+    rerender(<TerminalPanel {...terminalBase} lines={[]} run={null} runBusy={false} />);
+    expect(screen.queryByTestId('run-status')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('run-bar')).not.toBeInTheDocument();
+  });
 
   it('edits and submits appended arguments in args mode', () => {
     const onArgsChange = vi.fn();
     const onRun = vi.fn();
     render(
-      <RunPanel
+      <TerminalPanel
+        {...terminalBase}
         run={run()}
-        onClose={vi.fn()}
-        controls={{ ...base, onArgsChange, onRun }}
+        runControls={{ ...runControlBase, onArgsChange, onRun }}
       />,
     );
     expect(screen.getByTestId('run-command-bar')).toBeInTheDocument();
@@ -115,35 +137,39 @@ describe('RunPanel command controls', () => {
   it('switches to full command mode, validates emptiness and disables while running', () => {
     const onModeChange = vi.fn();
     const onRun = vi.fn();
-    const props = { ...base, onModeChange, onRun };
+    const props = { ...runControlBase, onModeChange, onRun };
     const { rerender } = render(
-      <RunPanel run={run()} onClose={vi.fn()} controls={{ ...props, mode: 'args' }} />,
+      <TerminalPanel {...terminalBase} run={run()} runControls={{ ...props, mode: 'args' }} />,
     );
 
     fireEvent.click(screen.getByRole('button', { name: '完整命令' }));
     expect(onModeChange).toHaveBeenCalledWith('command');
 
     rerender(
-      <RunPanel run={run()} onClose={vi.fn()} controls={{ ...props, mode: 'command', command: '' }} />,
+      <TerminalPanel
+        {...terminalBase}
+        run={run()}
+        runControls={{ ...props, mode: 'command', command: '' }}
+      />,
     );
     expect(screen.getByLabelText('完整运行命令')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '按当前设置运行' })).toBeDisabled();
 
     rerender(
-      <RunPanel
+      <TerminalPanel
+        {...terminalBase}
         run={run()}
-        onClose={vi.fn()}
-        controls={{ ...props, mode: 'command', command: "python3 'scripts/todo.py' list" }}
+        runControls={{ ...props, mode: 'command', command: "python3 'scripts/todo.py' list" }}
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: '按当前设置运行' }));
     expect(onRun).toHaveBeenCalledTimes(1);
 
     rerender(
-      <RunPanel
+      <TerminalPanel
+        {...terminalBase}
         run={run({ status: 'running', output: '', exit_code: null })}
-        onClose={vi.fn()}
-        controls={{ ...props, mode: 'command', command: "python3 'scripts/todo.py' list" }}
+        runControls={{ ...props, mode: 'command', command: "python3 'scripts/todo.py' list" }}
       />,
     );
     expect(screen.getByLabelText('完整运行命令')).toBeDisabled();
@@ -289,7 +315,7 @@ describe('TerminalPanel', () => {
 
 describe('SandboxDock', () => {
   const baseProps = {
-    tab: 'run' as const,
+    tab: 'terminal' as const,
     onTabChange: vi.fn(),
     onClose: vi.fn(),
     runs: [run()],
@@ -300,21 +326,22 @@ describe('SandboxDock', () => {
     onTerminalClear: vi.fn(),
   };
 
-  it('renders the run tab with count and switches tabs', () => {
+  it('renders the merged terminal tab with run status and switches to preview', () => {
     const onTabChange = vi.fn();
     render(<SandboxDock {...baseProps} onTabChange={onTabChange} />);
-    const runTab = screen.getByRole('tab', { name: /运行输出/ });
     const terminalTab = screen.getByRole('tab', { name: /终端/ });
-    expect(runTab).toHaveAttribute('aria-selected', 'true');
-    expect(runTab).toHaveTextContent('1');
-    expect(screen.getByTestId('run-panel')).toBeInTheDocument();
-    expect(screen.queryByTestId('terminal-panel')).not.toBeInTheDocument();
+    const previewTab = screen.getByRole('tab', { name: /预览/ });
+    expect(terminalTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('terminal-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('run-status')).toHaveTextContent('运行成功 · 退出码 0');
+    expect(screen.queryByTestId('preview-panel')).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /运行输出/ })).not.toBeInTheDocument();
 
-    fireEvent.click(terminalTab);
-    expect(onTabChange).toHaveBeenCalledWith('terminal');
+    fireEvent.click(previewTab);
+    expect(onTabChange).toHaveBeenCalledWith('preview');
   });
 
-  it('renders the terminal tab when selected and shows the running pulse', () => {
+  it('shows the running pulse on the terminal tab while a run is active', () => {
     render(
       <SandboxDock
         {...baseProps}
@@ -324,7 +351,8 @@ describe('SandboxDock', () => {
     );
     expect(screen.getByTestId('terminal-panel')).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /终端/ })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByRole('tab', { name: /运行输出/ }).querySelector('.animate-pulse')).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /终端/ }).querySelector('.animate-pulse')).toBeTruthy();
+    expect(screen.getByTestId('run-status')).toHaveTextContent('运行中…');
   });
 
   it('toggles fullscreen and close via the toolbar buttons', () => {
@@ -382,8 +410,8 @@ describe('SandboxDock', () => {
     );
     expect(screen.getByTestId('preview-panel')).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /预览/ })).toHaveAttribute('aria-selected', 'true');
-    fireEvent.click(screen.getByRole('tab', { name: /运行输出/ }));
-    expect(onTabChange).toHaveBeenCalledWith('run');
+    fireEvent.click(screen.getByRole('tab', { name: /终端/ }));
+    expect(onTabChange).toHaveBeenCalledWith('terminal');
   });
 });
 

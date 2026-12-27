@@ -405,6 +405,14 @@ describe('workspace applyEngineEvent', () => {
     let run = result.current.state.runs?.find((r) => r.id === 'run_1')!;
     expect(run.status).toBe('running');
     expect(run.output).toBe('Compiling\nFinished\n');
+    let terminal = result.current.state.terminal ?? [];
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]).toMatchObject({
+      session_id: 'ses_demo',
+      stream: 'stdout',
+      text: 'Compiling\nFinished\n',
+      open: true,
+    });
 
     act(() => {
       result.current.applyEngineEvent({
@@ -415,6 +423,47 @@ describe('workspace applyEngineEvent', () => {
     run = result.current.state.runs?.find((r) => r.id === 'run_1')!;
     expect(run.status).toBe('success');
     expect(run.exit_code).toBe(0);
+    terminal = result.current.state.terminal ?? [];
+    expect(terminal.every((line) => !line.open)).toBe(true);
+    expect(terminal[terminal.length - 1]).toMatchObject({
+      session_id: 'ses_demo',
+      stream: 'system',
+      text: '运行成功 · 退出码 0\n',
+      open: false,
+    });
+  });
+
+  it('records a rejected run_finished into the run list and terminal summary', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'run_finished',
+        run: {
+          id: 'run_rejected',
+          session_id: 'ses_demo',
+          file_id: 'fil_demo_2',
+          command: 'curl http://example.com',
+          status: 'failed',
+          output: '命令 `curl` 不在白名单内\n',
+          exit_code: 1,
+          container_id: null,
+          runtime: 'rejected',
+          created_at: ts,
+          finished_at: ts,
+        },
+      });
+    });
+    expect(result.current.state.runs?.find((r) => r.id === 'run_rejected')).toMatchObject({
+      status: 'failed',
+      exit_code: 1,
+      runtime: 'rejected',
+    });
+    const terminal = result.current.state.terminal ?? [];
+    expect(terminal[terminal.length - 1]).toMatchObject({
+      stream: 'system',
+      text: '运行失败 · 退出码 1\n',
+      open: false,
+    });
   });
 
   it('applies session_title events from the engine', () => {

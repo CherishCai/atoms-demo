@@ -71,7 +71,7 @@ function openEditorTab(state: WorkspaceState, sessionId: string, fileId: string)
   return { ...state, editor: { ...current, active_file_id: fileId, tabs } };
 }
 
-/** Upserts a run record by id (newest last) so the run panel reflects live stdout deltas. */
+/** Upserts a run record by id (newest last) so the terminal run bar reflects live stdout deltas. */
 function upsertRun(list: RunRecord[], run: RunRecord): RunRecord[] {
   const idx = list.findIndex((r) => r.id === run.id);
   if (idx === -1) return [...list, run].slice(-30);
@@ -104,6 +104,14 @@ function closeOpenTerminalLines(list: TerminalLine[], sessionId?: string): Termi
     line.open && (!sessionId || line.session_id === sessionId);
   if (!list.some(shouldClose)) return list;
   return list.map((line) => (shouldClose(line) ? { ...line, open: false } : line));
+}
+
+/** Appends a closed system line (run completion summary) to the terminal transcript. */
+function appendTerminalSystem(list: TerminalLine[], sessionId: string, text: string): TerminalLine[] {
+  return [
+    ...list,
+    { id: uid('term'), session_id: sessionId, stream: 'system' as const, text, open: false },
+  ].slice(-400);
 }
 
 function upsertBySeq<T extends { id: string; seq: number }>(list: T[], item: T): T[] {
@@ -635,10 +643,29 @@ function applyEngineEvent(
       return {
         ...state,
         runs: upsertRun(list, { ...existing, output: (existing.output ?? '') + event.delta }),
+        terminal: appendTerminal(
+          state.terminal ?? [],
+          existing.session_id,
+          event.stream === 'stderr' ? 'stderr' : 'stdout',
+          event.delta,
+        ),
       };
     }
-    case 'run_finished':
-      return { ...state, runs: upsertRun(state.runs ?? [], event.run) };
+    case 'run_finished': {
+      const finished = event.run;
+      const label = finished.status === 'success' ? '运行成功' : finished.status === 'failed' ? '运行失败' : '运行结束';
+      const exitCode =
+        finished.exit_code !== null && finished.exit_code !== undefined ? ` · 退出码 ${finished.exit_code}` : '';
+      return {
+        ...state,
+        runs: upsertRun(state.runs ?? [], finished),
+        terminal: appendTerminalSystem(
+          closeOpenTerminalLines(state.terminal ?? [], finished.session_id),
+          finished.session_id,
+          `${label}${exitCode}\n`,
+        ),
+      };
+    }
     case 'terminal_output':
       return {
         ...state,

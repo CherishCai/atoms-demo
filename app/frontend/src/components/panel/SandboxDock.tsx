@@ -1,12 +1,11 @@
-import { Eye, Maximize2, Minimize2, Play, SquareTerminal, X } from 'lucide-react';
+import { Eye, Maximize2, Minimize2, SquareTerminal, X } from 'lucide-react';
 import type { RunRecord, TerminalLine } from '@/lib/types';
 import { sandboxLabel } from '@/lib/sandboxClient';
 import { cn } from '@/lib/utils';
 import { PreviewPanel } from './PreviewPanel';
-import { RunPanel, type RunCommandControls } from './RunPanel';
-import { TerminalPanel } from './TerminalPanel';
+import { TerminalPanel, type RunCommandControls } from './TerminalPanel';
 
-export type DockTab = 'run' | 'terminal' | 'preview';
+export type DockTab = 'terminal' | 'preview';
 
 interface SandboxDockProps {
   tab: DockTab;
@@ -34,10 +33,10 @@ interface SandboxDockProps {
 }
 
 /**
- * Dock of the session workspace: switches between the sandbox run output and the
- * interactive terminal attached to the session's container. While open it fills the whole
- * column between the session header and the composer (the timeline yields), and can expand
- * to fullscreen.
+ * Dock of the session workspace: switches between the interactive terminal (which also hosts
+ * artifact run output) attached to the session's container and the application preview. While
+ * open it fills the whole column between the session header and the composer (the timeline
+ * yields), and can expand to fullscreen.
  */
 export function SandboxDock({
   tab,
@@ -79,24 +78,6 @@ export function SandboxDock({
           <button
             type="button"
             role="tab"
-            aria-selected={tab === 'run'}
-            onClick={() => onTabChange('run')}
-            className={cn(
-              'relative inline-flex items-center gap-1.5 px-3 text-[12.5px] font-medium transition-colors',
-              tab === 'run' ? 'bg-[#1e1e1e] text-[#f3f3f3]' : 'text-[#9d9d9d] hover:text-white',
-            )}
-          >
-            {tab === 'run' && <span aria-hidden className="absolute inset-x-0 top-0 h-[2px] bg-[#3b82f6]" />}
-            <Play className="h-3.5 w-3.5" aria-hidden />
-            运行输出
-            {runs.length > 0 && (
-              <span className="rounded-full bg-white/10 px-1.5 text-[10.5px] font-mono-num">{runs.length}</span>
-            )}
-            {running && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#3b82f6]" aria-hidden />}
-          </button>
-          <button
-            type="button"
-            role="tab"
             aria-selected={tab === 'terminal'}
             onClick={() => onTabChange('terminal')}
             className={cn(
@@ -109,6 +90,12 @@ export function SandboxDock({
             )}
             <SquareTerminal className="h-3.5 w-3.5" aria-hidden />
             终端
+            {running && (
+              <span
+                className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#3b82f6]"
+                aria-hidden
+              />
+            )}
           </button>
           <button
             type="button"
@@ -156,16 +143,7 @@ export function SandboxDock({
       </div>
 
       <div className="min-h-0 flex-1">
-        {tab === 'run' ? (
-          <RunPanel
-            run={latestRun}
-            fileName={fileNameForRun(latestRun)}
-            busy={runBusy}
-            onRerun={onRerun}
-            onClose={onClose}
-            controls={runControls}
-          />
-        ) : tab === 'terminal' ? (
+        {tab === 'terminal' ? (
           <TerminalPanel
             lines={terminalLines}
             runtimeLabel={runtimeLabel}
@@ -175,6 +153,11 @@ export function SandboxDock({
             onClear={onTerminalClear}
             onClose={onClose}
             fullscreen={fullscreen}
+            run={latestRun}
+            runFileName={fileNameForRun(latestRun)}
+            runBusy={runBusy}
+            onRerun={onRerun}
+            runControls={runControls}
           />
         ) : (
           <PreviewPanel sessionId={sessionId ?? ''} onClose={onClose} />

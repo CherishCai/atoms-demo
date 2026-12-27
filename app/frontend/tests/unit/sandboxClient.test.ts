@@ -105,6 +105,7 @@ describe('composeRunCommand', () => {
 describe('sandboxLabel', () => {
   it('describes simulated, podman and docker runs', () => {
     expect(sandboxLabel(run({ runtime: 'simulated' }))).toBe('模拟运行（未检测到 podman / docker）');
+    expect(sandboxLabel(run({ runtime: 'rejected', container_id: null }))).toBe('命令被沙箱拒绝');
     expect(sandboxLabel(run({ runtime: 'podman', container_id: 'atoms-sbx-sesdemo' }))).toBe(
       'Podman 容器 · atoms-sbx-sesdemo',
     );
@@ -381,6 +382,48 @@ describe('remote backend unavailable fallback', () => {
     expect(onFallback).not.toHaveBeenCalled();
     expect(onRemoteRejected).toHaveBeenCalledWith(409, '会话正在运行，请稍候');
     expect(events).toEqual([]);
+  });
+
+  it('does not fall back when the remote run rejects the command with HTTP 400', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: '命令 `curl` 不在白名单内' } }), { status: 400 }),
+    );
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    await runArtifact({
+      sessionId: 'ses_demo',
+      file: file(),
+      command: 'curl http://example.com',
+      emit: (e) => events.push(e),
+      onFallback,
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events[0]).toMatchObject({
+      type: 'terminal_output',
+      session_id: 'ses_demo',
+      stream: 'stderr',
+      delta: '命令 `curl` 不在白名单内\n',
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'terminal_done',
+        command: 'curl http://example.com',
+        exit_code: 1,
+      }),
+    );
+    expect(events[events.length - 1]).toMatchObject({
+      type: 'run_finished',
+      run: {
+        session_id: 'ses_demo',
+        file_id: 'fil_1',
+        command: 'curl http://example.com',
+        status: 'failed',
+        output: '命令 `curl` 不在白名单内\n',
+        exit_code: 1,
+        runtime: 'rejected',
+      },
+    });
   });
 
   it('treats a remote terminal HTTP 404 as a business rejection and continues with the mock shell', async () => {

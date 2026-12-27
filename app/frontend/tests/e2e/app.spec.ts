@@ -62,12 +62,11 @@ test.describe('多智能体协作工作台主流程', () => {
     await codePanel.getByRole('button', { name: '运行当前文件' }).click();
     const dock = page.getByTestId('sandbox-dock');
     await expect(dock).toBeVisible();
-    await expect(page.getByTestId('run-panel')).toBeVisible();
+    await expect(dock.getByRole('tab', { name: /终端/ })).toHaveAttribute('aria-selected', 'true');
     await expect(page.getByTestId('run-status')).toContainText('运行成功', { timeout: 20_000 });
-    await expect(page.getByTestId('run-output')).toContainText('调研报告.md');
+    await expect(page.getByTestId('terminal-output')).toContainText('调研报告.md');
 
-    // Switch to the terminal, run `ls`, verify output and clear.
-    await dock.getByRole('tab', { name: /终端/ }).click();
+    // Run output is merged into the terminal; continue with `ls`, verify output and clear.
     const terminal = page.getByTestId('terminal-panel');
     await expect(terminal).toBeVisible();
     const input = page.getByLabel('终端命令输入');
@@ -163,7 +162,7 @@ test.describe('多智能体协作工作台主流程', () => {
     await expect(page.getByText('已完成').first()).toBeVisible({ timeout: 90_000 });
     await expect(page.getByText('本次协作已完成', { exact: false }).first()).toBeVisible();
 
-    // Run the active artifact in the sandbox.
+    // Run the active artifact in the sandbox (output merges into the terminal).
     await codePanel.getByRole('button', { name: '运行当前文件' }).click();
     await expect(page.getByTestId('sandbox-dock')).toBeVisible();
     await expect(page.getByTestId('run-status')).toContainText(/运行成功|运行失败/, {
@@ -171,7 +170,6 @@ test.describe('多智能体协作工作台主流程', () => {
     });
 
     // Terminal: unknown command reports not found, then a valid command succeeds.
-    await page.getByTestId('sandbox-dock').getByRole('tab', { name: /终端/ }).click();
     const input = page.getByLabel('终端命令输入');
     await input.fill('whoami');
     await page.getByRole('button', { name: '执行命令' }).click();

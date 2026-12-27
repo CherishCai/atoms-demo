@@ -56,7 +56,7 @@ describe('SessionPage integration', () => {
     fireEvent.click(screen.getByTestId('run-with-options'));
     await waitFor(
       () =>
-        expect(screen.getByTestId('run-output')).toHaveTextContent(
+        expect(screen.getByTestId('terminal-output')).toHaveTextContent(
           "head -n 20 'docs/调研报告.md' --verbose",
         ),
       { timeout: 6000 },
@@ -73,7 +73,7 @@ describe('SessionPage integration', () => {
     fireEvent.change(commandInput, { target: { value: "wc -l 'docs/调研报告.md'" } });
     fireEvent.click(screen.getByTestId('run-with-options'));
     await waitFor(
-      () => expect(screen.getByTestId('run-output')).toHaveTextContent("$ wc -l 'docs/调研报告.md'"),
+      () => expect(screen.getByTestId('terminal-output')).toHaveTextContent("$ wc -l 'docs/调研报告.md'"),
       { timeout: 6000 },
     );
     await waitFor(
@@ -95,19 +95,18 @@ describe('SessionPage integration', () => {
     const codePanel = await screen.findByTestId('code-panel');
     expect(within(codePanel).getByRole('tab', { name: /调研报告.md/ })).toBeInTheDocument();
 
-    // Run the file: sandbox dock appears and the mock stream finishes successfully.
+    // Run the file: sandbox dock opens on the merged terminal and the mock stream finishes successfully.
     fireEvent.click(within(codePanel).getByRole('button', { name: '运行当前文件' }));
     const dock = await screen.findByTestId('sandbox-dock');
-    expect(within(dock).getByRole('tab', { name: /运行输出/ })).toHaveAttribute('aria-selected', 'true');
+    expect(within(dock).getByRole('tab', { name: /终端/ })).toHaveAttribute('aria-selected', 'true');
     await waitFor(
       () => expect(screen.getByTestId('run-status')).toHaveTextContent('运行成功 · 退出码 0'),
       { timeout: 6000 },
     );
-    expect(screen.getByTestId('run-sandbox')).toHaveTextContent('Podman 容器');
-    expect(screen.getByTestId('run-output')).toHaveTextContent('调研报告.md');
+    expect(screen.getByTestId('terminal-runtime')).toHaveTextContent('Podman 容器');
+    expect(screen.getByTestId('terminal-output')).toHaveTextContent('调研报告.md');
 
-    // Switch to terminal and run a command.
-    fireEvent.click(within(dock).getByRole('tab', { name: /终端/ }));
+    // Continue in the terminal with a command.
     const input = await screen.findByLabelText('终端命令输入');
     fireEvent.change(input, { target: { value: 'ls' } });
     fireEvent.click(screen.getByRole('button', { name: '执行命令' }));

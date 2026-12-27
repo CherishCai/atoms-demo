@@ -71,7 +71,6 @@ function mockRunResult(file: FileArtifact, command: string): { lines: OutLine[];
     return {
       code: 1,
       lines: [
-        { stream: 'stdout', text: `$ ${command}` },
         { stream: 'stderr', text: 'error[E0425]: cannot find value `sandbox` in this scope' },
         { stream: 'stderr', text: ` --> ${file.name}:1:1` },
         { stream: 'stderr', text: `error: could not compile \`${file.name}\` due to 1 previous error` },
@@ -84,7 +83,6 @@ function mockRunResult(file: FileArtifact, command: string): { lines: OutLine[];
     return {
       code: 0,
       lines: [
-        { stream: 'stdout', text: `$ ${command}` },
         { stream: 'stdout', text: `   Compiling ${file.name.replace(/\.rs$/, '')} v0.1.0 (/workspace)` },
         { stream: 'stdout', text: '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.18s' },
         { stream: 'stdout', text: '     Running `/tmp/app`' },
@@ -103,7 +101,6 @@ function mockRunResult(file: FileArtifact, command: string): { lines: OutLine[];
     return {
       code: 0,
       lines: [
-        { stream: 'stdout', text: `$ ${command}` },
         { stream: 'stdout', text: `${lines.length} ${file.name}` },
         ...head.map((t) => ({ stream: 'stdout' as const, text: t })),
       ],
@@ -112,7 +109,6 @@ function mockRunResult(file: FileArtifact, command: string): { lines: OutLine[];
   return {
     code: 0,
     lines: [
-      { stream: 'stdout', text: `$ ${command}` },
       { stream: 'stdout', text: 'total 12' },
       { stream: 'stdout', text: 'drwxr-xr-x 2 root root 4096 docs' },
       { stream: 'stdout', text: `-rw-r--r-- 1 root root 1024 ${file.name}` },
@@ -131,6 +127,8 @@ export interface RunArtifactOptions {
   onRemoteRejected?: (status: number, message: string) => void;
   signal?: { cancelled: boolean };
 }
+
+class RunRejected extends Error {}
 
 /** 在沙箱内对产物执行构建 / 运行命令；流式回传 `run_started` → `run_output` → `run_finished`。 */
 export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
@@ -154,6 +152,34 @@ export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
       opts.onFallback?.('后端未返回运行输出，已回退本地演示');
     } catch (err) {
       if (opts.signal?.cancelled) return;
+      if (err instanceof RunRejected) {
+        const command = opts.command ?? defaultRunCommand(opts.file);
+        const now = nowIso();
+        opts.emit({ type: 'terminal_output', session_id: opts.sessionId, stream: 'stderr', delta: `${err.message}\n` });
+        opts.emit({
+          type: 'terminal_done',
+          session_id: opts.sessionId,
+          command,
+          exit_code: 1,
+        });
+        opts.emit({
+          type: 'run_finished',
+          run: {
+            id: uid('run'),
+            session_id: opts.sessionId,
+            file_id: opts.file.id,
+            command,
+            status: 'failed',
+            output: `${err.message}\n`,
+            exit_code: 1,
+            container_id: null,
+            runtime: 'rejected',
+            created_at: now,
+            finished_at: now,
+          },
+        });
+        return;
+      }
       if (err instanceof RemoteHttpError && (err.status === 404 || err.status === 409)) {
         // 404 / 409 是业务错误（远端会话不存在 / 正在运行），不是「后端不可用」：提示原因、不触发回退提示条。
         const message = err.status === 409 ? '会话正在运行，请稍候' : '远端无此会话，已按本地演示处理';
@@ -192,6 +218,11 @@ async function runArtifactRemote(opts: RunArtifactOptions, endpoint: string): Pr
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify({ file_id: opts.file.id, command: opts.command ?? null }),
   });
+  if (response.status === 400) {
+    const body = await response.json().catch(() => null);
+    const msg = (body as { error?: { message?: string } } | null)?.error?.message ?? '运行命令被沙箱拒绝';
+    throw new RunRejected(msg);
+  }
   if (!response.ok || !response.body) {
     throw new RemoteHttpError(response.status, `运行接口返回 HTTP ${response.status}`);
   }
@@ -397,6 +428,7 @@ async function terminalMock(opts: TerminalOptions): Promise<void> {
 export function sandboxLabel(run: RunRecord | null, fallbackRuntime = 'podman'): string {
   const runtime = run?.runtime ?? fallbackRuntime;
   if (runtime === 'simulated') return '模拟运行（未检测到 podman / docker）';
+  if (runtime === 'rejected') return '命令被沙箱拒绝';
   const name = runtime === 'podman' ? 'Podman' : runtime === 'docker' ? 'Docker' : runtime;
   const container = run?.container_id ? ` · ${run.container_id}` : '';
   return `${name} 容器${container}`;

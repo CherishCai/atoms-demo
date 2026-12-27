@@ -831,8 +831,8 @@ async fn list_runs(
 
 /// `POST /api/sessions/{id}/run`：对会话产物在容器沙箱内执行构建 / 运行命令。
 ///
-/// 请求体 `{file_id?, command?}`；响应为 SSE：
-/// `run_started` → `run_output` × N → `run_finished`。
+/// 请求体 `{file_id?, command?}`；命令与终端接口共用同一套白名单与黑名单校验。
+/// 响应为 SSE：`run_started` → `run_output` × N → `run_finished`。
 async fn run_session_artifact(
     State(st): State<AppState>,
     Path(id): Path<String>,
@@ -853,14 +853,12 @@ async fn run_session_artifact(
             .cloned()
             .ok_or_else(|| AppError::BadRequest("session has no deliverable file to run".into()))?,
     };
-    let command = body
+    let raw_command = body
         .command
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| sandbox::default_command_for(&target.path));
-    if command.chars().count() > 400 {
-        return Err(AppError::BadRequest("command too long".into()));
-    }
+    let command = sandbox::validate_terminal_command(&raw_command).map_err(AppError::BadRequest)?;
 
     // 挂载该会话的全部文本产物（代码面板中的文件），让容器 /workspace 可见。
     let mounted: Vec<(String, String)> = files

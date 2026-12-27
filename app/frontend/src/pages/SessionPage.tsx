@@ -61,7 +61,7 @@ export default function SessionPage() {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(true);
   const [mobilePanel, setMobilePanel] = useState<PanelTab | null>(null);
-  /** Bottom sandbox dock: run output / terminal; `null` when collapsed. */
+  /** Bottom sandbox dock: terminal (with run output) / preview; `null` when collapsed. */
   const [dockTab, setDockTab] = useState<DockTab | null>(null);
   /** True while the dock fills the content area (terminal fullscreen mode, Esc exits). */
   const [dockFullscreen, setDockFullscreen] = useState(false);
