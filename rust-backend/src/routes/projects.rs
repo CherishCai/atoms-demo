@@ -59,13 +59,16 @@ pub(super) async fn delete_project(
     let sessions = repo::list_sessions(&st.pool, Some(&id))
         .await
         .unwrap_or_default();
-    if let Ok(map) = st.previews.lock()
-        && sessions.iter().any(|session| {
-            map.get(&session.id)
+    let has_building = {
+        let previews = st.previews.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.iter().any(|session| {
+            previews
+                .get(&session.id)
                 .map(|p| p.status == "building")
                 .unwrap_or(false)
         })
-    {
+    };
+    if has_building {
         return Err(AppError::Conflict(
             "项目内有会话正在构建预览，请稍后重试".into(),
         ));
@@ -94,9 +97,10 @@ pub(super) async fn delete_project(
     for session in sessions {
         sandbox::remove_container(st.runtime, &session.id).await;
         sandbox::remove_session_workdir(&st.config, &session.id);
-        if let Ok(mut previews) = st.previews.lock() {
-            previews.remove(&session.id);
-        }
+        st.previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.id);
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -152,12 +156,14 @@ pub(super) async fn delete_session(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
-    if let Ok(map) = st.previews.lock()
-        && map
+    let building = {
+        let previews = st.previews.lock().unwrap_or_else(|e| e.into_inner());
+        previews
             .get(&id)
             .map(|p| p.status == "building")
             .unwrap_or(false)
-    {
+    };
+    if building {
         return Err(AppError::Conflict("preview is still building".into()));
     }
     if orchestrator::request_cancel(&id)
@@ -177,9 +183,10 @@ pub(super) async fn delete_session(
     // run_records 随会话 ON DELETE CASCADE 清理，这里回收对应的会话容器、宿主机沙箱 / 预览目录与内存态。
     sandbox::remove_container(st.runtime, &id).await;
     sandbox::remove_session_workdir(&st.config, &id);
-    if let Ok(mut previews) = st.previews.lock() {
-        previews.remove(&id);
-    }
+    st.previews
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

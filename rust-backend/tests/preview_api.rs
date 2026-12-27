@@ -506,6 +506,44 @@ async fn preview_rejects_symlinks_escaping_session_dir() {
 }
 
 #[tokio::test]
+async fn poisoned_preview_state_lock_recovers_for_get_start_and_drop_guard() {
+    let dir = std::env::temp_dir().join(format!(
+        "atoms-preview-poison-{}",
+        multiagent_backend::repo::new_id("t")
+    ));
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.sandbox_workdir = dir.to_string_lossy().to_string();
+    let state = AppState::new(pool.clone(), config, None, Runtime::Simulated);
+    let previews = state.previews.clone();
+    let app = build_app(state);
+    // 在独立线程持锁 panic，使互斥锁进入 poison 状态。
+    let join = std::thread::spawn(move || {
+        let _guard = previews.lock().unwrap();
+        panic!("poison preview state lock");
+    });
+    assert!(join.join().is_err(), "thread should poison the mutex");
+
+    let sid = create_session_with_file(&app, "web/index.html", "<h1>ok</h1>").await;
+
+    // GET 不应因 poison 报错：内存态不可用/为空时回退磁盘状态。
+    let (status, _, body) = send(&app, req_get(&format!("/api/sessions/{sid}/preview"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(status_of(&body)["status"], "building");
+
+    // POST 仍可占位 building 并在构建完成后写入最终状态，不会永久卡住。
+    let (status, body) = post_preview_and_wait(&app, &format!("/api/sessions/{sid}/preview")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_of(&body)["status"], "ready");
+
+    // DELETE 在 poison 后也能正常清理。
+    let (status, _, _) = send(&app, req_delete(&format!("/api/sessions/{sid}/preview"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn concurrent_preview_start_returns_conflict_while_session_lock_is_held() {
     use multiagent_backend::sandbox::Runtime;
     use multiagent_backend::state::AppState;

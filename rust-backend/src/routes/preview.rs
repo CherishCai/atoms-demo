@@ -20,8 +20,9 @@ pub(super) async fn get_preview(
     let cached = st
         .previews
         .lock()
-        .ok()
-        .and_then(|map| map.get(&id).cloned());
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
     Ok(Json(match cached {
         Some(status) => status,
         None => preview::status_from_disk(&st.config, &id),
@@ -40,11 +41,12 @@ impl Drop for PreviewBuildGuard {
         if !self.armed {
             return;
         }
-        if let Ok(mut map) = self.previews.lock()
-            && map
-                .get(&self.session_id)
-                .map(|status| status.status == "building")
-                .unwrap_or(false)
+        // 即使互斥锁曾被 poison 也取回内部数据，避免 building 占位永久卡住。
+        let mut map = self.previews.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.session_id)
+            .map(|status| status.status == "building")
+            .unwrap_or(false)
         {
             map.remove(&self.session_id);
         }
@@ -62,11 +64,9 @@ pub(super) async fn start_preview(
 ) -> Result<Json<PreviewStatus>, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
     // 原子检查并占位 building：并发预览请求立即得到 409，不会阻塞等待锁或重复构建。
+    // 锁曾被 poison 时取回内部状态继续使用，避免预览永久不可用。
     {
-        let mut map = st
-            .previews
-            .lock()
-            .map_err(|_| AppError::internal("preview state poisoned"))?;
+        let mut map = st.previews.lock().unwrap_or_else(|e| e.into_inner());
         if map
             .get(&id)
             .map(|p| p.status == "building")
@@ -97,9 +97,9 @@ pub(super) async fn start_preview(
         };
         // 任务真正开始前复核会话仍存在，避免删除会话与排队构建竞态时重建孤儿目录。
         if repo::get_session(&pool, &session_id).await.is_err() {
-            if let Ok(mut map) = previews.lock() {
-                map.remove(&session_id);
-            }
+            let mut map = previews.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&session_id);
+            drop(map);
             guard.armed = false;
             return;
         }
@@ -113,10 +113,10 @@ pub(super) async fn start_preview(
                     String::new(),
                 );
                 preview::persist_status(&config, &session_id, &status);
-                if let Ok(mut map) = previews.lock() {
-                    map.insert(session_id.clone(), status);
-                    guard.armed = false;
-                }
+                let mut map = previews.lock().unwrap_or_else(|e| e.into_inner());
+                map.insert(session_id.clone(), status);
+                guard.armed = false;
+                drop(map);
                 return;
             }
         };
@@ -129,9 +129,9 @@ pub(super) async fn start_preview(
         // 构建期间会话被删除时清理产物并丢弃结果，不再写入已删会话的预览状态。
         if repo::get_session(&pool, &session_id).await.is_err() {
             sandbox::remove_session_workdir(&config, &session_id);
-            if let Ok(mut map) = previews.lock() {
-                map.remove(&session_id);
-            }
+            let mut map = previews.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&session_id);
+            drop(map);
             guard.armed = false;
             return;
         }
@@ -146,10 +146,10 @@ pub(super) async fn start_preview(
                 status.entry.as_deref().unwrap_or("")
             );
         }
-        if let Ok(mut map) = previews.lock() {
-            map.insert(session_id.clone(), status);
-            guard.armed = false;
-        }
+        let mut map = previews.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(session_id.clone(), status);
+        guard.armed = false;
+        drop(map);
     });
     Ok(Json(PreviewStatus::building(&id, st.runtime)))
 }
@@ -161,10 +161,7 @@ pub(super) async fn delete_preview(
 ) -> Result<axum::http::StatusCode, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
     {
-        let map = st
-            .previews
-            .lock()
-            .map_err(|_| AppError::internal("preview state poisoned"))?;
+        let map = st.previews.lock().unwrap_or_else(|e| e.into_inner());
         if map
             .get(&id)
             .map(|p| p.status == "building")
@@ -180,10 +177,7 @@ pub(super) async fn delete_preview(
         ));
     };
     {
-        let map = st
-            .previews
-            .lock()
-            .map_err(|_| AppError::internal("preview state poisoned"))?;
+        let map = st.previews.lock().unwrap_or_else(|e| e.into_inner());
         if map
             .get(&id)
             .map(|p| p.status == "building")
@@ -194,9 +188,10 @@ pub(super) async fn delete_preview(
     }
     let root = preview::preview_root(&st.config, &id);
     let _ = crate::safe_fs::remove_entry_no_follow(&root);
-    if let Ok(mut map) = st.previews.lock() {
-        map.remove(&id);
-    }
+    st.previews
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -306,7 +301,17 @@ async fn serve_preview_file(
             if mime.starts_with("text/html") {
                 let csp_value = axum::http::HeaderValue::from_str(csp).unwrap_or_else(|_| {
                     axum::http::HeaderValue::from_static(
-                        "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'",
+                        "sandbox allow-scripts allow-forms allow-modals; \
+                         default-src 'self' data: blob:; \
+                         script-src 'self' 'unsafe-inline'; \
+                         style-src 'self' 'unsafe-inline'; \
+                         img-src 'self' data: blob:; \
+                         font-src 'self' data:; \
+                         connect-src 'self'; \
+                         form-action 'none'; \
+                         base-uri 'self'; \
+                         object-src 'none'; \
+                         frame-ancestors 'self'",
                     )
                 });
                 headers.insert(axum::http::header::CONTENT_SECURITY_POLICY, csp_value);

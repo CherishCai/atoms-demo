@@ -171,6 +171,48 @@ async fn runtime_config_derives_same_origin_agui_endpoint_when_serving_frontend(
 }
 
 #[tokio::test]
+async fn runtime_config_rejects_malformed_host_headers() {
+    let dir = make_dist("bad-host");
+    let t = app_with_frontend_dist(Some(&dir), "").await;
+
+    // 非法 Host（斜杠 / @ / 空白 / 逗号后多余内容）不生成端点，保持留空让前端回退。
+    for (name, value) in [
+        ("host", "evil.com/path"),
+        ("host", "user@evil.com"),
+        ("host", "bad host"),
+        ("host", "atoms.example.com, evil.com"),
+        ("x-forwarded-host", "evil.com/path"),
+        ("x-forwarded-host", "user@evil.com"),
+        ("x-forwarded-host", ", evil.com"),
+    ] {
+        let (status, _, body) = send(
+            &t.app,
+            req_get_with_headers("/api/config", &[(name, value)]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            parse_json(&body)["AGUI_ENDPOINT"],
+            "",
+            "malformed {name}={value} should not derive endpoint"
+        );
+    }
+
+    // 合法 IPv6 Host 必须保留方括号与端口。
+    let (_, _, body) = send(
+        &t.app,
+        req_get_with_headers("/api/config", &[("host", "[::1]:8080")]),
+    )
+    .await;
+    assert_eq!(
+        parse_json(&body)["AGUI_ENDPOINT"],
+        "http://[::1]:8080/api/ag-ui"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn explicit_agui_endpoint_overrides_derived_and_absent_dist_keeps_mock_default() {
     let dir = make_dist("override");
     let t = app_with_frontend_dist(Some(&dir), "http://127.0.0.1:8080/api/ag-ui/").await;

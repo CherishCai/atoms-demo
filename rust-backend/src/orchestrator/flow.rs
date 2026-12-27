@@ -399,6 +399,14 @@ async fn finish_follow_up_run(
     Ok(())
 }
 
+/// 安全读取第 `idx` 个任务执行结果：计划任务数变化时返回占位文本而不是 panic。
+fn exec_result_text(exec_results: &[String], idx: usize) -> &str {
+    exec_results
+        .get(idx)
+        .map(String::as_str)
+        .unwrap_or("（无结果）")
+}
+
 /// 核心编排逻辑：提问卡片 → 主控拆解 → 分派子 Agent → 子 Agent 执行 → 评审 → 汇总回复。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_run(
@@ -584,6 +592,13 @@ pub(super) async fn execute_run(
         }
         TextBackend::Mock => mock::plan_from_prompt(&prompt),
     };
+    // 计划为空时回退演示计划，避免后续按索引取评审任务时越界 panic。
+    let plans = if plans.is_empty() {
+        tracing::warn!("任务计划为空，回退演示计划");
+        mock::plan_from_prompt(&prompt)
+    } else {
+        plans
+    };
     // 任务计划调用模型期间可能已被中断：不再继续写入步骤与消息，避免取消后的旧 worker 污染会话。
     if ctx.is_cancelled() {
         return Ok(());
@@ -681,8 +696,7 @@ pub(super) async fn execute_run(
 
     let exec_count = plans.len().saturating_sub(1);
     let mut assigns: Vec<Option<Message>> = Vec::new();
-    for i in 0..exec_count {
-        let plan = &plans[i];
+    for (i, plan) in plans.iter().take(exec_count).enumerate() {
         let task_id = ctx.tasks[i].id.clone();
         let assignment = ctx
             .open_assignment(
@@ -701,13 +715,12 @@ pub(super) async fn execute_run(
     // ---------- 3. 子 Agent 执行（嵌套回复 + 工具调用）----------
     ctx.set_step(2, "in_progress").await?;
     let mut exec_results: Vec<String> = Vec::new();
-    for i in 0..exec_count {
+    for (i, plan) in plans.iter().take(exec_count).enumerate() {
         if ctx.is_cancelled() {
             return Ok(());
         }
         ctx.update_task(i, "in_progress", None).await?;
         let task_id = ctx.tasks[i].id.clone();
-        let plan = &plans[i];
         let role_id = plan.agent.as_str();
         let stage = match role_id {
             "research" => "research",
@@ -1069,9 +1082,18 @@ pub(super) async fn execute_run(
                 "拆解 → 指派 → 执行 → 评审 → 确认 → 修复复检 → 汇总"
             };
             let mut summary = format!("本次协作已完成，共经过两轮协作（{flow}），汇总如下：\n\n");
-            summary.push_str(&format!("1. 调研：{}\n", exec_results[0]));
-            summary.push_str(&format!("2. 写作：{}\n", exec_results[1]));
-            summary.push_str(&format!("3. 编码：{}\n", exec_results[2]));
+            summary.push_str(&format!(
+                "1. 调研：{}\n",
+                exec_result_text(&exec_results, 0)
+            ));
+            summary.push_str(&format!(
+                "2. 写作：{}\n",
+                exec_result_text(&exec_results, 1)
+            ));
+            summary.push_str(&format!(
+                "3. 编码：{}\n",
+                exec_result_text(&exec_results, 2)
+            ));
             summary.push_str(&format!("4. 评审：{}\n", review_result));
             if skip_fix {
                 summary.push_str("5. 修复复检：已按你的选择跳过。\n\n");
@@ -1100,9 +1122,9 @@ pub(super) async fn execute_run(
             };
             let context = format!(
                 "调研：{}\n写作：{}\n编码：{}\n评审：{}\n修复：{}\n复检：{}\n产出文件：{}",
-                mock::truncate_chars(&exec_results[0], 120),
-                mock::truncate_chars(&exec_results[1], 120),
-                mock::truncate_chars(&exec_results[2], 120),
+                mock::truncate_chars(exec_result_text(&exec_results, 0), 120),
+                mock::truncate_chars(exec_result_text(&exec_results, 1), 120),
+                mock::truncate_chars(exec_result_text(&exec_results, 2), 120),
                 mock::truncate_chars(&review_result, 120),
                 fix_text,
                 recheck_text,

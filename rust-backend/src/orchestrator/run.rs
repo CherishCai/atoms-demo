@@ -170,6 +170,163 @@ pub async fn recover_stale_running_sessions(pool: &SqlitePool) -> usize {
     ids.len()
 }
 
+/// 后台运行收尾时需要执行的会话恢复策略。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryMode {
+    None,
+    /// 仅当该运行仍是当前活动运行时回收（避免覆盖新接管的运行）。
+    IfActive,
+    /// 无条件回收（致命错误路径保持原有语义）。
+    Always,
+}
+
+/// 后台运行收尾守卫：无论正常结束、取消还是收尾步骤 panic，
+/// 都保证按需执行会话恢复、结束事件流、注销活动运行并通知 done 等待方。
+struct WorkerExitGuard {
+    pool: SqlitePool,
+    session_id: String,
+    run_id: String,
+    hub: Arc<EventHub>,
+    done_tx: watch::Sender<bool>,
+    recovery_mode: RecoveryMode,
+    recovery_attempted: bool,
+    finalized: bool,
+}
+
+impl WorkerExitGuard {
+    fn new(
+        pool: SqlitePool,
+        session_id: String,
+        run_id: String,
+        hub: Arc<EventHub>,
+        done_tx: watch::Sender<bool>,
+    ) -> Self {
+        Self {
+            pool,
+            session_id,
+            run_id,
+            hub,
+            done_tx,
+            recovery_mode: RecoveryMode::None,
+            recovery_attempted: false,
+            finalized: false,
+        }
+    }
+
+    fn require_recovery(&mut self, mode: RecoveryMode) {
+        self.recovery_mode = mode;
+    }
+
+    /// 按需执行会话恢复；内部捕获回收过程中的 panic，避免阻断后续收尾。
+    /// 仅在恢复实际完成后才标记 `recovery_attempted`，避免任务被 abort 时漏掉恢复。
+    async fn run_recovery(&mut self) {
+        if self.recovery_attempted || self.recovery_mode == RecoveryMode::None {
+            return;
+        }
+        let should_recover = match self.recovery_mode {
+            RecoveryMode::None => false,
+            RecoveryMode::IfActive => is_active_run(&self.session_id, &self.run_id),
+            RecoveryMode::Always => true,
+        };
+        if should_recover {
+            let pool = self.pool.clone();
+            let session_id = self.session_id.clone();
+            let outcome = std::panic::AssertUnwindSafe(recover_after_failure(&pool, &session_id))
+                .catch_unwind()
+                .await;
+            if outcome.is_err() {
+                tracing::error!("会话状态回收异常终止（会话 {session_id}）");
+            }
+        }
+        self.recovery_attempted = true;
+    }
+
+    fn publish_error(&self, message: String) {
+        let sid = self.session_id.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.hub.publish(EngineEvent::Error {
+                message,
+                session_id: Some(sid),
+            });
+        }));
+        if outcome.is_err() {
+            tracing::error!("发布错误事件异常终止（会话 {}）", self.session_id);
+        }
+    }
+
+    /// 同步完成关键收尾：每一步独立捕获 panic，确保后续步骤仍会执行。
+    fn finalize(&mut self) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        finalize_run(&self.session_id, &self.run_id, &self.hub, &self.done_tx);
+    }
+
+    async fn finish(&mut self) {
+        self.run_recovery().await;
+        self.finalize();
+    }
+}
+
+/// 同步完成关键收尾：每一步独立捕获 panic，确保后续步骤仍会执行。
+fn finalize_run(
+    session_id: &str,
+    run_id: &str,
+    hub: &Arc<EventHub>,
+    done_tx: &watch::Sender<bool>,
+) {
+    let hub_clone = Arc::clone(hub);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub_clone.finish())).is_err() {
+        tracing::error!("结束事件流时发生异常（会话 {session_id}）");
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unregister_active_run(session_id, run_id);
+    }))
+    .is_err()
+    {
+        tracing::error!("注销活动运行时发生异常（会话 {session_id}）");
+    }
+    let _ = done_tx.send(true);
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        let should_recover = !self.recovery_attempted
+            && self.recovery_mode != RecoveryMode::None
+            && match self.recovery_mode {
+                RecoveryMode::None => false,
+                RecoveryMode::IfActive => is_active_run(&self.session_id, &self.run_id),
+                RecoveryMode::Always => true,
+            };
+        if should_recover && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // 兜底：若 panic 发生在正常收尾前，在异步恢复完成后才注销运行并通知 done，
+            // 避免新运行接管时旧运行的回收仍在操作同一会话状态。
+            let pool = self.pool.clone();
+            let session_id = self.session_id.clone();
+            let run_id = self.run_id.clone();
+            let hub = Arc::clone(&self.hub);
+            let done_tx = self.done_tx.clone();
+            handle.spawn(async move {
+                let outcome =
+                    std::panic::AssertUnwindSafe(recover_after_failure(&pool, &session_id))
+                        .catch_unwind()
+                        .await;
+                if outcome.is_err() {
+                    tracing::error!("会话状态回收异常终止（会话 {session_id}）");
+                }
+                finalize_run(&session_id, &run_id, &hub, &done_tx);
+            });
+            return;
+        }
+        finalize_run(&self.session_id, &self.run_id, &self.hub, &self.done_tx);
+    }
+}
+
 /// 启动一次协作：后台任务写入 SQLite 并向事件中心发布，返回独立的 `EngineEvent` 流。
 ///
 /// - `llm = None`：内置演示编排；`llm = Some(client)`：真实模型（adk-rust OpenAI 兼容客户端）。
@@ -256,64 +413,55 @@ pub async fn run_session_events(
     }
 
     let worker_session = session_id.clone();
-    let worker_pool = pool.clone();
     let worker_token = run_token.clone();
     let worker_cancel = cancel_rx.clone();
     let worker_hub = hub.clone();
     tokio::spawn(async move {
-        async move {
-            let outcome = std::panic::AssertUnwindSafe(execute_run(
-                pool,
-                session_id,
-                prompt,
-                delay_ms,
-                backend,
-                worker_hub.clone(),
-                config,
-                runtime,
-                cancel_rx,
-            ))
-            .catch_unwind()
-            .await;
-            let result = match outcome {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::error!("协作运行异常终止（会话 {worker_session}）");
-                    if is_active_run(&worker_session, &worker_token) {
-                        recover_after_failure(&worker_pool, &worker_session).await;
-                    }
-                    worker_hub.publish(EngineEvent::Error {
-                        message: "协作运行异常终止".to_string(),
-                        session_id: Some(worker_session.clone()),
-                    });
-                    worker_hub.finish();
-                    unregister_active_run(&worker_session, &worker_token);
-                    return;
-                }
-            };
-            if *worker_cancel.borrow() {
-                tracing::info!("会话 {worker_session} 已被中断，取消后台运行");
-                if is_active_run(&worker_session, &worker_token) {
-                    recover_after_failure(&worker_pool, &worker_session).await;
-                }
-                worker_hub.finish();
-                unregister_active_run(&worker_session, &worker_token);
+        let mut guard = WorkerExitGuard::new(
+            pool.clone(),
+            worker_session.clone(),
+            worker_token,
+            worker_hub.clone(),
+            done_tx,
+        );
+        let outcome = std::panic::AssertUnwindSafe(execute_run(
+            pool,
+            session_id,
+            prompt,
+            delay_ms,
+            backend,
+            worker_hub.clone(),
+            config,
+            runtime,
+            cancel_rx,
+        ))
+        .catch_unwind()
+        .await;
+        let result = match outcome {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!("协作运行异常终止（会话 {worker_session}）");
+                guard.require_recovery(RecoveryMode::IfActive);
+                guard.run_recovery().await;
+                guard.publish_error("协作运行异常终止".to_string());
+                guard.finish().await;
                 return;
             }
-            if let Err(err) = result {
-                tracing::error!("协作运行失败（会话 {worker_session}）：{err}");
-                // 致命错误：先把会话状态从 running 回收，避免后续请求全部 409，再通知客户端终止。
-                recover_after_failure(&worker_pool, &worker_session).await;
-                worker_hub.publish(EngineEvent::Error {
-                    message: err.to_string(),
-                    session_id: Some(worker_session.clone()),
-                });
-            }
-            worker_hub.finish();
-            unregister_active_run(&worker_session, &worker_token);
+        };
+        if *worker_cancel.borrow() {
+            tracing::info!("会话 {worker_session} 已被中断，取消后台运行");
+            guard.require_recovery(RecoveryMode::IfActive);
+            guard.finish().await;
+            return;
         }
-        .await;
-        let _ = done_tx.send(true);
+        if let Err(err) = result {
+            tracing::error!("协作运行失败（会话 {worker_session}）：{err}");
+            // 致命错误：先把会话状态从 running 回收，避免后续请求全部 409，再通知客户端终止。
+            guard.require_recovery(RecoveryMode::Always);
+            guard.run_recovery().await;
+            guard.publish_error(err.to_string());
+        }
+        guard.finish().await;
     });
 
     Ok(subscribe_hub(hub, false, None, None))

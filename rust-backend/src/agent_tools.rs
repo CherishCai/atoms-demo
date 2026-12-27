@@ -356,7 +356,10 @@ async fn list_files(pool: &SqlitePool, session_id: &str) -> ToolResult {
                 .collect();
             ToolResult::ok(lines.join("\n"))
         }
-        Err(err) => ToolResult::err(format!("列出文件失败：{err}")),
+        Err(err) => {
+            tracing::error!("工具 list_files 查询会话 {session_id} 文件列表失败：{err}");
+            ToolResult::err("列出文件失败，请稍后重试")
+        }
     }
 }
 
@@ -367,7 +370,12 @@ async fn read_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
     let path = planner::sanitize_rel_path(&raw_path).unwrap_or(raw_path.clone());
     let files = match repo::list_files(pool, session_id).await {
         Ok(files) => files,
-        Err(err) => return ToolResult::err(format!("读取文件失败：{err}")),
+        Err(err) => {
+            tracing::error!(
+                "工具 read_file 查询会话 {session_id} 文件列表失败（path={path}）：{err}"
+            );
+            return ToolResult::err("读取文件失败，请稍后重试");
+        }
     };
     let hit = files
         .iter()
@@ -410,7 +418,12 @@ async fn write_file(
     }
     let files = match repo::list_files(pool, session_id).await {
         Ok(files) => files,
-        Err(err) => return ToolResult::err(format!("写入文件失败：{err}")),
+        Err(err) => {
+            tracing::error!(
+                "工具 write_file 查询会话 {session_id} 文件列表失败（path={path}）：{err}"
+            );
+            return ToolResult::err("文件操作失败，请稍后重试");
+        }
     };
     let size_bytes = repo::byte_len(content);
     if let Some(existing) = files.iter().find(|f| f.path == path) {
@@ -425,7 +438,11 @@ async fn write_file(
         )
         .await
         {
-            return ToolResult::err(format!("更新文件失败：{err}"));
+            tracing::error!(
+                "工具 write_file 更新文件失败（session={session_id} file_id={} path={path}）：{err}",
+                existing.id
+            );
+            return ToolResult::err("文件操作失败，请稍后重试");
         }
         let mut updated = existing.clone();
         updated.content = content.to_string();
@@ -458,7 +475,10 @@ async fn write_file(
             created_at: repo::now_iso(),
         };
         if let Err(err) = repo::insert_file(pool, &file).await {
-            return ToolResult::err(format!("创建文件失败：{err}"));
+            tracing::error!(
+                "工具 write_file 创建文件失败（session={session_id} path={path}）：{err}"
+            );
+            return ToolResult::err("文件操作失败，请稍后重试");
         }
         if let Err(err) = repo::append_file_version(
             pool,
@@ -509,7 +529,12 @@ async fn edit_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
     };
     let files = match repo::list_files(pool, session_id).await {
         Ok(files) => files,
-        Err(err) => return ToolResult::err(format!("读取文件失败：{err}")),
+        Err(err) => {
+            tracing::error!(
+                "工具 edit_file 查询会话 {session_id} 文件列表失败（path={path}）：{err}"
+            );
+            return ToolResult::err("读取文件失败，请稍后重试");
+        }
     };
     let Some(existing) = files.into_iter().find(|f| f.path == path) else {
         return ToolResult::err(format!("文件不存在：{path}（新建文件请使用 write_file）"));
@@ -549,7 +574,11 @@ async fn edit_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
     )
     .await
     {
-        return ToolResult::err(format!("更新文件失败：{err}"));
+        tracing::error!(
+            "工具 edit_file 更新文件失败（session={session_id} file_id={} path={path}）：{err}",
+            existing.id
+        );
+        return ToolResult::err("更新文件失败，请稍后重试");
     }
     let mut updated = existing;
     updated.content = new_content;
@@ -583,7 +612,10 @@ async fn run_command(
     };
     let files = match repo::list_files(pool, session_id).await {
         Ok(files) => files,
-        Err(err) => return ToolResult::err(format!("读取工作区文件失败：{err}")),
+        Err(err) => {
+            tracing::error!("工具 run_command 查询会话 {session_id} 文件列表失败：{err}");
+            return ToolResult::err("读取工作区文件失败，请稍后重试");
+        }
     };
     let mounted: Vec<(String, String)> = files.into_iter().map(|f| (f.path, f.content)).collect();
     let image = sandbox::resolve_session_image(pool, config, session_id).await;

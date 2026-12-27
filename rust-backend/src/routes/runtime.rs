@@ -12,15 +12,37 @@ use crate::repo;
 use crate::sandbox;
 use crate::state::AppState;
 
+/// 校验 Host 主值：仅允许 ASCII 字母数字、`.`、`_`、`-`、`:`、`[`、`]`，
+/// 拒绝空白 / 控制字符 / 斜杠 / `@` / 逗号等可用于注入或改写端点的字符。
+/// 允许 `_` 以兼容 Docker / Compose 服务名形式的反代 Host。
+fn is_valid_host(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '[' | ']'))
+}
+
 /// 从请求头推导浏览器访问来源（`scheme://host`），供后端托管前端时生成同源端点。
 fn request_origin(headers: &axum::http::HeaderMap) -> Option<String> {
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(axum::http::header::HOST))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
+    let host = if let Some(forwarded) = headers.get("x-forwarded-host") {
+        // 反代链路可能以逗号分隔多个 Host，仅取第一个并校验合法性。
+        let value = forwarded.to_str().ok()?;
+        let first = value.split(',').next()?.trim();
+        if !is_valid_host(first) {
+            return None;
+        }
+        first.to_string()
+    } else {
+        let value = headers
+            .get(axum::http::header::HOST)
+            .and_then(|value| value.to_str().ok())?
+            .trim();
+        // Host 头不允许多值（含逗号后多余内容）。
+        if !is_valid_host(value) {
+            return None;
+        }
+        value.to_string()
+    };
     let proto = headers
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
@@ -329,4 +351,85 @@ pub(super) async fn terminal_command(
                 .text("keep-alive"),
         )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderName, HeaderValue};
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_str(value).expect("valid header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn host_validation_allows_hostnames_ipv4_and_ipv6_ports() {
+        for host in [
+            "atoms.example.com",
+            "192.168.1.10:8080",
+            "[::1]:8080",
+            "localhost",
+        ] {
+            assert!(is_valid_host(host), "expected valid: {host}");
+        }
+    }
+
+    #[test]
+    fn host_validation_rejects_malformed_values() {
+        for host in [
+            "",
+            "evil.com/path",
+            "user@evil.com",
+            "evil.com, extra",
+            "evil.com?x=1",
+            "evil .com",
+            "evil.com\t",
+            "evil\u{7f}.com",
+            "例子.测试",
+        ] {
+            assert!(!is_valid_host(host), "expected invalid: {host:?}");
+        }
+    }
+
+    #[test]
+    fn request_origin_uses_first_forwarded_host_when_valid() {
+        let map = headers(&[
+            ("x-forwarded-host", "proxy.example.com, internal"),
+            ("host", "127.0.0.1:8080"),
+            ("x-forwarded-proto", "https, http"),
+        ]);
+        assert_eq!(
+            request_origin(&map).as_deref(),
+            Some("https://proxy.example.com")
+        );
+    }
+
+    #[test]
+    fn request_origin_rejects_invalid_forwarded_or_host_headers() {
+        assert_eq!(
+            request_origin(&headers(&[("x-forwarded-host", "evil.com/path")])),
+            None
+        );
+        assert_eq!(
+            request_origin(&headers(&[("x-forwarded-host", "user@evil.com")])),
+            None
+        );
+        assert_eq!(
+            request_origin(&headers(&[("x-forwarded-host", ", evil.com")])),
+            None
+        );
+        assert_eq!(
+            request_origin(&headers(&[("host", "evil.com, extra")])),
+            None
+        );
+        assert_eq!(request_origin(&headers(&[("host", "evil.com/path")])), None);
+        assert_eq!(request_origin(&headers(&[("host", "evil .com")])), None);
+    }
 }

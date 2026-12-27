@@ -1,6 +1,7 @@
 //! 编排上下文核心辅助：消息 / 步骤 / 任务 / 取消与事件广播。
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::error::AppError;
 use crate::models::{EngineEvent, Message, UpdateTask};
@@ -9,56 +10,140 @@ use crate::repo::{self, new_id, now_iso};
 use super::RunContext;
 use super::hub::wait_cancel;
 
+/// 流式落库节流阈值：距上次落库 >= 200ms 或累计 >= 512 字符才整行重写。
+const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const PROGRESS_FLUSH_CHARS: usize = 512;
+
+/// 单条流式消息的落库节流状态（首次与收尾强制落库）。
+#[derive(Default)]
+pub(super) struct ProgressTracker {
+    started: bool,
+    pending_chars: usize,
+    last_flushed: Option<Instant>,
+}
+
+impl ProgressTracker {
+    pub(super) fn should_flush(&self) -> bool {
+        if !self.started {
+            return true;
+        }
+        if self.pending_chars >= PROGRESS_FLUSH_CHARS {
+            return true;
+        }
+        self.last_flushed
+            .map(|at| at.elapsed() >= PROGRESS_FLUSH_INTERVAL)
+            .unwrap_or(true)
+    }
+
+    pub(super) fn add_chars(&mut self, chars: usize) {
+        self.pending_chars = self.pending_chars.saturating_add(chars);
+    }
+
+    pub(super) fn mark_flushed(&mut self) {
+        self.started = true;
+        self.pending_chars = 0;
+        self.last_flushed = Some(Instant::now());
+    }
+}
+
 impl RunContext {
     pub(super) async fn emit(&self, event: EngineEvent) {
         self.hub.publish(event);
     }
 
-    /// 追加一段思考 / 正文文本分段并持久化；同类型连续增量合并到最后一个分段。
-    pub(super) async fn record_text_segment(&self, message_id: &str, kind: &str, delta: &str) {
+    /// 追加一段思考 / 正文文本分段到内存；持久化由节流或收尾 flush 统一完成。
+    fn append_text_segment(&self, message_id: &str, kind: &str, delta: &str) {
         if delta.is_empty() {
             return;
         }
-        let segments = {
-            let mut map = self.segments.lock().unwrap_or_else(|e| e.into_inner());
-            let list = map.entry(message_id.to_string()).or_default();
-            let appended = list.last_mut().and_then(|last| {
-                if last.get("type").and_then(serde_json::Value::as_str) == Some(kind) {
-                    let current = last
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    last["content"] = serde_json::json!(format!("{current}{delta}"));
-                    Some(())
-                } else {
-                    None
-                }
-            });
-            if appended.is_none() {
-                let id = format!("{message_id}:{kind}:{}", list.len());
-                list.push(serde_json::json!({
-                    "id": id,
-                    "type": kind,
-                    "content": delta,
-                    "created_at": now_iso(),
-                }));
+        let mut map = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+        let list = map.entry(message_id.to_string()).or_default();
+        let appended = list.last_mut().and_then(|last| {
+            if last.get("type").and_then(serde_json::Value::as_str) == Some(kind) {
+                let current = last
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                last["content"] = serde_json::json!(format!("{current}{delta}"));
+                Some(())
+            } else {
+                None
             }
-            list.clone()
+        });
+        if appended.is_none() {
+            let id = format!("{message_id}:{kind}:{}", list.len());
+            list.push(serde_json::json!({
+                "id": id,
+                "type": kind,
+                "content": delta,
+                "created_at": now_iso(),
+            }));
+        }
+    }
+
+    /// 记录一个文本 / 思考增量：先更新内存分段，按节流策略决定是否把正文与分段整行落库。
+    pub(super) async fn record_text_delta(
+        &self,
+        message_id: &str,
+        kind: &str,
+        delta: &str,
+        acc: &str,
+        tracker: &mut ProgressTracker,
+    ) {
+        self.append_text_segment(message_id, kind, delta);
+        tracker.add_chars(delta.chars().count());
+        if tracker.should_flush() {
+            self.persist_message_progress(message_id, acc).await;
+            tracker.mark_flushed();
+        }
+    }
+
+    /// 强制把消息当前正文与分段写入数据库（消息收尾 / 取消 / 错误路径使用）。
+    pub(super) async fn persist_message_progress(&self, message_id: &str, acc: &str) {
+        let segments = {
+            let map = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(message_id).cloned()
         };
-        let _ = repo::save_message_segments(
-            &self.pool,
-            message_id,
-            &serde_json::Value::Array(segments),
-        )
-        .await;
+        let _ = repo::save_message_progress(&self.pool, message_id, acc).await;
+        if let Some(segments) = segments {
+            let _ = repo::save_message_segments(
+                &self.pool,
+                message_id,
+                &serde_json::Value::Array(segments),
+            )
+            .await;
+        }
+    }
+
+    /// 在取消 / 异常提前返回前 flush 当前活跃消息的进度。
+    pub(super) async fn flush_active_progress(
+        &self,
+        active: &Option<Message>,
+        acc: &str,
+        trackers: &mut HashMap<String, ProgressTracker>,
+    ) {
+        let Some(message) = active.as_ref() else {
+            return;
+        };
+        self.persist_message_progress(&message.id, acc).await;
+        if let Some(tracker) = trackers.get_mut(&message.id) {
+            tracker.mark_flushed();
+        }
     }
 
     /// 追加中断提示等模型文本到消息正文，并同步写入事件流与分段（保证重放可还原）。
-    pub(super) async fn append_message_note(&self, msg_id: &str, acc: &mut String, note: &str) {
+    pub(super) async fn append_message_note(
+        &self,
+        msg_id: &str,
+        acc: &mut String,
+        note: &str,
+        tracker: &mut ProgressTracker,
+    ) {
         acc.push_str(note);
-        let _ = repo::save_message_progress(&self.pool, msg_id, acc).await;
-        self.record_text_segment(msg_id, "message", note).await;
+        self.append_text_segment(msg_id, "message", note);
+        self.persist_message_progress(msg_id, acc).await;
+        tracker.mark_flushed();
         self.emit(EngineEvent::MessageDelta {
             message_id: msg_id.to_string(),
             delta: note.to_string(),
@@ -259,6 +344,7 @@ impl RunContext {
     ) -> String {
         let old_acc = std::mem::take(acc);
         if let Some(m) = active.take() {
+            self.persist_message_progress(&m.id, &old_acc).await;
             let _ = repo::finish_message(&self.pool, &m.id, &old_acc, "done", kind).await;
             self.emit(EngineEvent::MessageEnd {
                 message_id: m.id.clone(),
@@ -291,5 +377,25 @@ impl RunContext {
         self.tasks[idx] = updated.clone();
         self.emit(EngineEvent::TaskUpdate { task: updated }).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProgressTracker;
+
+    #[test]
+    fn progress_tracker_flushes_first_delta_and_on_char_threshold() {
+        let mut tracker = ProgressTracker::default();
+        assert!(tracker.should_flush(), "first write must flush immediately");
+        tracker.mark_flushed();
+        assert!(!tracker.should_flush());
+        tracker.add_chars(511);
+        assert!(!tracker.should_flush());
+        tracker.add_chars(1);
+        assert!(tracker.should_flush(), "512 chars should trigger flush");
+        tracker.mark_flushed();
+        tracker.add_chars(4);
+        assert!(!tracker.should_flush());
     }
 }

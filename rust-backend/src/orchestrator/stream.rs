@@ -1,5 +1,6 @@
 //! 文本与模型流式输出：分块节奏控制、模型请求、工具循环与阶段 / 追问输出。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -14,11 +15,12 @@ use crate::mock;
 use crate::models::{EngineEvent, Message};
 use crate::repo::{self, new_id, now_iso};
 
+use super::context::ProgressTracker;
 use super::hub::wait_cancel;
 use super::{RunContext, TextBackend, agent_label, chunk_delay, split_chunks, stage_label};
 
 impl RunContext {
-    /// 逐块广播已有文本，同时保存进度；结束后落库完整内容与状态。
+    /// 逐块广播已有文本，同时按节流策略保存进度；结束后落库完整内容与状态。
     pub(super) async fn stream_text(
         &self,
         msg: &Message,
@@ -26,13 +28,15 @@ impl RunContext {
         kind: Option<&str>,
     ) -> String {
         let mut acc = String::new();
+        let mut tracker = ProgressTracker::default();
         for (i, chunk) in split_chunks(text, 4).into_iter().enumerate() {
             if self.is_cancelled() {
+                self.persist_message_progress(&msg.id, &acc).await;
                 return acc;
             }
             acc.push_str(&chunk);
-            let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
-            self.record_text_segment(&msg.id, "message", &chunk).await;
+            self.record_text_delta(&msg.id, "message", &chunk, &acc, &mut tracker)
+                .await;
             self.emit(EngineEvent::MessageDelta {
                 message_id: msg.id.clone(),
                 delta: chunk,
@@ -43,6 +47,7 @@ impl RunContext {
                 self.sleep_or_cancel(Duration::from_millis(d)).await;
             }
         }
+        self.persist_message_progress(&msg.id, &acc).await;
         let _ = repo::finish_message(&self.pool, &msg.id, &acc, "done", kind).await;
         self.emit(EngineEvent::MessageEnd {
             message_id: msg.id.clone(),
@@ -59,14 +64,16 @@ impl RunContext {
         acc: &mut String,
         text: &str,
         chunk_step: &mut usize,
+        tracker: &mut ProgressTracker,
     ) -> bool {
         for chunk in split_chunks(text, 4) {
             if self.is_cancelled() {
+                self.persist_message_progress(msg_id, acc).await;
                 return true;
             }
             acc.push_str(&chunk);
-            let _ = repo::save_message_progress(&self.pool, msg_id, acc).await;
-            self.record_text_segment(msg_id, "message", &chunk).await;
+            self.record_text_delta(msg_id, "message", &chunk, acc, tracker)
+                .await;
             self.emit(EngineEvent::MessageDelta {
                 message_id: msg_id.to_string(),
                 delta: chunk,
@@ -89,14 +96,15 @@ impl RunContext {
         text: &str,
         need_separator: &mut bool,
         chunk_step: &mut usize,
+        tracker: &mut ProgressTracker,
     ) -> bool {
         if text.is_empty() {
             return false;
         }
         if *need_separator && !acc.is_empty() {
             acc.push_str("\n\n");
-            let _ = repo::save_message_progress(&self.pool, msg_id, acc).await;
-            self.record_text_segment(msg_id, "message", "\n\n").await;
+            self.record_text_delta(msg_id, "message", "\n\n", acc, tracker)
+                .await;
             self.emit(EngineEvent::MessageDelta {
                 message_id: msg_id.to_string(),
                 delta: "\n\n".to_string(),
@@ -104,7 +112,42 @@ impl RunContext {
             .await;
             *need_separator = false;
         }
-        self.stream_text_chunks(msg_id, acc, text, chunk_step).await
+        self.stream_text_chunks(msg_id, acc, text, chunk_step, tracker)
+            .await
+    }
+
+    /// 取消 / 提前返回前刷出当前轮缓冲文本（`round_text`）与活跃消息进度，避免丢弃已生成内容。
+    #[allow(clippy::too_many_arguments)]
+    async fn flush_round_on_cancel(
+        &self,
+        active_msg: &mut Option<Message>,
+        acc: &mut String,
+        template: &Message,
+        kind: Option<&str>,
+        round_text: &mut String,
+        need_separator: &mut bool,
+        chunk_step: &mut usize,
+        trackers: &mut HashMap<String, ProgressTracker>,
+    ) -> Result<(), String> {
+        if !round_text.trim().is_empty() {
+            let active = self
+                .ensure_active_message(active_msg, template, kind)
+                .await?;
+            let tracker = trackers.entry(active.id.clone()).or_default();
+            let _ = self
+                .flush_round_text(
+                    &active.id,
+                    acc,
+                    round_text,
+                    need_separator,
+                    chunk_step,
+                    tracker,
+                )
+                .await;
+            round_text.clear();
+        }
+        self.flush_active_progress(active_msg, acc, trackers).await;
+        Ok(())
     }
 
     /// 调用真实模型并按其输出增量流式推送；出错时返回错误信息，由调用方决定回退。
@@ -202,12 +245,14 @@ impl RunContext {
 
         let mut acc = String::new();
         let mut chunk_step = 0usize;
+        let mut tracker = ProgressTracker::default();
         loop {
             let next = tokio::select! {
                 res = tokio::time::timeout_at(deadline, stream.next()) => Some(res),
                 _ = wait_cancel(&mut cancel) => None,
             };
             let Some(next) = next else {
+                self.persist_message_progress(&msg.id, &acc).await;
                 return Err("cancelled".to_string());
             };
             let item = match next {
@@ -216,30 +261,35 @@ impl RunContext {
                 Err(_) => {
                     let timeout_msg = agents::llm_timeout_message();
                     if acc.is_empty() {
+                        self.persist_message_progress(&msg.id, &acc).await;
                         return Err(timeout_msg);
                     }
                     self.append_message_note(
                         &msg.id,
                         &mut acc,
                         &format!("\n\n（{timeout_msg}，已保留已生成内容）"),
+                        &mut tracker,
                     )
                     .await;
                     break;
                 }
             };
             if self.is_cancelled() {
+                self.persist_message_progress(&msg.id, &acc).await;
                 return Err("cancelled".to_string());
             }
             let response = match item {
                 Ok(r) => r,
                 Err(err) => {
                     if acc.is_empty() {
+                        self.persist_message_progress(&msg.id, &acc).await;
                         return Err(err.to_string());
                     }
                     self.append_message_note(
                         &msg.id,
                         &mut acc,
                         "\n\n（模型输出中断，已保留已生成内容）",
+                        &mut tracker,
                     )
                     .await;
                     break;
@@ -254,7 +304,7 @@ impl RunContext {
                         if thinking.is_empty() {
                             continue;
                         }
-                        self.record_text_segment(&msg.id, "thinking", thinking)
+                        self.record_text_delta(&msg.id, "thinking", thinking, &acc, &mut tracker)
                             .await;
                         self.emit(EngineEvent::ThinkingDelta {
                             message_id: msg.id.clone(),
@@ -269,11 +319,12 @@ impl RunContext {
                         // 模型分片通常较长，这里再切成小块推送，保持与演示模式一致的流式观感。
                         for chunk in split_chunks(text, 4) {
                             if self.is_cancelled() {
+                                self.persist_message_progress(&msg.id, &acc).await;
                                 return Err("cancelled".to_string());
                             }
                             acc.push_str(&chunk);
-                            let _ = repo::save_message_progress(&self.pool, &msg.id, &acc).await;
-                            self.record_text_segment(&msg.id, "message", &chunk).await;
+                            self.record_text_delta(&msg.id, "message", &chunk, &acc, &mut tracker)
+                                .await;
                             self.emit(EngineEvent::MessageDelta {
                                 message_id: msg.id.clone(),
                                 delta: chunk,
@@ -290,6 +341,7 @@ impl RunContext {
                 }
             }
         }
+        self.persist_message_progress(&msg.id, &acc).await;
         if acc.trim().is_empty() {
             return Err("模型返回了空内容".to_string());
         }
@@ -355,9 +407,13 @@ impl RunContext {
             // 分派后新建的主控汇总消息及其累积正文（仅 split_after_dispatch 且确实发生分派时使用）。
             let mut final_msg: Option<Message> = None;
             let mut final_acc = String::new();
+            // 按消息 id 维护流式落库节流状态（活跃消息、分派后汇总消息各自独立）。
+            let mut trackers: HashMap<String, ProgressTracker> = HashMap::new();
 
             for _round in 0..agent_tools::MAX_TOOL_ROUNDS {
                 if self.is_cancelled() {
+                    self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                        .await;
                     return Ok(acc);
                 }
                 let mut request = LlmRequest::new(model.to_string(), contents.clone());
@@ -370,21 +426,28 @@ impl RunContext {
                         Ok(Err(err)) => Err(err.to_string()),
                         Err(_) => Err(agents::llm_timeout_message()),
                     },
-                    _ = wait_cancel(&mut cancel) => return Ok(acc),
+                    _ = wait_cancel(&mut cancel) => {
+                        self.flush_active_progress(&active_msg, &acc, &mut trackers).await;
+                        return Ok(acc);
+                    }
                 };
                 let mut stream = match generated {
                     Ok(stream) => stream,
                     Err(err) => {
                         if acc.trim().is_empty() && tools_list.is_empty() {
+                            self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                .await;
                             return Err(err);
                         }
                         let active = self
                             .ensure_active_message(&mut active_msg, msg, kind)
                             .await?;
+                        let tracker = trackers.entry(active.id.clone()).or_default();
                         self.append_message_note(
                             &active.id,
                             &mut acc,
                             "\n\n（模型调用中断，已保留已生成内容）",
+                            tracker,
                         )
                         .await;
                         break;
@@ -398,6 +461,17 @@ impl RunContext {
                 let mut round_text = String::new();
                 loop {
                     if self.is_cancelled() {
+                        self.flush_round_on_cancel(
+                            &mut active_msg,
+                            &mut acc,
+                            msg,
+                            kind,
+                            &mut round_text,
+                            &mut need_separator,
+                            &mut chunk_step,
+                            &mut trackers,
+                        )
+                        .await?;
                         return Ok(acc);
                     }
                     let next = tokio::select! {
@@ -405,6 +479,17 @@ impl RunContext {
                         _ = wait_cancel(&mut cancel) => None,
                     };
                     let Some(next) = next else {
+                        self.flush_round_on_cancel(
+                            &mut active_msg,
+                            &mut acc,
+                            msg,
+                            kind,
+                            &mut round_text,
+                            &mut need_separator,
+                            &mut chunk_step,
+                            &mut trackers,
+                        )
+                        .await?;
                         return Ok(acc);
                     };
                     let item = match next {
@@ -416,12 +501,15 @@ impl RunContext {
                                 && tools_list.is_empty()
                                 && pending_text.is_empty()
                             {
+                                self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                    .await;
                                 return Err(timeout_msg);
                             }
                             if split_after_dispatch && !round_text.is_empty() {
                                 let active = self
                                     .ensure_active_message(&mut active_msg, msg, kind)
                                     .await?;
+                                let tracker = trackers.entry(active.id.clone()).or_default();
                                 if self
                                     .flush_round_text(
                                         &active.id,
@@ -429,9 +517,12 @@ impl RunContext {
                                         &round_text,
                                         &mut need_separator,
                                         &mut chunk_step,
+                                        tracker,
                                     )
                                     .await
                                 {
+                                    self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                        .await;
                                     return Ok(acc);
                                 }
                                 round_text.clear();
@@ -439,10 +530,12 @@ impl RunContext {
                             let active = self
                                 .ensure_active_message(&mut active_msg, msg, kind)
                                 .await?;
+                            let tracker = trackers.entry(active.id.clone()).or_default();
                             self.append_message_note(
                                 &active.id,
                                 &mut acc,
                                 &format!("\n\n（{timeout_msg}，已保留已生成内容）"),
+                                tracker,
                             )
                             .await;
                             break;
@@ -455,6 +548,8 @@ impl RunContext {
                                 && tools_list.is_empty()
                                 && pending_text.is_empty()
                             {
+                                self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                    .await;
                                 return Err(err.to_string());
                             }
                             if split_after_dispatch && !round_text.is_empty() {
@@ -462,6 +557,7 @@ impl RunContext {
                                 let active = self
                                     .ensure_active_message(&mut active_msg, msg, kind)
                                     .await?;
+                                let tracker = trackers.entry(active.id.clone()).or_default();
                                 if self
                                     .flush_round_text(
                                         &active.id,
@@ -469,9 +565,12 @@ impl RunContext {
                                         &round_text,
                                         &mut need_separator,
                                         &mut chunk_step,
+                                        tracker,
                                     )
                                     .await
                                 {
+                                    self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                        .await;
                                     return Ok(acc);
                                 }
                                 round_text.clear();
@@ -479,10 +578,12 @@ impl RunContext {
                             let active = self
                                 .ensure_active_message(&mut active_msg, msg, kind)
                                 .await?;
+                            let tracker = trackers.entry(active.id.clone()).or_default();
                             self.append_message_note(
                                 &active.id,
                                 &mut acc,
                                 "\n\n（模型输出中断，已保留已生成内容）",
+                                tracker,
                             )
                             .await;
                             break;
@@ -505,14 +606,13 @@ impl RunContext {
                                     let active = self
                                         .ensure_active_message(&mut active_msg, msg, kind)
                                         .await?;
+                                    let tracker = trackers.entry(active.id.clone()).or_default();
                                     if need_separator && !acc.is_empty() {
                                         acc.push_str("\n\n");
-                                        let _ = repo::save_message_progress(
-                                            &self.pool, &active.id, &acc,
+                                        self.record_text_delta(
+                                            &active.id, "message", "\n\n", &acc, tracker,
                                         )
                                         .await;
-                                        self.record_text_segment(&active.id, "message", "\n\n")
-                                            .await;
                                         self.emit(EngineEvent::MessageDelta {
                                             message_id: active.id.clone(),
                                             delta: "\n\n".to_string(),
@@ -526,6 +626,7 @@ impl RunContext {
                                             &mut acc,
                                             text,
                                             &mut chunk_step,
+                                            tracker,
                                         )
                                         .await
                                     {
@@ -541,8 +642,11 @@ impl RunContext {
                                 let active = self
                                     .ensure_active_message(&mut active_msg, msg, kind)
                                     .await?;
-                                self.record_text_segment(&active.id, "thinking", thinking)
-                                    .await;
+                                let tracker = trackers.entry(active.id.clone()).or_default();
+                                self.record_text_delta(
+                                    &active.id, "thinking", thinking, &acc, tracker,
+                                )
+                                .await;
                                 self.emit(EngineEvent::ThinkingDelta {
                                     message_id: active.id.clone(),
                                     delta: thinking.clone(),
@@ -589,17 +693,24 @@ impl RunContext {
                                 )
                                 .await
                                 .map_err(|e| e.to_string())?;
+                            let summary_tracker =
+                                trackers.entry(summary_msg.id.clone()).or_default();
                             if self
                                 .stream_text_chunks(
                                     &summary_msg.id,
                                     &mut final_acc,
                                     &round_text,
                                     &mut chunk_step,
+                                    summary_tracker,
                                 )
                                 .await
                             {
+                                self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                    .await;
                                 return Ok(acc);
                             }
+                            self.persist_message_progress(&summary_msg.id, &final_acc)
+                                .await;
                             let _ = repo::finish_message(
                                 &self.pool,
                                 &summary_msg.id,
@@ -619,6 +730,7 @@ impl RunContext {
                             let active = self
                                 .ensure_active_message(&mut active_msg, msg, kind)
                                 .await?;
+                            let tracker = trackers.entry(active.id.clone()).or_default();
                             if self
                                 .flush_round_text(
                                     &active.id,
@@ -626,9 +738,12 @@ impl RunContext {
                                     &round_text,
                                     &mut need_separator,
                                     &mut chunk_step,
+                                    tracker,
                                 )
                                 .await
                             {
+                                self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                    .await;
                                 return Ok(acc);
                             }
                         }
@@ -641,6 +756,7 @@ impl RunContext {
                     let active = self
                         .ensure_active_message(&mut active_msg, msg, kind)
                         .await?;
+                    let tracker = trackers.entry(active.id.clone()).or_default();
                     if self
                         .flush_round_text(
                             &active.id,
@@ -648,9 +764,12 @@ impl RunContext {
                             &round_text,
                             &mut need_separator,
                             &mut chunk_step,
+                            tracker,
                         )
                         .await
                     {
+                        self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                            .await;
                         return Ok(acc);
                     }
                 }
@@ -660,6 +779,8 @@ impl RunContext {
                 });
                 for (call_id, name, args, _) in calls {
                     if self.is_cancelled() {
+                        self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                            .await;
                         return Ok(acc);
                     }
                     if tool_rounds >= agent_tools::MAX_TOOL_CALLS {
@@ -763,6 +884,8 @@ impl RunContext {
                                     })
                                     .await;
                                 }
+                                self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                    .await;
                                 return Ok(acc);
                             }
                         }
@@ -774,6 +897,8 @@ impl RunContext {
                         }
                     };
                     if self.is_cancelled() {
+                        self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                            .await;
                         return Ok(acc);
                     }
                     for event in result.events {
@@ -835,6 +960,8 @@ impl RunContext {
                 need_separator = true;
             }
             if self.is_cancelled() {
+                self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                    .await;
                 return Ok(acc);
             }
             if !finished {
@@ -863,8 +990,9 @@ impl RunContext {
                 let active = self
                     .ensure_active_message(&mut active_msg, msg, kind)
                     .await?;
-                let _ = repo::save_message_progress(&self.pool, &active.id, &acc).await;
-                self.record_text_segment(&active.id, "message", &note).await;
+                let tracker = trackers.entry(active.id.clone()).or_default();
+                self.record_text_delta(&active.id, "message", &note, &acc, tracker)
+                    .await;
                 self.emit(EngineEvent::MessageDelta {
                     message_id: active.id.clone(),
                     delta: note,
@@ -879,10 +1007,13 @@ impl RunContext {
                 }
             };
             if answer_is_empty {
+                self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                    .await;
                 return Err("模型返回了空内容".to_string());
             }
             let kind_owned = kind.map(str::to_string);
             if let Some(active) = active_msg.take() {
+                self.persist_message_progress(&active.id, &acc).await;
                 let _ = repo::finish_message(
                     &self.pool,
                     &active.id,
