@@ -47,6 +47,8 @@ pub(super) struct ContainerFingerprint {
     pub(super) network: String,
     pub(super) npm_cache: String,
     pub(super) proxy_cleared: String,
+    /// 隔离加固标记（`1` = 只读根文件系统，`0` = 可写根）；变化时重建旧容器。
+    pub(super) hardened: String,
     pub(super) session: String,
     pub(super) workdir: String,
 }
@@ -57,6 +59,7 @@ impl ContainerFingerprint {
         network_mode: &str,
         npm_cache: &str,
         proxy_cleared: &str,
+        hardened: &str,
         session_id: &str,
         workdir: &str,
     ) -> Self {
@@ -65,6 +68,7 @@ impl ContainerFingerprint {
             network: network_mode.to_string(),
             npm_cache: npm_cache.to_string(),
             proxy_cleared: proxy_cleared.to_string(),
+            hardened: hardened.to_string(),
             session: session_id.to_string(),
             workdir: workdir.to_string(),
         }
@@ -81,6 +85,8 @@ impl ContainerFingerprint {
             format!("atoms.npm_cache={}", self.npm_cache),
             "--label".to_string(),
             format!("atoms.proxy_cleared={}", self.proxy_cleared),
+            "--label".to_string(),
+            format!("atoms.hardened={}", self.hardened),
             "--label".to_string(),
             format!("atoms.session={}", self.session),
             "--label".to_string(),
@@ -236,6 +242,67 @@ pub(super) fn network_mode_label(config: &Config) -> &'static str {
     }
 }
 
+/// 实际生效的容器网络标签值：`none` / `default` / `net:<name>`。
+///
+/// `network_enabled == true`（预览容器路径，或 `SANDBOX_NETWORK_ENABLED=true`）时，
+/// 若配置了非空 `SANDBOX_PREVIEW_NETWORK` 则使用 `net:<name>`，否则为运行时默认网络 `default`。
+pub(super) fn effective_network_label(config: &Config, network_enabled: bool) -> String {
+    if !network_enabled {
+        return network_mode_label(config).to_string();
+    }
+    let custom = config.sandbox_preview_network.trim();
+    if custom.is_empty() {
+        "default".to_string()
+    } else {
+        format!("net:{custom}")
+    }
+}
+
+/// 由网络标签值得到传给容器的 `--network` 参数；`None` 表示不传（使用运行时默认网络）。
+pub(super) fn network_arg_value(label: &str) -> Option<&str> {
+    if label == "none" {
+        Some("none")
+    } else {
+        label.strip_prefix("net:").filter(|name| !name.is_empty())
+    }
+}
+
+/// 有界递归统计目录（不跟随符号链接、跳过符号链接自身与不可读条目）的总字节数，
+/// 一旦超过 `limit_bytes` 立即返回 `true`（用于命令执行前的磁盘占用保护，避免全量遍历大目录）。
+/// `limit_bytes == 0` 表示禁用，始终返回 `false`。
+pub fn workspace_size_exceeds(root: &std::path::Path, limit_bytes: u64) -> bool {
+    if limit_bytes == 0 {
+        return false;
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // 不跟随符号链接：既不计入链接目标大小，也不进入链接指向的目录。
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+                if total > limit_bytes {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// 同一批会话文件中，若某个文件路径同时是另一路径的目录前缀（如 `.tmp` 与 `.tmp/x`），
 /// 文件系统无法同时容纳二者；写入 / 挂载时跳过这个冲突文件路径，保留更深层文件。
 pub fn has_child_conflict(rel: &str, normalized_paths: &[String]) -> bool {
@@ -297,7 +364,8 @@ pub async fn ensure_container(
     .await
 }
 
-/// 预览构建专用：无论全局网络开关如何，都以默认网络创建/复用容器，供 `npm install` 拉取依赖。
+/// 预览构建专用：无论全局网络开关如何都以启网方式创建/复用容器，供 `npm install` 拉取依赖。
+/// 若配置了 `SANDBOX_PREVIEW_NETWORK`（或 `none`），则使用该指定网络（网络名写入 `atoms.network` 标签）。
 pub async fn ensure_preview_container(
     config: &Config,
     runtime: Runtime,
@@ -437,13 +505,14 @@ async fn ensure_container_with_image(
     }
     write_manifest(&manifest, &written_paths)?;
     // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存 /
-    // 预览清代理标记 / 会话归属标签是否与当前配置一致。
-    let network_mode = if network_enabled {
-        "default"
-    } else {
-        network_mode_label(config)
-    };
+    // 预览清代理标记 / 只读根加固标记 / 会话归属标签是否与当前配置一致。
+    let network_mode = effective_network_label(config, network_enabled);
     let proxy_cleared_label_value = if network_enabled { "1" } else { "" };
+    let hardened_label_value = if config.sandbox_read_only_root {
+        "1"
+    } else {
+        "0"
+    };
     let npm_cache_dir = host_npm_cache_dir(config, session_id);
     if let Some(dir) = npm_cache_dir.as_deref() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建共享 npm 缓存目录失败: {e}"))?;
@@ -454,9 +523,10 @@ async fn ensure_container_with_image(
         .into_owned();
     let expected_fingerprint = ContainerFingerprint::new(
         image,
-        network_mode,
+        &network_mode,
         cache_label_value,
         proxy_cleared_label_value,
+        hardened_label_value,
         session_id,
         &workdir_label_value,
     );
@@ -474,6 +544,7 @@ async fn ensure_container_with_image(
             network: container_label(bin, &name, "atoms.network").await,
             npm_cache: container_label(bin, &name, "atoms.npm_cache").await,
             proxy_cleared: container_label(bin, &name, "atoms.proxy_cleared").await,
+            hardened: container_label(bin, &name, "atoms.hardened").await,
             session: container_label(bin, &name, "atoms.session").await,
             workdir: container_label(bin, &name, "atoms.workdir").await,
         };
@@ -481,15 +552,17 @@ async fn ensure_container_with_image(
             return Ok(Some(name));
         }
         tracing::info!(
-            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?} / npm 缓存 {:?} / 预览清代理 {:?} / 会话 {:?} / 工作目录 {:?}，期望 {image} / {network_mode} / {:?} / {:?} / {session_id} / {:?}），重建容器",
+            "会话 {session_id} 沙箱配置不一致（当前镜像 {:?} / 网络 {:?} / npm 缓存 {:?} / 预览清代理 {:?} / 加固 {:?} / 会话 {:?} / 工作目录 {:?}，期望 {image} / {network_mode} / {:?} / {:?} / {:?} / {session_id} / {:?}），重建容器",
             current.image,
             current.network,
             current.npm_cache,
             current.proxy_cleared,
+            current.hardened,
             current.session,
             current.workdir,
             cache_label_value,
             proxy_cleared_label_value,
+            hardened_label_value,
             workdir_label_value
         );
     }
@@ -498,54 +571,16 @@ async fn ensure_container_with_image(
         .args(["rm", "-f", name.as_str()])
         .output()
         .await;
-    let mount = format!("{host_dir}:/workspace");
-    let cache_mount = npm_cache_dir
-        .as_deref()
-        .map(|dir| format!("{dir}:/npm-cache"));
-    let mut args: Vec<String> = vec![
-        "run".to_string(),
-        "-d".to_string(),
-        "--name".to_string(),
-        name.clone(),
-        "--workdir".to_string(),
-        "/workspace".to_string(),
-        "-v".to_string(),
-        mount,
-        "--memory".to_string(),
-        config.sandbox_memory.clone(),
-        "--cpus".to_string(),
-        config.sandbox_cpus.clone(),
-        "--pids-limit".to_string(),
-        "256".to_string(),
-        "--cap-drop=ALL".to_string(),
-        // 保留最小文件权限能力：Linux rootful 且后端以非 root 用户运行时，容器 root 需越过绑定挂载目录的
-        // 宿主属主权限才能写入 /workspace 与 npm 缓存；其余能力（NET_RAW / SYS_ADMIN / SETUID 等）保持丢弃。
-        "--cap-add=DAC_OVERRIDE".to_string(),
-        "--cap-add=FOWNER".to_string(),
-        "--security-opt=no-new-privileges".to_string(),
-    ];
-    if let Some(cache_mount) = cache_mount.as_deref() {
-        args.extend([
-            "-v".to_string(),
-            cache_mount.to_string(),
-            "--env".to_string(),
-            "NPM_CONFIG_CACHE=/npm-cache".to_string(),
-        ]);
-    }
-    if network_enabled {
-        args.extend(PREVIEW_CLEAR_PROXY_ARGS.iter().map(|arg| arg.to_string()));
-    }
-    if network_mode == "none" {
-        args.extend(["--network".to_string(), "none".to_string()]);
-    }
-    args.push("--label".to_string());
-    args.push("atoms.sandbox=1".to_string());
-    args.extend(expected_fingerprint.label_args());
-    args.extend([
-        image.to_string(),
-        "sleep".to_string(),
-        "infinity".to_string(),
-    ]);
+    let args = build_run_args(
+        config,
+        &name,
+        image,
+        &network_mode,
+        &host_dir,
+        npm_cache_dir.as_deref(),
+        network_enabled,
+        &expected_fingerprint,
+    );
     let output = Command::new(bin)
         .args(&args)
         .output()
@@ -560,6 +595,92 @@ async fn ensure_container_with_image(
     }
     Ok(Some(name))
 }
+
+/// 构造容器 `run` 启动参数（纯函数，便于单元测试断言隔离参数而不实际启动容器）。
+///
+/// 安全基线：保留既有能力裁剪（`--cap-drop=ALL` + 仅 `DAC_OVERRIDE` / `FOWNER`、`no-new-privileges`、
+/// 内存 / CPU / 进程数限制）与 `/workspace`、`/npm-cache` 可写绑定挂载。`SANDBOX_READ_ONLY_ROOT=true`
+/// （默认）时额外启用只读根文件系统、`/tmp` tmpfs 与安全 HOME：
+/// - `--read-only`：根文件系统只读，只允许绑定挂载目录与 tmpfs 写入；
+/// - `--tmpfs /tmp:rw,size=<SANDBOX_TMPFS_SIZE>,mode=1777`：为临时文件 / 编译中间产物提供有界可写空间；
+/// - `--env HOME=/tmp`：工具链写入 `$HOME` 缓存（如 `.npm`、`.cache`）时落到 tmpfs；
+/// - `--env CARGO_HOME=/tmp/cargo`：rust 镜像默认 `CARGO_HOME=/usr/local/cargo` 在只读根下不可写；
+///   仅依赖镜像内已有缓存时 rustc / cargo 可用，需要下载新 crate 的 `cargo build` 仍可能失败（已知取舍）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_run_args(
+    config: &Config,
+    name: &str,
+    image: &str,
+    network_label: &str,
+    host_dir: &str,
+    npm_cache_dir: Option<&str>,
+    network_enabled: bool,
+    fingerprint: &ContainerFingerprint,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "run".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        name.to_string(),
+        "--workdir".to_string(),
+        "/workspace".to_string(),
+        "-v".to_string(),
+        format!("{host_dir}:/workspace"),
+        "--memory".to_string(),
+        config.sandbox_memory.clone(),
+        "--cpus".to_string(),
+        config.sandbox_cpus.clone(),
+        "--pids-limit".to_string(),
+        "256".to_string(),
+        "--cap-drop=ALL".to_string(),
+        // 保留最小文件权限能力：Linux rootful 且后端以非 root 用户运行时，容器 root 需越过绑定挂载目录的
+        // 宿主属主权限才能写入 /workspace 与 npm 缓存；其余能力（NET_RAW / SYS_ADMIN / SETUID 等）保持丢弃。
+        "--cap-add=DAC_OVERRIDE".to_string(),
+        "--cap-add=FOWNER".to_string(),
+        "--security-opt=no-new-privileges".to_string(),
+    ];
+    if config.sandbox_read_only_root {
+        let tmpfs_size = config.sandbox_tmpfs_size.trim();
+        let tmpfs_size = if tmpfs_size.is_empty() {
+            "64m"
+        } else {
+            tmpfs_size
+        };
+        args.extend([
+            "--read-only".to_string(),
+            "--tmpfs".to_string(),
+            format!("/tmp:rw,size={tmpfs_size},mode=1777"),
+            "--env".to_string(),
+            "HOME=/tmp".to_string(),
+            "--env".to_string(),
+            "CARGO_HOME=/tmp/cargo".to_string(),
+        ]);
+    }
+    if let Some(cache_dir) = npm_cache_dir {
+        args.extend([
+            "-v".to_string(),
+            format!("{cache_dir}:/npm-cache"),
+            "--env".to_string(),
+            "NPM_CONFIG_CACHE=/npm-cache".to_string(),
+        ]);
+    }
+    if network_enabled {
+        args.extend(PREVIEW_CLEAR_PROXY_ARGS.iter().map(|arg| arg.to_string()));
+    }
+    if let Some(network) = network_arg_value(network_label) {
+        args.extend(["--network".to_string(), network.to_string()]);
+    }
+    args.push("--label".to_string());
+    args.push("atoms.sandbox=1".to_string());
+    args.extend(fingerprint.label_args());
+    args.extend([
+        image.to_string(),
+        "sleep".to_string(),
+        "infinity".to_string(),
+    ]);
+    args
+}
+
 /// 销毁会话容器（删除项目 / 会话或显式清理时调用）；模拟模式无操作。
 pub async fn remove_container(runtime: Runtime, session_id: &str) {
     if runtime == Runtime::Simulated {

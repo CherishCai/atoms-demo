@@ -18,14 +18,23 @@ use super::{
 
 /// 预览构建内 `npm install` 的公共参数：限制重试次数与单次请求超时，避免网络不可用时长时间挂起。
 ///
-/// 风险边界说明：`npm install` 会执行依赖包的生命周期脚本（preinstall / install / postinstall），
+/// 风险边界说明：`npm install` 默认会执行依赖包的生命周期脚本（preinstall / install / postinstall），
 /// `npm run build` 会执行模型生成的 `package.json` 中的 build 脚本；二者都在临时预览容器内运行。
-/// 当前刻意不改变 `npm install` 行为（强制 `--ignore-scripts` 可能破坏 Vite / esbuild 原生二进制安装，
-/// 且无容器环境无法验证构建），因此该链路仍信任模型生成的工程文件与依赖；隔离依赖容器能力裁剪、
-/// 构建超时、仅挂载会话工作目录以及构建结束立即销毁临时预览容器。后续如需收紧，应在有真实容器环境
-/// 验证后再考虑禁用安装脚本或限制 build 脚本。
+/// 可将 `SANDBOX_NPM_IGNORE_SCRIPTS` 设为 true 追加 `--ignore-scripts` 禁用安装脚本（默认 false：
+/// 强制禁用可能破坏 Vite / esbuild 原生二进制安装，且无容器环境无法验证构建）。隔离仍依赖容器能力裁剪、
+/// 只读根文件系统与 tmpfs、网络隔离、构建超时、仅挂载会话工作目录以及构建结束立即销毁临时预览容器。
 const NPM_INSTALL_FLAGS: &str = "--no-audit --no-fund --prefer-offline --loglevel=error --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=2000 --fetch-timeout=20000";
 const LOG_TAIL_CHARS: usize = 6000;
+
+/// 组合本次 `npm install` 使用的参数：`SANDBOX_NPM_IGNORE_SCRIPTS=true` 时追加 `--ignore-scripts`，
+/// 否则保持既有参数不变。
+pub(super) fn npm_install_flags(config: &Config) -> String {
+    if config.sandbox_npm_ignore_scripts {
+        format!("{NPM_INSTALL_FLAGS} --ignore-scripts")
+    } else {
+        NPM_INSTALL_FLAGS.to_string()
+    }
+}
 
 fn truncate_log(log: &str) -> String {
     let count = log.chars().count();
@@ -366,8 +375,9 @@ pub async fn build_preview(
             } else {
                 format!("/workspace/.preview/app/{root}")
             };
+            let install_flags = npm_install_flags(config);
             let command = format!(
-                "cd {} && npm install {NPM_INSTALL_FLAGS} && npm run build",
+                "cd {} && npm install {install_flags} && npm run build",
                 shell_quote(&container_dir)
             );
             let (mut log, mut exit_code) = match build_in_preview_container(
@@ -466,8 +476,9 @@ pub async fn build_preview(
                 );
             }
             // 容器内 NPM_CONFIG_CACHE 指向会话级缓存挂载 /npm-cache；prefer-offline 优先命中缓存，减少重复下载。
+            let install_flags = npm_install_flags(config);
             let command = format!(
-                "cd '/workspace/.preview/app' && npm install {NPM_INSTALL_FLAGS} && npm run build"
+                "cd '/workspace/.preview/app' && npm install {install_flags} && npm run build"
             );
             let (log, exit_code) = match build_in_preview_container(
                 config, runtime, session_id, files, image, &command,

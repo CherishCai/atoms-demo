@@ -44,10 +44,37 @@ pub struct Config {
     pub sandbox_workdir: String,
     /// npm 缓存根目录（按会话子目录挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，避免跨会话共享可写缓存）。
     pub sandbox_npm_cache_dir: String,
+    /// 是否以只读根文件系统启动沙箱容器（`SANDBOX_READ_ONLY_ROOT`，默认 true）：
+    /// 启用时追加 `--read-only`、`--tmpfs /tmp:rw,size=<SANDBOX_TMPFS_SIZE>,mode=1777`、
+    /// `--env HOME=/tmp` 与 `--env CARGO_HOME=/tmp/cargo`；仅 `/workspace` 与 `/npm-cache` 绑定挂载可写。
+    pub sandbox_read_only_root: bool,
+    /// 只读根文件系统下容器内 `/tmp` tmpfs 的大小上限（`SANDBOX_TMPFS_SIZE`，默认 `64m`）。
+    pub sandbox_tmpfs_size: String,
+    /// 会话工作目录（宿主机 `SANDBOX_WORKDIR/<session_id>`）磁盘占用上限，单位 MB
+    /// （`SANDBOX_DISK_LIMIT_MB`，默认 512；0 表示禁用）。超过上限时拒绝启动新的容器命令。
+    pub sandbox_disk_limit_mb: u64,
+    /// 预览构建容器使用的网络（`SANDBOX_PREVIEW_NETWORK`，默认空 = 运行时默认网络）。
+    ///
+    /// 仅在启网路径（`ensure_preview_container` / `SANDBOX_NETWORK_ENABLED=true`）生效。推荐运维做法：
+    /// 创建一个专用内部网络（如 `podman network create --internal atoms-preview`），
+    /// 仅允许访问 npm registry / 镜像源，不能访问局域网或云元数据地址（如 `169.254.169.254`），
+    /// 再将本项配置为该网络名；设为 `none` 会禁用预览容器网络（`npm install` 将无法访问网络）。
+    pub sandbox_preview_network: String,
+    /// 是否在预览构建的 `npm install` 中追加 `--ignore-scripts`（`SANDBOX_NPM_IGNORE_SCRIPTS`，默认 false）。
+    /// 启用后可阻止依赖包生命周期脚本执行；可能破坏 esbuild / Vite 等依赖原生二进制安装的包，请按项目验证。
+    pub sandbox_npm_ignore_scripts: bool,
     /// `/api/config` 下发给前端的 AG-UI 端点；托管前端且留空时按请求 Host 自动推导同源端点。
     pub agui_endpoint: String,
     /// 前端构建产物目录（`pnpm run build` 的 `dist/`）；目录下存在 `index.html` 时由后端直接托管。
     pub frontend_dist: String,
+    /// 可选访问令牌（`API_TOKEN`，去空白；留空 / 未设置表示关闭鉴权，保持本地演示与测试可用）。
+    /// 开启后除 `GET /api/health`（含 `/api/health/live`）、`GET /api/config`、`OPTIONS` 预检
+    /// 与预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...`（依赖高熵会话 id 作为
+    /// 能力凭证，内容为 CSP sandbox 隔离的模型生成产物）外，所有 `/api/*` 请求都必须携带
+    /// `Authorization: Bearer <token>`。
+    pub api_token: Option<String>,
+    /// 每个客户端 IP 每分钟允许的 `/api/*` 请求数（`RATE_LIMIT_PER_MINUTE`，默认 0 表示不限制）。
+    pub rate_limit_per_minute: u32,
 }
 
 impl Config {
@@ -136,8 +163,37 @@ impl Config {
             sandbox_npm_cache_dir: lookup("SANDBOX_NPM_CACHE_DIR")
                 .map(|v| v.trim().to_string())
                 .unwrap_or_else(|| "data/npm-cache".to_string()),
+            sandbox_read_only_root: lookup("SANDBOX_READ_ONLY_ROOT")
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off"
+                    )
+                })
+                .unwrap_or(true),
+            sandbox_tmpfs_size: env_or("SANDBOX_TMPFS_SIZE", "64m"),
+            sandbox_disk_limit_mb: lookup("SANDBOX_DISK_LIMIT_MB")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(512),
+            sandbox_preview_network: lookup("SANDBOX_PREVIEW_NETWORK")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default(),
+            sandbox_npm_ignore_scripts: lookup("SANDBOX_NPM_IGNORE_SCRIPTS")
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false),
             agui_endpoint: env_or("AGUI_ENDPOINT", ""),
             frontend_dist: env_or("FRONTEND_DIST", DEFAULT_FRONTEND_DIST),
+            api_token: lookup("API_TOKEN")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            rate_limit_per_minute: lookup("RATE_LIMIT_PER_MINUTE")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
         }
     }
 }
@@ -178,8 +234,15 @@ mod tests {
         assert_eq!(cfg.sandbox_cpus, "1");
         assert_eq!(cfg.sandbox_workdir, "data/sandboxes");
         assert_eq!(cfg.sandbox_npm_cache_dir, "data/npm-cache");
+        assert!(cfg.sandbox_read_only_root);
+        assert_eq!(cfg.sandbox_tmpfs_size, "64m");
+        assert_eq!(cfg.sandbox_disk_limit_mb, 512);
+        assert_eq!(cfg.sandbox_preview_network, "");
+        assert!(!cfg.sandbox_npm_ignore_scripts);
         assert_eq!(cfg.agui_endpoint, "");
         assert_eq!(cfg.frontend_dist, "../app/frontend/dist");
+        assert!(cfg.api_token.is_none());
+        assert_eq!(cfg.rate_limit_per_minute, 0);
     }
 
     #[test]
@@ -190,12 +253,26 @@ mod tests {
             ("LLM_MODEL", "  "),
             ("LLM_API_KEY", "   "),
             ("SANDBOX_WORKDIR", ""),
+            ("SANDBOX_READ_ONLY_ROOT", "  "),
+            ("SANDBOX_TMPFS_SIZE", "   "),
+            ("SANDBOX_DISK_LIMIT_MB", " "),
+            ("SANDBOX_PREVIEW_NETWORK", "   "),
+            ("SANDBOX_NPM_IGNORE_SCRIPTS", " "),
+            ("API_TOKEN", "   "),
+            ("RATE_LIMIT_PER_MINUTE", "  "),
         ]);
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.cors_origin, "");
         assert_eq!(cfg.llm_model, "gpt-4o-mini");
         assert!(cfg.llm_api_key.is_none());
         assert_eq!(cfg.sandbox_workdir, "data/sandboxes");
+        assert!(cfg.sandbox_read_only_root);
+        assert_eq!(cfg.sandbox_tmpfs_size, "64m");
+        assert_eq!(cfg.sandbox_disk_limit_mb, 512);
+        assert_eq!(cfg.sandbox_preview_network, "");
+        assert!(!cfg.sandbox_npm_ignore_scripts);
+        assert!(cfg.api_token.is_none());
+        assert_eq!(cfg.rate_limit_per_minute, 0);
     }
 
     #[test]
@@ -221,8 +298,15 @@ mod tests {
             ("SANDBOX_CPUS", "2"),
             ("SANDBOX_WORKDIR", "/tmp/sandboxes"),
             ("SANDBOX_NPM_CACHE_DIR", "/tmp/atoms-npm-cache"),
+            ("SANDBOX_READ_ONLY_ROOT", "false"),
+            ("SANDBOX_TMPFS_SIZE", "128m"),
+            ("SANDBOX_DISK_LIMIT_MB", "1024"),
+            ("SANDBOX_PREVIEW_NETWORK", " atoms-preview "),
+            ("SANDBOX_NPM_IGNORE_SCRIPTS", "true"),
             ("AGUI_ENDPOINT", "http://127.0.0.1:8080/api/ag-ui/"),
             ("FRONTEND_DIST", "/srv/atoms/dist"),
+            ("API_TOKEN", "  secret-token  "),
+            ("RATE_LIMIT_PER_MINUTE", "60"),
         ]);
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 9090);
@@ -244,8 +328,15 @@ mod tests {
         assert_eq!(cfg.sandbox_cpus, "2");
         assert_eq!(cfg.sandbox_workdir, "/tmp/sandboxes");
         assert_eq!(cfg.sandbox_npm_cache_dir, "/tmp/atoms-npm-cache");
+        assert!(!cfg.sandbox_read_only_root);
+        assert_eq!(cfg.sandbox_tmpfs_size, "128m");
+        assert_eq!(cfg.sandbox_disk_limit_mb, 1024);
+        assert_eq!(cfg.sandbox_preview_network, "atoms-preview");
+        assert!(cfg.sandbox_npm_ignore_scripts);
         assert_eq!(cfg.agui_endpoint, "http://127.0.0.1:8080/api/ag-ui/");
         assert_eq!(cfg.frontend_dist, "/srv/atoms/dist");
+        assert_eq!(cfg.api_token.as_deref(), Some("secret-token"));
+        assert_eq!(cfg.rate_limit_per_minute, 60);
     }
 
     #[test]
@@ -297,14 +388,68 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_read_only_root_defaults_true_and_accepts_false_tokens() {
+        for token in ["0", "false", "FALSE", "no", "Off", " off "] {
+            assert!(
+                !config_from(&[("SANDBOX_READ_ONLY_ROOT", token)]).sandbox_read_only_root,
+                "token={token}"
+            );
+        }
+        for token in ["1", "true", "yes", "on", "anything"] {
+            assert!(
+                config_from(&[("SANDBOX_READ_ONLY_ROOT", token)]).sandbox_read_only_root,
+                "token={token}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_npm_ignore_scripts_accepts_truthy_tokens_only() {
+        for token in ["1", "true", "TRUE", "yes", "On", " on "] {
+            assert!(
+                config_from(&[("SANDBOX_NPM_IGNORE_SCRIPTS", token)]).sandbox_npm_ignore_scripts,
+                "token={token}"
+            );
+        }
+        for token in ["0", "false", "no", "off", "maybe", ""] {
+            assert!(
+                !config_from(&[("SANDBOX_NPM_IGNORE_SCRIPTS", token)]).sandbox_npm_ignore_scripts,
+                "token={token}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_disk_limit_zero_disables_and_invalid_falls_back() {
+        assert_eq!(
+            config_from(&[("SANDBOX_DISK_LIMIT_MB", "0")]).sandbox_disk_limit_mb,
+            0
+        );
+        assert_eq!(
+            config_from(&[("SANDBOX_DISK_LIMIT_MB", " 2048 ")]).sandbox_disk_limit_mb,
+            2048
+        );
+        assert_eq!(
+            config_from(&[("SANDBOX_DISK_LIMIT_MB", "lots")]).sandbox_disk_limit_mb,
+            512
+        );
+        assert_eq!(
+            config_from(&[("SANDBOX_DISK_LIMIT_MB", "-1")]).sandbox_disk_limit_mb,
+            512
+        );
+    }
+
+    #[test]
     fn invalid_numbers_fall_back_to_defaults() {
         let cfg = config_from(&[
             ("PORT", "not-a-number"),
             ("DEMO_DELAY_MS", "fast"),
             ("SANDBOX_TIMEOUT_MS", "-1"),
+            ("RATE_LIMIT_PER_MINUTE", "often"),
         ]);
         assert_eq!(cfg.port, 8080);
         assert_eq!(cfg.demo_delay_ms, 30);
         assert_eq!(cfg.sandbox_timeout_ms, 20_000);
+        assert_eq!(cfg.rate_limit_per_minute, 0);
     }
 }

@@ -52,6 +52,18 @@ mod tests {
         ])
     }
 
+    fn sample_fingerprint(network: &str, hardened: &str) -> ContainerFingerprint {
+        ContainerFingerprint {
+            image: "node:24-bookworm".to_string(),
+            network: network.to_string(),
+            npm_cache: "/cache-root/ses_a".to_string(),
+            proxy_cleared: "1".to_string(),
+            hardened: hardened.to_string(),
+            session: "ses_a".to_string(),
+            workdir: "/host/sandboxes".to_string(),
+        }
+    }
+
     #[test]
     fn runtime_as_str_matches_cli_names() {
         assert_eq!(Runtime::Podman.as_str(), "podman");
@@ -400,6 +412,7 @@ mod tests {
             network: "default".to_string(),
             npm_cache: "/cache/ses_a".to_string(),
             proxy_cleared: "1".to_string(),
+            hardened: "1".to_string(),
             session: "ses_a".to_string(),
             workdir: "/host/sandboxes".to_string(),
         };
@@ -410,6 +423,7 @@ mod tests {
             "atoms.network=default",
             "atoms.npm_cache=/cache/ses_a",
             "atoms.proxy_cleared=1",
+            "atoms.hardened=1",
             "atoms.session=ses_a",
             "atoms.workdir=/host/sandboxes",
         ] {
@@ -432,6 +446,12 @@ mod tests {
         let mut changed = expected.clone();
         changed.proxy_cleared.clear();
         assert_ne!(changed, expected);
+        let mut changed = expected.clone();
+        changed.hardened = "0".to_string();
+        assert_ne!(
+            changed, expected,
+            "atoms.hardened mismatch must force rebuild"
+        );
         let mut changed = expected.clone();
         changed.session = "ses_b".to_string();
         assert_ne!(
@@ -559,6 +579,156 @@ mod tests {
             network_mode_label(&config_from(&[("SANDBOX_NETWORK_ENABLED", "false")])),
             "none"
         );
+    }
+
+    #[test]
+    fn effective_network_label_and_network_arg_follow_preview_config() {
+        let default_cfg = config_from(&[]);
+        assert_eq!(effective_network_label(&default_cfg, false), "none");
+        assert_eq!(effective_network_label(&default_cfg, true), "default");
+        assert_eq!(network_arg_value("none"), Some("none"));
+        assert_eq!(network_arg_value("default"), None);
+        assert_eq!(
+            network_arg_value("net:atoms-preview"),
+            Some("atoms-preview")
+        );
+        assert_eq!(network_arg_value("net:"), None);
+        assert_eq!(network_arg_value(""), None);
+
+        let preview_net = config_from(&[("SANDBOX_PREVIEW_NETWORK", " atoms-preview ")]);
+        assert_eq!(
+            effective_network_label(&preview_net, true),
+            "net:atoms-preview"
+        );
+        // 未启用网络的常规容器不受预览网络配置影响。
+        assert_eq!(effective_network_label(&preview_net, false), "none");
+
+        let preview_none = config_from(&[("SANDBOX_PREVIEW_NETWORK", "none")]);
+        assert_eq!(effective_network_label(&preview_none, true), "net:none");
+        assert_eq!(network_arg_value("net:none"), Some("none"));
+    }
+
+    #[test]
+    fn run_args_harden_rootfs_with_tmpfs_safe_home_and_writable_mounts() {
+        let cfg = config_from(&[
+            ("SANDBOX_MEMORY", "512m"),
+            ("SANDBOX_CPUS", "1"),
+            ("SANDBOX_TMPFS_SIZE", "128m"),
+        ]);
+        let fp = sample_fingerprint("default", "1");
+        let args = build_run_args(
+            &cfg,
+            "atoms-sbx-ses_a-12345678",
+            "node:24-bookworm",
+            "default",
+            "/host/sandboxes/ses_a",
+            Some("/cache-root/ses_a"),
+            true,
+            &fp,
+        );
+        let joined = args.join(" ");
+        for expected in [
+            "--read-only",
+            "--tmpfs /tmp:rw,size=128m,mode=1777",
+            "--env HOME=/tmp",
+            "--env CARGO_HOME=/tmp/cargo",
+            "-v /host/sandboxes/ses_a:/workspace",
+            "-v /cache-root/ses_a:/npm-cache",
+            "--env NPM_CONFIG_CACHE=/npm-cache",
+            "--cap-drop=ALL",
+            "--cap-add=DAC_OVERRIDE",
+            "--cap-add=FOWNER",
+            "--security-opt=no-new-privileges",
+            "--memory 512m",
+            "--cpus 1",
+            "--pids-limit 256",
+            "--label atoms.sandbox=1",
+            "--label atoms.hardened=1",
+            "--env HTTP_PROXY=",
+        ] {
+            assert!(joined.contains(expected), "missing {expected} in {joined}");
+        }
+        assert!(
+            !joined.contains("--network"),
+            "default network passes no --network flag: {joined}"
+        );
+        let tail: Vec<&str> = args[args.len() - 3..].iter().map(String::as_str).collect();
+        assert_eq!(tail, ["node:24-bookworm", "sleep", "infinity"]);
+    }
+
+    #[test]
+    fn run_args_allow_disabling_read_only_and_apply_custom_preview_network() {
+        let cfg = config_from(&[("SANDBOX_READ_ONLY_ROOT", "false")]);
+        let fp = sample_fingerprint("net:atoms-preview", "0");
+        let args = build_run_args(
+            &cfg,
+            "atoms-sbx-ses_a-12345678",
+            "node:24-bookworm",
+            "net:atoms-preview",
+            "/host/sandboxes/ses_a",
+            None,
+            false,
+            &fp,
+        );
+        let joined = args.join(" ");
+        assert!(!joined.contains("--read-only"));
+        assert!(!joined.contains("--tmpfs"));
+        assert!(!joined.contains("--env HOME=/tmp"));
+        assert!(!joined.contains("--env CARGO_HOME=/tmp/cargo"));
+        assert!(!joined.contains("/npm-cache"));
+        assert!(joined.contains("--network atoms-preview"));
+        assert!(joined.contains("--label atoms.hardened=0"));
+        assert!(!joined.contains("HTTP_PROXY"));
+
+        // 预览网络设为 none 时传 --network none。
+        let none_cfg = config_from(&[("SANDBOX_PREVIEW_NETWORK", "none")]);
+        let fp = sample_fingerprint("net:none", "1");
+        let args = build_run_args(
+            &none_cfg,
+            "atoms-sbx-ses_a-12345678",
+            "node:24-bookworm",
+            "net:none",
+            "/host/sandboxes/ses_a",
+            None,
+            true,
+            &fp,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("--network none"));
+    }
+
+    #[test]
+    fn workspace_size_guard_stops_at_limit_and_ignores_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("atoms-disk-guard-{}", crate::repo::new_id("t")));
+        let root = base.join("workspace");
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("a.bin"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("node_modules/pkg/b.bin"), vec![0u8; 1024]).unwrap();
+
+        // 0 表示禁用。
+        assert!(!workspace_size_exceeds(&root, 0));
+        // 总量恰好等于上限不触发；超过 1 字节即触发。
+        assert!(!workspace_size_exceeds(&root, 2048));
+        assert!(workspace_size_exceeds(&root, 2047));
+        assert!(!workspace_size_exceeds(&root, 4096));
+        // 不存在的目录不报错也不触发。
+        assert!(!workspace_size_exceeds(&base.join("missing"), 1));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_dir = base.join("outside-dir");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::fs::write(outside_dir.join("big.bin"), vec![0u8; 8192]).unwrap();
+            std::fs::write(base.join("outside.bin"), vec![0u8; 8192]).unwrap();
+            symlink(&outside_dir, root.join("linked-dir")).unwrap();
+            symlink(base.join("outside.bin"), root.join("linked.bin")).unwrap();
+            // 符号链接不计入占用，也不跟随到外部文件 / 目录。
+            assert!(!workspace_size_exceeds(&root, 5000));
+            assert!(workspace_size_exceeds(&root, 2047));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

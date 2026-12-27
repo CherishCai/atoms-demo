@@ -184,7 +184,7 @@ pub use plan::{PreviewPlan, choose_plan, ensure_default_export, react_project_fi
 
 #[cfg(test)]
 mod tests {
-    use super::build::{is_vite_project, read_capped, write_project_files};
+    use super::build::{is_vite_project, npm_install_flags, read_capped, write_project_files};
     use super::*;
     use std::path::Path;
 
@@ -339,6 +339,26 @@ mod tests {
         assert!(is_vite_project(&config, "web", "web/package.json"));
         let plain = pairs(&[("package.json", r#"{"scripts":{"build":"node build.js"}}"#)]);
         assert!(!is_vite_project(&plain, "", "package.json"));
+    }
+
+    #[test]
+    fn npm_install_flags_append_ignore_scripts_only_when_configured() {
+        let default_cfg = Config::from_lookup(|_| None);
+        let flags = npm_install_flags(&default_cfg);
+        assert!(flags.contains("--no-audit"));
+        assert!(flags.contains("--fetch-timeout=20000"));
+        assert!(
+            !flags.contains("--ignore-scripts"),
+            "default must keep existing npm install behavior"
+        );
+
+        let ignore_cfg = Config::from_lookup(|key| {
+            (key == "SANDBOX_NPM_IGNORE_SCRIPTS").then(|| "true".to_string())
+        });
+        let flags = npm_install_flags(&ignore_cfg);
+        assert!(flags.contains("--no-audit"));
+        assert!(flags.contains("--fetch-timeout=20000"));
+        assert!(flags.ends_with("--ignore-scripts"), "flags={flags}");
     }
 
     #[test]

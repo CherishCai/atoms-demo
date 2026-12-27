@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use crate::config::Config;
 use crate::models::EngineEvent;
 
+use super::container::{host_workdir, workspace_size_exceeds};
 use super::runtime::Runtime;
 
 /// 单次命令在宿主机侧保留 / 回传的最大输出字符数；超限后继续排空管道但不再累积或转发，避免内存被打满。
@@ -128,6 +129,24 @@ pub async fn exec_stream(
 ) -> (String, i64) {
     if runtime == Runtime::Simulated || container.is_none() {
         return simulate_exec(config, session_id, run_id, command, kind, tx).await;
+    }
+    // 真实容器命令执行前检查会话工作目录磁盘占用（不跟随符号链接、超过上限即提前结束遍历），
+    // 避免上一次预览残留的 node_modules 等继续写入撑满宿主机磁盘。模拟运行不检查，保持演示行为与既有测试稳定。
+    if config.sandbox_disk_limit_mb > 0 {
+        let limit_bytes = config.sandbox_disk_limit_mb.saturating_mul(1024 * 1024);
+        let workdir = std::path::PathBuf::from(host_workdir(config, session_id));
+        let exceeded =
+            tokio::task::spawn_blocking(move || workspace_size_exceeds(&workdir, limit_bytes))
+                .await
+                .unwrap_or(false);
+        if exceeded {
+            let msg = format!(
+                "沙箱工作目录占用超过上限（{} MB），已拒绝执行命令；请清理 node_modules 或大文件后重试。\n",
+                config.sandbox_disk_limit_mb
+            );
+            let _ = send_chunk(&tx, kind, session_id, run_id, "stderr", &msg).await;
+            return (msg, 1);
+        }
     }
     let bin = runtime.as_str();
     let name = container.unwrap_or_default();
