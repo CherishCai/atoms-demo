@@ -48,7 +48,7 @@
 - `src/sandbox.rs` 单元测试：`.py` / `.js` 默认命令推导、会话级 npm 缓存目录解析；`tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/sandbox_api.rs` 覆盖 REST、AG-UI 事件顺序与回退、清理、错误分支。
 - 前端 `tests/unit/aguiClient.test.ts`：新增远端流提前结束且未收到 `session_done` / `error` 时补发 `error` 收尾的用例，避免页面一直等待。
 - 前端 `tests/unit/sandboxClient.test.ts`：`defaultRunCommand` 覆盖 `.py` → `python3 '<path>'`、`.js/.mjs` → `node '<path>'` 与路径穿越清理，`composeRunCommand` 覆盖追加参数与完整命令覆盖。
-- 前端 `tests/integration/sandboxPanels.test.tsx` / `sessionPage.test.tsx`：RunPanel 参数 / 完整命令控件切换、空命令校验、运行中禁用，以及「追加参数运行 / 完整命令覆盖运行」全流程。
+- 前端 `tests/integration/sandboxPanels.test.tsx` / `sessionPage.test.tsx`：终端合并运行输出与状态 / 重跑、参数 / 完整命令控件切换、空命令校验、运行中禁用，以及「追加参数运行 / 完整命令覆盖运行」全流程；`tests/unit/workspace.test.tsx` / `sandboxClient.test.ts` 覆盖运行输出写入终端记录与运行命令 400 拒绝。
 
 ## 4. 当前限制
 

@@ -2,7 +2,7 @@
 
 > **一句话说明**：这是一个「Rust + React 的多智能体协作工作台」——输入一句需求，5 个角色（主控 Mike、调研、写作、编码 Alex、评审）分步骤协作产出代码、文件与报告，并在内置代码面板/运行终端里查看与运行结果。
 >
-> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（230 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）已实测通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片（演示模式保留固定模板与关键词路由；本轮真实模型 `AskUserQuestion` / `dispatch_agent` 由 FakeLlm 集成测试覆盖，真实模型端到端复跑使用 mock LLM，见第 3 节）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
+> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（236 项通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）均已实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式已实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）已实测通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片（演示模式保留固定模板与关键词路由；本轮真实模型 `AskUserQuestion` / `dispatch_agent` 由 FakeLlm 集成测试覆盖，真实模型端到端复跑使用 mock LLM，见第 3 节）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
 
 ---
 
@@ -42,13 +42,14 @@
   - **语法高亮**：Rust / TypeScript / JavaScript / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML。
   - **格式化代码**、**自动换行**（长行折行显示）。
   - Markdown 文件支持 **源码 / 预览** 切换。
-  - **运行当前文件**：在运行面板看到输出；流式逐行追加。
+  - **运行当前文件**：自动打开底部终端，命令、输出与退出码摘要追加到终端；流式逐行追加。
   - 右上角 **复制** / **下载** 与行数显示。
 
 ### ⑤ 运行与终端
-- 底部停靠区有两个页签：**运行** 与 **终端**。
-- **运行参数与完整命令**：「运行输出」顶部提供「参数 / 完整命令」设置栏——「参数」模式在默认命令后追加参数（如 `data/sales.csv --top 10` → `python3 'scripts/sales_stats.py' data/sales.csv --top 10`），「完整命令」模式切换时预填默认命令、可整体改写；点击「运行」（或回车）按当前设置重新运行目标文件，命令过长（>400 字符）会提示。
-- 运行结果：显示「运行成功 · 退出码 0」；来源标注为 `Podman 容器 · atoms-sbx-…` 或「模拟运行（未检测到 podman / docker）」。
+- 底部停靠区有两个页签：**终端** 与 **预览**；运行输出合并入终端，不再有独立「运行输出」页签。
+- **运行参数与完整命令**：终端顶部提供「参数 / 完整命令」设置栏——「参数」模式在默认命令后追加参数（如 `data/sales.csv --top 10` → `python3 'scripts/sales_stats.py' data/sales.csv --top 10`），「完整命令」模式切换时预填默认命令、可整体改写；点击「运行」（或回车）按当前设置重新运行目标文件，命令过长（>400 字符）会提示；完整命令为空或运行中禁用。
+- 运行结果：终端顶部显示最近一次运行的文件名、「运行成功 · 退出码 0」/「运行失败 · 退出码 N」与「重新运行」；来源标注为 `Podman 容器 · atoms-sbx-…` 或「模拟运行（未检测到 podman / docker）」；终端输出末尾显示运行状态摘要行。
+- 运行与终端命令共用白名单校验，被拒绝的命令（如 `curl`、命令替换、`find -exec`、`sed e`、`LD_PRELOAD=...`）返回原因并显示在终端，运行栏更新为「命令被沙箱拒绝」并追加失败摘要，不会回退本地演示。
 - 终端交互（逐个试一遍）：
   - **全屏显示** / **退出全屏**（按 **Esc** 也可退出，顶部有「全屏模式 · 按 Esc 退出」提示）。
   - 输入命令（「终端命令输入」），**↑ / ↓** 调出历史命令与草稿恢复。
@@ -135,7 +136,7 @@ cargo run
 - 默认运行命令：`.py` → `python3 '<path>'`，`.js/.mjs/.cjs` → `node '<path>'`，`.rs` → 编译运行，`.md` / `.json` 等按类型推导；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH。
 - 真实容器集成测试（默认跳过）：`ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api run_python_artifact_in_real_container_when_enabled`（需 PATH 中有 podman / docker，镜像默认取 `rust:1-bookworm`，可用 `SANDBOX_IMAGE` 覆盖）。
 - 真实后端 Node / 预览 e2e（默认跳过）：`E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 pnpm exec playwright test tests/e2e/react-preview.spec.ts`（需后端运行 + Podman/Docker + Node 镜像；真实模型用例还需 `LLM_ENABLED=true`）。
-- 应用预览（路线 A）：`POST /api/sessions/{id}/preview` 构建，`GET /api/sessions/{id}/preview/` 同源 iframe 托管；React 单组件套用内置 Vite 模板，带 `package.json` build 脚本的完整项目按项目自身配置构建（`npm run build` 失败时 Vite 项目回退 `vite build`），静态 `.html` 直接复制托管；预览构建自动为容器启用默认网络并使用会话级 `SANDBOX_NPM_CACHE_DIR` 缓存，构建完成后销毁临时容器；预览响应带 CSP `sandbox`（opaque origin）并注入内存版 localStorage 兜底。
+- 应用预览（路线 A）：`POST /api/sessions/{id}/preview` 构建，`GET /api/sessions/{id}/preview/` 同源 iframe 托管；React 单组件套用内置 Vite 模板，带 `package.json` build 脚本的完整项目按项目自身配置构建（`npm run build` 失败时 Vite 项目回退 `vite build`），静态 `.html` 直接复制托管；预览构建自动为容器启用默认网络、清空 Podman / 系统注入代理（避免失效代理拖满 240 秒）、使用受限重试与请求超时的 npm 参数并使用会话级 `SANDBOX_NPM_CACHE_DIR` 缓存；会话文件同时存在 `.tmp` 与 `.tmp/*` 时跳过冲突文件；构建完成后销毁临时容器；预览响应带 CSP `sandbox`（opaque origin）并注入内存版 localStorage 兜底。
 
 > 容器运行时不可用时会自动回退「模拟运行」，界面显示「模拟运行（未检测到 podman / docker）」。
 
@@ -152,7 +153,7 @@ cargo run
 | `pnpm run lint` | 通过 |
 | `pnpm run typecheck` | 通过 |
 | `pnpm run build` | 通过 |
-| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **26 个文件 314/314 通过** |
+| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **26 个文件 316/316 通过** |
 | 端到端测试（`pnpm run test:e2e`，Playwright，默认 6 条 mock 用例） | 通过（6 passed + 3 skipped；首次需 `pnpm exec playwright install chromium`） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：2048 单组件 fixture、多文件 Vite 项目 fixture 与静态预览隔离 fixture（opaque origin / 模块脚本 / localStorage 兜底 / 父页面隔离）通过；真实模型用例因未启用真实模型跳过（用例已改为适配按需 `AskUserQuestion` 卡片，不再假设固定模板；其历史真实模型结果早于本次流程改造，待启用真实模型后复跑） |
 
@@ -160,7 +161,7 @@ cargo run
 | 检查项 | 状态 |
 | --- | --- |
 | `cargo build` / `cargo run` | Rust 1.100.1 环境编译通过并实机启动（监听 8080） |
-| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：136 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 7 + `rest_api` 16 + `sandbox_api` 9 + `static_frontend` 3 = 230 项** |
+| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：142 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 7 + `rest_api` 16 + `sandbox_api` 9 + `static_frontend` 3 = 236 项** |
 | Agent 独立历史 / 追问分派 / AskUserQuestion | 通过：`agent_history` 仅含目标角色轨迹；`follow_up_dispatch` 覆盖消息顺序（主控工作消息 → 指派卡片 → 子 Agent → 主控汇总最后创建）、嵌套 `parent_ref`、子 Agent 工具集仅 5 个、非法角色 / 超限（3 次）错误、取消回收（任务 `pending` + `result="已取消"`、指派卡片 `cancelled`）；`ask_user` 覆盖多问题卡片 `answers`（`selected_option_ids` 与别名）、校验失败 400 不唤醒、旧单问题兼容；`llm_artifacts` 覆盖首轮 `AskUserQuestion` 按需提问 / 不提问无卡片、评审决策 `skip` / `fix` / 非法 JSON 回退与角色历史注入 |
 | 前端多问题卡片 | 通过：`chatCards.test.tsx` 覆盖多问题单选 / 多选 / 选项说明 / 自定义 / 提交载荷 / 已回答摘要 / 倒计时过期与旧单问题渲染回归，`remoteData` 透传 `answers` |
 | 沙箱镜像选择（前端需求 → Node 镜像） | 通过：单元 + 集成测试覆盖前端首条消息选 `node:24-bookworm`、其它需求 / 无消息用默认镜像、后续追问不改变会话镜像；Node 镜像失败自动回退默认镜像 |
@@ -187,7 +188,7 @@ cargo run
 4. **沙箱依赖本机容器运行时与镜像**：默认 `rust:1-bookworm` 与前端会话的 `node:24-bookworm` 需提前拉取；Node 镜像不可用时回退默认镜像，运行时或镜像均不可用时自动回退模拟运行。
 5. **远端数据层与本地存储并存**：连上后端后仍保留浏览器本地存储，切换连接来源时以远端数据水合为准。
 6. **真实后端浏览器端到端自动化覆盖有限**：默认前端 e2e 仍走本地 mock；Node 沙箱 / React 预览链路已由 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，含真实模型 2048 提示词用例）覆盖，其余真实模型链路仍通过后端集成测试与接口级实测验证。
-7. **终端命令白名单为演示级防护**：已移除 `sh`/`bash`，仍保留 `node` / `python3` / `rustc` 等运行时，依赖容器隔离（默认 `--network none` 无网络、进程与内存限制；`SANDBOX_NETWORK_ENABLED=true` 会开放默认网络出站请求，请按需开启）；命令按 shell 语义解析（引号 / 转义内的 `; | &` 属于参数、重定向不拆分、支持 `VAR=value` 前缀）；面向多人环境建议改为命令模板白名单。
+7. **终端命令白名单为演示级防护**：已移除 `sh`/`bash`，仍保留 `node` / `python3` / `rustc` 等运行时，运行与终端共用同一套白名单；命令按 shell 语义解析（引号 / 转义内的 `; | &` 属于参数、重定向不拆分、支持 `VAR=value` 前缀），支持 `env` 嵌套命令校验、仅在同一条命令 `rustc -o /tmp/app` 构建后放行 `/tmp/app`，并拦截命令替换、`find -exec`、`sed e` / `-f`、危险环境变量等绕过方式；依赖容器隔离（默认 `--network none` 无网络、进程与内存限制；`SANDBOX_NETWORK_ENABLED=true` 会开放默认网络出站请求，请按需开启）；面向多人环境建议改为命令模板白名单。
 8. **博客 SEO 预渲染页面**为平台模板预留，不参与本应用主流程。
 9. **阶段级真实模型失败**发送非终止 `warning`，前端以 toast 轻提示展示（约 6 秒、不持久化到会话记录），不改变会话状态。
 

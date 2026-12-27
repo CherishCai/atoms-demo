@@ -67,17 +67,19 @@
 - Markdown 文件支持「源码 / 预览」切换。
 - **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` / `edit_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在 `localStorage` 中记录版本，示例会话预置两版调研报告便于体验。
 - 流式写入时自动滚动；可从文件面板「在代码面板打开」、工具卡片「在代码面板查看 →」或点击步骤标题打开。
-- 支持「运行当前文件」，运行输出在底部运行面板流式追加。
+- 支持「运行当前文件」，运行输出、命令与退出码摘要合并追加到终端页签。
 
 ## 7. 运行、终端与容器沙箱
 
-### 运行面板
+### 运行输出（合并入终端）
 
-- 底部停靠区切换「运行输出 / 终端」；运行结果显示「运行成功 · 退出码 N」并标注来源（`Podman 容器 · atoms-sbx-…` 或「模拟运行」）。
-- **参数 / 完整命令**设置栏位于运行输出顶部：
+- 底部停靠区只有「终端 / 预览」两个页签；点击「运行当前文件」自动打开终端，运行命令以 `$ <command>` 追加到终端输出，stdout / stderr 流式写入同一会话记录，结束后追加「运行成功 / 运行失败 · 退出码 N」摘要；运行中终端页签显示脉冲，终端命令输入与运行设置禁用。
+- 终端顶部运行栏显示最近一次运行的文件名、状态与退出码（`运行成功 · 退出码 N` / `运行失败 · 退出码 N`）、运行来源（`Podman 容器 · atoms-sbx-…` 或「模拟运行」）及「重新运行」按钮。
+- **参数 / 完整命令**设置栏与输出同处终端顶部：
   - 「参数」模式：在默认命令后追加参数，例如 `data/sales.csv --top 10` → `python3 'scripts/sales_stats.py' data/sales.csv --top 10`；
   - 「完整命令」模式：切换时预填默认命令，可直接整体改写；
-  - 运行中禁用输入与按钮；完整命令为空时禁用运行；命令超过 400 字符时前端校验提示。
+  - 运行中或终端命令执行中禁用输入与按钮；完整命令为空时禁用运行；命令超过 400 字符时前端校验提示。
+- 运行命令与终端命令共用同一套白名单 / 黑名单校验（后端 `POST /api/sessions/{id}/run` 与 `/terminal` 均调用 `validate_terminal_command`），被拒绝时以 400 返回原因并在终端中显示 stderr、追加「运行失败 · 退出码 1」摘要并更新运行栏为「命令被沙箱拒绝」，不回退本地演示。
 - 默认运行命令按文件类型推导：
   - `.py` → `python3 '<path>'`
   - `.js` / `.mjs` / `.cjs` → `node '<path>'`
@@ -92,21 +94,22 @@
 - 交互：全屏显示 / 退出全屏（Esc 也可退出，顶部有「全屏模式 · 按 Esc 退出」提示）、清屏、执行命令（回车）。
 - 命令历史：↑ / ↓ 调出历史命令与草稿恢复；历史保存在 `localStorage`。
 - 命令与文件补全：Tab 补全或点击下方建议命令条。
-- 终端命令白名单按 shell 语义解析：
+- 终端 / 运行命令白名单按 shell 语义解析：
   - `;`、`&&`、`||`、`|`、后台 `&` 与换行作为命令分隔符；
   - 单引号 / 双引号与反斜杠转义内的字符视为参数（如 `grep "a\|b"`、`python3 -c "import os; ..."`）；
   - `2>&1`、`&>` 重定向不拆分；支持 `VAR=value` 命令前缀；
-  - 允许命令：`ls`、`cat`、`pwd`、`echo`、`whoami`、`id`、`uname`、`head`、`tail`、`wc`、`grep`、`sed`、`find`、`env`、`date`、`tree`、`file`、`stat`、`df`、`du`、`free`、`ps`、`which`、`rustc`、`cargo`、`node`、`npm`、`pnpm`、`python`、`python3`、`go`、`sqlite3`、`git`（不支持 `sh` / `bash` / `cd`）。
-  - 危险模式黑名单：`rm -rf /`、`:(){`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo `。
+  - 允许命令：`ls`、`cat`、`pwd`、`echo`、`whoami`、`id`、`uname`、`head`、`tail`、`wc`、`grep`、`sed`、`find`、`env`、`date`、`tree`、`file`、`stat`、`df`、`du`、`free`、`ps`、`which`、`rustc`、`cargo`、`node`、`npm`、`pnpm`、`npx`、`python`、`python3`、`go`、`sqlite3`、`git`、`jq`、`diff`、`cmp`、`sort`、`uniq`、`cut`、`tr`、`tee`、`nl`、`seq`、`basename`、`dirname`、`realpath`、`readlink`、`printf`、`touch`、`mkdir`、`patch`、`gcc`、`g++`、`clang`、`javac`、`java`、`true`、`false`（不支持 `sh` / `bash` / `cd`、`cp` / `mv`、`make`）。
+  - 默认 Rust 产物 `/tmp/app` 仅允许在同一条命令中紧跟在 `rustc -o /tmp/app` 构建之后执行，不接受其他相对 / 绝对可执行路径；`env` 会继续校验其后的嵌套命令。
+  - 危险模式黑名单：`rm -rf /`、`:(){`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo `；额外阻止 `$(...)`、反引号、进程替换 `<(...)`、`find -exec / -delete`、`sed` 的 `e` 执行命令 / `-f` 脚本文件，以及 `LD_PRELOAD`、`NODE_OPTIONS`、`BASH_ENV`、`RUSTC_WRAPPER`、`PYTHONPATH`、`GIT_EXTERNAL_DIFF` 等危险环境变量。
 
 ### 应用预览（路线 A 静态托管）
 
 - 底部停靠区与页头新增「预览」入口：打开后自动读取预览状态，未构建时自动发起构建，就绪后在面板内用沙箱隔离 iframe 展示应用（响应带 CSP `sandbox` 指令运行在 opaque origin，无法读取主应用存储或父页面 DOM；HTML 入口自动注入内存版 localStorage / sessionStorage 兜底）；支持刷新、新窗口打开、重新构建、停止清理（删除预览产物）与构建日志展开。
 - **产物识别**：会话存在带 `scripts.build` 的 `package.json` + `index.html`（完整 Vite/前端项目）时优先使用项目自身配置构建；否则存在 `.tsx` / `.jsx`（或含 React 标记的 `.js` / `.ts`）时套用内置 Vite 5 + React 18 模板（`base: './'`）构建；否则存在 `.html` 时直接做静态站点托管；均不存在时提示需要前端产物。
-- **构建方式**：React 组件写入 `.preview/app`（缺失 `export default` 自动补齐、缺失 CSS 导入补空文件），在会话容器内执行 `npm install --no-audit --no-fund --prefer-offline && npm run build`；完整项目则复制全部会话文件到 `.preview/app` 并在项目根目录执行同样命令，若 `npm run build` 因类型检查失败但检测到 Vite 工程，自动回退 `./node_modules/.bin/vite build`（跳过类型检查并保留两次日志），输出目录支持 `dist` / `build` / `out`；预览场景强制开启容器默认网络（`atoms.network=default`）以便联网拉取依赖，不受 `SANDBOX_NETWORK_ENABLED=false` 限制；后续普通运行 / 终端检测到网络标签不一致会自动重建回 `--network none`。
+- **构建方式**：React 组件写入 `.preview/app`（缺失 `export default` 自动补齐、缺失 CSS 导入补空文件），在会话容器内执行 `npm install`（固定 `--prefer-offline --loglevel=error --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=2000 --fetch-timeout=20000`）与 `npm run build`；完整项目则复制全部会话文件到 `.preview/app` 并在项目根目录执行同样命令（若会话同时存在 `.tmp` 文件与 `.tmp/*` 子路径，写入前跳过冲突文件），若 `npm run build` 因类型检查失败但检测到 Vite 工程，自动回退 `./node_modules/.bin/vite build`（跳过类型检查并保留两次日志），输出目录支持 `dist` / `build` / `out`；预览场景强制开启容器默认网络（`atoms.network=default`）且显式清空 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写）等 Podman / 系统注入代理，避免失效代理导致 `npm install` 反复 `ECONNREFUSED` 直到 240 秒超时，不受 `SANDBOX_NETWORK_ENABLED=false` 限制；后续普通运行 / 终端检测到网络标签不一致会自动重建回 `--network none`。
 - **会话级 npm 缓存**：宿主机 `SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）作为根目录，按会话创建子目录挂载到容器 `/npm-cache`，并通过容器环境变量 `NPM_CONFIG_CACHE=/npm-cache` 生效；配合 `--prefer-offline` 与保留的 `node_modules` 加速同会话重建，同时避免跨会话共享可写缓存被投毒（配置变化记入 `atoms.npm_cache` 标签并自动重建容器；留空可禁用缓存挂载）。
 - **静态托管**：`/api/sessions/{id}/preview/` 同源托管构建产物，支持 `no-store`、SPA 无扩展名路由回退入口 HTML、入口重定向、路径穿越拒绝与常见静态资源 MIME。
-- **状态与缓存**：`idle | building | ready | failed`；构建日志截断保留末尾 6000 字符；重新构建保留 `app/node_modules` 复用 npm 缓存（二次构建约 2 秒）；最终状态落盘 `.preview/preview.json`，重启后仍可读取。
+- **状态与缓存**：`idle | building | ready | failed`；构建日志截断保留末尾 6000 字符，构建超时会保留已产生的部分输出一并写入错误便于排查；重新构建保留 `app/node_modules` 复用 npm 缓存（首次约 1~2 分钟，二次约十余秒）；最终状态落盘 `.preview/preview.json`，重启后仍可读取。
 - **回退与提示**：模拟沙箱运行时检测到 React 组件 / 前端项目时明确提示无法执行 `npm install / vite build`；静态 HTML 预览在模拟运行时可用；未配置后端时前端展示本地 mock 占位预览页。
 - **真实模型前端纠偏**：纯前端 / React 需求下，planner 自动纠正 coder 交付路径为 `src/App.tsx`，并约束模型输出自包含 React 组件（内联样式或 `<style>`、不引入第三方包与不存在的本地模块），使首轮产物即可直接预览。
 - **Node / 预览 e2e**：`tests/e2e/react-preview.spec.ts` 提供真实后端用例（`E2E_REAL_BACKEND=1` 开启）：固定 2048 产物验证 Node 镜像选择 + Vite 构建 + 方向键合并 / 分数 / 重新开始；真实模型用例按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」走 UI 生成（`AskUserQuestion` 卡片按需出现时自动点击「全部跳过」）并验证可交互预览。
@@ -117,7 +120,7 @@
 - 默认镜像 `rust:1-bookworm`：官方 Rust 镜像，自带 Python 3.11 与 rustc / cargo，可直接运行 `.py` / `.rs` 产物。
 - **前端会话镜像选择**：按会话首条用户消息判断需求方向（与演示编排共用 `sandbox::is_frontend_prompt`，关键词含 `前端 / react / vue / angular / svelte / 页面 / 界面 / 组件 / 网页 / 小程序 / node / nodejs / javascript / typescript / html / css / vite / next.js / nuxt`）；命中前端时使用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`，可直接运行 `.js` 产物），其余使用 `SANDBOX_IMAGE`；Node 镜像不存在或启动失败时自动回退默认镜像。
 - **容器与镜像一致性**：容器带 `atoms.image=<镜像>`、`atoms.network=<none|default>`、`atoms.npm_cache=<会话缓存路径>` 与 `atoms.workdir=<工作目录根路径>` 标签；若已有运行中的同名容器镜像、网络模式或会话级 npm 缓存配置不一致，自动删除并重建（产物挂载在宿主机目录，不丢失）。模拟沙箱模式不创建容器，镜像选择与网络模式逻辑仍可测试。
-- **会话级 npm 缓存挂载**：`SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）按会话创建 `<根目录>/<session_id>`，以 `-v <绝对路径>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到沙箱容器；留空则不挂载。预览构建完成后立即销毁临时联网容器。
+- **会话级 npm 缓存挂载**：`SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）按会话创建 `<根目录>/<session_id>`，以 `-v <绝对路径>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到沙箱容器；留空则不挂载。预览容器通过 `atoms.proxy_cleared=1` 标签区分旧容器，配置不一致时自动重建；预览构建完成后立即销毁临时联网容器。
 - 容器以 `sleep infinity` 保活，默认 `--network none` 无网络并应用内存 / CPU / 进程限制（`SANDBOX_NETWORK_ENABLED=true` 时使用运行时默认网络，可发起出站请求；不发布入站端口）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）。
 - `SANDBOX_ENABLED=false` 或未检测到可用运行时（`SANDBOX_RUNTIME=none`）时自动回退模拟运行 / 模拟终端，接口与事件行为一致。
 - 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`（默认镜像，默认 `rust:1-bookworm`）、`SANDBOX_IMAGE_NODE`（前端会话镜像，默认 `node:24-bookworm`）、`SANDBOX_NETWORK_ENABLED`（默认 `false` 即 `--network none`；`true` 使用运行时默认网络，切换后已有容器下次运行自动重建）、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）、`SANDBOX_NPM_CACHE_DIR`（npm 缓存根目录，默认 `data/npm-cache`，按会话子目录挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，留空禁用）。
@@ -198,7 +201,7 @@ atoms-demo/
 ├── app/frontend/              # 前端（React 19 + Vite 7 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui）
 │   ├── src/
 │   │   ├── pages/             # HomePage / SessionPage / ProjectsPage / SettingsPage / ComingSoonPage
-│   │   ├── components/        # chat（时间线、消息气泡、卡片、输入栏）、panel（信息面板、代码面板、运行 / 终端 / 预览停靠区）、layout、common、ui
+│   │   ├── components/        # chat（时间线、消息气泡、卡片、输入栏）、panel（信息面板、代码面板、终端（含运行输出）/ 预览停靠区）、layout、common、ui
 │   │   └── lib/               # types、store、workspace、remoteData、connection、demoEngine、agui、aguiClient、sandboxClient、config、highlight、fileTree、formatter、sessionTitle、sessionExport、sessionSteps、terminalHistory、seed
 │   ├── tests/                 # unit（纯函数 / 数据层）、integration（组件与页面）、e2e（Playwright）
 │   ├── DESIGN.md              # 视觉与交互设计规范
@@ -230,20 +233,20 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 ```
 
 - **单元测试（`tests/unit`）**：格式化、高亮、文件树、标题规则、导出、终端历史 / 补全、步骤中断判定（`sessionSteps`）、AG-UI 编解码与客户端（含远端不可用回退、缺失终止事件补发 `error`、404/409 业务错误）、沙箱客户端（默认命令、`composeRunCommand` 与预览客户端 mock / 远端 / 错误与 204 处理）、演示引擎、工作区归约、远端数据层（`remoteData`：开关 / 基址 / 探测缓存 / 字段映射 / 错误判定 / 提问回答与中断）、连接设置（地址规范化 / 健康检查解析）。
-- **集成测试（`tests/integration`）**：代码面板、运行 / 终端面板（含参数 / 完整命令控件）、应用预览面板（mock 自动加载、构建失败日志与重试、就绪与停止、iframe 地址）、聊天卡片、会话页（导出、窄视口、回退提示、运行参数全流程）、远端工作区（启动水合 / 写同步 / 刷新恢复 / 回退）、项目页会话管理（搜索 / 行内重命名 / 删除确认）、连接设置页（状态展示 / 地址校验 / 测试连接 / 保存与恢复默认）。
+- **集成测试（`tests/integration`）**：代码面板、终端面板（含合并的运行输出、状态 / 重跑与参数 / 完整命令控件）、应用预览面板（mock 自动加载、构建失败日志与重试、就绪与停止、iframe 地址）、聊天卡片、会话页（导出、窄视口、回退提示、运行参数全流程）、远端工作区（启动水合 / 写同步 / 刷新恢复 / 回退）、项目页会话管理（搜索 / 行内重命名 / 删除确认）、连接设置页（状态展示 / 地址校验 / 测试连接 / 保存与恢复默认）。
 - **端到端测试（`tests/e2e`）**：样例会话全流程、首页发送需求全流程、会话标题、会话导出、窄视口布局、连接设置页（基于本地 mock 演示引擎）；`react-preview.spec.ts` 在 `E2E_REAL_BACKEND=1` 时针对真实后端验证 Node 沙箱镜像选择、Vite 构建与可交互预览（固定 2048 产物 fixture 与真实模型按指定提示词生成 2048 两个用例）。
 
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.100.1） | 通过 |
-| 后端 `cargo test` | **230 项全部通过**：136 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 7 + `rest_api` 16 + `sandbox_api` 9 + `static_frontend` 3 = 230 项 |
+| 后端 `cargo test` | **236 项全部通过**：142 单元 + `agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 7 + `rest_api` 16 + `sandbox_api` 9 + `static_frontend` 3 = 236 项 |
 | 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
 | 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
-| 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`（首次约 34 秒，缓存 `node_modules` 后约 2 秒），浏览器自动化验证 iframe 内 React 组件可交互且无控制台错误；会话级 npm 缓存 + 保留 `node_modules` 使同会话二次构建约 2 秒；预览构建结束后自动销毁临时联网容器 |
+| 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`，本地修复代理注入后实测单组件会话首次 86 秒、二次 13 秒就绪，含 `.tmp` 文件/目录冲突的项目会话首次 96 秒就绪；会话级 npm 缓存 + 保留 `node_modules` 复用缓存；预览构建结束后自动销毁临时联网容器 |
 | 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 通过：`.py` 运行、`python3` / `rustc` / `cargo` 版本检查、删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **26 个文件 314 项全部通过** |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **26 个文件 316 项全部通过** |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 3 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、Vite 构建、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过，其历史真实模型结果早于本次 `AskUserQuestion` 按需提问流程改造，待启用真实模型后复跑 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。本轮真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
