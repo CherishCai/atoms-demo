@@ -1,0 +1,55 @@
+//! 会话级工作目录与锁：会话互斥锁与沙箱目录清理。
+//!
+//! 说明：从 `sandbox.rs` 拆出，保留原有实现与行为不变。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use crate::config::Config;
+
+use super::container::{host_npm_cache_dir, host_workdir};
+
+fn session_locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 获取会话级互斥锁：同一会话的容器准备、预览构建与运行/终端命令串行执行，避免互相 `rm -f` 重建容器。
+pub async fn acquire_session_lock(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut map = session_locks().lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
+
+/// 在限时内尝试获取会话锁；超时返回 None（用于删除等需要快速失败的操作）。
+pub async fn try_acquire_session_lock(
+    session_id: &str,
+    timeout: Duration,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    tokio::time::timeout(timeout, acquire_session_lock(session_id))
+        .await
+        .ok()
+}
+
+/// 清理会话在宿主机上的沙箱与预览目录（含 `.preview` 与 node_modules）；非法会话 id 直接跳过。
+pub fn remove_session_workdir(config: &Config, session_id: &str) {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || session_id.contains('/')
+        || session_id.contains('\\')
+    {
+        return;
+    }
+    let target = std::path::PathBuf::from(host_workdir(config, session_id));
+    let _ = crate::safe_fs::remove_entry_no_follow(&target);
+    // 同步清理会话级 npm 缓存目录，避免长期运行后缓存目录累积。
+    if let Some(cache_dir) = host_npm_cache_dir(config, session_id) {
+        let _ = crate::safe_fs::remove_entry_no_follow(std::path::Path::new(&cache_dir));
+    }
+}

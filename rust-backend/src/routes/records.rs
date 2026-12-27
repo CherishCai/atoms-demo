@@ -1,0 +1,163 @@
+use axum::Json;
+use axum::extract::{Path, State};
+
+use crate::error::AppError;
+use crate::models::{
+    CreateFile, CreateMessage, CreateTask, FileArtifact, FileVersion, FileVersionMeta, Message,
+    ProcessStep, RollbackFileRequest, RollbackFileResponse, Task, UpdateMessage, UpdateTask,
+};
+use crate::repo;
+use crate::state::AppState;
+
+// ===================== Messages =====================
+
+pub(super) async fn list_messages(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Message>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_messages(&st.pool, &id).await?))
+}
+
+pub(super) async fn create_message(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateMessage>,
+) -> Result<(axum::http::StatusCode, Json<Message>), AppError> {
+    let message = repo::create_message(&st.pool, &id, body).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(message)))
+}
+
+pub(super) async fn update_message(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateMessage>,
+) -> Result<Json<Message>, AppError> {
+    Ok(Json(repo::update_message(&st.pool, &id, body).await?))
+}
+
+pub(super) async fn delete_message(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_message(&st.pool, &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// ===================== Tasks =====================
+
+pub(super) async fn list_tasks(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Task>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_tasks(&st.pool, &id).await?))
+}
+
+pub(super) async fn create_task(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateTask>,
+) -> Result<(axum::http::StatusCode, Json<Task>), AppError> {
+    let task = repo::create_task(&st.pool, &id, body).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(task)))
+}
+
+pub(super) async fn update_task(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateTask>,
+) -> Result<Json<Task>, AppError> {
+    Ok(Json(repo::update_task(&st.pool, &id, body).await?))
+}
+
+pub(super) async fn delete_task(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_task(&st.pool, &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// ===================== Files =====================
+
+pub(super) async fn list_files(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<FileArtifact>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_files(&st.pool, &id).await?))
+}
+
+pub(super) async fn create_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateFile>,
+) -> Result<(axum::http::StatusCode, Json<FileArtifact>), AppError> {
+    let file = repo::create_file(&st.pool, &id, body).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(file)))
+}
+
+pub(super) async fn get_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<FileArtifact>, AppError> {
+    Ok(Json(repo::get_file(&st.pool, &id).await?))
+}
+
+pub(super) async fn delete_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_file(&st.pool, &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/files/{id}/versions`：文件版本列表（按版本号倒序，不含正文）。
+pub(super) async fn list_file_versions(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<FileVersionMeta>>, AppError> {
+    let _ = repo::get_file(&st.pool, &id).await?;
+    Ok(Json(repo::list_file_versions(&st.pool, &id).await?))
+}
+
+/// `GET /api/files/{id}/versions/{version}`：读取指定版本的完整内容（用于 Diff / 预览）。
+pub(super) async fn get_file_version(
+    State(st): State<AppState>,
+    Path((id, version)): Path<(String, i64)>,
+) -> Result<Json<FileVersion>, AppError> {
+    let _ = repo::get_file(&st.pool, &id).await?;
+    if version <= 0 {
+        return Err(AppError::BadRequest("version must be positive".into()));
+    }
+    Ok(Json(repo::get_file_version(&st.pool, &id, version).await?))
+}
+
+/// `POST /api/files/{id}/rollback`：回滚到指定版本（恢复正文并追加一条 rollback 版本）。
+pub(super) async fn rollback_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RollbackFileRequest>,
+) -> Result<Json<RollbackFileResponse>, AppError> {
+    let (file, version) = repo::rollback_file_version(&st.pool, &id, body.version).await?;
+    Ok(Json(RollbackFileResponse { file, version }))
+}
+
+// ===================== Process steps =====================
+
+pub(super) async fn list_steps(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ProcessStep>>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    Ok(Json(repo::list_steps(&st.pool, &id).await?))
+}
+
+pub(super) async fn delete_step(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::http::StatusCode, AppError> {
+    repo::delete_step(&st.pool, &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
