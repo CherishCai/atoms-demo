@@ -207,7 +207,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - **终止保证**：达到 256 轮或 256 次上限时立即停止继续调用工具（不再发起下一次模型调用），发送 `warning`（`工具调用已终止：已达到最大工具调用轮数（256 轮）/ 已达到工具调用次数上限（256 次），已停止继续调用工具，已输出当前结果`），并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 并继续后续阶段 / `session_done`；流中断或模型空响应则走已有回退文案（同样以 `message_end` + `session_done` 收尾），不会无限循环。
 - 每次工具调用先广播 `tool_update(status=running)` 卡片，执行后更新为 `done` / `error`，保存入参、输出、起止时间到消息 `tools` 字段；模型给出的未知工具或非法参数返回错误结果而不中断循环。
 - 工具失败（命令被白名单拒绝、文件不存在等）会以 `ok=false` 回传给模型，由模型自行调整；`write_file` 修改的产物可直接被后续 `run_command` 使用（`ensure_container` 会把最新文件同步到宿主挂载目录）。
-- 首轮调研 / 写作 / 编码 / 评审阶段仍按原有规划 + 一次性文件生成流程，不调用会话工具；真实模型模式仅规划前澄清与评审后决策会运行只含 `AskUserQuestion` 的短工具循环（澄清最多 2 次提问 / 评审最多 1 次提问，未提问不产生卡片）；评审后决策不创建可见消息、不流式输出决策 JSON（仅按需发布的提问卡片可见，避免原始 JSON 进入时间线 / 导出 / 追问历史）。
+- 首轮调研 / 写作 / 编码 / 评审阶段通过会话工具循环写入交付文件（任务计划支持每个任务 1–5 个 `deliverables`，兼容旧单文件格式；模型未写出计划文件时回退单文件生成与占位内容）；修复复检轮把修改写回已有产物并记录版本，复检轮同样可使用会话工具读取 / 验证最新文件；规划前澄清与评审后决策运行只含 `AskUserQuestion` 的短工具循环（澄清最多 2 次提问 / 评审最多 1 次提问，未提问不产生卡片）；评审后决策不创建可见消息、不流式输出决策 JSON（仅按需发布的提问卡片可见，避免原始 JSON 进入时间线 / 导出 / 追问历史）。
 
 ### 中断、客户端断开与启动恢复
 
@@ -267,8 +267,8 @@ LLM_PROVIDER_NAME=openai-compatible
 
 真实模型模式下，模型不仅输出对话文案，还生成任务计划与交付文件：
 
-- **计划**：主控模型按固定 4 个角色（`research` / `writer` / `coder` / `reviewer`）返回 JSON `{"tasks":[{agent,title,description,deliverable:{path,summary}}]}`；`parse_plans` 按角色归一化、缺失字段沿用演示默认值，`sanitize_rel_path` 去除 `..` 与非法字符。解析失败回退 `mock::plan_from_prompt` 并发 `warning`。
-- **文件正文**：每个交付文件由对应角色模型按「任务标题 / 描述 / 路径 / 摘要 + 前序产出摘要」生成（提示词约束 Markdown ≤120 行、源码 ≤200 行完整可运行），`clean_file_content` 剥离外层代码块围栏；失败时写入对应语言注释的占位内容并发送 `warning`。
+- **计划**：主控模型按固定 4 个角色（`research` / `writer` / `coder` / `reviewer`）返回 JSON `{"tasks":[{agent,title,description,deliverables:[{path,summary}]}]}`（每个任务 1–5 个交付文件，首个为主交付文件，兼容旧单文件 `deliverable` 字段）；`parse_plans` 按角色归一化、跨任务重映射重复路径、缺失字段沿用演示默认值，`sanitize_rel_path` 去除 `..` 与非法字符。解析失败回退 `mock::plan_from_prompt` 并发 `warning`。
+- **文件正文**：首轮各角色通过会话工具循环（`write_file` / `edit_file` / `run_command` 等）写入交付文件并可自验证；模型未写出计划文件时回退对应角色模型单文件生成（提示词约束 Markdown ≤120 行、源码 ≤200 行完整可运行），`clean_file_content` 剥离外层代码块围栏，失败时写入对应语言注释的占位内容并发送 `warning`；修复复检轮把修改写回已有产物并记录新版本。
 - **联动**：`stream_file` 按路径扩展名推断语言（`python` / `rust` / `typescript` / `markdown` 等）；`adapt_tool_specs` 把工具调用中的读写目标替换为计划里的实际路径，检查命令按语言切换（`.py` → `python3 -m py_compile '<path>'`，`.js` → `node --check '<path>'`）。
 - **实测**：`deepseek-v4.1-flash` 对接下，Python 需求生成 `todo_cli.py`、`scripts/sales_stats.py` 与 `docs/*.md` 并在 Podman 容器内运行通过。
 
@@ -354,7 +354,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
 - 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（本轮集成后 276 项；CI 固定 Rust 1.95.0）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）已实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载与沙箱网络开关逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖。
-- 真实模型模式首轮固定生成 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个），首轮生成阶段不调用会话工具；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；追问子 Agent 分派上限 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；各阶段与文件串行调用模型，耗时取决于模型速度并消耗 API 额度。
+- 真实模型模式首轮每个任务可规划 1–5 个交付文件（首个为主交付文件），由角色模型通过会话工具写入并可自验证（模型未写出时回退单文件生成与占位内容）；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；追问子 Agent 分派上限 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；各阶段模型调用串行执行，耗时取决于模型速度并消耗 API 额度。
 - `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；沙箱运行时不可用时工具命令回退模拟执行。
 - 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。
 - 沙箱是单会话单容器、命令级白名单的轻量实现：已支持只读根文件系统、`tmpfs`、能力裁剪、资源限制与工作区磁盘保护，但仍不提供交互式 PTY（终端是一次命令一次 SSE 流）、不做镜像预热与并发排队；生产使用前请按需进一步加固（如 rootless 运行时、更严格的 seccomp、磁盘级配额；预览构建路径暂未纳入 `SANDBOX_DISK_LIMIT_MB` 检查）。

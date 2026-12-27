@@ -24,14 +24,14 @@
 ### 2. 真实大模型：任务计划与动态产物
 
 - 设置 `LLM_ENABLED=true` 后，后端通过 adk-rust 的 `OpenAICompatible` 客户端调用任意 OpenAI 兼容服务（OpenAI、DeepSeek、通义千问、vLLM、Ollama 等）。
-- **真·模型生成产物**：主控模型输出 JSON 任务计划，决定 4 个交付文件的路径与语言；各角色模型直接生成完整正文（代码自动剥离 Markdown 围栏）。例如 Python 需求产出 `scripts/sales_stats.py`、`todo_cli.py` 与 `docs/*.md`。
+- **真·模型生成产物（多文件 + 首轮工具调用）**：主控模型输出 JSON 任务计划（每个任务 1–5 个 `deliverables`，兼容旧 `deliverable` 单文件格式），决定各交付文件的路径与语言；首轮调研 / 写作 / 编码 / 评审由角色模型通过会话工具（`write_file` / `edit_file` / `run_command` 等）直接写入工作区并可运行验证，支持多文件项目；模型未写出计划文件时回退单文件生成与占位内容，修复复检轮通过工具把修改写回已有产物并记录新版本（复检轮同样可读取 / 验证最新文件）。
 - **各角色独立历史上下文**：每个角色模型的请求都注入该角色自身的历史工作轨迹（历次任务、回复、工具调用摘要、产出文件与原始需求；总长 ≤4000 字、最近 6 个任务，子 Agent 之间互不可见）。
 - **联动适配**：工具调用目标与默认运行命令随产物语言切换（`.py` → `python3 ...`，`.rs` → `rustc ...`）。
 - **失败分级回退**：计划 / 单文件 / 对话阶段失败分别回退演示计划、注释占位内容与演示文案，并发送 `warning`；仅致命错误发送终止性 `error` 并回收会话状态。
 
 ### 3. 真实模型 Tools 工具调用
 
-修复复检轮、多轮追问与追问分派子 Agent 通过 OpenAI 兼容 Function Calling 向模型提供 5 个会话工具，模型可自主读写/局部编辑工作区文件并在沙箱中执行命令验证；主控追问另可调用 `dispatch_agent`（按需分派子 Agent，每次追问最多 3 次，子 Agent 仅具备 5 个会话工具）与 `AskUserQuestion`（按需发多问题卡片，每次工具循环最多 2 次，评审后决策循环最多 1 次）：
+首轮各角色（调研 / 写作 / 编码 / 评审）、修复复检轮、复检、多轮追问与追问分派子 Agent 通过 OpenAI 兼容 Function Calling 向模型提供 5 个会话工具，模型可自主读写/局部编辑工作区文件并在沙箱中执行命令验证；主控追问另可调用 `dispatch_agent`（按需分派子 Agent，每次追问最多 3 次，子 Agent 仅具备 5 个会话工具）与 `AskUserQuestion`（按需发多问题卡片，每次工具循环最多 2 次，评审后决策循环最多 1 次）：
 
 | 工具 | 作用 |
 |------|------|
@@ -61,7 +61,7 @@
 
 ### 5. 容器沙箱：代码面板、运行参数、终端与预览
 
-- **代码面板**：目录树搜索、行号、多语言语法高亮（Rust / TS / JS / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）、格式化、自动换行、复制 / 下载、Markdown 源码 / 预览切换、流式写入自动滚动；**历史版本**抽屉支持版本列表、Unified Diff 对比当前内容与确认回滚（回滚追加新版本，不丢失历史）。
+- **代码面板**：目录树搜索、行号、多语言语法高亮（Rust / TS / JS / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）、格式化、自动换行、复制 / 下载、Markdown 源码 / 预览切换、流式写入自动滚动；支持**手动编辑保存**（「编辑」按钮或 Ctrl/Cmd+S，保存追加 `user` 版本快照），**历史版本**抽屉支持版本列表、Unified Diff 对比当前内容与确认回滚（回滚追加新版本，不丢失历史）。
 - **运行输出并入终端**：底部停靠区只保留「终端 / 预览」两个页签；点击「运行当前文件」后终端自动打开，命令、stdout / stderr 与退出码摘要都写入终端会话记录。终端顶部提供「参数 / 完整命令」设置栏（追加参数或整体覆盖默认命令）与运行状态、重新运行入口，需要传参的脚本（如 `python3 'scripts/sales_stats.py' data/sales.csv --top 10`）可直接运行。
 - **容器沙箱**：后端封装 podman / docker CLI 创建单会话容器，产物挂载 `/workspace`，默认 `--network none` 无网络并施加内存 / CPU / 进程限制（设置 `SANDBOX_NETWORK_ENABLED=true` 可开放运行时默认网络的出站请求）；默认镜像 `rust:1-bookworm` 自带 Python 3.11 与 rustc / cargo；识别为前端需求的会话（首条用户消息命中前端关键词，如 React / Vue / 页面 / 界面 / Node 等）自动改用 `SANDBOX_IMAGE_NODE`（默认 `node:24-bookworm`），其余使用默认镜像；Node 镜像不可用时回退默认镜像，运行时或镜像均不可用时回退模拟运行。
 - **应用预览（路线 A 静态托管）**：页头 / 停靠区「预览」入口对会话产物做沙箱隔离 iframe 预览（响应带 CSP `sandbox` 指令以 opaque origin 运行，并注入内存版 localStorage 兜底）——React / JSX 组件套用内置 Vite + React 18 模板，含 `package.json` build 脚本的完整 Vite 多文件项目按自身配置构建（类型检查失败时回退 `vite build`），在启用默认网络的会话容器内执行 `npm install --prefer-offline` 与构建（保留会话 `node_modules` 与 npm 缓存，首次约 1~2 分钟、二次约十余秒），静态 HTML 产物直接复制托管；预览容器会显式清空 Podman / 系统注入的代理变量，并使用受限重试与请求超时的 npm 参数，避免失效代理拖满 240 秒；会话中文件与目录路径冲突（如同时存在 `.tmp` 与 `.tmp/x`）时跳过冲突文件；构建产物由 `/api/sessions/{id}/preview/` 同源提供，支持刷新、新窗口打开、重新构建、停止清理与构建日志；宿主机 npm 缓存根目录（`SANDBOX_NPM_CACHE_DIR`，默认 `data/npm-cache`）按会话子目录挂载到容器 `/npm-cache`，在避免跨会话缓存污染的前提下复用缓存；预览构建结束后立即销毁临时联网容器。
@@ -233,8 +233,8 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 
 **当前验证状态（2026-12-27）**
 
-- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **276 项全部通过**（169 单元 + 集成 107 项：`agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4 = 107 项），Rust 1.95.0 MSRV `cargo +1.95.0 check --locked --all-targets` 通过；CI 固定 Rust 1.95.0；本轮新增后端加固（流式写文件取消与节流、`/api/health/live` + 健康检查缓存、SQLite `busy_timeout`/`synchronous`、可选 `API_TOKEN` 鉴权与限流、只读容器/磁盘保护/预览网络配置）均通过单元与集成测试；真实容器分支已在本机 Podman 6.2.0 + `rust:1-bookworm` 复跑通过（`ATOMS_REAL_CONTAINER_TESTS=1` 1 项通过，验证新只读根文件系统下 `.py` 运行）；真实后端预览 e2e 复跑 **3 passed + 1 skipped**（两个 Vite 构建 fixture 与静态隔离 fixture 通过，真实模型用例因未设置 `LLM_API_KEY` 跳过；本次使用本地已有 `node:24-slim`，本机 Podman VM 代理配置导致默认 `node:24-bookworm` 无法拉取）。
-- 前端：`lint`（覆盖 `src` / `tests` / 配置文件的 ESLint）、`typecheck`（含 `tests` 与配置文件）、`build` 通过；Vitest 单元 + 集成 **34 个文件 383 项全部通过**（新增 Markdown raw HTML/危险链接加固、访问令牌设置与注入测试）；Playwright 默认 mock 用例本轮复跑 **6/6**（`tests/e2e/app.spec.ts`，本地演示引擎）；真实后端 Node / 预览 e2e 本轮复跑 **3 passed + 1 skipped**（见上）。
+- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **284 项全部通过**（172 单元 + 集成 112 项：`agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 5 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 19 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4 = 112 项），Rust 1.95.0 MSRV `cargo +1.95.0 check --locked --all-targets` 通过；CI 固定 Rust 1.95.0；本轮新增后端加固（流式写文件取消与节流、`/api/health/live` + 健康检查缓存、SQLite `busy_timeout`/`synchronous`、可选 `API_TOKEN` 鉴权与限流、只读容器/磁盘保护/预览网络配置）均通过单元与集成测试；真实容器分支已在本机 Podman 6.2.0 + `rust:1-bookworm` 复跑通过（`ATOMS_REAL_CONTAINER_TESTS=1` 1 项通过，验证新只读根文件系统下 `.py` 运行）；真实后端预览 e2e 复跑 **3 passed + 1 skipped**（两个 Vite 构建 fixture 与静态隔离 fixture 通过，真实模型用例因未设置 `LLM_API_KEY` 跳过；本次使用本地已有 `node:24-slim`，本机 Podman VM 代理配置导致默认 `node:24-bookworm` 无法拉取）。
+- 前端：`lint`（覆盖 `src` / `tests` / 配置文件的 ESLint）、`typecheck`（含 `tests` 与配置文件）、`build` 通过；Vitest 单元 + 集成 **34 个文件 393 项全部通过**（新增 Markdown raw HTML/危险链接加固、访问令牌设置与注入测试）；Playwright 默认 mock 用例本轮复跑 **6/6**（`tests/e2e/app.spec.ts`，本地演示引擎）；真实后端 Node / 预览 e2e 本轮复跑 **3 passed + 1 skipped**（见上）。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 历史实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）为流程改造前实测；交互式 `AskUserQuestion` 与追问 `dispatch_agent` 分派在本轮由 FakeLlm 集成测试覆盖，真实模型端到端复跑待启用 `LLM_API_KEY` 后补测。
 
 更详细的测试覆盖与验收步骤见 [docs/FEATURES.md](docs/FEATURES.md) 与 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。

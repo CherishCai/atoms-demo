@@ -195,12 +195,13 @@
 | GET | `/api/sessions/{id}/files` | 会话产出文件列表 |
 | POST | `/api/sessions/{id}/files` | 新增文件 `{task_id?, agent_id?, name, path, language?, size_bytes?, summary?, content}` → 201（`status` 固定为 `done`） |
 | GET | `/api/files/{id}` | 文件详情（含 content） |
+| PATCH | `/api/files/{id}` | 代码面板手动编辑保存 `{content, summary?}` → 返回 `{file, version}`（单事务校验并替换正文、更新大小、追加 `user` 版本；内容未变化 400，文件生成中 409，正文上限 500000 字符） |
 | DELETE | `/api/files/{id}` | 删除文件 → 204 |
 | GET | `/api/files/{id}/versions` | 文件版本列表（`FileVersionMeta[]`，按版本号倒序，不含正文） |
 | GET | `/api/files/{id}/versions/{version}` | 指定版本完整内容（`FileVersion`，含 content；版本号不存在 404，`<=0` 返回 400） |
 | POST | `/api/files/{id}/rollback` | 回滚到指定版本，请求体 `{"version": N}` → 返回 `{file, version}`（更新后的文件与新建的 rollback 版本记录） |
 
-- **版本记录**：文件创建（`source=api`）、模型生成完成（`model`）、`write_file` 工具更新/创建（`tool`）、中断回收（`recovery`）与回滚（`rollback`）时自动追加版本快照；流式增量（`streaming`）不逐块记录。回滚为非破坏性：恢复目标版本正文并追加新版本，历史版本保留。Diff 由前端基于两个版本正文计算（不提供独立 diff 接口）。删除文件/会话/项目时版本记录级联清理；旧库升级迁移 `0009_file_versions.sql` 会为既有非空文件补一条 `initial` 快照。
+- **版本记录**：文件创建（`source=api`）、模型生成完成（`model`）、`write_file` / `edit_file` 工具更新或创建（`tool`）、代码面板手动编辑保存（`user`）、中断回收（`recovery`）与回滚（`rollback`）时自动追加版本快照；流式增量（`streaming`）不逐块记录。回滚为非破坏性：恢复目标版本正文并追加新版本，历史版本保留。Diff 由前端基于两个版本正文计算（不提供独立 diff 接口）。删除文件/会话/项目时版本记录级联清理；旧库升级迁移 `0009_file_versions.sql` 会为既有非空文件补一条 `initial` 快照。
 
 ### 过程步骤 Steps
 
@@ -267,9 +268,9 @@
 | 演示编排（默认） | `LLM_ENABLED=false`，或为 `true` 但缺少 `LLM_API_KEY` / 客户端构建失败 | `src/mock.rs` 按用户输入动态生成各阶段文案（不发起外部请求） |
 | 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions`；任务计划（4 个任务及交付文件路径，如按需求生成 `.py` / `.rs` 等）与各产物文件正文也由模型生成（`src/planner.rs`），计划解析失败回退演示计划、单个文件生成失败回退占位内容并发送 `warning` |
 
-交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；演示模式保留首轮与评审后两张固定单问题模板卡片（第一张方向写入规划提示词，第二张选择 `opt_note` / `opt_ship` 时跳过修复复检轮）。真实模型模式改用主控按需调用 `AskUserQuestion`（1–4 题多问题卡片，支持多选与自定义；规划前澄清与评审后决策工具循环只声明 `AskUserQuestion`，每次工具循环最多 2 次、评审后决策循环最多 1 次，信息明确时不提问、不产生卡片），评审后在内部工具循环中解析 `{"action":"fix"|"skip","note":"..."}` 决策 JSON 决定是否修复复检（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON 或调用失败发 `warning` 并按 `fix` 默认继续）。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话（含提问卡片问答摘要）、已产出文件与任务上下文回复（不重跑提问 / 拆解），真实模型模式可调用 4 个会话工具 + `dispatch_agent`（每次追问最多 3 次分派）+ `AskUserQuestion`（每次工具循环最多 2 次），演示模式按关键词路由（`coder → reviewer → research → writer`）命中时走任务 + 指派卡片 + 子 Agent 嵌套消息 + 主控汇总流程，未命中直接回复。
+交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；演示模式保留首轮与评审后两张固定单问题模板卡片（第一张方向写入规划提示词，第二张选择 `opt_note` / `opt_ship` 时跳过修复复检轮）。真实模型模式改用主控按需调用 `AskUserQuestion`（1–4 题多问题卡片，支持多选与自定义；规划前澄清与评审后决策工具循环只声明 `AskUserQuestion`，每次工具循环最多 2 次、评审后决策循环最多 1 次，信息明确时不提问、不产生卡片），评审后在内部工具循环中解析 `{"action":"fix"|"skip","note":"..."}` 决策 JSON 决定是否修复复检（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON 或调用失败发 `warning` 并按 `fix` 默认继续）。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话（含提问卡片问答摘要）、已产出文件与任务上下文回复（不重跑提问 / 拆解），真实模型模式可调用 5 个会话工具 + `dispatch_agent`（每次追问最多 3 次分派）+ `AskUserQuestion`（每次工具循环最多 2 次），演示模式按关键词路由（`coder → reviewer → research → writer`）命中时走任务 + 指派卡片 + 子 Agent 嵌套消息 + 主控汇总流程，未命中直接回复。
 
-真实模型工具调用（`src/agent_tools.rs`、`src/ask_user.rs`、`src/agent_history.rs`）：子 Agent 请求仅声明 `list_files` / `read_file` / `write_file` / `run_command` 四个会话工具；主控追问声明 6 个工具（4 会话 + `dispatch_agent` + `AskUserQuestion`）；规划前澄清与评审后决策只声明 `AskUserQuestion`。工具执行受本次请求声明的工具集约束：未声明的工具调用不执行、不生成工具卡片，只返回错误 `FunctionResponse`；已声明工具（如 `dispatch_agent` / 会话工具）参数非法时仍可能生成一张 `error` 状态的工具卡片（不建任务 / 不发指派卡片）。工具循环最多 256 轮模型调用 / 256 次工具调用；达到上限会发送 `warning`（`工具调用已终止：…`）并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 与后续终止事件；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码；`dispatch_agent` 建任务 + 指派卡片 + 嵌套子 Agent 消息并把结果以 `FunctionResponse` 回填主控；`AskUserQuestion` 发布多问题提问卡片并按题回填答案（不渲染工具卡片）；各角色模型请求注入自身历史工作轨迹（≤4000 字、最近 6 个任务，子 Agent 互不可见）。首轮调研 / 写作 / 编码 / 评审阶段不调用会话工具。
+真实模型工具调用（`src/agent_tools.rs`、`src/ask_user.rs`、`src/agent_history.rs`）：子 Agent 请求仅声明 `list_files` / `read_file` / `write_file` / `edit_file` / `run_command` 五个会话工具；主控追问声明 7 个工具（5 会话 + `dispatch_agent` + `AskUserQuestion`）；规划前澄清与评审后决策只声明 `AskUserQuestion`。工具执行受本次请求声明的工具集约束：未声明的工具调用不执行、不生成工具卡片，只返回错误 `FunctionResponse`；已声明工具（如 `dispatch_agent` / 会话工具）参数非法时仍可能生成一张 `error` 状态的工具卡片（不建任务 / 不发指派卡片）。工具循环最多 256 轮模型调用 / 256 次工具调用；达到上限会发送 `warning`（`工具调用已终止：…`）并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 与后续终止事件；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码；`dispatch_agent` 建任务 + 指派卡片 + 嵌套子 Agent 消息并把结果以 `FunctionResponse` 回填主控；`AskUserQuestion` 发布多问题提问卡片并按题回填答案（不渲染工具卡片）；各角色模型请求注入自身历史工作轨迹（≤4000 字、最近 6 个任务，子 Agent 互不可见）。首轮调研 / 写作 / 编码 / 评审阶段也通过该工具循环写入交付文件（任务计划每个任务支持 1–5 个 `deliverables`，兼容旧单文件 `deliverable`；模型未写出时回退单文件生成与占位内容）；修复复检轮提示词附带工作区文件清单并把修改写回产物，复检轮同样声明会话工具。
 
 **追问分派事件与顺序（`dispatch_agent` 或演示模式关键词命中）**：
 

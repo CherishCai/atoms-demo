@@ -65,7 +65,8 @@
 - 深色代码查看器：文件目录树（搜索、展开 / 收起）、行号、多语言语法高亮（Rust / TypeScript / JavaScript / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）。
 - 格式化代码、自动换行、复制 / 下载、行数显示。
 - Markdown 文件支持「源码 / 预览」切换。
-- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` / `edit_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在 `localStorage` 中记录版本，示例会话预置两版调研报告便于体验。
+- **手动编辑保存**：文件标签（非流式、非工具 / 步骤详情）提供「编辑」按钮进入行号编辑区，支持 Ctrl/Cmd+S 快捷保存、取消与「未保存」提示；保存替换正文、更新大小并追加一条 `user` 版本快照，失败时保留编辑态并显示错误；流式写入或切换只读标签时自动退出编辑。
+- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 手动编辑 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` / `edit_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在 `localStorage` 中记录版本，示例会话预置两版调研报告便于体验。
 - 流式写入时自动滚动；可从文件面板「在代码面板打开」、工具卡片「在代码面板查看 →」或点击步骤标题打开。
 - 支持「运行当前文件」，运行输出、命令与退出码摘要合并追加到终端页签。
 
@@ -165,13 +166,13 @@
 ### Tools 工具调用
 
 - 真实模型通过 OpenAI 兼容 function calling 提供工具，声明见 `rust-backend/src/agent_tools.rs`（多问题卡片校验与格式化见 `src/ask_user.rs`，角色历史见 `src/agent_history.rs`）：
-  - 会话工具（修复复检轮、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`edit_file`（对已有文件按 `old_string` / `new_string` 精确替换，默认要求唯一匹配否则报错并提示补充上下文或 `replace_all=true`，版本化落库并推送 `file_update` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）；
+  - 会话工具（首轮各角色、修复复检轮、复检、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`edit_file`（对已有文件按 `old_string` / `new_string` 精确替换，默认要求唯一匹配否则报错并提示补充上下文或 `replace_all=true`，版本化落库并推送 `file_update` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）；
   - `dispatch_agent`（仅主控追问声明）：参数 `agent`（research / writer / coder / reviewer）+ `title` + `description`，建任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅用 5 个会话工具并注入自身历史，结果回填主控；每次追问最多 3 次，非法角色 / 参数 / 超限返回错误结果；
   - `AskUserQuestion`（仅主控声明，规划前澄清 / 评审后决策 / 追问可用）：1–4 题、每题 2–4 个非空选项，支持 `multiSelect` 与自定义输入；发布多问题提问卡片并回填逐题答案，不渲染工具卡片；每次工具循环最多 2 次（评审后决策循环最多 1 次）。
 - 工具集按阶段与角色收敛：子 Agent 仅 5 个会话工具，主控追问为 7 个工具（5 会话 + `dispatch_agent` + `AskUserQuestion`），规划前澄清与评审后决策仅 `AskUserQuestion`；未声明的工具调用只返回错误 `FunctionResponse`，不执行也不生成工具卡片。
 - 每次会话工具调用先以 `running` 广播工具卡片，执行后更新为 `done` / `error` 并保存入参、输出与耗时；结果以 `FunctionResponse` 回传模型继续推理。（`dispatch_agent` 同样以工具卡片展示，`AskUserQuestion` 只产生提问卡片。）
 - 各 Agent 模型请求注入自身历史工作轨迹（`agent_history`：任务 / 回复 / 工具 / 文件 / 原始需求，≤4000 字、最近 6 任务；子 Agent 互不可见）；主控追问使用会话级历史（≤6000 字，含提问卡片摘要）。
-- 首轮调研 / 写作 / 编码 / 评审阶段保持一次性文本与文件生成流程，不调用会话工具。
+- 首轮调研 / 写作 / 编码 / 评审阶段也通过会话工具循环产出文件：任务计划支持每个任务 1–5 个 `deliverables`（兼容旧单文件 `deliverable`），角色模型用 `write_file` / `edit_file` 写入全部计划交付文件并按需补充支撑文件，用 `run_command` 自验证；模型未写出计划文件时回退单文件生成与占位内容（失败发 `warning`）；修复复检轮在提示词中附带当前工作区产物清单，要求通过 `edit_file` / `write_file` 将修改写回已有产物（版本化落库并推送 `file_update`），复检轮同样使用会话工具读取 / 验证最新文件。
 - 工具循环上限 256 轮模型调用 / 256 次工具调用，达到上限后终止并向模型与前端明确说明原因（详见第 5 节）。
 - 前端对包含「工具调用已终止」的 `warning` 使用专属标题 toast（12 秒），其它 `warning` 保持「部分阶段已回退演示文案」提示（6 秒）。
 
@@ -239,14 +240,14 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.95.0 / 1.100.1） | 通过 |
-| 后端 `cargo test` | **276 项全部通过**：169 单元 + 集成 107 项（`agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 3 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 16 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4 = 107 项） |
+| 后端 `cargo test` | **284 项全部通过**：172 单元 + 集成 112 项（`agent_history` 1 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 5 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 19 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4 = 112 项） |
 | 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
 | 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
 | 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`，本地修复代理注入后实测单组件会话首次 86 秒、二次 13 秒就绪，含 `.tmp` 文件/目录冲突的项目会话首次 96 秒就绪；会话级 npm 缓存 + 保留 `node_modules` 复用缓存；预览构建结束后自动销毁临时联网容器 |
 | 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman 6.2.0 + `rust:1-bookworm`） | 通过：集成分支复跑 `.py` 在只读根文件系统沙箱内运行成功；历史验证覆盖 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **34 个文件 383 项全部通过**（含 Markdown 安全、访问令牌设置与注入测试） |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **34 个文件 393 项全部通过**（含 Markdown 安全、访问令牌设置与注入、代码面板编辑保存与手动版本测试） |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 集成分支以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman 6.2.0 + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（新只读根文件系统/`tmpfs` 下 Vite 构建正常；Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过（本地 VM 代理导致默认 `node:24-bookworm` 未拉取，使用已有 `node:24-slim`） |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。本轮真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
@@ -267,7 +268,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 ## 13. 已知限制
 
-- **真实模型模式的产物形态固定**：固定 4 个交付文件（调研 / 写作 / 编码 / 评审各 1 个）；首轮生成阶段不调用工具；第二轮的「修复复检」通过工具修改 / 新增文件，但不自动重写全部产物文件；各阶段与文件串行调用模型，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
+- **真实模型模式的产物形态**：首轮每个任务可规划 1–5 个交付文件（首个为主交付文件，兼容旧单文件格式），由模型通过会话工具写入（模型未写出时回退单文件生成与占位内容）；修复复检轮与复检通过工具写回 / 验证已有产物；各阶段模型调用串行执行，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
 - **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；模型输出长度与质量受模型与提示词约束，失败时按级别回退演示计划 / 占位内容 / 演示文案并发送 `warning`。
 - **自动化前端 e2e 覆盖范围**：默认套件（6 条）仍走本地 mock；真实后端 Node / React 预览链路已有 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，含真实模型 2048 提示词用例），其余真实模型链路（如 Python / Rust 产物运行）仍通过后端集成测试与接口级实测验证。
 - **工具调用范围与限制**：会话工具在修复复检轮与多轮追问（含追问分派子 Agent）启用；规划前澄清与评审后决策仅声明 `AskUserQuestion`；`dispatch_agent` 每次追问最多 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；沙箱运行时不可用时自动回退模拟执行。
