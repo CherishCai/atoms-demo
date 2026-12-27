@@ -2,11 +2,13 @@ import { useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  KeyRound,
   Loader2,
   Plug,
   RotateCcw,
   Save,
   Server,
+  Trash2,
 } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
 import { Button } from '@/components/ui/button';
@@ -21,6 +23,7 @@ import {
   saveConnectionOverride,
 } from '@/lib/config';
 import { testBackendConnection, type ConnectionTestResult } from '@/lib/connection';
+import { clearAuthToken, getAuthToken, saveAuthToken } from '@/lib/authToken';
 import { isRemoteDataEnabled, remoteApiBase, resetRemoteState } from '@/lib/remoteData';
 import { useWorkspace } from '@/lib/workspace';
 import { cn } from '@/lib/utils';
@@ -46,6 +49,8 @@ export default function SettingsPage() {
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<ConnectionTestResult | null>(null);
+  const [tokenInput, setTokenInput] = useState(() => getAuthToken());
+  const [savedToken, setSavedToken] = useState(() => getAuthToken());
 
   const override = getConnectionOverride();
   const endpoint = getAgUiEndpoint();
@@ -104,6 +109,32 @@ export default function SettingsPage() {
     toast('已恢复默认配置', {
       description: nextEndpoint ? '将使用环境变量或运行时配置的后端' : '已回到本地演示模式',
     });
+    if (isRemoteDataEnabled()) void refreshRemoteWorkspace();
+  };
+
+  const tokenDirty = tokenInput.trim() !== savedToken;
+
+  const handleSaveToken = () => {
+    const saved = saveAuthToken(tokenInput);
+    setTokenInput(saved);
+    setSavedToken(saved);
+    resetRemoteState();
+    setResult(null);
+    toast(saved ? '访问令牌已保存' : '访问令牌为空', {
+      description: saved
+        ? '后续请求会自动携带 Authorization: Bearer 头'
+        : '未设置令牌，请求不会携带鉴权头',
+    });
+    if (isRemoteDataEnabled()) void refreshRemoteWorkspace();
+  };
+
+  const handleClearToken = () => {
+    clearAuthToken();
+    setTokenInput('');
+    setSavedToken('');
+    resetRemoteState();
+    setResult(null);
+    toast('已清除访问令牌', { description: '后续请求不再携带鉴权头' });
     if (isRemoteDataEnabled()) void refreshRemoteWorkspace();
   };
 
@@ -364,6 +395,80 @@ export default function SettingsPage() {
               </div>
             </div>
           )}
+        </section>
+
+        {/* 访问令牌 */}
+        <section
+          className="mt-4 rounded-2xl border border-line bg-surface p-5"
+          aria-labelledby="connection-token-heading"
+        >
+          <div className="flex items-center gap-2">
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-brand-soft text-brand" aria-hidden>
+              <KeyRound className="h-4 w-4" />
+            </span>
+            <h2 id="connection-token-heading" className="text-[16px] font-bold text-ink">
+              访问令牌
+            </h2>
+          </div>
+
+          <div className="mt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="api-token" className="text-[13px] font-semibold text-ink">
+                API Token
+              </Label>
+              <span
+                data-testid="token-status"
+                className={cn(
+                  'rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold',
+                  savedToken ? 'bg-ok/10 text-ok' : 'bg-secondary text-ink-muted',
+                )}
+              >
+                {savedToken ? '已配置访问令牌' : '未配置访问令牌'}
+              </span>
+              {tokenDirty && (
+                <span className="rounded-full bg-run/10 px-2.5 py-0.5 text-[11.5px] font-semibold text-run">
+                  有未保存的修改
+                </span>
+              )}
+            </div>
+            <Input
+              id="api-token"
+              name="api-token"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              value={tokenInput}
+              onChange={(event) => setTokenInput(event.target.value)}
+              placeholder="后端未设置 API_TOKEN 时留空"
+              aria-describedby="api-token-help"
+              className="mt-2 h-10 rounded-xl border-line bg-canvas font-mono-num text-[13px]"
+            />
+            <p id="api-token-help" className="mt-2 text-[12.5px] leading-relaxed text-ink-muted">
+              与后端环境变量 <code className="font-mono-num text-ink">API_TOKEN</code> 保持一致即可。保存后写入浏览器本地存储，
+              后续远端 API 请求会自动携带 <code className="font-mono-num text-ink">Authorization: Bearer</code> 请求头；
+              后端未启用鉴权时无需填写。
+            </p>
+
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                onClick={handleSaveToken}
+                className="h-9 rounded-full bg-ink px-4 text-[13px] font-semibold text-white hover:bg-brand"
+              >
+                <Save className="h-4 w-4" aria-hidden />
+                保存令牌
+              </Button>
+              <Button
+                type="button"
+                onClick={handleClearToken}
+                variant="ghost"
+                className="h-9 rounded-full px-3.5 text-[13px] font-semibold text-ink-muted hover:bg-secondary hover:text-ink"
+              >
+                <Trash2 className="h-4 w-4" aria-hidden />
+                清除令牌
+              </Button>
+            </div>
+          </div>
         </section>
       </div>
     </AppShell>

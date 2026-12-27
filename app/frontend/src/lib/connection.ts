@@ -4,6 +4,7 @@
  * 用于设置页「测试连接」按钮的即时反馈。
  */
 import { normalizeBackendBase } from './config';
+import { authHeaders } from './authToken';
 
 /** 健康检查超时时间（毫秒）。 */
 export const HEALTH_TIMEOUT_MS = 8_000;
@@ -59,7 +60,7 @@ export async function testBackendConnection(
   try {
     const response = await fetch(`${base}/api/health`, {
       signal: controller.signal,
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', ...authHeaders() },
     });
     if (!response.ok) {
       return { ok: false, base, reason: `健康检查失败（HTTP ${response.status}）` };

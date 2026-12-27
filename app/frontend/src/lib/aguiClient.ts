@@ -2,6 +2,7 @@ import type { Clarification, EngineEvent, QuestionAnswer } from './types';
 import { runDemoSession, type DemoResumeState } from './demoEngine';
 import { AgUiDecoder, MockAgUiEncoder, type AgUiEvent } from './agui';
 import { getAgUiEndpoint } from './config';
+import { authHeaders } from './authToken';
 import { uid } from './format';
 import { generateSessionTitle } from './sessionTitle';
 
@@ -203,7 +204,7 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
     const response = await fetchWithHeaderTimeout(
       fetch(url, {
         method: 'GET',
-        headers: { Accept: 'text/event-stream' },
+        headers: { Accept: 'text/event-stream', ...authHeaders() },
         signal: controller.signal,
       }),
       controller,
@@ -249,7 +250,7 @@ async function runRemoteAgUi(opts: AgUiRunOptions, endpoint: string): Promise<vo
     const response = await fetchWithHeaderTimeout(
       fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...authHeaders() },
         body: JSON.stringify({
           threadId: opts.sessionId,
           runId: uid('run'),

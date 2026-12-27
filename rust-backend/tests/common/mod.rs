@@ -59,8 +59,13 @@ pub async fn test_pool() -> SqlitePool {
 
 /// 创建一套全新的测试应用（独立内存数据库）。
 pub async fn new_app() -> TestApp {
+    new_app_with_config(test_config()).await
+}
+
+/// 使用自定义配置创建测试应用（独立内存数据库），例如开启访问令牌鉴权或速率限制。
+pub async fn new_app_with_config(config: Config) -> TestApp {
     let pool = test_pool().await;
-    let state = AppState::new(pool.clone(), test_config(), None, Runtime::Simulated);
+    let state = AppState::new(pool.clone(), config, None, Runtime::Simulated);
     let app = build_app(state);
     TestApp { app, pool }
 }

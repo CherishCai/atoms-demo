@@ -1,4 +1,5 @@
 import { getAgUiEndpoint } from './config';
+import { authHeaders } from './authToken';
 import { RemoteHttpError } from './aguiClient';
 import { nowIso } from './format';
 import { apiBaseFromEndpoint, sleep } from './sandboxShared';
@@ -79,7 +80,7 @@ async function previewRemote(
   const base = apiBaseFromEndpoint(endpoint);
   const response = await fetch(`${base}/sessions/${encodeURIComponent(sessionId)}/preview`, {
     method,
-    headers: { Accept: 'application/json' },
+    headers: { Accept: 'application/json', ...authHeaders() },
   });
   if (response.status === 204) {
     return mockPreviewStatus(sessionId, 'idle');

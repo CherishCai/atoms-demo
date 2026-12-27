@@ -2,6 +2,7 @@ import type { EngineEvent, FileArtifact, RunRecord } from './types';
 import { AgUiDecoder } from './agui';
 import { parseSse, RemoteHttpError } from './aguiClient';
 import { getAgUiEndpoint } from './config';
+import { authHeaders } from './authToken';
 import { nowIso, uid } from './format';
 
 /**
@@ -255,7 +256,11 @@ async function runArtifactRemote(opts: RunArtifactOptions, endpoint: string): Pr
   try {
     const response = await fetch(`${base}/sessions/${encodeURIComponent(opts.sessionId)}/run`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...authHeaders(),
+      },
       body: JSON.stringify({ file_id: opts.file.id, command: opts.command ?? null }),
       signal: controller.signal,
     });
@@ -470,7 +475,11 @@ async function terminalRemote(opts: TerminalOptions, endpoint: string): Promise<
   try {
     const response = await fetch(`${base}/sessions/${encodeURIComponent(opts.sessionId)}/terminal`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...authHeaders(),
+      },
       body: JSON.stringify({ command: opts.command }),
       signal: controller.signal,
     });

@@ -1,8 +1,18 @@
 export function uid(prefix = 'id'): string {
-  const rand =
-    typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? crypto.randomUUID().slice(0, 8)
-      : Math.random().toString(36).slice(2, 10);
+  const webCrypto =
+    typeof crypto !== 'undefined'
+      ? (crypto as Crypto & { randomUUID?: () => string })
+      : undefined;
+  let rand: string;
+  if (webCrypto && typeof webCrypto.randomUUID === 'function') {
+    rand = webCrypto.randomUUID().replace(/-/g, '');
+  } else if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    webCrypto.getRandomValues(bytes);
+    rand = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  } else {
+    rand = `${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  }
   return `${prefix}_${rand}`;
 }
 

@@ -9,6 +9,7 @@ pub mod agent_tools;
 pub mod agents;
 pub mod agui;
 pub mod ask_user;
+pub mod auth;
 pub mod config;
 pub mod db;
 pub mod error;
@@ -26,6 +27,7 @@ pub mod state;
 pub mod title;
 
 use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::from_fn_with_state;
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use serde_json::json;
@@ -33,6 +35,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+use crate::auth::{ApiGuardState, api_guard};
 use crate::state::AppState;
 
 /// 服务根路径：返回服务名、版本与 API 前缀。
@@ -78,6 +81,7 @@ pub fn build_cors(origin: &str) -> CorsLayer {
 pub fn build_app(state: AppState) -> Router {
     let cors_origin = state.config.cors_origin.clone();
     let frontend_dist = state.config.frontend_dist_dir();
+    let guard = ApiGuardState::from_config(&state.config);
     let api_router = routes::api_router().fallback(not_found);
     // `/api/` 也纳入 API 兜底，避免被 SPA 回退成 index.html。
     let router = Router::new()
@@ -90,7 +94,10 @@ pub fn build_app(state: AppState) -> Router {
         }
         None => router.route("/", get(root)).fallback(not_found),
     };
+    // 中间件按 `/api` 前缀生效（包含 `/api/` 与未匹配路径的 JSON 404），
+    // 根路径与前端静态资源回退直接放行；CORS 在外层，保证预检请求优先处理。
     router
+        .layer(from_fn_with_state(guard, api_guard))
         .layer(build_cors(&cors_origin))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

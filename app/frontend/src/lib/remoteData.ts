@@ -22,6 +22,7 @@ import type {
   Task,
 } from './types';
 import { getAPIBaseURL, getAgUiEndpoint } from './config';
+import { authHeaders } from './authToken';
 
 /** 远端探测结果缓存有效期（毫秒）。 */
 export const PROBE_TTL_MS = 30_000;
@@ -218,7 +219,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await raceWithAbort(
       fetch(apiUrl(path), {
         ...init,
-        headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+        headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(init.headers ?? {}) },
         signal,
       }),
       signal,
@@ -258,7 +259,10 @@ export async function probeBackendDetailed(force = false): Promise<ProbeResult> 
     let result: ProbeResult = { ok: false };
     try {
       result = await withRequestTimeout(async (signal) => {
-        const response = await raceWithAbort(fetch(apiUrl('/health'), { signal }), signal);
+        const response = await raceWithAbort(
+          fetch(apiUrl('/health'), { signal, headers: authHeaders() }),
+          signal,
+        );
         if (response.ok) {
           const body = (await raceWithAbort(response.json(), signal)) as { status?: string };
           return body?.status === 'ok'

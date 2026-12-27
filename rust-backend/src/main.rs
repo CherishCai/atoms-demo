@@ -10,6 +10,7 @@ use multiagent_backend::db;
 use multiagent_backend::orchestrator;
 use multiagent_backend::sandbox;
 use multiagent_backend::state::AppState;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
@@ -126,7 +127,9 @@ async fn main() {
     };
     tracing::info!("multiagent-backend 已启动: http://{addr} （API 前缀 /api）");
 
-    if let Err(err) = axum::serve(listener, app)
+    // 通过 ConnectInfo 提供真实客户端地址（速率限制按 IP 计数；未启用限流时无影响）。
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    if let Err(err) = axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())
         .await
     {

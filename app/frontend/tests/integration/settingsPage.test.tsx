@@ -6,6 +6,7 @@ import { WorkspaceProvider } from '@/lib/workspace';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import { CONNECTION_OVERRIDE_KEY, resetConnectionOverrideCache, saveConnectionOverride } from '@/lib/config';
 import { resetRemoteState } from '@/lib/remoteData';
+import { AUTH_TOKEN_KEY, resetAuthTokenCache } from '@/lib/authToken';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -33,6 +34,7 @@ describe('SettingsPage connection settings', () => {
   beforeEach(() => {
     resetRemoteState();
     resetConnectionOverrideCache();
+    resetAuthTokenCache();
     window.localStorage.clear();
     vi.stubEnv('VITE_AGUI_ENDPOINT', '');
     vi.stubEnv('VITE_API_BASE_URL', '');
@@ -43,6 +45,7 @@ describe('SettingsPage connection settings', () => {
     vi.restoreAllMocks();
     window.localStorage.clear();
     resetConnectionOverrideCache();
+    resetAuthTokenCache();
     resetRemoteState();
   });
 
@@ -148,6 +151,52 @@ describe('SettingsPage connection settings', () => {
     expect(result).toHaveTextContent('Failed to fetch');
     expect(result).toHaveTextContent('cargo run');
     expect(result).toHaveTextContent('http://127.0.0.1:8080');
+  });
+
+  it('saves and clears a masked API token with a status hint', () => {
+    const main = renderSettings();
+
+    const tokenInput = main.getByLabelText('API Token') as HTMLInputElement;
+    expect(tokenInput).toHaveAttribute('type', 'password');
+    expect(tokenInput.value).toBe('');
+    expect(main.getByTestId('token-status')).toHaveTextContent('未配置访问令牌');
+
+    fireEvent.change(tokenInput, { target: { value: '  my-token  ' } });
+    expect(main.getByText('有未保存的修改')).toBeInTheDocument();
+
+    fireEvent.click(main.getByRole('button', { name: '保存令牌' }));
+    expect(window.localStorage.getItem(AUTH_TOKEN_KEY)).toBe('my-token');
+    expect(tokenInput.value).toBe('my-token');
+    expect(main.getByTestId('token-status')).toHaveTextContent('已配置访问令牌');
+    expect(main.queryByText('有未保存的修改')).not.toBeInTheDocument();
+
+    fireEvent.click(main.getByRole('button', { name: '清除令牌' }));
+    expect(window.localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+    expect(tokenInput.value).toBe('');
+    expect(main.getByTestId('token-status')).toHaveTextContent('未配置访问令牌');
+  });
+
+  it('sends the saved API token when testing the connection', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      jsonResponse({ status: 'ok', service: 'multiagent-backend' }),
+    );
+
+    const main = renderSettings();
+    fireEvent.change(main.getByLabelText('API Token'), { target: { value: 'test-token' } });
+    fireEvent.click(main.getByRole('button', { name: '保存令牌' }));
+    fireEvent.change(main.getByLabelText('后端地址'), {
+      target: { value: 'http://127.0.0.1:8080' },
+    });
+    fireEvent.click(main.getByRole('button', { name: '测试连接' }));
+
+    const result = await main.findByTestId('connection-result');
+    expect(result).toHaveAttribute('data-status', 'ok');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/api/health',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+      }),
+    );
   });
 
   it('loads an existing override into the form and current state', async () => {
