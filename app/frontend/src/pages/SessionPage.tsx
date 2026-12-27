@@ -101,7 +101,7 @@ export default function SessionPage() {
     // Pick the most recently updated run and show it in sequence order.
     const groups = new Map<string, typeof list>();
     for (const s of list) {
-      const runKey = s.id.slice(0, s.id.lastIndexOf('_'));
+      const runKey = runKeyOfStep(s);
       const group = groups.get(runKey);
       if (group) group.push(s);
       else groups.set(runKey, [s]);
