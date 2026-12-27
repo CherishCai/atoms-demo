@@ -386,7 +386,7 @@ fn adapt_tool_specs(specs: &mut [mock::ToolSpec], plans: &[mock::TaskPlan]) {
     let mut replacements: Vec<(String, String)> = Vec::new();
     let mut coder_path = String::new();
     for (default_name, default_path, idx) in DEFAULTS {
-        let Some(d) = plans.get(idx).and_then(|p| p.deliverable.as_ref()) else {
+        let Some(d) = plans.get(idx).and_then(|p| p.primary_deliverable()) else {
             continue;
         };
         if idx == 2 {

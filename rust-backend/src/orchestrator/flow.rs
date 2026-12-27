@@ -1,10 +1,11 @@
 //! 编排流程：产出文件流式写出、指派卡片、追问历史与核心执行流程。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use adk_rust::prelude::Llm;
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
@@ -192,6 +193,101 @@ impl RunContext {
                 }
             }
         }
+    }
+
+    /// 首轮真实模型阶段：通过会话工具循环完成阶段任务并写出交付文件。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_first_round_llm_stage(
+        &self,
+        client: &Arc<dyn Llm>,
+        model: &str,
+        msg: &Message,
+        role_id: &str,
+        stage: &str,
+        task_id: &str,
+        plan: &mock::TaskPlan,
+        context: &str,
+    ) -> Result<String, String> {
+        let system = format!(
+            "{}\n\n你在首轮协作中负责「{}」阶段。请使用工具完成工作：list_files / read_file 查看工作区文件，\
+write_file 创建或覆盖文件，edit_file 修改已有文件，run_command 在会话沙箱容器中执行命令验证（受终端白名单限制）。\
+必须用 write_file 把所有指定交付文件写入工作区，路径必须与计划一致；可按需创建额外支撑文件。\
+完成后用简洁中文总结产出与验证结果。",
+            agents::instruction_for(role_id),
+            crate::orchestrator::stage_label(stage)
+        );
+        let history =
+            crate::agent_history::build_agent_history(&self.pool, &self.session_id, role_id).await;
+        let history_block = if history.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n\n【你的历史工作】\n{history}")
+        };
+        let deliverables_list = plan
+            .deliverables
+            .iter()
+            .map(|d| format!("- {}（{}）", d.path, d.summary))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let context_block = if context.trim().is_empty() {
+            "（无）".to_string()
+        } else {
+            mock::truncate_chars(context, 2000)
+        };
+        let user = format!(
+            "用户需求：{}\n\n请以「{}」角色完成「{}」阶段。\n任务标题：{}\n任务说明：{}\n\
+需要产出的交付文件（全部写入工作区，路径必须一致）：\n{}\n前序产出摘要：\n{}{}",
+            self.prompt,
+            agent_label(role_id),
+            crate::orchestrator::stage_label(stage),
+            plan.title,
+            plan.description,
+            deliverables_list,
+            context_block,
+            history_block
+        );
+        self.stream_llm_with_tools(
+            client,
+            model,
+            msg,
+            &system,
+            &user,
+            Some("normal"),
+            role_id,
+            Some(task_id),
+            agent_tools::declarations(),
+            false,
+        )
+        .await
+    }
+
+    /// 补全计划中尚未落库的交付文件：模型已通过工具写入的跳过，缺失的走单文件生成回退。
+    pub(super) async fn ensure_planned_deliverables(
+        &self,
+        task_id: &str,
+        role_id: &str,
+        plan: &mock::TaskPlan,
+        context: &str,
+    ) -> Result<(), AppError> {
+        let mut existing: HashSet<String> = repo::list_files(&self.pool, &self.session_id)
+            .await?
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        for deliverable in &plan.deliverables {
+            if existing.contains(&deliverable.path) {
+                continue;
+            }
+            let resolved = self
+                .resolve_deliverable(role_id, plan, deliverable, context)
+                .await;
+            if self.is_cancelled() {
+                return Ok(());
+            }
+            self.stream_file(task_id, role_id, &resolved).await?;
+            existing.insert(deliverable.path.clone());
+        }
+        Ok(())
     }
 
     /// 主控 → 子 Agent 指派卡片：先以 pending 广播，短暂停顿后更新为 accepted。
@@ -594,9 +690,9 @@ pub(super) async fn execute_run(
                         "任务计划已由模型生成：{}",
                         plans
                             .iter()
-                            .filter_map(|p| p
-                                .deliverable
-                                .as_ref()
+                            .flat_map(|p| p
+                                .deliverables
+                                .iter()
                                 .map(|d| format!("{}（{}）", d.path, p.agent)))
                             .collect::<Vec<_>>()
                             .join("、")
@@ -632,16 +728,22 @@ pub(super) async fn execute_run(
         .iter()
         .enumerate()
         .map(|(i, p)| {
+            let paths = if p.deliverables.is_empty() {
+                "无".to_string()
+            } else {
+                p.deliverables
+                    .iter()
+                    .map(|d| d.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            };
             format!(
                 "{}. {}（{}）：{} → {}",
                 i + 1,
                 p.title,
                 agent_label(&p.agent),
                 p.description,
-                p.deliverable
-                    .as_ref()
-                    .map(|d| d.path.as_str())
-                    .unwrap_or("无")
+                paths
             )
         })
         .collect::<Vec<_>>()
@@ -756,10 +858,15 @@ pub(super) async fn execute_run(
             "任务：{}\n任务说明：{}\n交付文件：{}",
             plan.title,
             plan.description,
-            plan.deliverable
-                .as_ref()
-                .map(|d| format!("{}（{}）", d.path, d.summary))
-                .unwrap_or_else(|| "无".to_string())
+            if plan.deliverables.is_empty() {
+                "无".to_string()
+            } else {
+                plan.deliverables
+                    .iter()
+                    .map(|d| format!("{}（{}）", d.path, d.summary))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            }
         );
         let parent_id = assigns[i].as_ref().map(|m| m.id.clone());
         let msg = ctx
@@ -777,10 +884,44 @@ pub(super) async fn execute_run(
             )
             .await?;
         ctx.pause(10).await;
-        ctx.run_tools(&msg.id, stage, &plans).await;
-        let result = ctx
-            .stream_stage(&msg, role_id, stage, Some("normal"), &task_context)
-            .await;
+        let result = match ctx.backend.clone() {
+            TextBackend::Llm { client, model } => {
+                match ctx
+                    .run_first_round_llm_stage(
+                        &client,
+                        &model,
+                        &msg,
+                        role_id,
+                        stage,
+                        &task_id,
+                        plan,
+                        &task_context,
+                    )
+                    .await
+                {
+                    Ok(text) => text,
+                    Err(err) => {
+                        if ctx.is_cancelled() {
+                            return Ok(());
+                        }
+                        tracing::warn!("真实模型首轮阶段 {stage} 失败，回退演示文案：{err}");
+                        let fallback = mock::stage_text(role_id, stage, &ctx.prompt, &task_context);
+                        let text = ctx.stream_text(&msg, &fallback, Some("normal")).await;
+                        let _ = ctx
+                            .emit(EngineEvent::Warning {
+                                message: format!("模型调用失败，已回退到演示文案：{err}"),
+                            })
+                            .await;
+                        text
+                    }
+                }
+            }
+            TextBackend::Mock => {
+                ctx.run_tools(&msg.id, stage, &plans).await;
+                ctx.stream_stage(&msg, role_id, stage, Some("normal"), &task_context)
+                    .await
+            }
+        };
         if ctx.is_cancelled() {
             return Ok(());
         }
@@ -790,16 +931,9 @@ pub(super) async fn execute_run(
         }
         exec_results.push(result);
 
-        if let Some(d) = &plan.deliverable {
-            let file_context = exec_results.join("\n\n");
-            let deliverable = ctx
-                .resolve_deliverable(role_id, plan, d, &file_context)
-                .await;
-            if ctx.is_cancelled() {
-                return Ok(());
-            }
-            ctx.stream_file(&task_id, role_id, &deliverable).await?;
-        }
+        let file_context = exec_results.join("\n\n");
+        ctx.ensure_planned_deliverables(&task_id, role_id, plan, &file_context)
+            .await?;
         ctx.pause(10).await;
     }
     if ctx.is_cancelled() {
@@ -844,34 +978,68 @@ pub(super) async fn execute_run(
         )
         .await?;
     ctx.pause(10).await;
-    ctx.run_tools(&review_msg.id, "review", &plans).await;
-    let review_result = ctx
-        .stream_stage(
-            &review_msg,
-            "reviewer",
-            "review",
-            Some("normal"),
-            &review_context,
-        )
-        .await;
+    let review_result = match ctx.backend.clone() {
+        TextBackend::Llm { client, model } => {
+            match ctx
+                .run_first_round_llm_stage(
+                    &client,
+                    &model,
+                    &review_msg,
+                    "reviewer",
+                    "review",
+                    &review_task_id,
+                    &plans[review_idx],
+                    &review_context,
+                )
+                .await
+            {
+                Ok(text) => text,
+                Err(err) => {
+                    if ctx.is_cancelled() {
+                        return Ok(());
+                    }
+                    tracing::warn!("真实模型评审阶段失败，回退演示文案：{err}");
+                    let fallback =
+                        mock::stage_text("reviewer", "review", &ctx.prompt, &review_context);
+                    let text = ctx
+                        .stream_text(&review_msg, &fallback, Some("normal"))
+                        .await;
+                    let _ = ctx
+                        .emit(EngineEvent::Warning {
+                            message: format!("模型调用失败，已回退到演示文案：{err}"),
+                        })
+                        .await;
+                    text
+                }
+            }
+        }
+        TextBackend::Mock => {
+            ctx.run_tools(&review_msg.id, "review", &plans).await;
+            ctx.stream_stage(
+                &review_msg,
+                "reviewer",
+                "review",
+                Some("normal"),
+                &review_context,
+            )
+            .await
+        }
+    };
     if ctx.is_cancelled() {
         return Ok(());
     }
     ctx.update_task(review_idx, "done", Some(review_result.clone()))
         .await?;
-    if let Some(d) = &plans[review_idx].deliverable {
-        let mut file_context = exec_results.join("\n\n");
-        file_context.push_str("\n\n评审结论：\n");
-        file_context.push_str(&review_result);
-        let deliverable = ctx
-            .resolve_deliverable("reviewer", &plans[review_idx], d, &file_context)
-            .await;
-        if ctx.is_cancelled() {
-            return Ok(());
-        }
-        ctx.stream_file(&review_task_id, "reviewer", &deliverable)
-            .await?;
-    }
+    let mut file_context = exec_results.join("\n\n");
+    file_context.push_str("\n\n评审结论：\n");
+    file_context.push_str(&review_result);
+    ctx.ensure_planned_deliverables(
+        &review_task_id,
+        "reviewer",
+        &plans[review_idx],
+        &file_context,
+    )
+    .await?;
 
     if ctx.is_cancelled() {
         return Ok(());
@@ -962,7 +1130,7 @@ pub(super) async fn execute_run(
             TextBackend::Llm { client, model } => {
                 let fix_task_id = ctx.tasks[fix_idx].id.clone();
                 let system = format!(
-                    "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / read_file 查看工作区文件，write_file 修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证，并用简洁中文说明修改内容与验证结果。",
+                    "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / read_file 查看工作区文件，edit_file 对已有交付文件做精确修改（优先），write_file 覆盖或新增文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修复结果必须写回会话产物文件（修改会立即持久化并记录版本），不要只在回复文字里描述改法；修改文件后请用 run_command 验证，并用简洁中文说明修改了哪些文件与验证结果。",
                     agents::instruction_for("coder")
                 );
                 // 编码修复阶段注入 coder 自身的历史工作轨迹。
@@ -974,11 +1142,32 @@ pub(super) async fn execute_run(
                 } else {
                     format!("\n\n【你的历史工作】\n{history}")
                 };
+                let workspace_files = repo::list_files(&ctx.pool, &ctx.session_id)
+                    .await
+                    .unwrap_or_default();
+                let workspace_list = if workspace_files.is_empty() {
+                    "（工作区暂无文件）".to_string()
+                } else {
+                    workspace_files
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "- {}（{}，{} 字符）：{}",
+                                f.path,
+                                f.language,
+                                f.content.chars().count(),
+                                f.summary
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
                 let user_prompt = format!(
-                    "用户需求：{}\n\n评审意见：\n{}\n\n前序产出摘要：\n{}\n\n请修复上述问题（必要时修改文件并运行验证）。{}",
+                    "用户需求：{}\n\n评审意见：\n{}\n\n前序产出摘要：\n{}\n\n当前工作区产物：\n{}\n\n请修复上述问题（必要时修改文件并运行验证）。{}",
                     ctx.prompt,
                     clip_text(&review_result, 1500),
                     review_context,
+                    workspace_list,
                     history_block
                 );
                 match ctx
@@ -1056,16 +1245,74 @@ pub(super) async fn execute_run(
             )
             .await?;
         ctx.pause(8).await;
-        ctx.run_tools(&recheck_msg.id, "recheck", &plans).await;
-        recheck_result = ctx
-            .stream_stage(
-                &recheck_msg,
-                "reviewer",
-                "recheck",
-                Some("normal"),
-                &fix_result,
-            )
-            .await;
+        recheck_result = match ctx.backend.clone() {
+            TextBackend::Llm { client, model } => {
+                let system = format!(
+                    "{}\n\n你现在作为评审 Agent 复检编码 Agent 的修复结果。你可以使用工具：list_files / read_file 查看最新工作区文件内容，run_command 执行验证命令（受终端白名单限制）；如复检发现仍有关键问题，可用 write_file / edit_file 更新评审报告文件。请用简洁中文给出复检结论（已修复项与遗留问题）。",
+                    agents::instruction_for("reviewer")
+                );
+                let history = crate::agent_history::build_agent_history(
+                    &ctx.pool,
+                    &ctx.session_id,
+                    "reviewer",
+                )
+                .await;
+                let history_block = if history.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n【你的历史工作】\n{history}")
+                };
+                let user_prompt = format!(
+                    "用户需求：{}\n\n编码 Agent 的修复说明：\n{}\n\n请复检修复结果，验证工作区产物文件是否已更新，并给出复检结论。{}",
+                    ctx.prompt,
+                    clip_text(&fix_result, 2000),
+                    history_block
+                );
+                match ctx
+                    .stream_llm_with_tools(
+                        &client,
+                        &model,
+                        &recheck_msg,
+                        &system,
+                        &user_prompt,
+                        Some("normal"),
+                        "reviewer",
+                        Some(&ctx.tasks[review_idx].id),
+                        agent_tools::declarations(),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(text) => text,
+                    Err(err) => {
+                        if ctx.is_cancelled() {
+                            return Ok(());
+                        }
+                        tracing::warn!("真实模型复检阶段失败，回退演示文案：{err}");
+                        let _ = ctx
+                            .emit(EngineEvent::Warning {
+                                message: format!("模型复检阶段失败，已回退演示文案：{err}"),
+                            })
+                            .await;
+                        let fallback =
+                            mock::stage_text("reviewer", "recheck", &ctx.prompt, &fix_result);
+                        ctx.stream_text(&recheck_msg, &fallback, Some("normal"))
+                            .await
+                    }
+                }
+            }
+            TextBackend::Mock => {
+                ctx.run_tools(&recheck_msg.id, "recheck", &plans).await;
+                ctx.stream_stage(
+                    &recheck_msg,
+                    "reviewer",
+                    "recheck",
+                    Some("normal"),
+                    &fix_result,
+                )
+                .await
+            }
+        };
         if ctx.is_cancelled() {
             return Ok(());
         }
@@ -1096,7 +1343,7 @@ pub(super) async fn execute_run(
         .await?;
     let file_list: Vec<&str> = plans
         .iter()
-        .filter_map(|p| p.deliverable.as_ref().map(|d| d.path.as_str()))
+        .flat_map(|p| p.deliverables.iter().map(|d| d.path.as_str()))
         .collect();
     match &ctx.backend {
         TextBackend::Mock => {

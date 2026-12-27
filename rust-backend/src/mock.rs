@@ -18,7 +18,15 @@ pub struct TaskPlan {
     pub title: String,
     pub description: String,
     pub agent: String,
-    pub deliverable: Option<Deliverable>,
+    /// 该任务的交付文件（至少一个；首个为主交付文件）。
+    pub deliverables: Vec<Deliverable>,
+}
+
+impl TaskPlan {
+    /// 首个交付文件（兼容仅关注主交付文件的调用方）。
+    pub fn primary_deliverable(&self) -> Option<&Deliverable> {
+        self.deliverables.first()
+    }
 }
 
 /// 把空白折叠后截断到 `max` 个字符，超出部分以省略号结尾。
@@ -126,12 +134,12 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
             title: "调研背景与约束".to_string(),
             description: format!("围绕「{topic}」梳理目标用户、核心场景与约束条件。"),
             agent: "research".to_string(),
-            deliverable: Some(Deliverable {
+            deliverables: vec![Deliverable {
                 name: "调研报告.md".to_string(),
                 path: "docs/调研报告.md".to_string(),
                 summary: "调研背景、目标用户与场景、约束与风险、结论与建议。".to_string(),
                 content: research_content,
-            }),
+            }],
         },
         TaskPlan {
             title: if doc {
@@ -142,12 +150,12 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
             .to_string(),
             description: "把调研结论整理为结构清晰、可直接查阅的说明文档。".to_string(),
             agent: "writer".to_string(),
-            deliverable: Some(Deliverable {
+            deliverables: vec![Deliverable {
                 name: "协作方案说明.md".to_string(),
                 path: "docs/协作方案说明.md".to_string(),
                 summary: "目标、五步协作流程与初版交付边界。".to_string(),
                 content: doc_content,
-            }),
+            }],
         },
         TaskPlan {
             title: if backend || frontend {
@@ -162,23 +170,23 @@ pub fn plan_from_prompt(prompt: &str) -> Vec<TaskPlan> {
                 "按方案实现核心交互与数据持久化。".to_string()
             },
             agent: "coder".to_string(),
-            deliverable: Some(Deliverable {
+            deliverables: vec![Deliverable {
                 name: "api-contract.rs".to_string(),
                 path: "rust-backend/src/models.rs".to_string(),
                 summary: "核心实体与流式事件定义（节选）。".to_string(),
                 content: code_content,
-            }),
+            }],
         },
         TaskPlan {
             title: "评审产出与风险".to_string(),
             description: "核对任务闭环、字段一致性与异常处理，给出改进建议。".to_string(),
             agent: "reviewer".to_string(),
-            deliverable: Some(Deliverable {
+            deliverables: vec![Deliverable {
                 name: "评审报告.md".to_string(),
                 path: "docs/评审报告.md".to_string(),
                 summary: "评审结论、核对项、待改进项与复检结果。".to_string(),
                 content: review_content.to_string(),
-            }),
+            }],
         },
     ]
 }
@@ -552,7 +560,7 @@ mod tests {
         // 每个任务都附带可交付文件，路径与名称对应。
         let names: Vec<&str> = plans
             .iter()
-            .filter_map(|p| p.deliverable.as_ref().map(|d| d.name.as_str()))
+            .filter_map(|p| p.primary_deliverable().map(|d| d.name.as_str()))
             .collect();
         assert_eq!(
             names,
@@ -565,7 +573,7 @@ mod tests {
         );
         let paths: Vec<&str> = plans
             .iter()
-            .filter_map(|p| p.deliverable.as_ref().map(|d| d.path.as_str()))
+            .filter_map(|p| p.primary_deliverable().map(|d| d.path.as_str()))
             .collect();
         assert_eq!(
             paths,
@@ -597,14 +605,13 @@ mod tests {
     fn plan_from_prompt_embeds_prompt_excerpt_in_research_report() {
         let prompt = "帮我搭建一个数据分析看板";
         let plans = plan_from_prompt(prompt);
-        let research = &plans[0].deliverable.as_ref().unwrap().content;
+        let research = &plans[0].primary_deliverable().unwrap().content;
         assert!(research.starts_with("# 调研报告"));
         assert!(research.contains(prompt));
         assert!(research.contains("调研背景"));
         assert!(
             plans[1]
-                .deliverable
-                .as_ref()
+                .primary_deliverable()
                 .unwrap()
                 .content
                 .contains("数据分析看板")
@@ -615,7 +622,7 @@ mod tests {
     fn plan_from_prompt_handles_empty_prompt() {
         let plans = plan_from_prompt("");
         assert_eq!(plans.len(), 4);
-        assert!(plans[0].deliverable.is_some());
+        assert!(plans[0].primary_deliverable().is_some());
     }
 
     #[test]

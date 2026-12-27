@@ -504,17 +504,10 @@ async fn llm_generates_plan_and_python_artifact_end_to_end() {
     assert_eq!(task_list[2]["title"], "实现 Python 待办脚本");
     assert_eq!(task_list[2]["assignee_agent_id"], "coder");
 
-    // 工具调用同步替换为实际产物路径与 Python 检查命令，不残留 Rust 演示目标。
+    // 真实模型模式不再注入模拟工具卡片；首轮由模型通过会话工具写文件（本用例 FakeLlm 未调用工具，
+    // 走单文件生成回退），消息中不残留 Rust 演示路径或 cargo 检查命令。
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
     let messages_text = String::from_utf8_lossy(&body).to_string();
-    assert!(
-        messages_text.contains("python3 -m py_compile 'scripts/todo.py'"),
-        "coder check command should use py_compile for python artifact"
-    );
-    assert!(
-        messages_text.contains("scripts/todo.py"),
-        "messages should reference model-generated artifact path"
-    );
     assert!(
         !messages_text.contains("models.rs"),
         "stale mock rust path leaked: {messages_text}"
@@ -1734,4 +1727,522 @@ async fn review_decision_allows_at_most_one_ask_user_question() {
         !streamed_text.contains("\"action\""),
         "raw review decision JSON must not be streamed: {streamed_text}"
     );
+}
+
+#[tokio::test]
+async fn first_round_tools_write_multiple_deliverables_and_validate() {
+    let plan = json!({
+        "tasks": [
+            {
+                "agent": "research",
+                "title": "调研需求",
+                "description": "梳理用户需求与约束",
+                "deliverables": [
+                    { "path": "docs/research.md", "summary": "调研报告" },
+                    { "path": "docs/notes.md", "summary": "调研笔记" }
+                ]
+            },
+            {
+                "agent": "writer",
+                "title": "编写文档",
+                "description": "整理使用说明",
+                "deliverables": [
+                    { "path": "docs/usage.md", "summary": "使用文档" },
+                    { "path": "docs/faq.md", "summary": "常见问题" }
+                ]
+            },
+            {
+                "agent": "coder",
+                "title": "实现脚本",
+                "description": "用标准库实现待办脚本",
+                "deliverables": [
+                    { "path": "scripts/todo.py", "summary": "入口脚本" },
+                    { "path": "scripts/helpers.py", "summary": "辅助模块" }
+                ]
+            },
+            {
+                "agent": "reviewer",
+                "title": "评审产出",
+                "description": "检查脚本质量",
+                "deliverables": [
+                    { "path": "docs/review.md", "summary": "评审报告" },
+                    { "path": "docs/review_notes.md", "summary": "复检记录" }
+                ]
+            }
+        ]
+    })
+    .to_string();
+
+    let (t, llm) = new_scripted_app(Box::new(move |req| {
+        let system = request_text(req, "system");
+        let user = request_text(req, "user");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("多文件产物测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return vec![text_response("可以开始拆解。")];
+        }
+        if system.contains("【评审后的修复决策】") {
+            return vec![text_response(r#"{"action":"skip","note":"跳过修复"}"#)];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&plan)];
+        }
+        if req.tools.contains_key("write_file") && system.contains("你在首轮协作中负责") {
+            if has_function_response(req) {
+                return vec![text_response("已完成本轮文件产出与验证。")];
+            }
+            if user.contains("请以「调研 Agent」") {
+                return vec![tool_call_response(vec![
+                    (
+                        "c_res_1",
+                        "write_file",
+                        json!({ "path": "docs/research.md", "content": "# 调研报告\n", "summary": "调研报告" }),
+                    ),
+                    (
+                        "c_res_2",
+                        "write_file",
+                        json!({ "path": "docs/notes.md", "content": "# 调研笔记\n", "summary": "调研笔记" }),
+                    ),
+                ])];
+            }
+            if user.contains("请以「写作 Agent」") {
+                return vec![tool_call_response(vec![
+                    (
+                        "c_wr_1",
+                        "write_file",
+                        json!({ "path": "docs/usage.md", "content": "# 使用说明\n" }),
+                    ),
+                    (
+                        "c_wr_2",
+                        "write_file",
+                        json!({ "path": "docs/faq.md", "content": "# 常见问题\n" }),
+                    ),
+                ])];
+            }
+            if user.contains("请以「编码 Agent」") {
+                return vec![tool_call_response(vec![
+                    (
+                        "c_cd_1",
+                        "write_file",
+                        json!({ "path": "scripts/todo.py", "content": "print('todo v1')\n", "summary": "入口脚本" }),
+                    ),
+                    (
+                        "c_cd_2",
+                        "write_file",
+                        json!({ "path": "scripts/helpers.py", "content": "def helper():\n    return 1\n", "summary": "辅助模块" }),
+                    ),
+                    (
+                        "c_cd_run",
+                        "run_command",
+                        json!({ "command": "python3 -m py_compile 'scripts/todo.py'" }),
+                    ),
+                ])];
+            }
+            if user.contains("请以「评审 Agent」") {
+                return vec![tool_call_response(vec![
+                    (
+                        "c_rv_1",
+                        "write_file",
+                        json!({ "path": "docs/review.md", "content": "# 评审报告\n" }),
+                    ),
+                    (
+                        "c_rv_2",
+                        "write_file",
+                        json!({ "path": "docs/review_notes.md", "content": "# 复检记录\n" }),
+                    ),
+                ])];
+            }
+        }
+        if system.contains("你当前负责产出文件") {
+            let path = first_backtick_path(&system).unwrap_or_default();
+            return vec![text_response(&format!("# {path}\n\nfallback\n"))];
+        }
+        vec![text_response("阶段完成。")]
+    }))
+    .await;
+
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(
+        !contains(&names, "warning"),
+        "unexpected warning: {names:?}"
+    );
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+
+    // 多文件产物全部由模型通过 write_file 写入并落库（每个角色 2 个文件，共 8 个）。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    let files = parse_json(&body);
+    let list = files.as_array().unwrap();
+    assert_eq!(list.len(), 8, "expected multi-file deliverables: {files}");
+    for path in [
+        "docs/research.md",
+        "docs/notes.md",
+        "docs/usage.md",
+        "docs/faq.md",
+        "scripts/todo.py",
+        "scripts/helpers.py",
+        "docs/review.md",
+        "docs/review_notes.md",
+    ] {
+        assert!(
+            list.iter().any(|f| f["path"] == path),
+            "missing deliverable {path}: {files}"
+        );
+    }
+    let todo = list
+        .iter()
+        .find(|f| f["path"] == "scripts/todo.py")
+        .expect("todo.py persisted");
+    assert_eq!(todo["content"], "print('todo v1')\n");
+    assert!(
+        todo["task_id"].is_string(),
+        "tool-written file binds task: {todo}"
+    );
+    let notes = list
+        .iter()
+        .find(|f| f["path"] == "docs/notes.md")
+        .expect("notes persisted");
+    assert_eq!(notes["content"], "# 调研笔记\n");
+
+    // 首轮工具调用卡片：编码 Agent 通过 run_command 执行 py_compile 验证。
+    assert!(
+        frames.iter().any(|f| {
+            f.event.as_deref() == Some("tool_update")
+                && f.data["tool"]["name"].as_str() == Some("run_command")
+                && f.data["tool"]["target"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("py_compile")
+        }),
+        "expected py_compile run_command tool card: {names:?}"
+    );
+
+    // 首轮角色请求声明全部 5 个会话工具，并列出该角色的多个交付文件。
+    let requests = llm.requests();
+    let coder_req = requests
+        .iter()
+        .find(|r| {
+            r.user.contains("请以「编码 Agent」") && r.tool_names.iter().any(|t| t == "write_file")
+        })
+        .expect("coder first-round tool request captured");
+    for expected in [
+        "list_files",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+    ] {
+        assert!(
+            coder_req.tool_names.iter().any(|t| t == expected),
+            "missing tool {expected}: {:?}",
+            coder_req.tool_names
+        );
+    }
+    assert!(
+        coder_req.user.contains("scripts/todo.py") && coder_req.user.contains("scripts/helpers.py"),
+        "coder prompt should list all deliverables: {}",
+        coder_req.user
+    );
+}
+
+#[tokio::test]
+async fn fix_round_writes_updated_deliverable_back_with_version_and_recheck_reads_it() {
+    let (t, llm) = new_scripted_app(Box::new(|req| {
+        let system = request_text(req, "system");
+        let user = request_text(req, "user");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("修复回写测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return vec![text_response("可以开始拆解。")];
+        }
+        if system.contains("【评审后的修复决策】") {
+            return vec![text_response(r#"{"action":"fix","note":"修复脚本输出"}"#)];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&fake_plan_json())];
+        }
+        if system.contains("修复评审提出的问题") {
+            if has_function_response(req) {
+                return vec![text_response("已修复 scripts/todo.py 与 docs/usage.md 并验证通过。")];
+            }
+            return vec![tool_call_response(vec![
+                (
+                    "c_fix_edit",
+                    "edit_file",
+                    json!({
+                        "path": "scripts/todo.py",
+                        "old_string": "print('v1')",
+                        "new_string": "print('v2')"
+                    }),
+                ),
+                (
+                    "c_fix_write",
+                    "write_file",
+                    json!({
+                        "path": "docs/usage.md",
+                        "content": "# 使用说明（已修复）\n",
+                        "summary": "修订后的使用说明"
+                    }),
+                ),
+            ])];
+        }
+        if system.contains("复检编码 Agent 的修复结果") {
+            if has_function_response(req) {
+                return vec![text_response("复检通过：修复已生效。")];
+            }
+            return vec![tool_call_response(vec![(
+                "c_recheck_read",
+                "read_file",
+                json!({ "path": "scripts/todo.py" }),
+            )])];
+        }
+        if req.tools.contains_key("write_file") && system.contains("你在首轮协作中负责") {
+            if has_function_response(req) {
+                return vec![text_response("本轮完成。")];
+            }
+            if user.contains("请以「编码 Agent」") {
+                return vec![tool_call_response(vec![(
+                    "c_first_write",
+                    "write_file",
+                    json!({ "path": "scripts/todo.py", "content": "print('v1')\n", "summary": "待办脚本" }),
+                )])];
+            }
+            if user.contains("请以「调研 Agent」") {
+                return vec![tool_call_response(vec![(
+                    "c_first_res",
+                    "write_file",
+                    json!({ "path": "docs/research.md", "content": "# Research\n" }),
+                )])];
+            }
+            if user.contains("请以「写作 Agent」") {
+                return vec![tool_call_response(vec![(
+                    "c_first_wr",
+                    "write_file",
+                    json!({ "path": "docs/usage.md", "content": "# Usage v1\n" }),
+                )])];
+            }
+            if user.contains("请以「评审 Agent」") {
+                return vec![tool_call_response(vec![(
+                    "c_first_rv",
+                    "write_file",
+                    json!({ "path": "docs/review.md", "content": "# Review v1\n" }),
+                )])];
+            }
+        }
+        vec![text_response("阶段完成。")]
+    }))
+    .await;
+
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(
+        !contains(&names, "warning"),
+        "unexpected warning: {names:?}"
+    );
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+
+    // 修复轮的 edit_file / write_file 写回已有交付文件。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    let files = parse_json(&body);
+    let list = files.as_array().unwrap();
+    let todo = list
+        .iter()
+        .find(|f| f["path"] == "scripts/todo.py")
+        .expect("todo persisted");
+    assert_eq!(todo["content"], "print('v2')\n");
+    let usage = list
+        .iter()
+        .find(|f| f["path"] == "docs/usage.md")
+        .expect("usage persisted");
+    assert_eq!(usage["content"], "# 使用说明（已修复）\n");
+    let todo_id = str_field(todo, "id");
+
+    // 版本历史记录修复轮写入（v1 首轮 tool 写入 → v2 修复轮 tool 写入）。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{todo_id}/versions"))).await;
+    let versions = parse_json(&body);
+    let version_list = versions.as_array().unwrap();
+    assert_eq!(version_list.len(), 2, "expected v1 + fix v2: {versions}");
+    assert_eq!(version_list[0]["version"], 2);
+    assert_eq!(version_list[0]["source"], "tool");
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{todo_id}/versions/2"))).await;
+    assert_eq!(parse_json(&body)["content"], "print('v2')\n");
+
+    // SSE 中有写回后的 file_update 事件。
+    assert!(
+        frames.iter().any(|f| {
+            f.event.as_deref() == Some("file_update")
+                && f.data["file"]["path"] == "scripts/todo.py"
+                && f.data["file"]["content"] == "print('v2')\n"
+        }),
+        "expected file_update for fixed deliverable: {names:?}"
+    );
+
+    // 修复与复检请求：修复收到当前工作区清单，复检声明工具并读到了修复结果。
+    let requests = llm.requests();
+    let fix_req = requests
+        .iter()
+        .find(|r| r.system.contains("修复评审提出的问题"))
+        .expect("fix request captured");
+    assert!(
+        fix_req.user.contains("当前工作区产物") && fix_req.user.contains("scripts/todo.py"),
+        "fix prompt should list workspace artifacts: {}",
+        fix_req.user
+    );
+    let recheck_req = requests
+        .iter()
+        .find(|r| r.system.contains("复检编码 Agent 的修复结果"))
+        .expect("recheck request captured");
+    assert!(
+        recheck_req.user.contains("已修复 scripts/todo.py"),
+        "recheck prompt should receive fix summary: {}",
+        recheck_req.user
+    );
+    assert!(
+        recheck_req.tool_names.iter().any(|t| t == "read_file"),
+        "recheck should declare session tools: {:?}",
+        recheck_req.tool_names
+    );
+}
+
+#[tokio::test]
+async fn first_round_partial_tool_write_falls_back_only_for_missing_deliverables() {
+    let plan = json!({
+        "tasks": [
+            {
+                "agent": "research",
+                "title": "调研需求",
+                "description": "梳理约束",
+                "deliverables": [
+                    { "path": "docs/research.md", "summary": "调研报告" },
+                    { "path": "docs/notes.md", "summary": "调研笔记" }
+                ]
+            },
+            {
+                "agent": "writer",
+                "title": "编写文档",
+                "description": "整理说明",
+                "deliverables": [{ "path": "docs/usage.md", "summary": "使用文档" }]
+            },
+            {
+                "agent": "coder",
+                "title": "实现脚本",
+                "description": "命令行待办",
+                "deliverables": [{ "path": "scripts/todo.py", "summary": "待办脚本" }]
+            },
+            {
+                "agent": "reviewer",
+                "title": "评审产出",
+                "description": "检查质量",
+                "deliverables": [{ "path": "docs/review.md", "summary": "评审报告" }]
+            }
+        ]
+    })
+    .to_string();
+
+    let (t, llm) = new_scripted_app(Box::new(move |req| {
+        let system = request_text(req, "system");
+        let user = request_text(req, "user");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("部分交付回退测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return vec![text_response("可以开始拆解。")];
+        }
+        if system.contains("【评审后的修复决策】") {
+            return vec![text_response(r#"{"action":"skip","note":"跳过修复"}"#)];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&plan)];
+        }
+        if req.tools.contains_key("write_file") && system.contains("你在首轮协作中负责") {
+            if has_function_response(req) {
+                return vec![text_response("本轮完成。")];
+            }
+            if user.contains("请以「调研 Agent」") {
+                // 只写出两个计划交付文件中的第一个，docs/notes.md 应由回退生成补齐。
+                return vec![tool_call_response(vec![(
+                    "c_partial_research",
+                    "write_file",
+                    json!({ "path": "docs/research.md", "content": "# tool research\n", "summary": "调研报告" }),
+                )])];
+            }
+            if user.contains("请以「写作 Agent」") {
+                return vec![tool_call_response(vec![(
+                    "c_writer",
+                    "write_file",
+                    json!({ "path": "docs/usage.md", "content": "# tool usage\n" }),
+                )])];
+            }
+            if user.contains("请以「编码 Agent」") {
+                return vec![tool_call_response(vec![(
+                    "c_coder",
+                    "write_file",
+                    json!({ "path": "scripts/todo.py", "content": "print('ok')\n" }),
+                )])];
+            }
+            if user.contains("请以「评审 Agent」") {
+                return vec![tool_call_response(vec![(
+                    "c_reviewer",
+                    "write_file",
+                    json!({ "path": "docs/review.md", "content": "# tool review\n" }),
+                )])];
+            }
+        }
+        if system.contains("你当前负责产出文件") {
+            let path = first_backtick_path(&system).unwrap_or_default();
+            return vec![text_response(&format!("# fallback {path}\n"))];
+        }
+        vec![text_response("阶段完成。")]
+    }))
+    .await;
+
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    assert_eq!(
+        event_names(&frames).last().map(String::as_str),
+        Some("session_done")
+    );
+
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    let files = parse_json(&body);
+    let list = files.as_array().unwrap();
+    assert_eq!(list.len(), 5, "unexpected files: {files}");
+    let research = list
+        .iter()
+        .find(|f| f["path"] == "docs/research.md")
+        .expect("research persisted");
+    assert_eq!(research["content"], "# tool research\n");
+    let notes = list
+        .iter()
+        .find(|f| f["path"] == "docs/notes.md")
+        .expect("notes fallback persisted");
+    assert_eq!(notes["content"], "# fallback docs/notes.md\n");
+    // 工具已写出的交付文件不应再被单文件回退重复生成。
+    let requests = llm.requests();
+    let fallback_paths: Vec<String> = requests
+        .iter()
+        .filter(|r| r.system.contains("你当前负责产出文件"))
+        .filter_map(|r| first_backtick_path(&r.system))
+        .collect();
+    assert!(
+        fallback_paths.iter().any(|p| p == "docs/notes.md"),
+        "missing fallback for docs/notes.md: {fallback_paths:?}"
+    );
+    for written in [
+        "docs/research.md",
+        "docs/usage.md",
+        "scripts/todo.py",
+        "docs/review.md",
+    ] {
+        assert!(
+            !fallback_paths.iter().any(|p| p == written),
+            "tool-written {written} should not be regenerated: {fallback_paths:?}"
+        );
+    }
 }
