@@ -1,5 +1,5 @@
-import { useMemo } from 'react';
-import type { ReactNode } from 'react';
+import { memo, useMemo } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import Markdown from 'markdown-to-jsx';
 import { languageLabel, normalizeLanguage, TOKEN_COLORS, tokenizeLine } from '@/lib/highlight';
@@ -34,9 +34,13 @@ function findLanguage(node: ReactNode): string {
 }
 
 /** Fenced code block with per-language syntax highlighting and copy action. */
-function CodeBlock({ language, code }: { language: string; code: string }) {
+const CodeBlock = memo(function CodeBlock({ language, code }: { language: string; code: string }) {
   const { copied, copy } = useCopyState();
   const lines = useMemo(() => code.replace(/\n$/, '').split('\n'), [code]);
+  const highlighted = useMemo(
+    () => lines.map((line) => (line ? tokenizeLine(line, language) : null)),
+    [lines, language],
+  );
   return (
     <div
       className="my-2 overflow-hidden rounded-[12px] border border-line bg-[#1e1e1e]"
@@ -63,24 +67,27 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
       </div>
       <pre className="scroll-dark overflow-x-auto px-3 py-2.5 font-mono-num text-[12.5px] leading-[1.65] text-[#d4d4d4]">
         <code>
-          {lines.map((line, i) => (
-            <span key={i} className="block whitespace-pre">
-              {line ? (
-                tokenizeLine(line, language).map((tok, j) => (
-                  <span key={j} style={{ color: TOKEN_COLORS[tok.kind] }}>
-                    {tok.text}
-                  </span>
-                ))
-              ) : (
-                '\u00a0'
-              )}
-            </span>
-          ))}
+          {lines.map((line, i) => {
+            const tokens = highlighted[i];
+            return (
+              <span key={i} className="block whitespace-pre">
+                {line && tokens ? (
+                  tokens.map((tok, j) => (
+                    <span key={j} style={{ color: TOKEN_COLORS[tok.kind] }}>
+                      {tok.text}
+                    </span>
+                  ))
+                ) : (
+                  '\u00a0'
+                )}
+              </span>
+            );
+          })}
         </code>
       </pre>
     </div>
   );
-}
+});
 
 function PreBlock({ children }: { children?: ReactNode }) {
   const language = findLanguage(children) || 'text';
@@ -101,24 +108,44 @@ function InlineCode({ className, children }: { className?: string; children?: Re
   );
 }
 
-export function MarkdownContent({ content }: { content: string }) {
+/**
+ * Hoisted markdown overrides: keeping the options object referentially stable lets
+ * markdown-to-jsx reuse its internal parse memo when the content has not changed.
+ */
+const MARKDOWN_OPTIONS: ComponentProps<typeof Markdown>['options'] = {
+  forceBlock: true,
+  overrides: {
+    p: { component: 'p', props: { className: 'whitespace-pre-wrap break-words [&:not(:first-child)]:mt-2' } },
+    ol: { component: 'ol', props: { className: 'my-2 list-decimal space-y-1 pl-5' } },
+    ul: { component: 'ul', props: { className: 'my-2 list-disc space-y-1 pl-5' } },
+    li: { component: 'li', props: { className: 'leading-[1.7]' } },
+    strong: { component: 'strong', props: { className: 'font-semibold text-ink' } },
+    code: { component: InlineCode },
+    pre: { component: PreBlock },
+    a: { component: 'a', props: { className: 'text-brand underline underline-offset-2' } },
+  },
+};
+
+interface MarkdownContentProps {
+  content: string;
+  /** While the message is still streaming, skip full markdown parsing / highlighting. */
+  streaming?: boolean;
+}
+
+export const MarkdownContent = memo(function MarkdownContent({
+  content,
+  streaming = false,
+}: MarkdownContentProps) {
+  if (streaming) {
+    return (
+      <div className="whitespace-pre-wrap break-words" data-streaming="true">
+        {content}
+      </div>
+    );
+  }
   return (
-    <Markdown
-      options={{
-        forceBlock: true,
-        overrides: {
-          p: { component: 'p', props: { className: 'whitespace-pre-wrap break-words [&:not(:first-child)]:mt-2' } },
-          ol: { component: 'ol', props: { className: 'my-2 list-decimal space-y-1 pl-5' } },
-          ul: { component: 'ul', props: { className: 'my-2 list-disc space-y-1 pl-5' } },
-          li: { component: 'li', props: { className: 'leading-[1.7]' } },
-          strong: { component: 'strong', props: { className: 'font-semibold text-ink' } },
-          code: { component: InlineCode },
-          pre: { component: PreBlock },
-          a: { component: 'a', props: { className: 'text-brand underline underline-offset-2' } },
-        },
-      }}
-    >
+    <Markdown options={MARKDOWN_OPTIONS}>
       {content}
     </Markdown>
   );
-}
+});

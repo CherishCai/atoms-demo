@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ArrowRight, CircleAlert, Check, Loader2, UserCheck, X } from 'lucide-react';
 import type { Assignment } from '@/lib/types';
 import { AGENT_MAP, agentDisplayName } from '@/lib/agents';
@@ -17,7 +18,7 @@ const STATUS_LABEL: Record<Assignment['status'], string> = {
 };
 
 /** Lead → sub-agent handoff card: who assigned what to whom, and whether it was picked up. */
-export function AssignmentCard({ assignment, onOpenTask }: AssignmentCardProps) {
+export const AssignmentCard = memo(function AssignmentCard({ assignment, onOpenTask }: AssignmentCardProps) {
   const from = AGENT_MAP[assignment.from];
   const to = AGENT_MAP[assignment.to];
   const status = assignment.status;
@@ -77,4 +78,4 @@ export function AssignmentCard({ assignment, onOpenTask }: AssignmentCardProps) 
       </div>
     </div>
   );
-}
+})

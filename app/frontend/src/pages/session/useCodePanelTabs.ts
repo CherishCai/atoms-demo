@@ -10,6 +10,8 @@ import type { CodeTab } from '@/components/panel/CodePanel';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { stepDetailText, toolDetailText, type DetailRef } from './detailText';
 
+const EMPTY_CODE_TABS: CodeTab[] = [];
+
 export interface UseCodePanelTabsOptions {
   sessionId: string;
   editorSource: WorkspaceState['editor'];
@@ -66,8 +68,8 @@ export function useCodePanelTabs({
   }, []);
 
   const editor = editorSource && editorSource.session_id === sessionId ? editorSource : null;
-  /** Code panel tabs: detail tabs (tool / step) first, then the open file tabs from editor state. */
-  const codeTabs = useMemo<CodeTab[]>(() => {
+  const detailTabs = useMemo<CodeTab[]>(() => {
+    if (detailRefs.length === 0) return EMPTY_CODE_TABS;
     const details: CodeTab[] = [];
     for (const ref of detailRefs) {
       if (ref.kind === 'tool') {
@@ -99,8 +101,14 @@ export function useCodePanelTabs({
         });
       }
     }
+    return details;
+  }, [detailRefs, messages, steps]);
+
+  const openedFileIds = editor?.tabs;
+  const openedTabs = useMemo<CodeTab[]>(() => {
+    if (!openedFileIds || openedFileIds.length === 0) return EMPTY_CODE_TABS;
     const opened: CodeTab[] = [];
-    for (const fileId of editor?.tabs ?? []) {
+    for (const fileId of openedFileIds) {
       const f = files.find((x) => x.id === fileId);
       if (!f) continue;
       opened.push({
@@ -113,8 +121,14 @@ export function useCodePanelTabs({
         streaming: f.status === 'streaming',
       });
     }
-    return [...opened, ...details];
-  }, [detailRefs, messages, steps, files, editor]);
+    return opened;
+  }, [openedFileIds, files]);
+
+  /** Code panel tabs: open file tabs from editor state first, then detail tabs (tool / step). */
+  const codeTabs = useMemo<CodeTab[]>(
+    () => (openedTabs.length === 0 ? detailTabs : detailTabs.length === 0 ? openedTabs : [...openedTabs, ...detailTabs]),
+    [openedTabs, detailTabs],
+  );
 
   const activeCodeTabId =
     (activeDetailId && codeTabs.some((t) => t.id === activeDetailId) ? activeDetailId : null) ??
@@ -123,29 +137,35 @@ export function useCodePanelTabs({
     null;
   const codePanelOpen = codeTabs.length > 0;
 
-  const selectCodeTab = (id: string) => {
-    if (id.startsWith('tool:') || id.startsWith('step:')) {
-      setActiveDetailId(id);
-    } else {
-      setActiveDetailId(null);
-      setActiveFile(id);
-    }
-  };
+  const selectCodeTab = useCallback(
+    (id: string) => {
+      if (id.startsWith('tool:') || id.startsWith('step:')) {
+        setActiveDetailId(id);
+      } else {
+        setActiveDetailId(null);
+        setActiveFile(id);
+      }
+    },
+    [setActiveFile],
+  );
 
-  const closeCodeTab = (id: string) => {
-    if (id.startsWith('tool:') || id.startsWith('step:')) {
-      setDetailRefs((refs) => refs.filter((r) => r.id !== id));
-      setActiveDetailId((cur) => (cur === id ? null : cur));
-    } else {
-      closeFileTab(id);
-    }
-  };
+  const closeCodeTab = useCallback(
+    (id: string) => {
+      if (id.startsWith('tool:') || id.startsWith('step:')) {
+        setDetailRefs((refs) => refs.filter((r) => r.id !== id));
+        setActiveDetailId((cur) => (cur === id ? null : cur));
+      } else {
+        closeFileTab(id);
+      }
+    },
+    [closeFileTab],
+  );
 
-  const closeCodePanel = () => {
+  const closeCodePanel = useCallback(() => {
     setDetailRefs([]);
     setActiveDetailId(null);
     closeEditor();
-  };
+  }, [closeEditor]);
 
   return {
     codeTabs,

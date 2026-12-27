@@ -212,18 +212,81 @@ describe('CodePanel', () => {
 
   it('toggles code panel fullscreen and exits with Escape', () => {
     setup();
+    const panel = screen.getByTestId('code-panel');
     const toggle = screen.getByRole('button', { name: '代码面板全屏' });
-    expect(screen.getByTestId('code-panel')).toHaveAttribute('data-fullscreen', 'false');
+    expect(panel).toHaveAttribute('data-fullscreen', 'false');
+    expect(panel).not.toHaveAttribute('role');
+    expect(panel).not.toHaveAttribute('aria-modal');
     fireEvent.click(toggle);
     const exit = screen.getByRole('button', { name: '退出代码面板全屏' });
     expect(exit).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByTestId('code-panel')).toHaveAttribute('data-fullscreen', 'true');
-    expect(screen.getByTestId('code-panel').className).toContain('fixed');
+    expect(panel).toHaveAttribute('data-fullscreen', 'true');
+    expect(panel.className).toContain('fixed');
+    expect(panel).toHaveAttribute('role', 'dialog');
+    expect(panel).toHaveAttribute('aria-modal', 'true');
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.getByRole('button', { name: '代码面板全屏' })).toHaveAttribute(
       'aria-pressed',
       'false',
     );
-    expect(screen.getByTestId('code-panel')).toHaveAttribute('data-fullscreen', 'false');
+    expect(panel).toHaveAttribute('data-fullscreen', 'false');
+    expect(panel).not.toHaveAttribute('role');
+  });
+
+  it('treats the narrow-view overlay as a modal dialog with focus trap and Esc close', () => {
+    const listeners: Array<() => void> = [];
+    const mql = {
+      matches: true,
+      media: '(max-width: 1023px)',
+      onchange: null,
+      addEventListener: (_type: string, cb: () => void) => listeners.push(cb),
+      removeEventListener: (_type: string, cb: () => void) => {
+        const i = listeners.indexOf(cb);
+        if (i >= 0) listeners.splice(i, 1);
+      },
+      addListener: (cb: () => void) => listeners.push(cb),
+      removeListener: (cb: () => void) => {
+        const i = listeners.indexOf(cb);
+        if (i >= 0) listeners.splice(i, 1);
+      },
+      dispatchEvent: () => true,
+    };
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      value: vi.fn().mockReturnValue(mql),
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const props = setup();
+      const panel = screen.getByTestId('code-panel');
+      expect(panel).toHaveAttribute('data-overlay', 'true');
+      expect(panel).toHaveAttribute('role', 'dialog');
+      expect(panel).toHaveAttribute('aria-modal', 'true');
+
+      const focusables = Array.from(
+        panel.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'),
+      );
+      expect(focusables.length).toBeGreaterThan(0);
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      expect(document.activeElement).toBe(first);
+      // Shift+Tab from the first control wraps to the last one inside the dialog.
+      first.focus();
+      fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+      expect(document.activeElement).toBe(last);
+      // Tab from the last control wraps back to the first.
+      fireEvent.keyDown(window, { key: 'Tab' });
+      expect(document.activeElement).toBe(first);
+
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(props.onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        value: originalMatchMedia,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

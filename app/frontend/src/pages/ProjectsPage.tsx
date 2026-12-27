@@ -68,6 +68,45 @@ export default function ProjectsPage() {
     );
   }, [projectSessions, sessionQuery]);
 
+  /** Per-project session counts (avoids filtering all sessions for every project card). */
+  const projectSessionCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of state.sessions) {
+      counts.set(s.project_id, (counts.get(s.project_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [state.sessions]);
+
+  /** Aggregated task / file counts for the active project's sessions. */
+  const activeProjectStats = useMemo(() => {
+    const sessionIds = new Set(projectSessions.map((s) => s.id));
+    let taskCount = 0;
+    for (const t of state.tasks) if (sessionIds.has(t.session_id)) taskCount += 1;
+    let fileCount = 0;
+    for (const f of state.files) if (sessionIds.has(f.session_id)) fileCount += 1;
+    return { taskCount, fileCount };
+  }, [projectSessions, state.tasks, state.files]);
+
+  /** Per-session message and task counts used by the session rows. */
+  const sessionStats = useMemo(() => {
+    const stats = new Map<string, { messages: number; taskDone: number; taskTotal: number }>();
+    const ensure = (id: string) => {
+      let entry = stats.get(id);
+      if (!entry) {
+        entry = { messages: 0, taskDone: 0, taskTotal: 0 };
+        stats.set(id, entry);
+      }
+      return entry;
+    };
+    for (const m of state.messages) ensure(m.session_id).messages += 1;
+    for (const t of state.tasks) {
+      const entry = ensure(t.session_id);
+      entry.taskTotal += 1;
+      if (t.status === 'done') entry.taskDone += 1;
+    }
+    return stats;
+  }, [state.messages, state.tasks]);
+
   useEffect(() => {
     if (renamingId) renameInputRef.current?.focus();
   }, [renamingId]);
@@ -165,7 +204,7 @@ export default function ProjectsPage() {
               <ul className="space-y-2">
                 {state.projects.map((p) => {
                   const active = p.id === activeProjectId;
-                  const count = state.sessions.filter((s) => s.project_id === p.id).length;
+                  const count = projectSessionCounts.get(p.id) ?? 0;
                   return (
                     <li key={p.id}>
                       <div
@@ -257,8 +296,8 @@ export default function ProjectsPage() {
                 <div className="mt-5 grid grid-cols-3 gap-3">
                   {[
                     { label: '会话', value: projectSessions.length },
-                    { label: '任务', value: state.tasks.filter((t) => projectSessions.some((s) => s.id === t.session_id)).length },
-                    { label: '产出文件', value: state.files.filter((f) => projectSessions.some((s) => s.id === f.session_id)).length },
+                    { label: '任务', value: activeProjectStats.taskCount },
+                    { label: '产出文件', value: activeProjectStats.fileCount },
                   ].map((stat) => (
                     <div key={stat.label} className="rounded-xl border border-line bg-canvas px-3.5 py-3">
                       <div className="font-mono-num text-[20px] font-bold text-ink">{stat.value}</div>
@@ -329,9 +368,10 @@ export default function ProjectsPage() {
                   ) : (
                     <ul className="space-y-2">
                       {filteredSessions.map((s) => {
-                        const count = state.messages.filter((m) => m.session_id === s.id).length;
-                        const taskDone = state.tasks.filter((t) => t.session_id === s.id && t.status === 'done').length;
-                        const taskTotal = state.tasks.filter((t) => t.session_id === s.id).length;
+                        const rowStats = sessionStats.get(s.id);
+                        const count = rowStats?.messages ?? 0;
+                        const taskDone = rowStats?.taskDone ?? 0;
+                        const taskTotal = rowStats?.taskTotal ?? 0;
                         const renaming = renamingId === s.id;
                         return (
                           <li

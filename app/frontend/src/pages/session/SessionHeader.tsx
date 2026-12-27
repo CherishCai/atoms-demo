@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -46,7 +47,7 @@ interface SessionHeaderProps {
 }
 
 /** Session header: title / status, sandbox / export / panel controls and the narrow-view switcher. */
-export function SessionHeader({
+export const SessionHeader = memo(function SessionHeader({
   session,
   project,
   running,
@@ -136,11 +137,11 @@ export function SessionHeader({
             <button
               type="button"
               aria-label="导出会话"
-              className="hidden h-8 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12.5px] font-medium text-ink-muted transition-colors hover:text-ink sm:inline-flex"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12.5px] font-medium text-ink-muted transition-colors hover:text-ink"
             >
               <Download className="h-3.5 w-3.5" aria-hidden />
-              导出
-              <ChevronDown className="h-3 w-3 text-ink-muted" aria-hidden />
+              <span className="hidden sm:inline">导出</span>
+              <ChevronDown className="hidden h-3 w-3 text-ink-muted sm:block" aria-hidden />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-60 rounded-xl border-line bg-surface">
@@ -223,4 +224,4 @@ export function SessionHeader({
       </div>
     </header>
   );
-}
+})

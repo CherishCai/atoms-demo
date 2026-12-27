@@ -1,4 +1,4 @@
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { FileCode2, FileJson, FileText, Hash, Loader2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { CodeTab } from './types';
@@ -25,6 +25,14 @@ interface FileTabBarProps {
 
 /** Horizontal strip of open file tabs with roving tabindex and arrow-key navigation. */
 export function FileTabBar({ tabs, activeId, onSelect, onCloseTab }: FileTabBarProps) {
+  const focusTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    },
+    [],
+  );
+
   const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, currentId: string) => {
     const idx = tabs.findIndex((t) => t.id === currentId);
     if (idx < 0 || tabs.length === 0) return;
@@ -37,7 +45,9 @@ export function FileTabBar({ tabs, activeId, onSelect, onCloseTab }: FileTabBarP
     event.preventDefault();
     const nextId = tabs[next].id;
     onSelect(nextId);
-    window.setTimeout(() => {
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
       document.getElementById(`code-tab-${nextId}`)?.focus();
     }, 0);
   };

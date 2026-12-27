@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import {
   Check,
   CircleAlert,
@@ -17,6 +17,7 @@ import { AgentAvatar } from './AgentAvatar';
 import { AssignmentCard } from './AssignmentCard';
 import { ClarificationCard } from './ClarificationCard';
 import { ToolCallList } from './ToolCallList';
+import { toolListOf } from './toolListOf';
 import { MessageOutput } from './message/MessageOutput';
 import { WaitingState } from './message/Thinking';
 import { renderWithMentions } from './message/mentions';
@@ -38,10 +39,13 @@ interface MessageBubbleProps {
   onAnswerQuestion?: (messageId: string, answer: QuestionAnswer) => void;
 }
 
+const EMPTY_STEPS: ProcessStep[] = [];
+const EMPTY_TOOLS: ToolCall[] = [];
+
 /** Renders one timeline entry: user request, agent reply, activity card, question, assignment, or summary. */
 function MessageBubbleComponent({
   message,
-  runSteps = [],
+  runSteps = EMPTY_STEPS,
   runActive = false,
   nested = false,
   onOpenTask,
@@ -57,9 +61,13 @@ function MessageBubbleComponent({
   const isDispatch = message.kind === 'dispatch';
   const isQuestion = message.kind === 'question';
   const isAssignment = message.kind === 'assignment';
-  const tools = message.tools ?? [];
-  const segments = resolveMessageSegments(message);
+  const tools = message.tools ?? EMPTY_TOOLS;
+  const segments = useMemo(() => resolveMessageSegments(message), [message]);
   const { copied, copy } = useCopyState();
+  const handleAnswer = useCallback(
+    (answer: QuestionAnswer) => onAnswerQuestion?.(message.id, answer),
+    [message.id, onAnswerQuestion],
+  );
 
   if (isUser) {
     return (
@@ -217,7 +225,7 @@ function MessageBubbleComponent({
                     ) : segment.type === 'tool' && segment.tool ? (
                       <ToolCallList
                         key={segment.id}
-                        tools={[segment.tool]}
+                        tools={toolListOf(segment.tool)}
                         messageId={message.id}
                         onOpenTool={onOpenTool}
                       />
@@ -241,16 +249,13 @@ function MessageBubbleComponent({
 
               {isQuestion && message.question && (
                 <div className="mt-3">
-                  <ClarificationCard
-                    question={message.question}
-                    onAnswer={(a) => onAnswerQuestion?.(message.id, a)}
-                  />
+                  <ClarificationCard question={message.question} onAnswer={handleAnswer} />
                 </div>
               )}
               {isQuestion && message.question?.status === 'waiting' && (
                 <div className="mt-2 flex items-center gap-1.5 text-[12px] font-medium text-brand">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                  Mike 正在等待回答
+                  {agentDisplayName('lead')} 正在等待回答
                 </div>
               )}
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { AppShell } from '@/components/layout/AppShell';
 import { ChatTimeline } from '@/components/chat/ChatTimeline';
@@ -7,6 +7,7 @@ import { CodePanel } from '@/components/panel/CodePanel';
 import { SandboxDock, type DockTab } from '@/components/panel/SandboxDock';
 import { useComingSoon } from '@/components/common/ComingSoon';
 import { useWorkspace } from '@/lib/workspace';
+import type { QuestionAnswer, RunRecord } from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { hasUnfinishedSteps } from '@/lib/sessionSteps';
 import { defaultRunCommand } from '@/lib/sandboxClient';
@@ -23,6 +24,7 @@ import { SessionEmptyState } from './session/SessionEmptyState';
 import { SessionMobileInfoPanel } from './session/SessionMobileInfoPanel';
 import { SessionComposer } from './session/SessionComposer';
 import { useSessionRun } from './session/useSessionRun';
+import { readStoredDraft, sessionDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
 import { useSandboxActions } from './session/useSandboxActions';
 import { useCodePanelTabs } from './session/useCodePanelTabs';
 
@@ -56,7 +58,11 @@ export default function SessionPage() {
   } = useWorkspace();
   const { openComingSoon } = useComingSoon();
 
-  const [draft, setDraft] = useState('');
+  const draftStorageKey = sessionId ? sessionDraftKey(sessionId) : null;
+  const [draft, setDraft] = useState(() =>
+    draftStorageKey ? readStoredDraft(draftStorageKey) : '',
+  );
+  const draftLoadedKeyRef = useRef<string | null>(null);
   const [tab, setTab] = useState<PanelTab>('process');
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(true);
@@ -94,9 +100,9 @@ export default function SessionPage() {
     () => state.queued.filter((q) => q.session_id === sessionId),
     [state.queued, sessionId],
   );
-  const steps = useMemo(() => {
+  const { steps, sessionSteps } = useMemo(() => {
     const list = state.steps.filter((s) => s.session_id === sessionId);
-    if (list.length === 0) return [];
+    if (list.length === 0) return { steps: [], sessionSteps: list };
     // Each run owns a set of five steps whose ids share the `stp_<runId>` prefix.
     // Pick the most recently updated run and show it in sequence order.
     const groups = new Map<string, typeof list>();
@@ -115,14 +121,10 @@ export default function SessionPage() {
         latest = group;
       }
     }
-    return latest.sort((a, b) => a.seq - b.seq);
+    return { steps: [...latest].sort((a, b) => a.seq - b.seq), sessionSteps: list };
   }, [state.steps, sessionId]);
 
   const latestRunKey = steps.length ? runKeyOfStep(steps[0]) : null;
-  const sessionSteps = useMemo(
-    () => state.steps.filter((step) => step.session_id === sessionId),
-    [state.steps, sessionId],
-  );
   const lastUserMessage = useMemo(
     () => [...messages].reverse().find((m) => m.role === 'user'),
     [messages],
@@ -133,6 +135,18 @@ export default function SessionPage() {
     if (session) setActiveProject(session.project_id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  // Persist each session's composer draft locally; clearing after submit removes the entry.
+  useEffect(() => {
+    if (!draftStorageKey) return;
+    if (draftLoadedKeyRef.current !== draftStorageKey) {
+      draftLoadedKeyRef.current = draftStorageKey;
+      const stored = readStoredDraft(draftStorageKey);
+      setDraft((cur) => (stored !== cur ? stored : cur));
+      return;
+    }
+    writeStoredDraft(draftStorageKey, draft);
+  }, [draftStorageKey, draft]);
 
   const {
     running,
@@ -164,6 +178,36 @@ export default function SessionPage() {
     refreshSession,
     waitForRemoteWrites,
   });
+
+  // useSessionRun returns fresh non-memoized handlers for a few actions; keep the props
+  // handed to memoized children referentially stable without touching that hook.
+  // Refs are updated in effects (not during render) to stay safe under concurrent rendering.
+  const sendPromptRef = useRef(sendPrompt);
+  const answerQuestionRef = useRef(handleAnswerQuestion);
+  const resumeRef = useRef(handleResume);
+  const stopRef = useRef(handleStop);
+  const runningRef = useRef(running);
+  useEffect(() => {
+    sendPromptRef.current = sendPrompt;
+  }, [sendPrompt]);
+  useEffect(() => {
+    answerQuestionRef.current = handleAnswerQuestion;
+  }, [handleAnswerQuestion]);
+  useEffect(() => {
+    resumeRef.current = handleResume;
+  }, [handleResume]);
+  useEffect(() => {
+    stopRef.current = handleStop;
+  }, [handleStop]);
+  useEffect(() => {
+    runningRef.current = running;
+  }, [running]);
+
+  const stableAnswerQuestion = useCallback((messageId: string, answer: QuestionAnswer) => {
+    answerQuestionRef.current(messageId, answer);
+  }, []);
+  const stableResume = useCallback(() => resumeRef.current(), []);
+  const stableStop = useCallback(() => stopRef.current(), []);
 
   /** 上一轮被停止仍有未完成步骤；若之后已有完成的主控回复（后续追问轮），旧步骤不再算作当前中断。 */
   const unfinishedSteps = hasUnfinishedSteps(steps, messages, running);
@@ -231,49 +275,60 @@ export default function SessionPage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [dockFullscreen]);
 
-  const handleSubmit = () => {
+  const handleSubmit = useCallback(() => {
     const clean = draft.trim();
     if (!clean) return;
     setDraft('');
-    if (running) {
+    if (draftStorageKey) writeStoredDraft(draftStorageKey, '');
+    if (runningRef.current) {
       enqueueMessage(sessionId, clean);
       return;
     }
-    sendPrompt(clean);
-  };
+    sendPromptRef.current(clean);
+  }, [draft, draftStorageKey, enqueueMessage, sessionId]);
 
-  const handleQueue = () => {
+  const handleQueue = useCallback(() => {
     const clean = draft.trim();
     if (!clean) return;
     setDraft('');
+    if (draftStorageKey) writeStoredDraft(draftStorageKey, '');
     enqueueMessage(sessionId, clean);
-  };
+  }, [draft, draftStorageKey, enqueueMessage, sessionId]);
 
-  const handleResend = (content: string) => {
-    if (running) {
-      enqueueMessage(sessionId, content);
-      return;
-    }
-    sendPrompt(content);
-  };
+  const handleResend = useCallback(
+    (content: string) => {
+      if (runningRef.current) {
+        enqueueMessage(sessionId, content);
+        return;
+      }
+      sendPromptRef.current(content);
+    },
+    [enqueueMessage, sessionId],
+  );
+
+  const exportSnapshotRef = useRef({ session, project, messages, tasks, files, steps, runs });
+  useEffect(() => {
+    exportSnapshotRef.current = { session, project, messages, tasks, files, steps, runs };
+  }, [session, project, messages, tasks, files, steps, runs]);
 
   /** Exports the current session (timeline, tasks, files, steps and runs) as a Markdown or JSON download. */
-  const handleExport = (format: SessionExportFormat) => {
-    if (!session) return;
+  const handleExport = useCallback((format: SessionExportFormat) => {
+    const snap = exportSnapshotRef.current;
+    if (!snap.session) return;
     const content = buildSessionExport(
       {
-        session,
-        project,
-        messages,
-        tasks,
-        files,
-        steps,
-        runs,
+        session: snap.session,
+        project: snap.project,
+        messages: snap.messages,
+        tasks: snap.tasks,
+        files: snap.files,
+        steps: snap.steps,
+        runs: snap.runs,
         exportedAt: new Date().toISOString(),
       },
       format,
     );
-    const filename = sessionExportFilename(session.title, format);
+    const filename = sessionExportFilename(snap.session.title, format);
     const mime = format === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
     const ok = downloadText(filename, content, mime);
     if (ok) {
@@ -284,9 +339,9 @@ export default function SessionPage() {
     } else {
       toast.error('导出失败', { description: '当前环境不支持文件下载' });
     }
-  };
+  }, []);
 
-  const openTask = (taskId: string) => {
+  const openTask = useCallback((taskId: string) => {
     setActiveTaskId(taskId);
     setTab('tasks');
     setPanelOpen(true);
@@ -295,20 +350,92 @@ export default function SessionPage() {
     setDockTab(null);
     setDockFullscreen(false);
     setMobilePanel('tasks');
-  };
+  }, []);
 
   /** Toggles the narrow-view info panel; it shares the content area with the timeline and dock. */
-  const toggleMobilePanel = (key: PanelTab) => {
-    const next = mobilePanel === key ? null : key;
-    if (next) {
+  const toggleMobilePanel = useCallback(
+    (key: PanelTab) => {
+      const next = mobilePanel === key ? null : key;
+      if (next) {
+        setDockTab(null);
+        setDockFullscreen(false);
+      }
+      setMobilePanel(next);
+    },
+    [mobilePanel],
+  );
+
+  const onBack = useCallback(() => navigate('/'), [navigate]);
+  const onTogglePreview = useCallback(() => {
+    if (dockTab === 'preview') {
       setDockTab(null);
       setDockFullscreen(false);
+    } else {
+      setMobilePanel(null);
+      setDockTab('preview');
     }
-    setMobilePanel(next);
-  };
+  }, [dockTab]);
+  const onToggleTerminal = useCallback(() => {
+    if (dockTab === 'terminal') {
+      setDockTab(null);
+    } else {
+      setMobilePanel(null);
+      setDockTab('terminal');
+    }
+  }, [dockTab]);
+  const onTogglePanel = useCallback(() => setPanelOpen((v) => !v), []);
+  const onSelectTask = useCallback((id: string) => setActiveTaskId(id), []);
+  const onCloseDock = useCallback(() => {
+    setDockFullscreen(false);
+    setDockTab(null);
+  }, []);
+  const onToggleDockFullscreen = useCallback(() => setDockFullscreen((v) => !v), []);
+  const onTerminalClear = useCallback(() => clearTerminal(sessionId), [clearTerminal, sessionId]);
+  const fileNameForRun = useCallback(
+    (run: RunRecord | null) => files.find((f) => f.id === run?.file_id)?.name,
+    [files],
+  );
+  const onAttach = useCallback(() => openComingSoon('attach'), [openComingSoon]);
+  const onVoice = useCallback(() => openComingSoon('tools'), [openComingSoon]);
+  const onSingleAgent = useCallback(() => openComingSoon('single-agent'), [openComingSoon]);
+
+  const codePanelFiles = useMemo(
+    () =>
+      files.map((f) => ({
+        id: f.id,
+        name: f.name,
+        path: f.path,
+        language: f.language,
+        streaming: f.status === 'streaming',
+      })),
+    [files],
+  );
+
+  const runControls = useMemo(
+    () => ({
+      defaultCommand: runTargetFile ? defaultRunCommand(runTargetFile) : undefined,
+      mode: runCommandMode,
+      onModeChange: handleRunModeChange,
+      args: runArgs,
+      onArgsChange: setRunArgs,
+      command: runCustomCommand,
+      onCommandChange: setRunCustomCommand,
+      onRun: handleRunWithOptions,
+    }),
+    [
+      runTargetFile,
+      runCommandMode,
+      handleRunModeChange,
+      runArgs,
+      setRunArgs,
+      runCustomCommand,
+      setRunCustomCommand,
+      handleRunWithOptions,
+    ],
+  );
 
   if (!session) {
-    return <SessionEmptyState loading={remoteLoading} onBack={() => navigate('/')} />;
+    return <SessionEmptyState loading={remoteLoading} onBack={onBack} />;
   }
 
   const doneCount = steps.filter((s) => s.status === 'done').length;
@@ -326,27 +453,12 @@ export default function SessionPage() {
               running={running}
               unfinishedSteps={unfinishedSteps}
               dockTab={dockTab}
-              onBack={() => navigate('/')}
-              onTogglePreview={() => {
-                if (dockTab === 'preview') {
-                  setDockTab(null);
-                  setDockFullscreen(false);
-                } else {
-                  setMobilePanel(null);
-                  setDockTab('preview');
-                }
-              }}
-              onToggleTerminal={() => {
-                if (dockTab === 'terminal') {
-                  setDockTab(null);
-                } else {
-                  setMobilePanel(null);
-                  setDockTab('terminal');
-                }
-              }}
+              onBack={onBack}
+              onTogglePreview={onTogglePreview}
+              onToggleTerminal={onToggleTerminal}
               onExport={handleExport}
               panelOpen={panelOpen}
-              onTogglePanel={() => setPanelOpen((v) => !v)}
+              onTogglePanel={onTogglePanel}
               mobilePanel={mobilePanel}
               onToggleMobilePanel={toggleMobilePanel}
               currentStep={currentStep}
@@ -365,7 +477,7 @@ export default function SessionPage() {
                 onOpenTask={openTask}
                 onResend={handleResend}
                 onOpenTool={openToolDetail}
-                onAnswerQuestion={handleAnswerQuestion}
+                onAnswerQuestion={stableAnswerQuestion}
               />
             </div>
 
@@ -378,7 +490,7 @@ export default function SessionPage() {
                 tab={mobilePanel}
                 onTabChange={toggleMobilePanel}
                 activeTaskId={activeTaskId}
-                onSelectTask={setActiveTaskId}
+                onSelectTask={onSelectTask}
                 onOpenFile={openFileInPanel}
                 onOpenStep={openStepDetail}
               />
@@ -388,32 +500,20 @@ export default function SessionPage() {
               <SandboxDock
                 tab={dockTab}
                 onTabChange={setDockTab}
-                onClose={() => {
-                  setDockFullscreen(false);
-                  setDockTab(null);
-                }}
+                onClose={onCloseDock}
                 sessionId={sessionId}
                 runs={runs}
-                fileNameForRun={(run) => files.find((f) => f.id === run?.file_id)?.name}
+                fileNameForRun={fileNameForRun}
                 runBusy={runBusy}
                 onRerun={handleRerun}
-                runControls={{
-                  defaultCommand: runTargetFile ? defaultRunCommand(runTargetFile) : undefined,
-                  mode: runCommandMode,
-                  onModeChange: handleRunModeChange,
-                  args: runArgs,
-                  onArgsChange: setRunArgs,
-                  command: runCustomCommand,
-                  onCommandChange: setRunCustomCommand,
-                  onRun: handleRunWithOptions,
-                }}
+                runControls={runControls}
                 terminalLines={terminalLines}
                 terminalBusy={terminalBusy}
                 terminalFileNames={terminalFileNames}
                 onTerminalSubmit={handleTerminalSubmit}
-                onTerminalClear={() => clearTerminal(sessionId)}
+                onTerminalClear={onTerminalClear}
                 fullscreen={dockFullscreen}
-                onToggleFullscreen={() => setDockFullscreen((v) => !v)}
+                onToggleFullscreen={onToggleDockFullscreen}
               />
             )}
 
@@ -424,16 +524,16 @@ export default function SessionPage() {
               hasWaitingQuestion={Boolean(waitingQuestion)}
               stepCount={steps.length}
               doneCount={doneCount}
-              onResume={handleResume}
+              onResume={stableResume}
               draft={draft}
               onDraftChange={setDraft}
               onSubmit={handleSubmit}
-              onStop={handleStop}
+              onStop={stableStop}
               running={running}
               onQueue={handleQueue}
-              onAttach={() => openComingSoon('attach')}
-              onVoice={() => openComingSoon('tools')}
-              onSingleAgent={() => openComingSoon('single-agent')}
+              onAttach={onAttach}
+              onVoice={onVoice}
+              onSingleAgent={onSingleAgent}
               remoteFallback={remoteFallback}
               activeRunMode={activeRunMode}
             />
@@ -456,7 +556,7 @@ export default function SessionPage() {
                 tab={tab}
                 onTabChange={setTab}
                 activeTaskId={activeTaskId}
-                onSelectTask={(id) => setActiveTaskId(id)}
+                onSelectTask={onSelectTask}
                 onOpenFile={openFileInPanel}
                 onOpenStep={openStepDetail}
               />
@@ -477,13 +577,7 @@ export default function SessionPage() {
                 onClose={closeCodePanel}
                 onRun={handleRunTab}
                 runBusy={runBusy}
-                files={files.map((f) => ({
-                  id: f.id,
-                  name: f.name,
-                  path: f.path,
-                  language: f.language,
-                  streaming: f.status === 'streaming',
-                }))}
+                files={codePanelFiles}
                 onOpenFile={openFileInPanel}
                 onListVersions={listFileVersions}
                 onGetVersion={getFileVersion}

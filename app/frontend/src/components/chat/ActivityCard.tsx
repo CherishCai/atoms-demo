@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { Check, ChevronDown, CircleAlert, Loader2, ListChecks } from 'lucide-react';
 import type { ProcessStep } from '@/lib/types';
 import { AGENT_MAP } from '@/lib/agents';
@@ -11,7 +11,7 @@ interface ActivityCardProps {
 }
 
 /** Collapsible "已处理 N 个步骤" activity card posted by the lead at the start of a run. */
-export function ActivityCard({ steps, running = false }: ActivityCardProps) {
+export const ActivityCard = memo(function ActivityCard({ steps, running = false }: ActivityCardProps) {
   const [open, setOpen] = useState(false);
   const done = steps.filter((s) => s.status === 'done').length;
   const active = running || steps.some((s) => s.status === 'in_progress');
@@ -105,4 +105,4 @@ export function ActivityCard({ steps, running = false }: ActivityCardProps) {
       )}
     </div>
   );
-}
+})

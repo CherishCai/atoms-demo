@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from 'react';
+import { memo, useEffect, useRef, type KeyboardEvent } from 'react';
 import { FolderOpen, GitBranch, ListTodo, Loader2 } from 'lucide-react';
 import type { FileArtifact, ProcessStep, Session, Task } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -32,7 +32,7 @@ const TABS: Array<{ key: PanelTab; label: string; icon: typeof GitBranch }> = [
 ];
 
 /** Right-hand panel of the session workspace: collaboration process, tasks and deliverables. */
-export function InfoPanel({
+export const InfoPanel = memo(function InfoPanel({
   session,
   steps,
   tasks,
@@ -54,6 +54,14 @@ export function InfoPanel({
     files: files.length,
   };
 
+  const focusTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    },
+    [],
+  );
+
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, key: PanelTab) => {
     const idx = TABS.findIndex((t) => t.key === key);
     if (idx < 0) return;
@@ -66,7 +74,9 @@ export function InfoPanel({
     event.preventDefault();
     const nextKey = TABS[next].key;
     onTabChange(nextKey);
-    window.setTimeout(() => {
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
       document.getElementById(`info-tab-${nextKey}`)?.focus();
     }, 0);
   };
@@ -141,4 +151,4 @@ export function InfoPanel({
       </div>
     </div>
   );
-}
+})

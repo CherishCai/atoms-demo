@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { CircleHelp, SkipForward } from 'lucide-react';
 import type { Clarification, ClarificationQuestion, QuestionAnswer } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -10,7 +10,7 @@ interface ClarificationCardProps {
 }
 
 /** Lead's interactive question card: options, countdown, skip / next actions. */
-export function ClarificationCard({ question, onAnswer }: ClarificationCardProps) {
+function ClarificationCardComponent({ question, onAnswer }: ClarificationCardProps) {
   const questions = question.questions ?? [];
   const isMulti = questions.length > 0;
   const waiting = question.status === 'waiting';
@@ -36,18 +36,23 @@ export function ClarificationCard({ question, onAnswer }: ClarificationCardProps
 
   useEffect(() => {
     if (!waiting || !question.auto_continue_at) return;
+    setRemaining(secondsLeft(question.auto_continue_at));
     const tick = () => setRemaining(secondsLeft(question.auto_continue_at));
-    tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
   }, [waiting, question.auto_continue_at]);
 
-  // Auto-continue with the default option when the countdown reaches zero.
+  // Auto-continue with the default option when the countdown reaches zero (including a
+  // card mounted after its deadline). Compute from the timestamp directly so a changed
+  // deadline cannot reuse stale remaining state; guard per deadline to fire only once.
+  const expiredFiredRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!waiting || !question.auto_continue_at || remaining > 0) return;
-    onAnswer?.({ skip: true, expired: true });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [remaining, waiting]);
+    if (!waiting || !question.auto_continue_at || !onAnswer) return;
+    if (secondsLeft(question.auto_continue_at) > 0) return;
+    if (expiredFiredRef.current === question.auto_continue_at) return;
+    expiredFiredRef.current = question.auto_continue_at;
+    onAnswer({ skip: true, expired: true });
+  }, [remaining, waiting, question.auto_continue_at, onAnswer]);
 
   const legacyOptions = question.options ?? [];
   const chosenOption = legacyOptions.find((o) => o.id === question.selected_option_id);
@@ -362,6 +367,8 @@ export function ClarificationCard({ question, onAnswer }: ClarificationCardProps
     </div>
   );
 }
+
+export const ClarificationCard = memo(ClarificationCardComponent);
 
 /** Per-question summary text for a finished multi-question card. */
 function multiSummary(question: Clarification, q: ClarificationQuestion): string {

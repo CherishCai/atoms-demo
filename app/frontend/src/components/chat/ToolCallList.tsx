@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -36,7 +36,7 @@ interface ToolCallListProps {
 }
 
 /** Nested tool-invocation tree under an agent message; each card expands to show 入参 / 结果. */
-export function ToolCallList({ tools, messageId, visibleCount = 3, onOpenTool }: ToolCallListProps) {
+export const ToolCallList = memo(function ToolCallList({ tools, messageId, visibleCount = 3, onOpenTool }: ToolCallListProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [showAll, setShowAll] = useState(false);
   if (tools.length === 0) return null;
@@ -152,4 +152,4 @@ export function ToolCallList({ tools, messageId, visibleCount = 3, onOpenTool }:
       )}
     </div>
   );
-}
+})

@@ -207,6 +207,20 @@ describe('SessionPage integration', () => {
     expect(screen.getByTestId('sandbox-dock')).toBeInTheDocument();
   });
 
+  it('persists the session composer draft across remounts', () => {
+    const { unmount } = renderSession();
+    const composer = document.querySelector('#composer-compact') as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: '未发送的会话草稿' } });
+    expect(window.localStorage.getItem('atoms.composer.draft.v1:session:ses_demo')).toBe(
+      '未发送的会话草稿',
+    );
+    unmount();
+
+    renderSession();
+    const restored = document.querySelector('#composer-compact') as HTMLTextAreaElement;
+    expect(restored.value).toBe('未发送的会话草稿');
+  });
+
   it('exports the session as Markdown and JSON downloads from the header menu', async () => {
     const created: Blob[] = [];
     const createObjectURL = vi.fn((blob: Blob) => {

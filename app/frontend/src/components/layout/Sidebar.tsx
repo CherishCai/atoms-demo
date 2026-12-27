@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Bell,
@@ -17,6 +17,11 @@ import { useWorkspace } from '@/lib/workspace';
 import { relativeTime } from '@/lib/format';
 import { useComingSoon } from '@/components/common/ComingSoon';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import {
+  WORKSPACE_AVATAR_TEXT,
+  WORKSPACE_DISPLAY_NAME,
+  WORKSPACE_OWNER_LABEL,
+} from '@/components/common/workspaceIdentity';
 
 interface SidebarProps {
   collapsed: boolean;
@@ -99,12 +104,21 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
   }, [mobileOpen, onCloseMobile]);
 
   const activeProject = state.projects.find((p) => p.id === state.active_project_id) ?? state.projects[0];
-  const projectSessions = activeProject
-    ? state.sessions.filter((s) => s.project_id === activeProject.id)
-    : [];
-  const recentSessions = [...state.sessions]
-    .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
-    .slice(0, 6);
+  const projectSessionCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of state.sessions) {
+      counts.set(s.project_id, (counts.get(s.project_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [state.sessions]);
+  const projectSessions = useMemo(
+    () => (activeProject ? state.sessions.filter((s) => s.project_id === activeProject.id) : []),
+    [state.sessions, activeProject],
+  );
+  const recentSessions = useMemo(
+    () => [...state.sessions].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1)).slice(0, 6),
+    [state.sessions],
+  );
 
   const openSession = (id: string) => {
     setActiveSession(id);
@@ -122,11 +136,14 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
       )}
       <aside
         ref={asideRef}
+        id="app-sidebar"
         className={cn(
           'fixed inset-y-0 left-0 z-50 flex w-[264px] shrink-0 flex-col border-r border-line bg-sidebar transition-transform duration-200 ease-out lg:static lg:z-auto lg:visible lg:translate-x-0',
           mobileOpen ? 'translate-x-0' : '-translate-x-full invisible',
           collapsed ? 'lg:w-[68px]' : 'lg:w-[264px]',
         )}
+        role={mobileOpen ? 'dialog' : undefined}
+        aria-modal={mobileOpen ? true : undefined}
         aria-label="侧边导航"
       >
         {/* Brand */}
@@ -203,10 +220,10 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
             )}
           >
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-ink text-[11px] font-bold text-white">
-              蔡
+              {WORKSPACE_AVATAR_TEXT}
             </span>
             <span className={cn('min-w-0 flex-1 truncate text-[13px] font-semibold text-ink', collapsed && 'lg:hidden')}>
-              蔡Cherish&apos;s Atoms
+              {WORKSPACE_DISPLAY_NAME}
             </span>
             <svg
               viewBox="0 0 16 16"
@@ -289,7 +306,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
                         <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden />
                         <span className="truncate">{p.name}</span>
                         <span className="ml-auto font-mono-num text-[11px] text-ink-muted">
-                          {state.sessions.filter((s) => s.project_id === p.id).length}
+                          {projectSessionCounts.get(p.id) ?? 0}
                         </span>
                       </button>
                     </li>
@@ -351,10 +368,10 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
         <div className={cn('border-t border-line px-3 py-3', collapsed && 'lg:px-2')}>
           <div className={cn('flex items-center gap-2', collapsed && 'lg:flex-col')}>
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-soft text-[12px] font-bold text-brand">
-              蔡
+              {WORKSPACE_AVATAR_TEXT}
             </span>
             <span className={cn('min-w-0 flex-1 truncate text-[13px] font-medium text-ink', collapsed && 'lg:hidden')}>
-              蔡Cherish
+              {WORKSPACE_OWNER_LABEL}
             </span>
             <button
               type="button"

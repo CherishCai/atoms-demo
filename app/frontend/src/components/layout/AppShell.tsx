@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useCallback, useState, type ReactNode } from 'react';
 import { Menu } from 'lucide-react';
 import { Sidebar } from './Sidebar';
 import { useWorkspace } from '@/lib/workspace';
@@ -8,15 +8,17 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const { remoteFallback, dismissRemoteFallback } = useWorkspace();
+  const handleCloseMobile = useCallback(() => setMobileOpen(false), []);
+  const handleToggleCollapsed = useCallback(() => setCollapsed((c) => !c), []);
 
   return (
     <div className="flex h-full min-h-screen flex-col bg-canvas">
       <div className="flex min-h-0 flex-1">
         <Sidebar
           collapsed={collapsed}
-          onToggleCollapsed={() => setCollapsed((c) => !c)}
+          onToggleCollapsed={handleToggleCollapsed}
           mobileOpen={mobileOpen}
-          onCloseMobile={() => setMobileOpen(false)}
+          onCloseMobile={handleCloseMobile}
         />
 
         <div className="relative flex min-w-0 flex-1 flex-col">
@@ -27,6 +29,8 @@ export function AppShell({ children }: { children: ReactNode }) {
               onClick={() => setMobileOpen(true)}
               className="flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-ink"
               aria-label="打开导航"
+              aria-expanded={mobileOpen}
+              aria-controls="app-sidebar"
             >
               <Menu className="h-4 w-4" aria-hidden />
             </button>

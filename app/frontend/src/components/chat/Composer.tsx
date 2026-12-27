@@ -8,6 +8,14 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
+import {
+  composerDraftKey,
+  MAX_PROMPT_LENGTH,
+  readStoredDraft,
+  writeStoredDraft,
+} from './draftStorage';
+
+export { MAX_PROMPT_LENGTH };
 
 interface ComposerProps {
   value: string;
@@ -23,6 +31,8 @@ interface ComposerProps {
   onAttach?: () => void;
   onVoice?: () => void;
   onSingleAgent?: () => void;
+  /** Optional persistence key; when set, the draft survives reloads in localStorage. */
+  draftKey?: string;
 }
 
 /**
@@ -42,8 +52,28 @@ export function Composer({
   onAttach,
   onVoice,
   onSingleAgent,
+  draftKey,
 }: ComposerProps) {
   const ref = useRef<HTMLTextAreaElement>(null);
+  const storageKey = draftKey ? composerDraftKey(draftKey) : null;
+  const loadedKeyRef = useRef<string | null>(null);
+
+  // Restore the draft for the active key; persist subsequent edits and clear after submit.
+  useEffect(() => {
+    if (!storageKey) return;
+    if (loadedKeyRef.current !== storageKey) {
+      const isFirstLoad = loadedKeyRef.current === null;
+      loadedKeyRef.current = storageKey;
+      const stored = readStoredDraft(storageKey);
+      if (isFirstLoad) {
+        if (stored && !value) onChange(stored);
+      } else if (stored !== value) {
+        onChange(stored);
+      }
+      return;
+    }
+    writeStoredDraft(storageKey, value);
+  }, [storageKey, value, onChange]);
 
   useEffect(() => {
     const el = ref.current;
@@ -78,9 +108,10 @@ export function Composer({
         id={compact ? 'composer-compact' : 'composer-home'}
         ref={ref}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => onChange(e.target.value.slice(0, MAX_PROMPT_LENGTH))}
         onKeyDown={handleKeyDown}
         rows={1}
+        maxLength={MAX_PROMPT_LENGTH}
         disabled={disabled}
         placeholder={
           queueMode

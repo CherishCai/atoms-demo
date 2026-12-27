@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import type { Message, ProcessStep, QuestionAnswer, ToolCall } from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { MessageBubble } from './MessageBubble';
@@ -20,9 +20,9 @@ interface ChatTimelineProps {
 }
 
 /** Scrolling transcript of the session; sticks to the bottom while new content streams in. */
-export function ChatTimeline({
+export const ChatTimeline = memo(function ChatTimeline({
   messages,
-  steps = [],
+  steps = EMPTY_STEPS,
   activeRunKey = null,
   running = false,
   onOpenTask,
@@ -149,4 +149,4 @@ export function ChatTimeline({
       </div>
     </>
   );
-}
+})

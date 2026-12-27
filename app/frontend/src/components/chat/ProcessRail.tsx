@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Check, CircleAlert, Compass, GitBranch, ListChecks, Loader2, Send, ShieldCheck } from 'lucide-react';
 import type { ProcessStep, StepKey } from '@/lib/types';
 import { AGENT_MAP } from '@/lib/agents';
@@ -22,7 +23,7 @@ interface ProcessRailProps {
 }
 
 /** Five-stage collaboration rail: decompose → dispatch → execute → review → summarize. */
-export function ProcessRail({ steps, compact = false, onOpenStep }: ProcessRailProps) {
+export const ProcessRail = memo(function ProcessRail({ steps, compact = false, onOpenStep }: ProcessRailProps) {
   if (steps.length === 0) {
     return (
       <div className="rounded-xl border border-dashed border-line px-4 py-6 text-center">
@@ -131,4 +132,4 @@ export function ProcessRail({ steps, compact = false, onOpenStep }: ProcessRailP
       )}
     </ol>
   );
-}
+})

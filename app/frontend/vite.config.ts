@@ -22,6 +22,27 @@ export default defineConfig(() => ({
     watch: { usePolling: true, interval: 600 },
   },
   build: {
-    chunkSizeWarningLimit: 1000,
+    // After vendor splitting the largest chunks stay well below this threshold.
+    chunkSizeWarningLimit: 600,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+          const marker = '/node_modules/';
+          const idx = normalized.lastIndexOf(marker);
+          if (idx === -1) return undefined;
+          const parts = normalized.slice(idx + marker.length).split('/');
+          const pkg = parts[0]?.startsWith('@') ? `${parts[0]}/${parts[1] ?? ''}` : (parts[0] ?? '');
+          if (!pkg) return undefined;
+          if (pkg === 'react-router' || pkg === 'react-router-dom') return 'vendor-router';
+          if (pkg === 'react' || pkg === 'react-dom' || pkg === 'scheduler') return 'vendor-react';
+          if (pkg === 'markdown-to-jsx' || pkg === 'entities') return 'vendor-markdown';
+          if (pkg === 'lucide-react') return 'vendor-icons';
+          if (pkg.startsWith('@radix-ui/')) return 'vendor-radix';
+          if (pkg === 'sonner') return 'vendor-sonner';
+          return 'vendor';
+        },
+      },
+    },
   },
 }));

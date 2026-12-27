@@ -148,6 +148,13 @@ describe('highlight', () => {
     expect(languageLabel('unknown-lang')).toBe('UNKNOWN-LANG');
   });
 
+  it('reuses cached tokens for identical line and language', () => {
+    const first = tokenizeLine('let cached = 1;', 'rust');
+    const second = tokenizeLine('let cached = 1;', 'rust');
+    expect(second).toBe(first);
+    expect(tokenizeLine('let cached = 1;', 'python')).not.toBe(first);
+  });
+
   it('provides a color for every token kind', () => {
     const kinds: TokenKind[] = [
       'plain',

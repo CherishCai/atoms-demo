@@ -7,6 +7,8 @@ import { Composer } from '@/components/chat/Composer';
 import { useComingSoon } from '@/components/common/ComingSoon';
 import { useWorkspace } from '@/lib/workspace';
 import { toast } from '@/components/ui/sonner';
+import { HOME_GREETING } from '@/components/common/workspaceIdentity';
+import { composerDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
 
 const QUICK_PROMPTS = [
   { label: '幻灯片', icon: Presentation, prompt: '帮我规划一份 10 页的产品发布幻灯片大纲，并给出每页要点。' },
@@ -32,6 +34,9 @@ export default function HomePage() {
     const project = activeProject ?? createProject('我的第一个项目', '由首页输入自动创建的项目。');
     const session = createSession(project.id, clean, 'running');
     addUserMessage(session.id, clean);
+    // Clear the home draft before navigating away so a sent prompt is not restored later.
+    writeStoredDraft(composerDraftKey('home'), '');
+    setPrompt('');
 
     // The session page picks up `?new=1` and drives the demo run for this message.
     navigate(`/sessions/${session.id}?new=1`);
@@ -50,7 +55,7 @@ export default function HomePage() {
             <AgentOrbit className="h-[170px] w-auto sm:h-[200px]" />
 
             <h1 className="mt-7 text-balance text-[26px] font-extrabold leading-[1.28] tracking-[-0.02em] text-ink sm:text-[34px]">
-              输入想法，产出产品。开始吧，蔡Cherish。
+              {HOME_GREETING}
             </h1>
             <p className="mt-3 max-w-[560px] text-[14px] leading-relaxed text-ink-muted">
               主控 Agent 拆解任务，分派给调研、写作、编码与评审子 Agent 协作完成，并汇总结果回复你。
@@ -65,6 +70,7 @@ export default function HomePage() {
               onAttach={() => openComingSoon('attach')}
               onVoice={() => openComingSoon('tools')}
               onSingleAgent={() => openComingSoon('single-agent')}
+              draftKey="home"
             />
           </div>
 

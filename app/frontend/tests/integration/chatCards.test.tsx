@@ -79,6 +79,26 @@ describe('ClarificationCard', () => {
     expect(onAnswer).toHaveBeenCalledWith({ skip: true, expired: true });
   });
 
+  it('auto-continues exactly once when mounted already past the deadline', () => {
+    const onAnswer = vi.fn();
+    const expiredAt = new Date(Date.now() - 2000).toISOString();
+    const { rerender } = render(
+      <ClarificationCard
+        question={{ ...question, auto_continue_at: expiredAt }}
+        onAnswer={onAnswer}
+      />,
+    );
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer).toHaveBeenCalledWith({ skip: true, expired: true });
+    rerender(
+      <ClarificationCard
+        question={{ ...question, auto_continue_at: expiredAt }}
+        onAnswer={onAnswer}
+      />,
+    );
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+  });
+
   const multiQuestion: Clarification = {
     questions: [
       {
@@ -468,6 +488,30 @@ describe('MessageBubble ordered output', () => {
     expect(block).toHaveTextContent('const answer: number = 42;');
     expect(block.querySelector('pre code')).toBeTruthy();
     expect(screen.getByRole('button', { name: '复制代码' })).toBeInTheDocument();
+  });
+
+  it('renders lightweight text while streaming, then parses markdown once finished', () => {
+    const baseMessage: Message = {
+      ...message,
+      content: '示例代码：\n\n```ts\nconst answer: number = 42;\n```',
+      status: 'streaming',
+      segments: [
+        {
+          id: 'seg_code_stream',
+          type: 'message',
+          content: '示例代码：\n\n```ts\nconst answer: number = 42;\n```',
+        },
+      ],
+    };
+    const { rerender } = render(<MessageBubble message={baseMessage} />);
+    expect(screen.getByText('输出中')).toBeInTheDocument();
+    expect(screen.queryByTestId('code-block')).not.toBeInTheDocument();
+    expect(screen.getByText(/const answer: number = 42;/)).toBeInTheDocument();
+
+    rerender(<MessageBubble message={{ ...baseMessage, status: 'done' }} />);
+    const block = screen.getByTestId('code-block');
+    expect(block).toHaveAttribute('data-language', 'typescript');
+    expect(block).toHaveTextContent('const answer: number = 42;');
   });
 });
 

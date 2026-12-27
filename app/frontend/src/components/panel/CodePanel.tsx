@@ -15,6 +15,42 @@ import type { CodePanelProps } from './code/types';
 
 export type { CodeTab } from './code/types';
 
+/** Matches the Tailwind `lg` breakpoint: below it the panel is a fixed overlay covering the page. */
+const MOBILE_CODE_PANEL_QUERY = '(max-width: 1023px)';
+
+function useIsMobileCodePanel(): boolean {
+  const [isMobile, setIsMobile] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia(MOBILE_CODE_PANEL_QUERY).matches;
+  });
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia(MOBILE_CODE_PANEL_QUERY);
+    const onChange = () => setIsMobile(mql.matches);
+    onChange();
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange);
+      return () => mql.removeEventListener('change', onChange);
+    }
+    mql.addListener(onChange);
+    return () => mql.removeListener(onChange);
+  }, []);
+  return isMobile;
+}
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function focusableIn(root: HTMLElement | null): HTMLElement[] {
+  if (!root) return [];
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.tabIndex < 0) return false;
+    if (el.closest('[hidden]') || el.closest('[aria-hidden="true"]')) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
+}
+
 /**
  * Dark code viewer for agent deliverables: file tree, file tabs, line numbers, syntax
  * highlighting, basic formatting and markdown preview. The active file is read from workspace
@@ -39,7 +75,14 @@ export function CodePanel({
   const [formatted, setFormatted] = useState(false);
   const [wrap, setWrap] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const isMobile = useIsMobileCodePanel();
+  const overlayActive = fullscreen || isMobile;
+  const panelRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const fullscreenRef = useRef(fullscreen);
+  fullscreenRef.current = fullscreen;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   // Files for the tree: session deliverables merged with open file tabs (tool / step tabs excluded).
   const treeFiles = useMemo<FileTreeItem[]>(() => {
@@ -87,17 +130,48 @@ export function CodePanel({
     setFormatted(false);
   }, [active?.id]);
 
+  // Fullscreen and the narrow-view overlay behave as a modal dialog: Esc exits,
+  // Tab stays inside the panel, and focus returns to the previous control on close.
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!overlayActive) return;
+    const el = panelRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const initial = focusableIn(el)[0] ?? el;
+    initial?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        setFullscreen(false);
+        // 捕获阶段处理并阻止其它 Esc 监听（例如底部停靠区全屏）同时触发。
+        e.stopImmediatePropagation();
+        if (fullscreenRef.current) setFullscreen(false);
+        else onCloseRef.current?.();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const items = focusableIn(el);
+      if (items.length === 0) {
+        e.preventDefault();
+        el?.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      const outside = !(active instanceof Node) || !el?.contains(active);
+      if (e.shiftKey && (outside || active === first)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (outside || active === last)) {
+        e.preventDefault();
+        first.focus();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [fullscreen]);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      if (previous && previous.isConnected) previous.focus();
+    };
+  }, [overlayActive]);
 
   useEffect(() => {
     if (!formatted) return;
@@ -138,13 +212,18 @@ export function CodePanel({
 
   return (
     <div
+      ref={panelRef}
       className={cn(
         'relative flex h-full min-h-0 flex-col bg-[#1e1e1e] text-[#d4d4d4]',
         fullscreen && 'fixed inset-0 z-[60] h-screen w-screen',
       )}
       data-testid="code-panel"
       data-fullscreen={fullscreen ? 'true' : 'false'}
+      data-overlay={overlayActive ? 'true' : 'false'}
+      role={overlayActive ? 'dialog' : undefined}
+      aria-modal={overlayActive ? true : undefined}
       aria-label="代码面板"
+      tabIndex={overlayActive ? -1 : undefined}
     >
       {/* Tab bar */}
       <div className="flex h-10 shrink-0 items-stretch border-b border-black/50 bg-[#252526]">

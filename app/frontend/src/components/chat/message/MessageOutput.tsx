@@ -1,13 +1,14 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import type { Message, MessageSegment, ToolCall } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { ToolCallList } from '../ToolCallList';
+import { toolListOf } from '../toolListOf';
 import { MarkdownContent } from './MarkdownContent';
 import { ThinkingBlock, WaitingState } from './Thinking';
 
 /** Renders thinking / message / tool segments in chronological order. */
-export function MessageOutput({
+export const MessageOutput = memo(function MessageOutput({
   message,
   segments,
   streaming,
@@ -72,7 +73,7 @@ export function MessageOutput({
       return (
         <ToolCallList
           key={segment.id}
-          tools={[segment.tool]}
+          tools={toolListOf(segment.tool)}
           messageId={message.id}
           onOpenTool={onOpenTool}
         />
@@ -81,7 +82,7 @@ export function MessageOutput({
     if (!segment.content) return null;
     return (
       <div key={segment.id} className="mt-2 first:mt-0">
-        <MarkdownContent content={segment.content} />
+        <MarkdownContent content={segment.content} streaming={streaming && segment === lastSegment} />
         {streaming && segment === lastSegment && <span className="stream-caret" aria-hidden />}
       </div>
     );
@@ -112,4 +113,4 @@ export function MessageOutput({
       )}
     </div>
   );
-}
+})
