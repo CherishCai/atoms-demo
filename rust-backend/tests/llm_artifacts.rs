@@ -545,10 +545,12 @@ async fn custom_agent_prompts_override_defaults_in_llm_requests() {
     let lead_prompt = "自定义主控提示词-LEAD-1";
     let research_prompt = "自定义调研提示词-RESEARCH-1";
     let coder_prompt = "自定义编码提示词-CODER-1";
+    let reviewer_prompt = "自定义评审提示词-REVIEWER-1";
     for (id, prompt) in [
         ("lead", lead_prompt),
         ("research", research_prompt),
         ("coder", coder_prompt),
+        ("reviewer", reviewer_prompt),
     ] {
         let (status, _, body) = send(
             &t.app,
@@ -568,6 +570,11 @@ async fn custom_agent_prompts_override_defaults_in_llm_requests() {
         event_names(&frames).last().map(String::as_str),
         Some("session_done")
     );
+    let follow_up = run_prompt(&t.app, &sid, "请解释一下这个脚本怎么用").await;
+    assert_eq!(
+        event_names(&follow_up).last().map(String::as_str),
+        Some("session_done")
+    );
 
     let systems = fake.captured_system_prompts();
     assert!(
@@ -577,10 +584,16 @@ async fn custom_agent_prompts_override_defaults_in_llm_requests() {
         "lead clarify prompt should use override: {systems:#?}"
     );
     assert!(
+        systems.iter().any(|s| s.contains(lead_prompt)
+            && s.contains("【任务规划】")
+            && s.contains("deliverables")),
+        "lead planning prompt should use override and keep deliverables contract: {systems:#?}"
+    );
+    assert!(
         systems
             .iter()
-            .any(|s| s.contains(lead_prompt) && s.contains("只输出一个 JSON 对象")),
-        "lead planning prompt should use override: {systems:#?}"
+            .any(|s| s.contains(lead_prompt) && s.contains("后续追问")),
+        "lead follow-up prompt should use override: {systems:#?}"
     );
     assert!(
         systems
@@ -593,6 +606,24 @@ async fn custom_agent_prompts_override_defaults_in_llm_requests() {
             .iter()
             .any(|s| s.contains(coder_prompt) && s.contains("scripts/todo.py")),
         "coder deliverable prompt should use override: {systems:#?}"
+    );
+    assert!(
+        systems
+            .iter()
+            .any(|s| s.contains(coder_prompt) && s.contains("修复评审提出的问题")),
+        "coder fix prompt should use override: {systems:#?}"
+    );
+    assert!(
+        systems
+            .iter()
+            .any(|s| s.contains(reviewer_prompt) && s.contains("docs/review.md")),
+        "reviewer deliverable prompt should use override: {systems:#?}"
+    );
+    assert!(
+        systems
+            .iter()
+            .any(|s| s.contains(reviewer_prompt) && s.contains("复检编码 Agent")),
+        "reviewer recheck prompt should use override: {systems:#?}"
     );
     // 未自定义的角色继续使用内置默认提示词。
     assert!(

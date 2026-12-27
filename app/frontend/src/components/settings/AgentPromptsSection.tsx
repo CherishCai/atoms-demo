@@ -203,6 +203,12 @@ export function AgentPromptsSection() {
             const empty = draft.trim() === '';
             const entryBusy = busy[entry.id];
             const fieldId = `agent-prompt-${entry.id}`;
+            const errorId = `${fieldId}-error`;
+            const validationMessage = empty
+              ? '系统提示词不能为空'
+              : actionError?.id === entry.id
+                ? actionError.message
+                : null;
             return (
               <div
                 key={entry.id}
@@ -235,6 +241,8 @@ export function AgentPromptsSection() {
                 <Textarea
                   id={fieldId}
                   aria-label={`${entry.name} 系统提示词`}
+                  aria-describedby={validationMessage ? errorId : undefined}
+                  aria-invalid={validationMessage ? true : undefined}
                   value={draft}
                   rows={4}
                   spellCheck={false}
@@ -246,14 +254,13 @@ export function AgentPromptsSection() {
                   }}
                   className="mt-3 min-h-[96px] rounded-xl border-line bg-surface font-mono-num text-[12.5px] leading-relaxed"
                 />
-                {empty && (
-                  <p role="alert" className="mt-2 text-[12px] font-medium text-destructive">
-                    系统提示词不能为空
-                  </p>
-                )}
-                {actionError?.id === entry.id && (
-                  <p role="alert" className="mt-2 break-all text-[12px] font-medium text-destructive">
-                    {actionError.message}
+                {validationMessage && (
+                  <p
+                    id={errorId}
+                    role="alert"
+                    className="mt-2 break-all text-[12px] font-medium text-destructive"
+                  >
+                    {validationMessage}
                   </p>
                 )}
                 <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -275,7 +282,7 @@ export function AgentPromptsSection() {
                     type="button"
                     onClick={() => void handleReset(entry)}
                     disabled={Boolean(entryBusy) || (!entry.customized && !dirty)}
-                    aria-label={`恢复 ${entry.name} 默认提示词`}
+                    aria-label={`恢复默认 ${entry.name} 提示词`}
                     variant="ghost"
                     className="h-8 rounded-full px-3 text-[12.5px] font-semibold text-ink-muted hover:bg-secondary hover:text-ink"
                   >

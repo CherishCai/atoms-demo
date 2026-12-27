@@ -72,6 +72,14 @@ function clonePrompts(): AgentPromptEntry[] {
   return DEFAULT_PROMPTS.map((item) => ({ ...item }));
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 /** 远端工作区水合所需的公共接口响应；其它请求返回 null 交给用例处理。 */
 function workspaceResponse(url: string): Response | null {
   if (url.endsWith('/api/health')) {
@@ -373,6 +381,11 @@ describe('SettingsPage connection settings', () => {
     expect(main.getByLabelText('编码 系统提示词')).toBeInTheDocument();
     expect(main.getByLabelText('评审 系统提示词')).toBeInTheDocument();
 
+    // 按 Unicode 码点截断到 8000，emoji 不被 UTF-16 码元提前截断。
+    fireEvent.change(textarea, { target: { value: '😀'.repeat(8001) } });
+    expect(Array.from(textarea.value)).toHaveLength(8000);
+    expect(textarea.value).toBe('😀'.repeat(8000));
+
     fireEvent.change(textarea, { target: { value: '新的主控提示词' } });
     expect(main.getByText('有未保存的修改')).toBeInTheDocument();
     const saveButton = main.getByRole('button', { name: '保存 主控调度 系统提示词' });
@@ -392,7 +405,7 @@ describe('SettingsPage connection settings', () => {
       ),
     ).toBe(true);
 
-    const resetButton = main.getByRole('button', { name: '恢复 主控调度 默认提示词' });
+    const resetButton = main.getByRole('button', { name: '恢复默认 主控调度 提示词' });
     expect(resetButton).not.toBeDisabled();
     fireEvent.click(resetButton);
 
@@ -407,6 +420,99 @@ describe('SettingsPage connection settings', () => {
           (init as RequestInit | undefined)?.method === 'DELETE',
       ),
     ).toBe(true);
+  });
+
+  it('discards stale agent prompt loads after the API token changes', async () => {
+    const firstLoad = deferred<Response>();
+    const secondLoad = deferred<Response>();
+    let promptGets = 0;
+    const withLeadPrompt = (prompt: string) =>
+      clonePrompts().map((item) => (item.id === 'lead' ? { ...item, prompt } : item));
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      const common = workspaceResponse(url);
+      if (common) return common;
+      if (url.endsWith('/api/settings/agent-prompts')) {
+        promptGets += 1;
+        return promptGets === 1 ? firstLoad.promise : secondLoad.promise;
+      }
+      return jsonResponse({}, 404);
+    });
+
+    saveConnectionOverride('http://127.0.0.1:8080');
+    const main = renderSettings();
+    await waitFor(() => expect(promptGets).toBe(1));
+
+    fireEvent.change(main.getByLabelText('API Token'), { target: { value: 'token-2' } });
+    fireEvent.click(main.getByRole('button', { name: '保存令牌' }));
+    await waitFor(() => expect(promptGets).toBeGreaterThanOrEqual(2));
+
+    secondLoad.resolve(jsonResponse(withLeadPrompt('新连接提示词')));
+    const textarea = (await main.findByLabelText('主控调度 系统提示词')) as HTMLTextAreaElement;
+    expect(textarea.value).toBe('新连接提示词');
+
+    firstLoad.resolve(jsonResponse(withLeadPrompt('旧连接提示词')));
+    await waitFor(() => expect(textarea.value).toBe('新连接提示词'));
+  });
+
+  it('tracks busy state per role so multiple prompts can be saved independently', async () => {
+    const leadUpdate = deferred<Response>();
+    let prompts = clonePrompts();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const common = workspaceResponse(url);
+      if (common) return common;
+      if (url.endsWith('/api/settings/agent-prompts') && method === 'GET') {
+        return jsonResponse(prompts);
+      }
+      if (url.endsWith('/api/settings/agent-prompts/lead') && method === 'PUT') {
+        return leadUpdate.promise;
+      }
+      if (url.endsWith('/api/settings/agent-prompts/research') && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { prompt: string };
+        const current = prompts.find((item) => item.id === 'research')!;
+        const updated: AgentPromptEntry = {
+          ...current,
+          prompt: body.prompt,
+          customized: true,
+          updated_at: '2026-12-27T00:00:00.000Z',
+        };
+        prompts = prompts.map((item) => (item.id === 'research' ? updated : item));
+        return jsonResponse(updated);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    saveConnectionOverride('http://127.0.0.1:8080');
+    const main = renderSettings();
+    const leadTextarea = (await main.findByLabelText('主控调度 系统提示词')) as HTMLTextAreaElement;
+    fireEvent.change(leadTextarea, { target: { value: '主控新提示词' } });
+    fireEvent.click(main.getByRole('button', { name: '保存 主控调度 系统提示词' }));
+    expect(leadTextarea).toBeDisabled();
+    expect(main.getByRole('button', { name: '保存 主控调度 系统提示词' })).toBeDisabled();
+
+    const researchTextarea = main.getByLabelText('调研 系统提示词') as HTMLTextAreaElement;
+    expect(researchTextarea).not.toBeDisabled();
+    fireEvent.change(researchTextarea, { target: { value: '调研新提示词' } });
+    const researchSave = main.getByRole('button', { name: '保存 调研 系统提示词' });
+    expect(researchSave).not.toBeDisabled();
+    fireEvent.click(researchSave);
+    await waitFor(() => {
+      expect(main.getByTestId('agent-prompt-status-research')).toHaveTextContent('已自定义');
+    });
+
+    const leadBody = {
+      ...prompts.find((item) => item.id === 'lead')!,
+      prompt: '主控新提示词',
+      customized: true,
+      updated_at: '2026-12-27T00:00:00.000Z',
+    };
+    leadUpdate.resolve(jsonResponse(leadBody));
+    await waitFor(() => {
+      expect(main.getByTestId('agent-prompt-status-lead')).toHaveTextContent('已自定义');
+    });
+    expect(leadTextarea).not.toBeDisabled();
   });
 
   it('shows agent prompt load failure with retry and save failure reason', async () => {

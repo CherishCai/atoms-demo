@@ -183,7 +183,7 @@
   - `POST {endpoint}/sessions/{id}/stream`，请求体为 `RunAgentInput`，响应 `text/event-stream`（`data: <单行 JSON>`）；`endpoint` 不含 `/sessions/{id}/stream` 后缀。
   - 优先级：本地「连接设置」覆盖（`localStorage` 键 `atoms.connection.v1`）> `/api/config` 下发的 `AGUI_ENDPOINT`（后端托管前端且未显式配置时自动推导同源 `<origin>/api/ag-ui`；`/api/config` 不可用时回退构建期 `VITE_AGUI_ENDPOINT`）> 本地 mock。
 - **连接设置页**：侧栏齿轮进入 `/settings`（「连接设置」），查看当前数据模式 / AG-UI 端点 / 远端同步状态；填写后端地址（如 `http://127.0.0.1:8080`，无需 `/api` 或 `/ag-ui` 后缀）→「测试连接」调用 `GET {base}/api/health` 展示 `llm_mode` / `sandbox_runtime` →「保存并应用」立即按新地址重新拉取项目与会话；「恢复默认」清除覆盖回到本地演示。页面另提供掩码 `API Token` 输入（`localStorage` 键 `atoms.authToken.v1`），保存 / 清除后自动注入 `Authorization: Bearer <token>` 并刷新工作区（用于启用后端 `API_TOKEN` 的场景）。
-- **平台系统配置：Agent 系统提示词**：连接设置页底部提供「Agent 系统提示词」区块，列出主控调度 / 调研 / 写作 / 编码 / 评审 5 个角色的内置默认值、当前生效值、角色说明与「默认 / 已自定义」状态；支持逐角色编辑保存与恢复默认（`GET /api/settings/agent-prompts`、`PUT /api/settings/agent-prompts/{id}`、`DELETE /api/settings/agent-prompts/{id}`），保存后后续模型调用立即使用新提示词。自定义值持久化在 SQLite `agent_prompts` 表（迁移 `0011`），未配置或读取失败时回退内置默认提示词；本地演示模式显示需先连接后端的提示。
+- **平台系统配置：Agent 系统提示词**：连接设置页底部提供「Agent 系统提示词」区块，列出主控调度 / 调研 / 写作 / 编码 / 评审 5 个角色的内置默认值、当前生效值、角色说明与「默认 / 已自定义」状态；支持逐角色编辑保存与恢复默认（`GET /api/settings/agent-prompts`、`PUT /api/settings/agent-prompts/{id}`、`DELETE /api/settings/agent-prompts/{id}`），保存后后续模型调用（含首轮工具调用、任务规划、修复复检与追问）立即使用新提示词。自定义值持久化在 SQLite `agent_prompts` 表（迁移 `0011`），未配置或读取失败时回退内置默认提示词；本地演示模式显示需先连接后端的提示。
 - **远端数据层（REST）**：`src/lib/remoteData.ts` 封装健康探测（按 base + 30 秒 TTL 缓存）与项目 / 会话 / 消息 / 任务 / 文件 / 步骤 / 运行记录的读写；字段 snake_case 直传（仅 `AgentRole.personName` 为 camelCase）。
   - 远端模式由 `AGUI_ENDPOINT` 自动开启；`VITE_REMOTE_DATA=1` 显式开启，`VITE_REMOTE_DATA=0` 强制关闭。
   - 启动时拉取 `GET /api/projects` 与 `GET /api/sessions` 写入本地状态，进入会话（或刷新）时并行拉取会话的 `messages` / `tasks` / `files` / `steps` / `runs` 恢复历史。
@@ -248,7 +248,7 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman 6.2.0 + `rust:1-bookworm`） | 通过：集成分支复跑 `.py` 在只读根文件系统沙箱内运行成功；历史验证覆盖 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 通过 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **34 个文件 398 项全部通过**（含 Markdown 安全、访问令牌设置与注入、代码面板编辑保存与手动版本、Agent 系统提示词配置测试） |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **34 个文件 400 项全部通过**（含 Markdown 安全、访问令牌设置与注入、代码面板编辑保存与手动版本、Agent 系统提示词配置测试） |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 集成分支以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman 6.2.0 + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（新只读根文件系统/`tmpfs` 下 Vite 构建正常；Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过（本地 VM 代理导致默认 `node:24-bookworm` 未拉取，使用已有 `node:24-slim`） |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。本轮真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |

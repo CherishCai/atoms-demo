@@ -69,7 +69,7 @@
   - **当前状态**：当前数据模式（本地演示 / 远端后端）、远端数据同步开关、当前 AG-UI 端点、后端基址、配置来源。
   - **后端连接**：`后端地址` 输入（占位 `http://127.0.0.1:8080`），按钮 **测试连接** / **保存并应用** / **恢复默认**。
   - **访问令牌**：掩码 `API Token` 输入，按钮 **保存令牌** / **清除令牌**。
-  - **Agent 系统提示词**：主控调度 / 调研 / 写作 / 编码 / 评审 5 个角色各一个文本框（`aria-label` 如「主控调度 系统提示词」），显示「默认 / 已自定义」状态、有未保存修改提示与逐角色 **保存** / **恢复默认** 按钮；保存后提示「Agent 系统提示词已保存」，恢复默认提示「已恢复默认系统提示词」；加载失败显示原因与 **重新加载**，保存失败显示后端原因。本地演示模式显示先连接后端的提示且不请求接口。
+  - **Agent 系统提示词**：主控调度 / 调研 / 写作 / 编码 / 评审 5 个角色各一个文本框（`aria-label` 如「主控调度 系统提示词」，错误时 `aria-invalid` 并关联提示），显示「默认 / 已自定义」状态、有未保存修改提示与逐角色 **保存**（`aria-label="保存 主控调度 系统提示词"`）/ **恢复默认**（`aria-label="恢复默认 主控调度 提示词"`）按钮；保存后提示「Agent 系统提示词已保存」，恢复默认提示「已恢复默认系统提示词」；加载失败显示原因与 **重新加载**，保存失败显示后端原因。本地演示模式显示先连接后端的提示且不请求接口。
   - 测试成功会显示后端返回的 `llm_mode`、`sandbox_runtime` 等信息；失败会显示原因与 `cargo run` 提示。
 - 配置生效优先级：**本地覆盖（浏览器存储） > 后端 `/api/config` > 构建时环境变量 > 本地演示**。保存即生效，恢复默认会提示「已恢复默认配置」。
 - Agent 提示词验收（需远端后端）：在「Agent 系统提示词」中把「主控调度」改为新内容 → **保存** → 状态变为「已自定义」；刷新页面后仍保持自定义内容；点击 **恢复默认** → 状态回到「默认」且内容还原内置提示词。真实模型模式下后续模型调用立即使用新提示词（后端测试 `tests/agent_prompts_api.rs` 与 `tests/llm_artifacts.rs::custom_agent_prompts_override_defaults_in_llm_requests` 覆盖）。
@@ -157,7 +157,7 @@ cargo run
 | `pnpm run lint` | 通过 |
 | `pnpm run typecheck` | 通过 |
 | `pnpm run build` | 通过 |
-| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **34 个文件 398/398 通过**（含代码面板编辑保存、Agent 系统提示词配置） |
+| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **34 个文件 400/400 通过**（含代码面板编辑保存、Agent 系统提示词配置） |
 | 端到端测试（`pnpm run test:e2e`，Playwright，默认 6 条 mock 用例） | 通过（6 passed + 4 skipped；`react-preview.spec.ts` 4 项需 `E2E_REAL_BACKEND=1`；首次需 `pnpm exec playwright install chromium`） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`） | 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：2048 单组件 fixture、多文件 Vite 项目 fixture 与静态预览隔离 fixture（opaque origin / 模块脚本 / localStorage 兜底 / 父页面隔离）通过；真实模型用例因未启用真实模型跳过（用例已改为适配按需 `AskUserQuestion` 卡片，不再假设固定模板；其历史真实模型结果早于本次流程改造，待启用真实模型后复跑） |
 
