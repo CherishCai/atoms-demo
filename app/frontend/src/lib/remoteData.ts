@@ -61,10 +61,14 @@ interface ProbeCache {
 }
 
 let probeCache: ProbeCache | null = null;
+let probeInFlight: { base: string; promise: Promise<ProbeResult> } | null = null;
+let probeGeneration = 0;
 
-/** 测试辅助：清空探测与降级缓存。 */
+/** 测试辅助：清空探测、进行中探测与降级缓存。 */
 export function resetRemoteState(): void {
   probeCache = null;
+  probeInFlight = null;
+  probeGeneration += 1;
 }
 
 /**
@@ -135,43 +139,97 @@ export function cachedProbeFailure(): string | null {
   return probeCache.reason ?? '后端不可用';
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Response> {
+function createAbortError(): Error {
+  if (typeof DOMException !== 'undefined') return new DOMException('Aborted', 'AbortError');
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+/** 让 promise 与取消信号竞速，确保读取响应体阶段也能被超时中断。 */
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
+/** 统一超时保护：覆盖发起请求、读取响应头、读取响应体与解析的完整阶段。 */
+async function withRequestTimeout<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await work(controller.signal);
   } catch (err) {
-    const aborted =
-      typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError';
+    if (err instanceof RemoteError || err instanceof SyntaxError) throw err;
+    const aborted = controller.signal.aborted || isAbortError(err);
     throw new RemoteError(
-      aborted ? '请求超时' : err instanceof Error ? err.message : '网络请求失败',
+      aborted ? '请求超时' : err instanceof Error && err.message ? err.message : '网络请求失败',
     );
   } finally {
     globalThis.clearTimeout(timer);
   }
 }
 
-async function readError(response: Response): Promise<string> {
+async function readError(response: Response, signal?: AbortSignal): Promise<string> {
   try {
-    const body = (await response.json()) as { error?: { message?: string } };
+    const body = (await (signal
+      ? raceWithAbort(response.json(), signal)
+      : response.json())) as { error?: { message?: string } };
     if (body?.error?.message) return body.error.message;
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     // 非 JSON 响应：退回 HTTP 状态描述
   }
   return `HTTP ${response.status}`;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetchWithTimeout(apiUrl(path), {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+  return withRequestTimeout(async (signal) => {
+    const response = await raceWithAbort(
+      fetch(apiUrl(path), {
+        ...init,
+        headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+        signal,
+      }),
+      signal,
+    );
+    if (!response.ok) {
+      throw new RemoteError(await readError(response, signal), response.status);
+    }
+    if (response.status === 204) return undefined as T;
+    const text = await raceWithAbort(response.text(), signal);
+    return (text ? JSON.parse(text) : undefined) as T;
   });
-  if (!response.ok) {
-    throw new RemoteError(await readError(response), response.status);
-  }
-  if (response.status === 204) return undefined as T;
-  const text = await response.text();
-  return (text ? JSON.parse(text) : undefined) as T;
 }
 
 export interface ProbeResult {
@@ -194,20 +252,35 @@ export async function probeBackendDetailed(force = false): Promise<ProbeResult> 
   ) {
     return probeCache.ok ? { ok: true } : { ok: false, reason: probeCache.reason };
   }
-  let result: ProbeResult = { ok: false };
-  try {
-    const response = await fetchWithTimeout(apiUrl('/health'));
-    if (response.ok) {
-      const body = (await response.json()) as { status?: string };
-      result = body?.status === 'ok' ? { ok: true } : { ok: false, reason: '健康检查返回异常状态' };
-    } else {
-      result = { ok: false, reason: `健康检查失败（HTTP ${response.status}）` };
+  if (probeInFlight && probeInFlight.base === base) return probeInFlight.promise;
+  const generation = probeGeneration;
+  const promise = (async (): Promise<ProbeResult> => {
+    let result: ProbeResult = { ok: false };
+    try {
+      result = await withRequestTimeout(async (signal) => {
+        const response = await raceWithAbort(fetch(apiUrl('/health'), { signal }), signal);
+        if (response.ok) {
+          const body = (await raceWithAbort(response.json(), signal)) as { status?: string };
+          return body?.status === 'ok'
+            ? { ok: true }
+            : { ok: false, reason: '健康检查返回异常状态' };
+        }
+        return { ok: false, reason: `健康检查失败（HTTP ${response.status}）` };
+      });
+    } catch (err) {
+      result = { ok: false, reason: remoteErrorMessage(err) };
     }
-  } catch (err) {
-    result = { ok: false, reason: remoteErrorMessage(err) };
+    if (generation === probeGeneration) {
+      probeCache = { base, ok: result.ok, at: Date.now(), reason: result.reason };
+    }
+    return result;
+  })();
+  probeInFlight = { base, promise };
+  try {
+    return await promise;
+  } finally {
+    if (probeInFlight?.promise === promise) probeInFlight = null;
   }
-  probeCache = { base, ok: result.ok, at: Date.now(), reason: result.reason };
-  return result;
 }
 
 /** 探测后端是否可用（`GET /api/health`），结果按 base + TTL 缓存。 */
@@ -449,14 +522,28 @@ export interface RemoteSessionData {
 
 /** 一次性拉取会话的全部子数据（消息 / 任务 / 文件 / 步骤 / 运行记录），用于刷新后恢复。 */
 export async function fetchSessionData(sessionId: string): Promise<RemoteSessionData> {
-  const [messages, tasks, files, steps, runs] = await Promise.all([
+  // 并发拉取；messages 失败直接向上抛出。其它子资源只有 404（资源不存在）视为空列表，
+  // 500 等服务端故障必须抛出，避免把后端异常静默掩盖成空数据。
+  const [messagesRes, tasksRes, filesRes, stepsRes, runsRes] = await Promise.allSettled([
     listMessages(sessionId),
     listTasks(sessionId),
     listFiles(sessionId),
     listSteps(sessionId),
     listRuns(sessionId),
   ]);
-  return { messages, tasks, files, steps, runs };
+  if (messagesRes.status === 'rejected') throw messagesRes.reason;
+  const pick = <T>(res: PromiseSettledResult<T[]>): T[] => {
+    if (res.status === 'fulfilled') return res.value;
+    if (isRemoteNotFound(res.reason)) return [];
+    throw res.reason;
+  };
+  return {
+    messages: messagesRes.value,
+    tasks: pick(tasksRes),
+    files: pick(filesRes),
+    steps: pick(stepsRes),
+    runs: pick(runsRes),
+  };
 }
 
 /** 供调试 / 测试读取当前生效的配置来源（不触发网络请求）。 */

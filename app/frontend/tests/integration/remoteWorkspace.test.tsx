@@ -209,16 +209,84 @@ describe('remote workspace data layer', () => {
     resetRemoteState();
   });
 
-  it('hydrates projects and sessions from the backend on mount', async () => {
+  it('hydrates projects and sessions from the backend on mount while keeping local demo entities', async () => {
     const { state } = mockBackend({ projects: [project], sessions: [session] });
     const { result } = renderHook(() => useWorkspace(), { wrapper });
 
     await waitFor(() => expect(result.current.remoteLoading).toBe(false));
-    expect(result.current.state.projects.map((p) => p.id)).toEqual([project.id]);
-    expect(result.current.state.sessions.map((s) => s.id)).toEqual([session.id]);
-    expect(result.current.state.active_project_id).toBe(project.id);
+    // 远端与本地项目/会话按 id 合并：远端数据加入，本地演示会话及数据不被清空。
+    expect(result.current.state.projects.map((p) => p.id)).toEqual(
+      expect.arrayContaining([project.id, 'prj_demo']),
+    );
+    expect(result.current.state.sessions.map((s) => s.id)).toEqual(
+      expect.arrayContaining([session.id, 'ses_demo']),
+    );
+    expect(result.current.state.projects.find((p) => p.id === project.id)).toEqual({
+      ...project,
+      origin: 'remote',
+    });
+    expect(result.current.state.sessions.find((s) => s.id === session.id)).toEqual({
+      ...session,
+      origin: 'remote',
+    });
+    expect(result.current.state.messages.some((m) => m.session_id === 'ses_demo')).toBe(true);
+    expect(
+      result.current.state.projects.some((p) => p.id === result.current.state.active_project_id),
+    ).toBe(true);
     expect(result.current.remoteFallback).toBeNull();
     expect(state.projects).toHaveLength(1);
+  });
+
+  it('queues writes during degradation and replays them in order after recovery', async () => {
+    const backend = mockBackend({ healthy: false });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    expect(result.current.remoteFallback).toBeTruthy();
+
+    let projectId = '';
+    let sessionId = '';
+    act(() => {
+      const createdProject = result.current.createProject('离线创建的项目', '恢复后补发');
+      projectId = createdProject.id;
+      const createdSession = result.current.createSession(createdProject.id, '离线会话', 'idle');
+      sessionId = createdSession.id;
+    });
+    // 降级期不发写请求，只入队。
+    expect(backend.calls.some((c) => c.method === 'POST' && c.path === '/api/projects')).toBe(false);
+    expect(backend.calls.some((c) => c.method === 'POST' && c.path === '/api/sessions')).toBe(false);
+    expect(backend.state.projects.some((p) => p.id === projectId)).toBe(false);
+
+    backend.state.healthy = true;
+    await act(async () => {
+      await result.current.refreshRemoteWorkspace();
+    });
+
+    expect(backend.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(backend.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+    const posts = backend.calls.filter(
+      (c) =>
+        c.method === 'POST' &&
+        (c.path === '/api/projects' || c.path === '/api/sessions') &&
+        c.body !== undefined &&
+        (c.body as { id?: string }).id &&
+        ((c.body as { id?: string }).id === projectId || (c.body as { id?: string }).id === sessionId),
+    );
+    expect(posts.map((c) => c.path)).toEqual(['/api/projects', '/api/sessions']);
+    expect(result.current.remoteFallback).toBeNull();
+
+    // 队列补发后清空：再次刷新不会重复 POST。
+    await act(async () => {
+      await result.current.refreshRemoteWorkspace();
+    });
+    expect(
+      backend.calls.filter(
+        (c) =>
+          c.method === 'POST' &&
+          c.path === '/api/projects' &&
+          (c.body as { id?: string } | undefined)?.id === projectId,
+      ),
+    ).toHaveLength(1);
   });
 
   it('keeps local seed state and notifies fallback when the backend is unreachable', async () => {

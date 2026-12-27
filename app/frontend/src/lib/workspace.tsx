@@ -36,6 +36,10 @@ import {
 import { reducer } from './workspace/reducer';
 import { useFileVersionActions } from './workspace/fileVersions';
 import { useRemoteSync } from './workspace/remoteSync';
+import type { AgUiSource } from './aguiClient';
+
+/** 高频流式更新下的持久化节流间隔：首次变更后最多等待该时间必写一次。 */
+export const PERSIST_THROTTLE_MS = 500;
 
 interface WorkspaceContextValue {
   state: WorkspaceState;
@@ -58,7 +62,10 @@ interface WorkspaceContextValue {
   /** Adds a message to the session queue while a run is active. */
   enqueueMessage: (sessionId: string, content: string) => QueuedMessage;
   removeQueued: (id: string) => void;
-  applyEngineEvent: (event: EngineEvent, options?: { silent?: boolean }) => void;
+  applyEngineEvent: (
+    event: EngineEvent,
+    options?: { silent?: boolean; source?: AgUiSource },
+  ) => void;
   /** Opens a file artifact in the code panel (adds a tab and focuses it). */
   openFile: (sessionId: string, fileId: string) => void;
   closeEditor: () => void;
@@ -112,23 +119,40 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     notifyRemoteFallback,
   });
 
-  // Debounced persistence: streaming deltas arrive every ~30ms, so batch writes.
+  const saveTimerRef = useRef<number | null>(null);
+  const persist = useCallback(() => {
+    const saved = saveState(stateRef.current);
+    if (saved) {
+      // 存储恢复后允许下次失败再次提示。
+      storageWarnedRef.current = false;
+      return;
+    }
+    if (!storageWarnedRef.current) {
+      storageWarnedRef.current = true;
+      toast('本地存储空间不足', {
+        description: '最新会话数据未写入浏览器缓存，请导出或删除旧会话；刷新页面可能丢失未保存改动。',
+        duration: 8000,
+      });
+    }
+  }, []);
+
+  // Throttled persistence: streaming deltas arrive every ~30ms, so never reset the timer on each delta.
+  // The first change schedules a write within PERSIST_THROTTLE_MS; the latest state is read via stateRef.
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      if (!saveState(state) && !storageWarnedRef.current) {
-        storageWarnedRef.current = true;
-        toast('本地存储空间不足', {
-          description: '最新会话数据未写入浏览器缓存，请导出或删除旧会话；刷新页面可能丢失未保存改动。',
-          duration: 8000,
-        });
-      }
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [state]);
+    if (saveTimerRef.current !== null) return;
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      persist();
+    }, PERSIST_THROTTLE_MS);
+  }, [state, persist]);
 
   useEffect(() => {
     const flush = () => {
-      saveState(stateRef.current);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      persist();
     };
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', flush);
@@ -137,7 +161,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       document.removeEventListener('visibilitychange', flush);
       flush();
     };
-  }, []);
+  }, [persist]);
 
   const createProject = useCallback((name: string, description: string) => {
     const ts = nowIso();
@@ -147,6 +171,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       description: description.trim(),
       created_at: ts,
       updated_at: ts,
+      origin: isRemoteDataEnabled() ? 'remote' : 'local',
     };
     dispatch({ type: 'create_project', project });
     runRemoteWrite(async () => {
@@ -194,6 +219,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         status,
         created_at: ts,
         updated_at: ts,
+        origin: isRemoteDataEnabled() ? 'remote' : 'local',
       };
       dispatch({ type: 'create_session', session });
       dispatch({
@@ -278,23 +304,29 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'set_active_session', id });
   }, []);
 
-  const applyEngineEvent = useCallback((event: EngineEvent, options?: { silent?: boolean }) => {
-    if (options?.silent) {
-      // 重放历史事件只恢复数据，不重复触发通知、编辑器弹窗或会话排序副作用。
-      if (event.type === 'warning' || event.type === 'editor_open' || event.type === 'session_title') {
-        return;
+  const applyEngineEvent = useCallback(
+    (event: EngineEvent, options?: { silent?: boolean; source?: AgUiSource }) => {
+      if (options?.silent) {
+        // 重放历史事件只恢复数据，不重复触发通知、编辑器弹窗或会话排序副作用。
+        if (event.type === 'warning' || event.type === 'editor_open' || event.type === 'session_title') {
+          return;
+        }
       }
-    }
-    if (event.type === 'warning') {
-      // 非终止告警：工具循环触达上限会明确提示终止原因，其余阶段回退告警沿用原提示；不改会话状态。
-      const terminated = event.message.includes('工具调用已终止');
-      toast(terminated ? '工具调用已终止' : '部分阶段已回退演示文案', {
-        description: event.message,
-        duration: terminated ? 12000 : 6000,
-      });
-    }
-    dispatch({ type: 'engine_event', event, recordVersions: !isRemoteDataEnabled() });
-  }, []);
+      if (event.type === 'warning') {
+        // 非终止告警：工具循环触达上限会明确提示终止原因，其余阶段回退告警沿用原提示；不改会话状态。
+        const terminated = event.message.includes('工具调用已终止');
+        toast(terminated ? '工具调用已终止' : '部分阶段已回退演示文案', {
+          description: event.message,
+          duration: terminated ? 12000 : 6000,
+        });
+      }
+      // 按本轮实际数据源记录版本：远端端点配置存在但已回退本地演示时仍应记录本地版本。
+      const recordVersions =
+        options?.source !== undefined ? options.source === 'mock' : !isRemoteDataEnabled();
+      dispatch({ type: 'engine_event', event, recordVersions });
+    },
+    [],
+  );
 
   const openFile = useCallback((sessionId: string, fileId: string) => {
     dispatch({ type: 'open_file', sessionId, fileId });

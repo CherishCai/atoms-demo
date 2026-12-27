@@ -121,13 +121,55 @@ export interface RunArtifactOptions {
   onFallback?: (reason: string) => void;
   /** Called when the remote backend rejects the run as a business error (HTTP 404 / 409) instead of being unreachable. */
   onRemoteRejected?: (status: number, message: string) => void;
+  /** 取消标记（兼容现有 `{ cancelled }` 约定）。 */
   signal?: { cancelled: boolean };
+  /** 标准取消信号：透传给 fetch / SSE 读取，abort 后立即停止且不再补发终止事件。 */
+  abortSignal?: AbortSignal;
+}
+
+function isCancelled(opts: { signal?: { cancelled: boolean }; abortSignal?: AbortSignal }): boolean {
+  return Boolean(opts.signal?.cancelled || opts.abortSignal?.aborted);
+}
+
+/** 把 `{ cancelled }` 轮询标记与标准 AbortSignal 统一桥接为一个 AbortController。 */
+function linkAbort(opts: {
+  signal?: { cancelled: boolean };
+  abortSignal?: AbortSignal;
+}): { controller: AbortController; dispose: () => void } {
+  const controller = new AbortController();
+  let watcher: number | null = null;
+  let onExternal: (() => void) | null = null;
+  if (opts.abortSignal) {
+    if (opts.abortSignal.aborted) controller.abort();
+    else {
+      onExternal = () => controller.abort();
+      opts.abortSignal.addEventListener('abort', onExternal, { once: true });
+    }
+  }
+  if (opts.signal) {
+    if (opts.signal.cancelled) controller.abort();
+    else {
+      watcher = window.setInterval(() => {
+        if (opts.signal?.cancelled) controller.abort();
+      }, 50);
+    }
+  }
+  return {
+    controller,
+    dispose: () => {
+      if (watcher !== null) window.clearInterval(watcher);
+      if (opts.abortSignal && onExternal) {
+        opts.abortSignal.removeEventListener('abort', onExternal);
+      }
+    },
+  };
 }
 
 class RunRejected extends Error {}
 
 /** 在沙箱内对产物执行构建 / 运行命令；流式回传 `run_started` → `run_output` → `run_finished`。 */
 export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
+  if (isCancelled(opts)) return;
   const endpoint = getAgUiEndpoint();
   if (endpoint) {
     let startedRun: RunRecord | null = null;
@@ -143,11 +185,11 @@ export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
     };
     try {
       await runArtifactRemote({ ...opts, emit }, endpoint);
-      if (opts.signal?.cancelled) return;
+      if (isCancelled(opts)) return;
       if (emittedAny) return;
       opts.onFallback?.('后端未返回运行输出，已回退本地演示');
     } catch (err) {
-      if (opts.signal?.cancelled) return;
+      if (isCancelled(opts)) return;
       if (err instanceof RunRejected) {
         const command = opts.command ?? defaultRunCommand(opts.file);
         const now = nowIso();
@@ -209,26 +251,36 @@ export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
 async function runArtifactRemote(opts: RunArtifactOptions, endpoint: string): Promise<void> {
   const base = apiBaseFromEndpoint(endpoint);
   const decoder = new AgUiDecoder({ sessionId: opts.sessionId, nextSeq: 0 });
-  const response = await fetch(`${base}/sessions/${encodeURIComponent(opts.sessionId)}/run`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify({ file_id: opts.file.id, command: opts.command ?? null }),
-  });
-  if (response.status === 400) {
-    const body = await response.json().catch(() => null);
-    const msg = (body as { error?: { message?: string } } | null)?.error?.message ?? '运行命令被沙箱拒绝';
-    throw new RunRejected(msg);
-  }
-  if (!response.ok || !response.body) {
-    throw new RemoteHttpError(response.status, `运行接口返回 HTTP ${response.status}`);
-  }
-  for await (const event of parseSse(response.body)) {
-    if (opts.signal?.cancelled) break;
-    for (const mapped of decoder.push(event)) opts.emit(mapped);
+  const { controller, dispose } = linkAbort(opts);
+  try {
+    const response = await fetch(`${base}/sessions/${encodeURIComponent(opts.sessionId)}/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ file_id: opts.file.id, command: opts.command ?? null }),
+      signal: controller.signal,
+    });
+    if (response.status === 400) {
+      const body = await response.json().catch(() => null);
+      const msg = (body as { error?: { message?: string } } | null)?.error?.message ?? '运行命令被沙箱拒绝';
+      throw new RunRejected(msg);
+    }
+    if (!response.ok || !response.body) {
+      throw new RemoteHttpError(response.status, `运行接口返回 HTTP ${response.status}`);
+    }
+    for await (const event of parseSse(response.body, { signal: controller.signal })) {
+      if (isCancelled(opts)) break;
+      for (const mapped of decoder.push(event)) {
+        if (isCancelled(opts)) return;
+        opts.emit(mapped);
+      }
+    }
+  } finally {
+    dispose();
   }
 }
 
 async function runArtifactMock(opts: RunArtifactOptions): Promise<void> {
+  if (isCancelled(opts)) return;
   const command = opts.command ?? defaultRunCommand(opts.file);
   const run: RunRecord = {
     id: uid('run'),
@@ -246,13 +298,39 @@ async function runArtifactMock(opts: RunArtifactOptions): Promise<void> {
   opts.emit({ type: 'run_started', run });
   const { lines, code } = mockRunResult(opts.file, command);
   let output = '';
-  for (const line of lines) {
+  let cancelled = false;
+  outer: for (const line of lines) {
+    if (isCancelled(opts)) {
+      cancelled = true;
+      break;
+    }
     for (const chunk of chunkText(`${line.text}\n`, 26)) {
-      if (opts.signal?.cancelled) break;
+      if (isCancelled(opts)) {
+        cancelled = true;
+        break outer;
+      }
       output += chunk;
       opts.emit({ type: 'run_output', run_id: run.id, stream: line.stream, delta: chunk });
       await sleep(36);
+      if (isCancelled(opts)) {
+        cancelled = true;
+        break outer;
+      }
     }
+  }
+  if (cancelled) {
+    // 取消也要收尾 RunRecord，避免状态一直停在 running 阻塞后续运行。
+    opts.emit({
+      type: 'run_finished',
+      run: {
+        ...run,
+        status: 'failed',
+        output: `${output}${output && !output.endsWith('\n') ? '\n' : ''}[已取消]\n`,
+        exit_code: 130,
+        finished_at: nowIso(),
+      },
+    });
+    return;
   }
   const done: RunRecord = {
     ...run,
@@ -335,11 +413,15 @@ export interface TerminalOptions {
   onFallback?: (reason: string) => void;
   /** Called when the remote backend rejects the command as a business error (HTTP 404 / 409) instead of being unreachable. */
   onRemoteRejected?: (status: number, message: string) => void;
+  /** 取消标记（兼容现有 `{ cancelled }` 约定）。 */
   signal?: { cancelled: boolean };
+  /** 标准取消信号：透传给 fetch / SSE 读取，abort 后立即停止且不再补发终止事件。 */
+  abortSignal?: AbortSignal;
 }
 
 /** 在会话容器内执行终端命令；流式回传 `terminal_output` → `terminal_done`。 */
 export async function runTerminalCommand(opts: TerminalOptions): Promise<void> {
+  if (isCancelled(opts)) return;
   const endpoint = getAgUiEndpoint();
   if (endpoint) {
     let emittedAny = false;
@@ -349,11 +431,11 @@ export async function runTerminalCommand(opts: TerminalOptions): Promise<void> {
     };
     try {
       await terminalRemote({ ...opts, emit }, endpoint);
-      if (opts.signal?.cancelled) return;
+      if (isCancelled(opts)) return;
       if (emittedAny) return;
       opts.onFallback?.('后端未返回终端输出，已回退本地演示');
     } catch (err) {
-      if (opts.signal?.cancelled) return;
+      if (isCancelled(opts)) return;
       if (err instanceof TerminalRejected) {
         opts.emit({ type: 'terminal_output', session_id: opts.sessionId, stream: 'stderr', delta: `${err.message}\n` });
         opts.emit({ type: 'terminal_done', session_id: opts.sessionId, command: opts.command, exit_code: 1 });
@@ -384,33 +466,64 @@ class TerminalRejected extends Error {}
 async function terminalRemote(opts: TerminalOptions, endpoint: string): Promise<void> {
   const base = apiBaseFromEndpoint(endpoint);
   const decoder = new AgUiDecoder({ sessionId: opts.sessionId, nextSeq: 0 });
-  const response = await fetch(`${base}/sessions/${encodeURIComponent(opts.sessionId)}/terminal`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify({ command: opts.command }),
-  });
-  if (response.status === 400) {
-    const body = await response.json().catch(() => null);
-    const msg = (body as { error?: { message?: string } } | null)?.error?.message ?? '命令被沙箱拒绝';
-    throw new TerminalRejected(msg);
-  }
-  if (!response.ok || !response.body) {
-    throw new RemoteHttpError(response.status, `终端接口返回 HTTP ${response.status}`);
-  }
-  for await (const event of parseSse(response.body)) {
-    if (opts.signal?.cancelled) break;
-    for (const mapped of decoder.push(event)) opts.emit(mapped);
+  const { controller, dispose } = linkAbort(opts);
+  try {
+    const response = await fetch(`${base}/sessions/${encodeURIComponent(opts.sessionId)}/terminal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ command: opts.command }),
+      signal: controller.signal,
+    });
+    if (response.status === 400) {
+      const body = await response.json().catch(() => null);
+      const msg = (body as { error?: { message?: string } } | null)?.error?.message ?? '命令被沙箱拒绝';
+      throw new TerminalRejected(msg);
+    }
+    if (!response.ok || !response.body) {
+      throw new RemoteHttpError(response.status, `终端接口返回 HTTP ${response.status}`);
+    }
+    for await (const event of parseSse(response.body, { signal: controller.signal })) {
+      if (isCancelled(opts)) break;
+      for (const mapped of decoder.push(event)) {
+        if (isCancelled(opts)) return;
+        opts.emit(mapped);
+      }
+    }
+  } finally {
+    dispose();
   }
 }
 
 async function terminalMock(opts: TerminalOptions): Promise<void> {
+  if (isCancelled(opts)) return;
   const { lines, code } = mockTerminalResult(opts.command, opts.files);
-  for (const line of lines) {
+  let cancelled = false;
+  outer: for (const line of lines) {
+    if (isCancelled(opts)) {
+      cancelled = true;
+      break;
+    }
     for (const chunk of chunkText(`${line.text}\n`, 30)) {
-      if (opts.signal?.cancelled) break;
+      if (isCancelled(opts)) {
+        cancelled = true;
+        break outer;
+      }
       opts.emit({ type: 'terminal_output', session_id: opts.sessionId, stream: line.stream, delta: chunk });
       await sleep(28);
+      if (isCancelled(opts)) {
+        cancelled = true;
+        break outer;
+      }
     }
+  }
+  if (cancelled) {
+    opts.emit({
+      type: 'terminal_done',
+      session_id: opts.sessionId,
+      command: opts.command,
+      exit_code: 130,
+    });
+    return;
   }
   opts.emit({
     type: 'terminal_done',

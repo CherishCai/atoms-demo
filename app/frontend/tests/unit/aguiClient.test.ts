@@ -386,3 +386,137 @@ describe('attachAgUiSession (reconnect)', () => {
     expect(ended).toBe('ended');
   });
 });
+
+describe('parseSse timeouts, cancellation and buffer limit', () => {
+  it('times out waiting for the first byte, cancels the reader and releases the lock', async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start() {
+        // Never enqueue or close: simulates a half-open SSE connection.
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const gen = parseSse(body, { firstByteTimeoutMs: 20, idleTimeoutMs: 100 });
+    await expect(gen.next()).rejects.toThrow(/等待首字节超时/);
+    expect(cancelled).toBe(true);
+    expect(body.locked).toBe(false);
+  });
+
+  it('times out on idle after receiving partial frames', async () => {
+    let cancelled = false;
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n'),
+        );
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const gen = parseSse(body, { firstByteTimeoutMs: 100, idleTimeoutMs: 20 });
+    const first = await gen.next();
+    expect(first.done).toBe(false);
+    expect(first.value).toMatchObject({ type: 'RUN_STARTED' });
+    await expect(gen.next()).rejects.toThrow(/空闲超时/);
+    expect(cancelled).toBe(true);
+    expect(body.locked).toBe(false);
+  });
+
+  it('rejects oversized buffers without frame separators to bound memory', async () => {
+    const body = streamOf([`data: ${'x'.repeat(200)}`]);
+    const gen = parseSse(body, { maxBufferChars: 50 });
+    await expect(gen.next()).rejects.toThrow(/上限/);
+  });
+
+  it('cancels the underlying stream and releases the lock when the consumer stops early', async () => {
+    let cancelled = false;
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"type":"RUN_STARTED"}\n\n'));
+        controller.enqueue(encoder.encode('data: {"type":"RUN_FINISHED"}\n\n'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const gen = parseSse(body);
+    const first = await gen.next();
+    expect(first.done).toBe(false);
+    await gen.return(undefined);
+    expect(cancelled).toBe(true);
+    expect(body.locked).toBe(false);
+  });
+});
+
+describe('remote stream timeouts abort and settle', () => {
+  const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('aborts and emits an error when a remote run stalls after partial output', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const encoder = new TextEncoder();
+    let capturedSignal: AbortSignal | undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n'),
+        );
+      },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      return new Response(body, { status: 200 });
+    });
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '做一个工作台',
+      existingMessageCount: 0,
+      emit: (event) => events.push(event),
+      onFallback,
+      signal: { cancelled: false },
+      timeouts: { firstByteTimeoutMs: 100, idleTimeoutMs: 20 },
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(events.some((e) => e.type === 'error')).toBe(true);
+    expect(events[events.length - 1]).toMatchObject({ type: 'error', session_id: 'ses_1' });
+  });
+
+  it('aborts and throws when attach stalls waiting for the first byte', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    let capturedSignal: AbortSignal | undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start() {
+        // Half-open stream: no bytes.
+      },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      return new Response(body, { status: 200 });
+    });
+
+    await expect(
+      attachAgUiSession({
+        sessionId: 'ses_1',
+        existingMessageCount: 0,
+        emit: () => {},
+        signal: { cancelled: false },
+        timeouts: { firstByteTimeoutMs: 20, idleTimeoutMs: 100 },
+      }),
+    ).rejects.toThrow(/等待首字节超时/);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(body.locked).toBe(false);
+  });
+});

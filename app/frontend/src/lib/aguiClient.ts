@@ -5,6 +5,18 @@ import { getAgUiEndpoint } from './config';
 import { uid } from './format';
 import { generateSessionTitle } from './sessionTitle';
 
+/** 远端流等待响应头/首帧与空闲超时（后端 keepalive 约 15s，留足余量避免误杀）。 */
+export const AGUI_FIRST_BYTE_TIMEOUT_MS = 45_000;
+export const AGUI_IDLE_TIMEOUT_MS = 60_000;
+/** 单个 SSE 缓冲区（未遇到帧分隔符）的最大字符数，防止异常流导致内存无限增长。 */
+export const AGUI_MAX_BUFFER_CHARS = 1_000_000;
+
+export interface AgUiTimeoutOptions {
+  firstByteTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  maxBufferChars?: number;
+}
+
 /** 与演示引擎相同的运行参数；由 AG-UI 客户端按数据源（mock / 远端）调度。 */
 export interface AgUiRunOptions {
   sessionId: string;
@@ -23,6 +35,8 @@ export interface AgUiRunOptions {
   onRemoteRejected?: (status: number, message: string) => void;
   /** Reports which data source actually produces this run (remote backend or local demo fallback). */
   onSource?: (source: AgUiSource) => void;
+  /** 可选的流式超时配置（测试或特殊部署可覆盖默认值）。 */
+  timeouts?: AgUiTimeoutOptions;
   signal: { cancelled: boolean };
 }
 
@@ -152,6 +166,8 @@ export interface AgUiAttachOptions {
   /** 游标所属的运行 id；与当前活动运行不一致时后端会忽略 after 从头重放。 */
   afterRunId?: string;
   emit: (event: EngineEvent) => void;
+  /** 可选的流式超时配置（测试或特殊部署可覆盖默认值）。 */
+  timeouts?: AgUiTimeoutOptions;
   signal: { cancelled: boolean };
 }
 
@@ -182,12 +198,17 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
   const suffix = query.toString();
   const url = `${endpoint}/sessions/${encodeURIComponent(opts.sessionId)}/stream${suffix ? `?${suffix}` : ''}`;
   let terminal = false;
+  const firstByteMs = opts.timeouts?.firstByteTimeoutMs ?? AGUI_FIRST_BYTE_TIMEOUT_MS;
   try {
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: { Accept: 'text/event-stream' },
-      signal: controller.signal,
-    });
+    const response = await fetchWithHeaderTimeout(
+      fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' },
+        signal: controller.signal,
+      }),
+      controller,
+      firstByteMs,
+    );
     if (response.status === 204) return 'inactive';
     if (!response.ok) {
       throw new RemoteHttpError(response.status, `AG-UI 重连失败（HTTP ${response.status}）`);
@@ -195,7 +216,11 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
     if (!response.body) {
       throw new Error('当前浏览器不支持流式响应');
     }
-    for await (const event of parseSse(response.body)) {
+    for await (const event of parseSse(response.body, {
+      ...opts.timeouts,
+      signal: controller.signal,
+      onTimeout: () => controller.abort(),
+    })) {
       if (opts.signal.cancelled) break;
       for (const mapped of decoder.push(event)) {
         if (mapped.type === 'session_done' || mapped.type === 'error') terminal = true;
@@ -219,24 +244,33 @@ async function runRemoteAgUi(opts: AgUiRunOptions, endpoint: string): Promise<vo
     skipUserEcho: true,
   });
   const url = `${endpoint}/sessions/${encodeURIComponent(opts.sessionId)}/stream`;
+  const firstByteMs = opts.timeouts?.firstByteTimeoutMs ?? AGUI_FIRST_BYTE_TIMEOUT_MS;
   try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify({
-        threadId: opts.sessionId,
-        runId: uid('run'),
-        messages: [{ id: uid('msg'), role: 'user', content: opts.prompt }],
+    const response = await fetchWithHeaderTimeout(
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({
+          threadId: opts.sessionId,
+          runId: uid('run'),
+          messages: [{ id: uid('msg'), role: 'user', content: opts.prompt }],
+        }),
+        signal: controller.signal,
       }),
-      signal: controller.signal,
-    });
+      controller,
+      firstByteMs,
+    );
     if (!response.ok) {
       throw new RemoteHttpError(response.status, `AG-UI 请求失败（HTTP ${response.status}）`);
     }
     if (!response.body) {
       throw new Error('当前浏览器不支持流式响应');
     }
-    for await (const event of parseSse(response.body)) {
+    for await (const event of parseSse(response.body, {
+      ...opts.timeouts,
+      signal: controller.signal,
+      onTimeout: () => controller.abort(),
+    })) {
       if (opts.signal.cancelled) break;
       for (const mapped of decoder.push(event)) opts.emit(mapped);
     }
@@ -245,26 +279,146 @@ async function runRemoteAgUi(opts: AgUiRunOptions, endpoint: string): Promise<vo
   }
 }
 
+function abortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('Aborted', 'AbortError');
+  }
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+/** 等待响应头阶段的超时保护：超时后 abort 并抛出明确的超时错误。 */
+async function fetchWithHeaderTimeout(
+  request: Promise<Response>,
+  controller: AbortController,
+  timeoutMs: number,
+): Promise<Response> {
+  let timedOut = false;
+  let timer: number | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error(`AG-UI 等待首字节超时（${timeoutMs}ms 无数据）`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([request, timeout]);
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`AG-UI 等待首字节超时（${timeoutMs}ms 无数据）`);
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
+}
+
+export interface ParseSseOptions extends AgUiTimeoutOptions {
+  /** 外部取消信号：abort 时中断读取并取消底层流。 */
+  signal?: AbortSignal;
+  /** 发生超时时回调（调用方可用它 abort 对应的 fetch 连接）。 */
+  onTimeout?: (kind: 'first-byte' | 'idle') => void;
+}
+
+function readChunkWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number,
+  timeoutMessage: string,
+  signal: AbortSignal | undefined,
+  onTimeout: () => void,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal?.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: number | undefined = undefined;
+    const cleanup = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const finishResolve = (result: ReadableStreamReadResult<Uint8Array>) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => finishReject(abortError());
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    timer = window.setTimeout(() => {
+      // 先以明确的超时错误收尾，再通知调用方 abort（abort 触发的 AbortError 不会覆盖超时错误）。
+      finishReject(new Error(timeoutMessage));
+      onTimeout();
+    }, timeoutMs);
+    reader.read().then(finishResolve, finishReject);
+  });
+}
+
 /** 解析 `text/event-stream`：`data:` 行为 JSON 载荷，`:` 注释与未知字段忽略。 */
-export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerator<AgUiEvent> {
+export async function* parseSse(
+  body: ReadableStream<Uint8Array>,
+  options: ParseSseOptions = {},
+): AsyncGenerator<AgUiEvent> {
+  const firstByteMs = options.firstByteTimeoutMs ?? AGUI_FIRST_BYTE_TIMEOUT_MS;
+  const idleMs = options.idleTimeoutMs ?? AGUI_IDLE_TIMEOUT_MS;
+  const maxBufferChars = options.maxBufferChars ?? AGUI_MAX_BUFFER_CHARS;
   const reader = body.getReader();
   const text = new TextDecoder();
   let buffer = '';
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += text.decode(value, { stream: true });
+  let receivedAnyChunk = false;
+  try {
     while (true) {
-      const match = /\r?\n\r?\n/.exec(buffer);
-      if (!match) break;
-      const raw = buffer.slice(0, match.index);
-      buffer = buffer.slice(match.index + match[0].length);
-      const event = parseFrame(raw);
-      if (event) yield event;
+      const timeoutMs = receivedAnyChunk ? idleMs : firstByteMs;
+      const message = receivedAnyChunk
+        ? `AG-UI 流空闲超时（${idleMs}ms 无数据）`
+        : `AG-UI 等待首字节超时（${firstByteMs}ms 无数据）`;
+      const { value, done } = await readChunkWithTimeout(
+        reader,
+        timeoutMs,
+        message,
+        options.signal,
+        () => options.onTimeout?.(receivedAnyChunk ? 'idle' : 'first-byte'),
+      );
+      if (done) break;
+      if (value) {
+        receivedAnyChunk = true;
+        buffer += text.decode(value, { stream: true });
+        while (true) {
+          const match = /\r?\n\r?\n/.exec(buffer);
+          if (!match) break;
+          const raw = buffer.slice(0, match.index);
+          buffer = buffer.slice(match.index + match[0].length);
+          const event = parseFrame(raw);
+          if (event) yield event;
+        }
+        if (buffer.length > maxBufferChars) {
+          throw new Error(
+            `AG-UI 事件帧过大或缺少分隔符（缓冲区超过 ${maxBufferChars} 字符上限）`,
+          );
+        }
+      }
+    }
+    buffer += text.decode();
+    const tail = parseFrame(buffer);
+    if (tail) yield tail;
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // 流可能已经关闭/出错，忽略取消失败
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
     }
   }
-  const tail = parseFrame(buffer);
-  if (tail) yield tail;
 }
 
 function parseFrame(raw: string): AgUiEvent | null {

@@ -46,6 +46,8 @@ export function SessionComposer({
   remoteFallback,
   activeRunMode,
 }: SessionComposerProps) {
+  // 按实际数据源展示文案（mock 回退后不误显示为远端后端）。
+  const runMode = activeRunMode ?? aguiSource();
   return (
     <div className="shrink-0 border-t border-line bg-canvas px-4 pb-4 pt-3 sm:px-6">
       <div className="mx-auto w-full max-w-[760px]">
@@ -53,7 +55,7 @@ export function SessionComposer({
         {unfinishedSteps && !hasWaitingQuestion && (
           <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-run/25 bg-run/[0.05] px-3 py-2">
             <span className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-ink">
-              {aguiSource() === 'remote'
+              {runMode === 'remote'
                 ? `本轮协作已中断，还有 ${stepCount - doneCount} 个步骤未完成。`
                 : `上次协作已中断，还有 ${stepCount - doneCount} 个步骤未完成。`}
             </span>
@@ -63,7 +65,7 @@ export function SessionComposer({
               className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-ink px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand"
             >
               <Play className="h-3.5 w-3.5 fill-current" aria-hidden />
-              {aguiSource() === 'remote' ? '重新发起本轮' : '继续任务'}
+              {runMode === 'remote' ? '重新发起本轮' : '继续任务'}
             </button>
           </div>
         )}
@@ -88,7 +90,7 @@ export function SessionComposer({
                   ? '后端不可用，回复由本地演示脚本生成（演示结果）'
                   : activeRunMode === 'mock'
                     ? '回复由内置演示脚本生成（演示结果）'
-                    : aguiSource() === 'remote'
+                    : runMode === 'remote'
                       ? '回复由已连接后端生成'
                       : '回复由内置演示脚本生成'
               }`}

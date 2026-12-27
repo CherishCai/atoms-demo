@@ -71,8 +71,10 @@ export function normalizeBackendBase(raw: string): string {
     .replace(/\/+$/, '');
 }
 
-/** 读取「连接设置」保存的后端地址覆盖（无覆盖或非法时返回空串）。 */
-export function getConnectionOverride(): string {
+/** 模块级缓存：避免每次事件 / 配置读取都同步访问 localStorage；保存或清空时同步更新。 */
+let connectionOverrideCache: string | null = null;
+
+function readConnectionOverrideFromStorage(): string {
   try {
     return normalizeBackendBase(window.localStorage.getItem(CONNECTION_OVERRIDE_KEY) ?? '');
   } catch {
@@ -80,9 +82,18 @@ export function getConnectionOverride(): string {
   }
 }
 
+/** 读取「连接设置」保存的后端地址覆盖（无覆盖或非法时返回空串）。 */
+export function getConnectionOverride(): string {
+  if (connectionOverrideCache === null) {
+    connectionOverrideCache = readConnectionOverrideFromStorage();
+  }
+  return connectionOverrideCache;
+}
+
 /** 保存后端地址覆盖（空串或非法地址等价于清空覆盖）；返回规范化后的地址。 */
 export function saveConnectionOverride(raw: string): string {
   const normalized = normalizeBackendBase(raw);
+  connectionOverrideCache = normalized;
   try {
     if (normalized) window.localStorage.setItem(CONNECTION_OVERRIDE_KEY, normalized);
     else window.localStorage.removeItem(CONNECTION_OVERRIDE_KEY);
@@ -94,11 +105,17 @@ export function saveConnectionOverride(raw: string): string {
 
 /** 清空「连接设置」覆盖，恢复环境变量 / 运行时配置 / 本地演示。 */
 export function clearConnectionOverride(): void {
+  connectionOverrideCache = '';
   try {
     window.localStorage.removeItem(CONNECTION_OVERRIDE_KEY);
   } catch {
     // ignore
   }
+}
+
+/** 测试辅助：丢弃模块缓存，下次读取重新从 localStorage 初始化。 */
+export function resetConnectionOverrideCache(): void {
+  connectionOverrideCache = null;
 }
 
 // Dynamic API_BASE_URL getter - this will always return the current config

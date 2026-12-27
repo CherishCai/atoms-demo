@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SettingsPage from '@/pages/SettingsPage';
 import { WorkspaceProvider } from '@/lib/workspace';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
-import { CONNECTION_OVERRIDE_KEY } from '@/lib/config';
+import { CONNECTION_OVERRIDE_KEY, resetConnectionOverrideCache, saveConnectionOverride } from '@/lib/config';
 import { resetRemoteState } from '@/lib/remoteData';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -32,6 +32,7 @@ function renderSettings() {
 describe('SettingsPage connection settings', () => {
   beforeEach(() => {
     resetRemoteState();
+    resetConnectionOverrideCache();
     window.localStorage.clear();
     vi.stubEnv('VITE_AGUI_ENDPOINT', '');
     vi.stubEnv('VITE_API_BASE_URL', '');
@@ -41,6 +42,7 @@ describe('SettingsPage connection settings', () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     window.localStorage.clear();
+    resetConnectionOverrideCache();
     resetRemoteState();
   });
 
@@ -149,7 +151,7 @@ describe('SettingsPage connection settings', () => {
   });
 
   it('loads an existing override into the form and current state', async () => {
-    window.localStorage.setItem(CONNECTION_OVERRIDE_KEY, 'http://192.168.1.20:8080');
+    saveConnectionOverride('http://192.168.1.20:8080');
     const main = renderSettings();
 
     expect((main.getByLabelText('后端地址') as HTMLInputElement).value).toBe(

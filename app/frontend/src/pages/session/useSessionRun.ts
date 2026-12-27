@@ -12,9 +12,17 @@ import type {
   Task,
 } from '@/lib/types';
 import type { DemoResumeState } from '@/lib/demoEngine';
-import { RemoteHttpError, aguiSource, attachAgUiSession, runAgUiSession } from '@/lib/aguiClient';
+import {
+  RemoteHttpError,
+  aguiSource,
+  attachAgUiSession,
+  runAgUiSession,
+  type AgUiSource,
+} from '@/lib/aguiClient';
 import { answerQuestion, interruptSessionRemote } from '@/lib/remoteData';
 import { toast } from '@/components/ui/sonner';
+
+import { effectiveRunSource, persistRunSource, storedRunSource } from '@/lib/runSource';
 
 const MAX_ATTACH_ATTEMPTS = 5;
 
@@ -32,7 +40,10 @@ export interface UseSessionRunOptions {
   latestRunKey: string | null;
   addUserMessage: (sessionId: string, content: string) => Message;
   removeQueued: (id: string) => void;
-  applyEngineEvent: (event: EngineEvent, options?: { silent?: boolean }) => void;
+  applyEngineEvent: (
+    event: EngineEvent,
+    options?: { silent?: boolean; source?: AgUiSource },
+  ) => void;
   interruptSession: (sessionId: string) => void;
   notifyRemoteFallback: (reason: string) => void;
   dismissRemoteFallback: () => void;
@@ -66,18 +77,51 @@ export function useSessionRun({
   refreshSession,
   waitForRemoteWrites,
 }: UseSessionRunOptions) {
-  const [activeRunMode, setActiveRunMode] = useState<'remote' | 'mock' | null>(null);
-  const signalRef = useRef<{ cancelled: boolean } | null>(null);
+  const [activeRunMode, setActiveRunMode] = useState<'remote' | 'mock' | null>(() =>
+    storedRunSource(sessionId),
+  );
+  // 同一页面切换会话时同步该会话已记录的实际数据源。
+  useEffect(() => {
+    setActiveRunMode(storedRunSource(sessionId));
+  }, [sessionId]);
+  const signalRef = useRef<{ cancelled: boolean; id: number } | null>(null);
+  const runIdRef = useRef(0);
   const initialRefreshRef = useRef<Promise<boolean> | null>(null);
   const reattachTokenRef = useRef(0);
   const reattachNextTokenRef = useRef(0);
   const pendingLocalRunRef = useRef(false);
   const pendingSendTimerRef = useRef<number | null>(null);
+  const pendingSendTokenRef = useRef(0);
+  /** 首次发送尚未启动前快速连发的后续提示：等首轮运行结束后依次启动，避免首条消息没有对应运行。 */
+  const deferredPromptsRef = useRef<string[]>([]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const answerRef = useRef<{ question: Clarification; resolve: (a: QuestionAnswer) => void } | null>(
-    null,
+  const tasksRef = useRef(tasks);
+  useEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
+  const answerRef = useRef<{
+    question: Clarification;
+    resolve: (a: QuestionAnswer) => void;
+    owner?: { cancelled: boolean; id: number };
+  } | null>(null);
+  /** 每个会话最近一次实际产生数据的数据源（远端后端或本地 mock 回退），按会话持久化到 localStorage。 */
+  const actualSourceFor = useCallback(
+    (targetSessionId: string): AgUiSource => effectiveRunSource(targetSessionId),
+    [],
   );
+  const rememberSource = useCallback((targetSessionId: string, source: AgUiSource) => {
+    persistRunSource(targetSessionId, source);
+  }, []);
+  const cancelPendingSend = useCallback(() => {
+    pendingSendTokenRef.current += 1;
+    if (pendingSendTimerRef.current !== null) {
+      window.clearTimeout(pendingSendTimerRef.current);
+      pendingSendTimerRef.current = null;
+    }
+    deferredPromptsRef.current = [];
+    pendingLocalRunRef.current = false;
+  }, []);
   /** Session that currently owns this page's active local run or reattach listener. */
   const [activeRunSessionId, setActiveRunSessionId] = useState<string | null>(null);
   const clearActiveRunSession = useCallback((targetSessionId: string) => {
@@ -116,9 +160,21 @@ export function useSessionRun({
       resume?: DemoResumeState,
       firstUserMessage = false,
     ) => {
-      const signal = { cancelled: false };
+      runIdRef.current += 1;
+      const signal = { cancelled: false, id: runIdRef.current };
+      // 取消上一轮仍在进行的运行，并只释放它自己的提问等待，避免旧轮污染新一轮。
+      const previous = signalRef.current;
+      if (previous) {
+        previous.cancelled = true;
+        if (answerRef.current && answerRef.current.owner === previous) {
+          const pending = answerRef.current;
+          answerRef.current = null;
+          pending.resolve({ skip: true });
+        }
+      }
       signalRef.current = signal;
       setActiveRunSessionId(sessionId);
+      let runSource: AgUiSource = aguiSource();
       void waitForRemoteWrites()
         .then(() => {
           if (signal.cancelled) return;
@@ -131,15 +187,17 @@ export function useSessionRun({
             resume,
             waitForAnswer: (question) =>
               new Promise<QuestionAnswer>((resolve) => {
-                answerRef.current = { question, resolve };
+                answerRef.current = { question, resolve, owner: signal };
               }),
-            emit: applyEngineEvent,
+            emit: (event) => applyEngineEvent(event, { source: runSource }),
             onFallback: handleBackendFallback,
             onRemoteRejected: (status: number, message: string) => {
               // 404 / 409 是业务错误（会话不存在 / 正在运行），不是「后端不可用」：只 toast 提示原因。
               toast(status === 409 ? '会话正在运行' : '远端无此会话', { description: message });
             },
             onSource: (source) => {
+              runSource = source;
+              rememberSource(sessionId, source);
               setActiveRunMode(source);
               if (source === 'remote') dismissRemoteFallback();
             },
@@ -150,16 +208,40 @@ export function useSessionRun({
           if (signalRef.current === signal) {
             signalRef.current = null;
             clearActiveRunSession(sessionId);
+            // 启动首次发送尚未生效前被排队的连发提示（按顺序串行运行）。
+            const nextPrompt = deferredPromptsRef.current.shift();
+            if (nextPrompt && launchRunRef.current) {
+              const existingMessages = messagesRef.current.filter(
+                (m) => m.session_id === sessionId,
+              ).length;
+              const existingTasks = tasksRef.current.filter(
+                (t) => t.session_id === sessionId,
+              ).length;
+              launchRunRef.current(nextPrompt, existingMessages, existingTasks, undefined, false);
+            }
           }
-          if (answerRef.current) {
-            // 兜底：运行结束时若仍有未回答的提问，先以跳过释放等待方，避免 Promise 永不 settle。
-            answerRef.current.resolve({ skip: true });
+          // 只清理本轮自己挂起的提问；旧轮结束不得清空新轮仍在等待的 answerRef。
+          if (answerRef.current && answerRef.current.owner === signal) {
+            const pending = answerRef.current;
             answerRef.current = null;
+            pending.resolve({ skip: true });
           }
         });
     },
-    [sessionId, applyEngineEvent, handleBackendFallback, waitForRemoteWrites, clearActiveRunSession, dismissRemoteFallback],
+    [
+      sessionId,
+      applyEngineEvent,
+      handleBackendFallback,
+      waitForRemoteWrites,
+      clearActiveRunSession,
+      dismissRemoteFallback,
+      rememberSource,
+    ],
   );
+  const launchRunRef = useRef<typeof launchRun | null>(null);
+  useEffect(() => {
+    launchRunRef.current = launchRun;
+  }, [launchRun]);
 
   const startRun = useCallback(
     (prompt: string) => {
@@ -197,28 +279,25 @@ export function useSessionRun({
         answerRef.current.resolve({ skip: true });
         answerRef.current = null;
       }
-      if (pendingSendTimerRef.current !== null) {
-        window.clearTimeout(pendingSendTimerRef.current);
-        pendingSendTimerRef.current = null;
-        pendingLocalRunRef.current = false;
-      }
+      cancelPendingSend();
       if (signalRef.current) {
         signalRef.current.cancelled = true;
         signalRef.current = null;
-        if (aguiSource() === 'mock') {
+        // 按本轮实际数据源判断：mock 回退的本地运行在离开时需要本地收尾，真正远端运行则继续在后台跑。
+        if (actualSourceFor(sessionId) === 'mock') {
           interruptSession(sessionId);
         }
       }
       clearActiveRunSession(sessionId);
     };
-  }, [sessionId, interruptSession, clearActiveRunSession]);
+  }, [sessionId, interruptSession, clearActiveRunSession, cancelPendingSend, actualSourceFor]);
 
   const sessionStatus = session?.status;
   const sessionRecordId = session?.id;
 
   // Settle a local mock session that got stuck in "running" without an active loop (e.g. restored data).
   useEffect(() => {
-    if (aguiSource() === 'remote') return;
+    if (actualSourceFor(sessionId) === 'remote') return;
     if (sessionStatus !== 'running' || signalRef.current) return;
     const isNew = new URLSearchParams(locationSearch).get('new') === '1';
     if (isNew) return;
@@ -226,21 +305,25 @@ export function useSessionRun({
       if (!signalRef.current) interruptSession(sessionId);
     }, 400);
     return () => window.clearTimeout(t);
-  }, [sessionStatus, sessionId, locationSearch, interruptSession]);
+  }, [sessionStatus, sessionId, locationSearch, interruptSession, actualSourceFor]);
 
   // Remote refresh / revisit: reattach to the still-running backend loop instead of interrupting it.
   useEffect(() => {
     if (sessionStatus !== 'running' || sessionRecordId !== sessionId) return;
     if (signalRef.current || reattachTokenRef.current !== 0 || pendingLocalRunRef.current) return;
-    if (aguiSource() !== 'remote') return;
+    if (actualSourceFor(sessionId) !== 'remote') return;
     const isNew = new URLSearchParams(locationSearch).get('new') === '1';
     if (isNew) return;
 
     const token = (reattachNextTokenRef.current += 1);
     reattachTokenRef.current = token;
-    const signal = { cancelled: false };
+    runIdRef.current += 1;
+    const signal = { cancelled: false, id: runIdRef.current };
     signalRef.current = signal;
     setActiveRunSessionId(sessionId);
+    // 重连走远端流式接口，本轮实际数据源固定为 remote。
+    rememberSource(sessionId, 'remote');
+    setActiveRunMode('remote');
     let disposed = false;
     let retryCancel: (() => void) | null = null;
     const owns = () => reattachTokenRef.current === token;
@@ -281,7 +364,7 @@ export function useSessionRun({
                 replaying = false;
                 return;
               }
-              applyEngineEvent(event, { silent: replaying });
+              applyEngineEvent(event, { silent: replaying, source: 'remote' });
             },
             signal,
           });
@@ -356,27 +439,38 @@ export function useSessionRun({
     refreshSession,
     interruptSession,
     clearActiveRunSession,
+    actualSourceFor,
+    rememberSource,
   ]);
 
   const sendPrompt = useCallback(
     (raw: string) => {
       const clean = raw.trim();
       if (!clean || !session) return;
-      const firstUserMessage = !messages.some((m) => m.role === 'user');
-      pendingLocalRunRef.current = true;
       addUserMessage(sessionId, clean);
+      // 首次发送尚未启动前的快速连发：入队等待首轮运行结束后按序启动，保留首条消息对应的运行。
       if (pendingSendTimerRef.current !== null) {
-        window.clearTimeout(pendingSendTimerRef.current);
+        deferredPromptsRef.current.push(clean);
+        return;
       }
+      const firstUserMessage = !messages.some((m) => m.role === 'user');
+      const token = (pendingSendTokenRef.current += 1);
+      pendingLocalRunRef.current = true;
       // Wait for the user message to land in the store before measuring offsets.
       pendingSendTimerRef.current = window.setTimeout(() => {
+        if (pendingSendTokenRef.current !== token) return;
         pendingSendTimerRef.current = null;
-        const existingMessages = messages.length + 1;
+        // 连续发送时 store 里可能已有不止一条新消息：以最新消息数为准，避免 seq 偏移。
+        const refCount = messagesRef.current.filter((m) => m.session_id === sessionId).length;
+        const existingMessages = Math.max(refCount, messages.length + 1);
         const existingTasks = tasks.length;
         try {
           launchRun(clean, existingMessages, existingTasks, undefined, firstUserMessage);
         } finally {
-          pendingLocalRunRef.current = false;
+          // 只有仍属于本次发送时才重置 pending 标记，避免旧 timer 清理掉新一次发送的状态。
+          if (pendingSendTokenRef.current === token) {
+            pendingLocalRunRef.current = false;
+          }
         }
       }, 0);
     },
@@ -385,6 +479,7 @@ export function useSessionRun({
 
   // Queued messages are sent one at a time as soon as the active run finishes.
   const drainingRef = useRef(false);
+  const drainingTimerRef = useRef<number | null>(null);
   useEffect(() => {
     if (running || drainingRef.current) return;
     const next = queued[0];
@@ -392,13 +487,24 @@ export function useSessionRun({
     drainingRef.current = true;
     removeQueued(next.id);
     sendPrompt(next.content);
-    window.setTimeout(() => {
+    drainingTimerRef.current = window.setTimeout(() => {
+      drainingTimerRef.current = null;
       drainingRef.current = false;
     }, 50);
   }, [running, queued, waitingQuestion, removeQueued, sendPrompt]);
+  useEffect(
+    () => () => {
+      if (drainingTimerRef.current !== null) {
+        window.clearTimeout(drainingTimerRef.current);
+        drainingTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const handleAnswerQuestion = (messageId: string, answer: QuestionAnswer) => {
-    if (aguiSource() === 'remote') {
+    // 按本轮实际数据源判断：远端端点配置存在但本轮已回退 mock 时，提问由本地 answerRef 持有。
+    if (actualSourceFor(sessionId) === 'remote') {
       // 远端模式由后端持有等待中的提问：提交回答后等待 question_update 事件同步状态；
       // 倒计时到点由后端定时器自动按默认选项继续，这里不重复提交 expired。
       if (answer.expired) return;
@@ -419,7 +525,7 @@ export function useSessionRun({
   const handleResume = () => {
     if (running || !latestRunKey || !lastUserMessage) return;
     // 远端 AG-UI 端点没有续跑语义：按「重新发起本轮」处理，直接发起新的一轮。
-    if (aguiSource() === 'remote') {
+    if (actualSourceFor(sessionId) === 'remote') {
       const existingMessages = messages.length;
       const existingTasks = tasks.length;
       launchRun(lastUserMessage.content, existingMessages, existingTasks);
@@ -439,18 +545,32 @@ export function useSessionRun({
     launchRun(lastUserMessage.content, existingMessages, existingTasks, resume);
   };
 
-  const handleStop = () => {
-    if (answerRef.current) {
-      answerRef.current.resolve({ skip: true });
+  const handleStop = async () => {
+    // 捕获停止前的运行；等待远端中断期间若已启动新运行，不得误清新运行的 signal / answer。
+    const capturedSignal = signalRef.current;
+    // 仅真实远端运行需要通知后端中断；mock 回退的运行没有远端任务，直接本地收尾。
+    if (actualSourceFor(sessionId) === 'remote') {
+      try {
+        // 等待后端中断结果：失败时保留本地监听与运行态（后端可能仍在继续），仅提示失败。
+        await interruptSessionRemote(sessionId);
+      } catch (err) {
+        toast('停止会话失败', {
+          description: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+    }
+    // 等待期间新运行已接管：保持新运行不受影响。
+    if (signalRef.current !== capturedSignal) return;
+    const pending = answerRef.current;
+    if (pending && (pending.owner === undefined || pending.owner === capturedSignal)) {
       answerRef.current = null;
+      pending.resolve({ skip: true });
     }
-    if (signalRef.current) {
-      signalRef.current.cancelled = true;
-      signalRef.current = null;
-    }
-    if (aguiSource() === 'remote') {
-      // 远端模式同时通知后端取消运行并立即重置会话状态，用户可马上发送新消息。
-      void interruptSessionRemote(sessionId).catch(() => {});
+    cancelPendingSend();
+    if (capturedSignal) {
+      capturedSignal.cancelled = true;
+      if (signalRef.current === capturedSignal) signalRef.current = null;
     }
     clearActiveRunSession(sessionId);
     interruptSession(sessionId);

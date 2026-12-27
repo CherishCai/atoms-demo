@@ -87,6 +87,110 @@ export function sortProjects(list: Project[]): Project[] {
   return list.slice().sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
 }
 
+/** 按 id 合并两组实体：快照中的同 id 项默认覆盖本地，`preferLocal` 为 true 时保留本地较新/乐观项。 */
+function mergeById<T extends { id: string }>(
+  local: T[],
+  snapshot: T[],
+  preferLocal: (localItem: T, snapshotItem: T) => boolean,
+): T[] {
+  const map = new Map<string, T>();
+  for (const item of local) map.set(item.id, item);
+  for (const item of snapshot) {
+    const current = map.get(item.id);
+    map.set(item.id, current && preferLocal(current, item) ? current : item);
+  }
+  return [...map.values()];
+}
+
+function sortBySeq<T extends { seq: number; created_at?: string }>(list: T[]): T[] {
+  return list.slice().sort((a, b) => {
+    if (a.seq !== b.seq) return a.seq - b.seq;
+    const aTs = a.created_at ?? '';
+    const bTs = b.created_at ?? '';
+    return aTs < bTs ? -1 : aTs > bTs ? 1 : 0;
+  });
+}
+
+/**
+ * 合并会话消息：以快照为权威，只保留仍在途的本地消息（乐观 user 消息 / 流式输出）；
+ * 快照中已包含的同一用户消息（按内容匹配）不会因本地临时 id 不同而重复显示；
+ * 快照中已删除的本地非在途消息不再残留。同 id 时流式取内容更长一方，收尾态优先于流式态。
+ */
+export function mergeMessages(local: Message[], snapshot: Message[]): Message[] {
+  const snapshotIds = new Set(snapshot.map((m) => m.id));
+  const snapshotUserContents = new Map<string, number>();
+  for (const message of snapshot) {
+    if (message.role === 'user') {
+      const key = message.content.trim();
+      snapshotUserContents.set(key, (snapshotUserContents.get(key) ?? 0) + 1);
+    }
+  }
+  const merged = mergeById(local, snapshot, (l, s) => {
+    if (l.status === 'streaming' && s.status === 'streaming') {
+      return l.content.length >= s.content.length;
+    }
+    if (l.status !== 'streaming' && s.status === 'streaming') return true;
+    return false;
+  });
+  const kept = merged.filter((message) => {
+    if (snapshotIds.has(message.id)) return true;
+    // 本地乐观 user 消息：与快照中已落库的同内容用户消息配对后丢弃。
+    if (message.role === 'user') {
+      const key = message.content.trim();
+      const remaining = snapshotUserContents.get(key) ?? 0;
+      if (remaining > 0) {
+        snapshotUserContents.set(key, remaining - 1);
+        return false;
+      }
+      return true;
+    }
+    // 其它本地独有消息仅在仍处于流式状态时保留。
+    return message.status === 'streaming';
+  });
+  return sortBySeq(kept);
+}
+
+/** 合并按 `updated_at` 判断新鲜度的实体（任务 / 步骤）：快照权威，只保留本地在途项。 */
+export function mergeByUpdatedAt<T extends { id: string; updated_at: string; seq: number }>(
+  local: T[],
+  snapshot: T[],
+): T[] {
+  const snapshotIds = new Set(snapshot.map((item) => item.id));
+  const merged = mergeById(local, snapshot, (l, s) => l.updated_at > s.updated_at);
+  const kept = merged.filter((item) => {
+    if (snapshotIds.has(item.id)) return true;
+    const status = (item as unknown as { status?: string }).status;
+    return status === 'in_progress';
+  });
+  return sortBySeq(kept);
+}
+
+/** 合并文件产物：快照权威，只保留本地仍在流式的文件；同 id 流式取内容更长一方。 */
+export function mergeFiles(local: FileArtifact[], snapshot: FileArtifact[]): FileArtifact[] {
+  const snapshotIds = new Set(snapshot.map((file) => file.id));
+  const merged = mergeById(local, snapshot, (l, s) => {
+    if (l.status === 'streaming' && s.status === 'streaming') {
+      return l.content.length >= s.content.length;
+    }
+    if (l.status !== 'streaming' && s.status === 'streaming') return true;
+    return false;
+  });
+  return merged.filter((file) => snapshotIds.has(file.id) || file.status === 'streaming');
+}
+
+/** 合并运行记录：快照权威，只保留本地仍在运行的记录；同 id 完成态优先于运行中。 */
+export function mergeRuns(local: RunRecord[], snapshot: RunRecord[]): RunRecord[] {
+  const snapshotIds = new Set(snapshot.map((run) => run.id));
+  const merged = mergeById(local, snapshot, (l, s) => {
+    if (l.status === 'running' && s.status === 'running') {
+      return (l.output?.length ?? 0) >= (s.output?.length ?? 0);
+    }
+    if (l.status !== 'running' && s.status === 'running') return true;
+    return false;
+  });
+  return merged.filter((run) => snapshotIds.has(run.id) || run.status === 'running');
+}
+
 export function nextLocalFileVersion(versions: FileVersion[], fileId: string): number {
   return versions
     .filter((v) => v.file_id === fileId)

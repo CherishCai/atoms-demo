@@ -15,6 +15,10 @@ import type {
 import { nowIso } from '../format';
 import { applyEngineEvent } from './events';
 import {
+  mergeByUpdatedAt,
+  mergeFiles,
+  mergeMessages,
+  mergeRuns,
   openEditorTab,
   settleMessageTools,
   settleRunningRuns,
@@ -79,7 +83,11 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       return {
         ...state,
         projects: sortProjects(
-          state.projects.map((p) => (p.id === action.project.id ? action.project : p)),
+          state.projects.map((p) =>
+            p.id === action.project.id
+              ? { ...action.project, origin: p.origin ?? action.project.origin }
+              : p,
+          ),
         ),
       };
     case 'delete_project': {
@@ -131,13 +139,46 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
     case 'sync_session':
       return {
         ...state,
-        sessions: state.sessions.map((s) => (s.id === action.session.id ? action.session : s)),
+        sessions: state.sessions.map((s) =>
+          s.id === action.session.id
+            ? { ...action.session, origin: s.origin ?? action.session.origin }
+            : s,
+        ),
       };
     case 'hydrate_remote': {
-      const projects = sortProjects(action.projects);
-      const sessions = action.sessions;
-      const sessionIds = new Set(sessions.map((s) => s.id));
+      // 远端数据为权威：同一远端列表里已删除的 remote 来源项目/会话被移除；
+      // 本地演示数据（origin !== 'remote'）始终保留，避免连接远端后本地数据被清空。
+      const remoteProjects = action.projects.map((project) => ({
+        ...project,
+        origin: 'remote' as const,
+      }));
+      const remoteProjectIds = new Set(remoteProjects.map((project) => project.id));
+      const localProjects = state.projects.filter(
+        (project) => project.origin !== 'remote' && !remoteProjectIds.has(project.id),
+      );
+      const projects = sortProjects([...localProjects, ...remoteProjects]);
+
+      const remoteSessions = action.sessions.map((session) => ({
+        ...session,
+        origin: 'remote' as const,
+      }));
+      const remoteSessionIds = new Set(remoteSessions.map((session) => session.id));
+      const localSessions = state.sessions.filter(
+        (session) => session.origin !== 'remote' && !remoteSessionIds.has(session.id),
+      );
+      const sessions = [...localSessions, ...remoteSessions];
+
+      // 仅移除本端已从远端删除的 remote 会话的附属实体；本地演示会话的实体保留。
+      const removedIds = new Set(
+        state.sessions
+          .filter((session) => session.origin === 'remote' && !remoteSessionIds.has(session.id))
+          .map((session) => session.id),
+      );
+      const keepBySession = <T extends { session_id: string }>(list: T[]) =>
+        removedIds.size === 0 ? list : list.filter((item) => !removedIds.has(item.session_id));
+
       const projectIds = new Set(projects.map((p) => p.id));
+      const sessionIds = new Set(sessions.map((s) => s.id));
       const active_project_id =
         state.active_project_id && projectIds.has(state.active_project_id)
           ? state.active_project_id
@@ -150,21 +191,43 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         ...state,
         projects,
         sessions,
-        messages: state.messages.filter((m) => sessionIds.has(m.session_id)),
-        tasks: state.tasks.filter((t) => sessionIds.has(t.session_id)),
-        files: state.files.filter((f) => sessionIds.has(f.session_id)),
-        file_versions: (state.file_versions ?? []).filter((v) => sessionIds.has(v.session_id)),
-        steps: state.steps.filter((s) => sessionIds.has(s.session_id)),
-        queued: state.queued.filter((q) => sessionIds.has(q.session_id)),
-        runs: (state.runs ?? []).filter((r) => sessionIds.has(r.session_id)),
-        editor: state.editor && sessionIds.has(state.editor.session_id) ? state.editor : null,
+        messages: keepBySession(state.messages),
+        tasks: keepBySession(state.tasks),
+        files: keepBySession(state.files),
+        file_versions: keepBySession(state.file_versions ?? []),
+        steps: keepBySession(state.steps),
+        queued: keepBySession(state.queued),
+        runs: keepBySession(state.runs ?? []),
+        editor:
+          state.editor && removedIds.has(state.editor.session_id) ? null : (state.editor ?? null),
         active_project_id,
         active_session_id,
       };
     }
     case 'hydrate_session': {
       const { sessionId } = action;
-      const fileIds = new Set(action.files.map((f) => f.id));
+      // 按 id/seq 合并而不是整段替换：保留本地乐观消息、流式输出与快照中尚未包含的实体。
+      const messages = mergeMessages(
+        state.messages.filter((m) => m.session_id === sessionId),
+        action.messages,
+      );
+      const tasks = mergeByUpdatedAt(
+        state.tasks.filter((t) => t.session_id === sessionId),
+        action.tasks,
+      );
+      const files = mergeFiles(
+        state.files.filter((f) => f.session_id === sessionId),
+        action.files,
+      );
+      const steps = mergeByUpdatedAt(
+        state.steps.filter((s) => s.session_id === sessionId),
+        action.steps,
+      );
+      const runs = mergeRuns(
+        (state.runs ?? []).filter((r) => r.session_id === sessionId),
+        action.runs,
+      );
+      const fileIds = new Set(files.map((f) => f.id));
       const editor =
         state.editor && state.editor.session_id === sessionId
           ? (() => {
@@ -179,12 +242,12 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
           : state.editor ?? null;
       return {
         ...state,
-        messages: [...state.messages.filter((m) => m.session_id !== sessionId), ...action.messages],
-        tasks: [...state.tasks.filter((t) => t.session_id !== sessionId), ...action.tasks],
-        files: [...state.files.filter((f) => f.session_id !== sessionId), ...action.files],
+        messages: [...state.messages.filter((m) => m.session_id !== sessionId), ...messages],
+        tasks: [...state.tasks.filter((t) => t.session_id !== sessionId), ...tasks],
+        files: [...state.files.filter((f) => f.session_id !== sessionId), ...files],
         file_versions: (state.file_versions ?? []).filter((v) => v.session_id !== sessionId),
-        steps: [...state.steps.filter((s) => s.session_id !== sessionId), ...action.steps],
-        runs: [...(state.runs ?? []).filter((r) => r.session_id !== sessionId), ...action.runs],
+        steps: [...state.steps.filter((s) => s.session_id !== sessionId), ...steps],
+        runs: [...(state.runs ?? []).filter((r) => r.session_id !== sessionId), ...runs],
         editor,
       };
     }

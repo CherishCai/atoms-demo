@@ -261,6 +261,8 @@ export interface Session {
   status: SessionStatus;
   created_at: string;
   updated_at: string;
+  /** 本地来源标记（不发给后端）：用于连接远端时保留本地演示数据、清理已从远端删除的旧数据。 */
+  origin?: 'local' | 'remote';
 }
 
 export interface Project {
@@ -269,6 +271,8 @@ export interface Project {
   description: string;
   created_at: string;
   updated_at: string;
+  /** 本地来源标记（不发给后端）：用于连接远端时保留本地演示数据、清理已从远端删除的旧数据。 */
+  origin?: 'local' | 'remote';
 }
 
 export interface WorkspaceState {

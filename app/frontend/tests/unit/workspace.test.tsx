@@ -1,7 +1,9 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
+import { resetRemoteState } from '@/lib/remoteData';
+import { STORAGE_KEY } from '@/lib/store';
 import type { EngineEvent, FileArtifact, FileVersionMeta, ProcessStep, Task } from '@/lib/types';
 
 const wrapper = ({ children }: { children: ReactNode }) => (
@@ -993,5 +995,128 @@ describe('workspace 阶段 1 回归：收尾与隔离', () => {
     expect(result.current.state.terminal?.[0]?.session_id).toBe('ses_other');
     act(() => result.current.clearTerminal());
     expect(result.current.state.terminal).toEqual([]);
+  });
+});
+
+describe('workspace persistence throttle and actual run source', () => {
+  it('writes localStorage at least once per 500ms during continuous streaming deltas', () => {
+    vi.useFakeTimers();
+    try {
+      window.localStorage.clear();
+      const { result, unmount } = renderHook(() => useWorkspace(), { wrapper });
+      act(() => {
+        result.current.applyEngineEvent({
+          type: 'message_start',
+          message: {
+            id: 'msg_persist',
+            session_id: 'ses_demo',
+            seq: 999,
+            role: 'agent',
+            agent_id: 'lead',
+            content: '',
+            status: 'streaming',
+            created_at: ts,
+          },
+        });
+      });
+      for (let i = 0; i < 8; i += 1) {
+        act(() => {
+          vi.advanceTimersByTime(100);
+          result.current.applyEngineEvent({
+            type: 'message_delta',
+            message_id: 'msg_persist',
+            delta: String(i),
+          });
+        });
+      }
+      // 连续流式 800ms：旧 debounce 会一直被重置而从未写入；节流后 500ms 内已写盘。
+      const mid = window.localStorage.getItem(STORAGE_KEY);
+      expect(mid).not.toBeNull();
+      expect(mid).toContain('msg_persist');
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+      const finalSaved = window.localStorage.getItem(STORAGE_KEY);
+      expect(finalSaved).not.toBeNull();
+      expect(finalSaved).toContain('"content":"01234567"');
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('records local file versions for mock-sourced events even when a remote endpoint is configured', () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new TypeError('Failed to fetch'));
+    try {
+      const { result } = renderHook(() => useWorkspace(), { wrapper });
+      const mockFile: FileArtifact = {
+        id: 'fil_mock_source',
+        session_id: 'ses_demo',
+        name: 'mock.md',
+        path: 'docs/mock.md',
+        language: 'markdown',
+        size_bytes: 11,
+        summary: 'mock',
+        content: 'mock content',
+        status: 'done',
+        created_at: ts,
+      };
+      const remoteFile: FileArtifact = { ...mockFile, id: 'fil_remote_source' };
+      act(() => {
+        result.current.applyEngineEvent(
+          { type: 'file_created', file: mockFile },
+          { source: 'mock' },
+        );
+        result.current.applyEngineEvent(
+          { type: 'file_created', file: remoteFile },
+          { source: 'remote' },
+        );
+      });
+      expect(
+        result.current.state.file_versions?.some((v) => v.file_id === 'fil_mock_source'),
+      ).toBe(true);
+      expect(
+        result.current.state.file_versions?.some((v) => v.file_id === 'fil_remote_source'),
+      ).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('falls back to local file versions and reports degradation when the remote version request fails', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    resetRemoteState();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      const headers = { 'Content-Type': 'application/json' };
+      if (url.endsWith('/api/health')) {
+        return new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers });
+      }
+      if (url.endsWith('/api/projects') || url.endsWith('/api/sessions')) {
+        return new Response('[]', { status: 200, headers });
+      }
+      if (url.includes('/api/files/fil_demo_research/versions/1')) {
+        return new Response(
+          JSON.stringify({ error: { code: 'internal_error', message: 'version down' } }),
+          { status: 500, headers },
+        );
+      }
+      return new Response('[]', { status: 200, headers });
+    });
+    try {
+      const { result } = renderHook(() => useWorkspace(), { wrapper });
+      await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+      const version = await result.current.getFileVersion('fil_demo_research', 1);
+      expect(version.content).toContain('建议先完成前端原型与核心对话流程');
+      await waitFor(() => expect(result.current.remoteFallback).toBe('version down'));
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllEnvs();
+      resetRemoteState();
+    }
   });
 });

@@ -618,3 +618,149 @@ describe('preview client', () => {
     await expect(stopPreview('ses_demo')).resolves.toBeUndefined();
   });
 });
+
+describe('sandbox cancellation handling', () => {
+  const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('stops the mock run stream on cancellation and settles the run as failed/cancelled', async () => {
+    vi.useFakeTimers();
+    const signal = { cancelled: false };
+    const events: EngineEvent[] = [];
+    const promise = runArtifact({
+      sessionId: 'ses_demo',
+      file: file(),
+      signal,
+      emit: (event) => {
+        events.push(event);
+        if (event.type === 'run_output') signal.cancelled = true;
+      },
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+    expect(events.some((e) => e.type === 'run_output')).toBe(true);
+    const finished = events.find((e) => e.type === 'run_finished');
+    expect(finished).toMatchObject({
+      type: 'run_finished',
+      run: { status: 'failed', exit_code: 130 },
+    });
+    // 取消后不再继续产出输出事件。
+    expect(events[events.length - 1]?.type).toBe('run_finished');
+  });
+
+  it('stops the mock terminal stream on cancellation and emits terminal_done with exit 130', async () => {
+    vi.useFakeTimers();
+    const signal = { cancelled: false };
+    const events: EngineEvent[] = [];
+    const promise = runTerminalCommand({
+      sessionId: 'ses_demo',
+      command: 'echo hello',
+      files: [file()],
+      signal,
+      emit: (event) => {
+        events.push(event);
+        if (event.type === 'terminal_output') signal.cancelled = true;
+      },
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await promise;
+    expect(events.some((e) => e.type === 'terminal_output')).toBe(true);
+    expect(events[events.length - 1]).toMatchObject({
+      type: 'terminal_done',
+      exit_code: 130,
+    });
+  });
+
+  it('passes an AbortSignal to remote run requests and returns without fallback when aborted', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const controller = new AbortController();
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      return new Promise<Response>((_, reject) => {
+        capturedSignal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const pending = runArtifact({
+      sessionId: 'ses_demo',
+      file: file(),
+      emit: (event) => events.push(event),
+      onFallback,
+      abortSignal: controller.signal,
+    });
+    expect(capturedSignal).toBeDefined();
+    controller.abort();
+    await pending;
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+  });
+
+  it('passes an AbortSignal to remote terminal requests and returns without fallback when aborted', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const controller = new AbortController();
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      return new Promise<Response>((_, reject) => {
+        capturedSignal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    const pending = runTerminalCommand({
+      sessionId: 'ses_demo',
+      command: 'pwd',
+      files: [file()],
+      emit: (event) => events.push(event),
+      onFallback,
+      abortSignal: controller.signal,
+    });
+    expect(capturedSignal).toBeDefined();
+    controller.abort();
+    await pending;
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+  });
+
+  it('aborts the in-flight remote request when the legacy cancelled flag flips', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const signal = { cancelled: false };
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      return new Promise<Response>((_, reject) => {
+        capturedSignal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+    const onFallback = vi.fn();
+    const pending = runTerminalCommand({
+      sessionId: 'ses_demo',
+      command: 'pwd',
+      files: [file()],
+      emit: () => {},
+      onFallback,
+      signal,
+    });
+    signal.cancelled = true;
+    await vi.advanceTimersByTimeAsync(100);
+    await pending;
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(onFallback).not.toHaveBeenCalled();
+  });
+});

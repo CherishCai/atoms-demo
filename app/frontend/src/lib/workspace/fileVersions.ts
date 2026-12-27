@@ -55,7 +55,17 @@ export function useFileVersionActions({
   const getFileVersion = useCallback(
     async (fileId: string, version: number): Promise<FileVersion> => {
       if (isRemoteDataEnabled() && remoteOperational()) {
-        return getFileVersionRemote(fileId, version);
+        try {
+          return await getFileVersionRemote(fileId, version);
+        } catch (err) {
+          if (isRemoteNotFound(err)) {
+            // 远端文件/版本不存在时直接报错，不回退到可能过期的本地版本。
+            throw new Error(`版本 v${version} 不存在`);
+          }
+          const reason = remoteErrorMessage(err);
+          markBackendDegraded(reason);
+          notifyRemoteFallback(reason);
+        }
       }
       const found = (stateRef.current.file_versions ?? []).find(
         (v) => v.file_id === fileId && v.version === version,
@@ -63,7 +73,7 @@ export function useFileVersionActions({
       if (!found) throw new Error(`版本 v${version} 不存在`);
       return found;
     },
-    [stateRef],
+    [notifyRemoteFallback, stateRef],
   );
 
   const rollbackFileVersion = useCallback(

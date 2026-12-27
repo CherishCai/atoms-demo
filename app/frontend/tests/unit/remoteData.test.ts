@@ -19,6 +19,7 @@ import {
   remoteErrorMessage,
   remoteOperational,
   RemoteError,
+  REQUEST_TIMEOUT_MS,
   resetRemoteState,
   updateProject,
   updateSession,
@@ -156,6 +157,22 @@ describe('remoteData health probe', () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toBe('连接被拒绝');
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('dedupes concurrent in-flight health probes', async () => {
+    let resolveFetch: ((response: Response) => void) | undefined;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    const first = probeBackendDetailed();
+    const second = probeBackendDetailed();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    resolveFetch?.(jsonResponse({ status: 'ok' }));
+    await expect(Promise.all([first, second])).resolves.toEqual([{ ok: true }, { ok: true }]);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -338,6 +355,76 @@ describe('remoteData REST mapping', () => {
   it('wraps network failures as RemoteError', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
     await expect(listProjects()).rejects.toBeInstanceOf(RemoteError);
+  });
+
+  it('times out when reading the response body stalls after headers arrive', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      const pending = listProjects();
+      const assertion = expect(pending).rejects.toMatchObject({ message: '请求超时' });
+      await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 10);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects when a non-message sub-resource fails with a server error (does not mask 500 as empty)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/messages')) {
+        return jsonResponse([{ id: 'msg_1', session_id: 'ses_remote', seq: 1, role: 'user', content: 'hi', status: 'done', created_at: ts }]);
+      }
+      if (url.endsWith('/tasks')) {
+        return jsonResponse({ error: { code: 'internal_error', message: 'tasks down' } }, 500);
+      }
+      if (url.endsWith('/files')) return jsonResponse([{ id: 'fil_1', session_id: 'ses_remote', name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 1, summary: '', content: 'x', created_at: ts }]);
+      if (url.endsWith('/steps')) return jsonResponse([]);
+      if (url.endsWith('/runs')) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    await expect(fetchSessionData('ses_remote')).rejects.toMatchObject({ message: 'tasks down' });
+  });
+
+  it('treats a 404 sub-resource as empty while keeping other data', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/messages')) {
+        return jsonResponse([{ id: 'msg_1', session_id: 'ses_remote', seq: 1, role: 'user', content: 'hi', status: 'done', created_at: ts }]);
+      }
+      if (url.endsWith('/tasks')) {
+        return jsonResponse({ error: { code: 'not_found', message: 'no tasks' } }, 404);
+      }
+      if (url.endsWith('/files')) return jsonResponse([{ id: 'fil_1', session_id: 'ses_remote', name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 1, summary: '', content: 'x', created_at: ts }]);
+      if (url.endsWith('/steps')) return jsonResponse([]);
+      if (url.endsWith('/runs')) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const data = await fetchSessionData('ses_remote');
+    expect(data.messages).toHaveLength(1);
+    expect(data.tasks).toEqual([]);
+    expect(data.files).toHaveLength(1);
+    expect(data.steps).toEqual([]);
+    expect(data.runs).toEqual([]);
+  });
+
+  it('still rejects when the messages sub-resource fails', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/messages')) {
+        return jsonResponse({ error: { code: 'internal_error', message: 'db down' } }, 500);
+      }
+      return jsonResponse([]);
+    });
+    await expect(fetchSessionData('ses_remote')).rejects.toMatchObject({ message: 'db down' });
   });
 
   it('flags conflicts separately from not-found', () => {

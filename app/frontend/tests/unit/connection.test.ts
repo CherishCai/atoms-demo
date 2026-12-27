@@ -6,6 +6,7 @@ import {
   getAgUiEndpoint,
   getConnectionOverride,
   normalizeBackendBase,
+  resetConnectionOverrideCache,
   saveConnectionOverride,
 } from '@/lib/config';
 import { healthUrl, parseHealthPayload, testBackendConnection } from '@/lib/connection';
@@ -22,12 +23,14 @@ describe('connection override priority', () => {
   beforeEach(() => {
     resetRemoteState();
     window.localStorage.clear();
+    resetConnectionOverrideCache();
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     window.localStorage.clear();
+    resetConnectionOverrideCache();
     resetRemoteState();
   });
 
@@ -97,6 +100,25 @@ describe('connection override priority', () => {
 
     clearConnectionOverride();
     expect(getAgUiEndpoint()).toBe('http://env-host:9000/api/ag-ui');
+  });
+
+  it('caches the override in memory instead of reading localStorage on every access', () => {
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+    // 首次读取会从 localStorage 初始化缓存。
+    expect(getConnectionOverride()).toBe('');
+    const initialReads = getItemSpy.mock.calls.length;
+    expect(getConnectionOverride()).toBe('');
+    expect(getAgUiEndpoint()).toBe('');
+    expect(getItemSpy.mock.calls.length).toBe(initialReads);
+
+    saveConnectionOverride('http://127.0.0.1:8080');
+    const readsAfterSave = getItemSpy.mock.calls.length;
+    expect(getConnectionOverride()).toBe('http://127.0.0.1:8080');
+    expect(getAgUiEndpoint()).toBe('http://127.0.0.1:8080/api/ag-ui');
+    expect(getItemSpy.mock.calls.length).toBe(readsAfterSave);
+
+    clearConnectionOverride();
+    expect(getConnectionOverride()).toBe('');
   });
 });
 
