@@ -14,6 +14,7 @@ use common::*;
 use multiagent_backend::agent_tools;
 use multiagent_backend::build_app;
 use multiagent_backend::config::Config;
+use multiagent_backend::repo;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
@@ -115,6 +116,58 @@ async fn list_workspace_files(app: &axum::Router, session_id: &str) -> Vec<Value
     let (status, _, body) = send(app, req_get(&format!("/api/sessions/{session_id}/files"))).await;
     assert_eq!(status, StatusCode::OK);
     parse_json(&body).as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn deleting_attachment_keeps_in_place_edited_workspace_file_and_versions() {
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+    let (status, meta) = upload(
+        &t.app,
+        &sid,
+        "notes.md",
+        Some("text/markdown"),
+        b"# Original\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "meta={meta}");
+    let aid = str_field(&meta, "id");
+    let files = list_workspace_files(&t.app, &sid).await;
+    assert_eq!(files.len(), 1);
+    let fid = str_field(&files[0], "id");
+
+    // 模拟 Agent 原位编辑物化后的工作区文件（追加 v2 版本）。
+    repo::update_file_content_versioned(
+        &t.pool,
+        &fid,
+        "# Edited by agent\n",
+        "# Edited by agent\n".len() as i64,
+        "done",
+        "tool",
+        "Agent 原位修改",
+    )
+    .await
+    .expect("agent edit");
+
+    // 删除附件记录本身，但不能连带删除已修改的工作区文件与版本历史。
+    let (status, _, _) = send(
+        &t.app,
+        req_delete(&format!("/api/sessions/{sid}/attachments/{aid}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) =
+        send(&t.app, req_get(&format!("/api/sessions/{sid}/attachments"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(parse_json(&body).as_array().unwrap().is_empty());
+
+    let files = list_workspace_files(&t.app, &sid).await;
+    assert_eq!(files.len(), 1, "edited workspace file must be preserved");
+    assert_eq!(files[0]["content"], "# Edited by agent\n");
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let versions = parse_json(&body);
+    assert_eq!(versions.as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]

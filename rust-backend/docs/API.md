@@ -242,7 +242,7 @@
 | POST | `/api/sessions/{id}/attachments` | 上传单个附件（`multipart/form-data`，文件字段名 `file`）→ 201 `AttachmentMeta`（`id/session_id/message_id/filename/mime/size_bytes/materialized_path/created_at`，不含字节） |
 | GET | `/api/sessions/{id}/attachments` | 会话附件元数据列表（按上传时间升序，不含字节；会话不存在 404） |
 | GET | `/api/sessions/{id}/attachments/{aid}/download` | 下载附件原始字节：`Content-Type` 为存储 MIME（危险 MIME 降级 `application/octet-stream`），`Content-Disposition: attachment; filename="<ASCII 回退>"; filename*=UTF-8''<编码>`，附 `Content-Security-Policy: sandbox; default-src 'none'`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store` |
-| DELETE | `/api/sessions/{id}/attachments/{aid}` | 删除附件记录并移除其工作区物化副本（同路径 `file_artifacts` 行）→ 204 |
+| DELETE | `/api/sessions/{id}/attachments/{aid}` | 删除附件记录；仅当工作区物化文件仍是上传原样（版本 1 且 `source=upload`、正文一致）时一并移除，已被编辑的文件与版本历史保留 → 204 |
 
 - **存储与物化**：字节存 SQLite `attachments.content`（BLOB，迁移 `0013_attachments.sql`），不按用户文件名落宿主机路径；文件名经清洗（剥离 `/`、`\`、`..` 与目录段、控制字符 / 危险字符替换 `_`、裁剪到 80 字符并保留扩展名）。文本类附件（文本 MIME 或常见文本扩展名、合法 UTF-8、无 NUL、≤500000 字符）在同一数据库事务内物化为工作区文件 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，写入 `file_artifacts` 与 `source=upload` 版本快照，可由 `list_files` / `read_file` / `run_command`、代码面板与沙箱 `/workspace` 使用）；二进制 / 图片仅保存附件与下载能力，`materialized_path` 为 `null`。
 - **限制与错误码**：空文件 400 `bad_request`；单文件超过 `ATTACHMENT_MAX_BYTES`（默认 10 MiB）或会话总大小超过 `ATTACHMENT_MAX_TOTAL_BYTES`（默认 50 MiB）返回 413 `payload_too_large`；会话附件数量达到 `ATTACHMENT_MAX_PER_SESSION`（默认 20）返回 400 `attachment_limit_exceeded`；缺少文件字段 400；会话 / 附件不存在或跨会话访问返回 404；校验失败不残留附件记录 / 工作区文件；所有接口受 `API_TOKEN` 鉴权保护（下载不在公开白名单）。上传与删除按数据库写锁串行化，避免并发超卖。

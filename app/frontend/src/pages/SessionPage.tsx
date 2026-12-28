@@ -43,15 +43,14 @@ import { useCodePanelTabs } from './session/useCodePanelTabs';
 import { CheckpointDrawer } from '@/components/panel/CheckpointDrawer';
 import { WriteApprovalDialog } from '@/components/chat/WriteApprovalDialog';
 import { isRemoteDataEnabled } from '@/lib/remoteData';
-import { formatBytes } from '@/lib/format';
 import {
-  MAX_ATTACHMENT_BYTES,
   attachmentErrorMessage,
   deleteAttachmentRemote,
   localAttachmentMeta,
   pendingFromFile,
   shouldUploadAttachmentsRemote,
   uploadAttachmentRemote,
+  validateAttachmentFile,
 } from '@/lib/attachments';
 
 export default function SessionPage() {
@@ -175,16 +174,9 @@ export default function SessionPage() {
       const remote = shouldUploadAttachmentsRemote();
       for (const file of files) {
         const pending = pendingFromFile(file);
-        if (file.size === 0) {
-          additions.push({ ...pending, status: 'error', error: '空文件无法上传' });
-          continue;
-        }
-        if (file.size > MAX_ATTACHMENT_BYTES) {
-          additions.push({
-            ...pending,
-            status: 'error',
-            error: `单个附件不能超过 ${formatBytes(MAX_ATTACHMENT_BYTES)}`,
-          });
+        const validationError = validateAttachmentFile(file);
+        if (validationError) {
+          additions.push({ ...pending, status: 'error', error: validationError });
           continue;
         }
         if (remote) {
@@ -229,6 +221,17 @@ export default function SessionPage() {
     (key: string) => {
       const item = pendingAttachments.find((entry) => entry.key === key);
       if (!item?.file) return;
+      const validationError = validateAttachmentFile(item.file);
+      if (validationError) {
+        setPendingAttachments((prev) =>
+          prev.map((entry) =>
+            entry.key === key
+              ? { ...entry, status: 'error' as const, error: validationError }
+              : entry,
+          ),
+        );
+        return;
+      }
       if (!shouldUploadAttachmentsRemote()) {
         setPendingAttachments((prev) =>
           prev.map((entry) =>

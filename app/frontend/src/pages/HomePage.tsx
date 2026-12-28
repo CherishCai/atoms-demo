@@ -11,15 +11,14 @@ import type { AttachmentMeta, PendingAttachment, WriteApprovalPolicy } from '@/l
 import { toast } from '@/components/ui/sonner';
 import { HOME_GREETING } from '@/components/common/workspaceIdentity';
 import { composerDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
-import { formatBytes } from '@/lib/format';
 import {
-  MAX_ATTACHMENT_BYTES,
   attachmentErrorMessage,
   localAttachmentMeta,
   pendingFromFile,
   shouldUploadAttachmentsRemote,
   uploadAttachmentRemote,
   deleteAttachmentRemote,
+  validateAttachmentFile,
 } from '@/lib/attachments';
 
 const QUICK_PROMPTS = [
@@ -67,17 +66,8 @@ export default function HomePage() {
   const handleFilesSelected = useCallback((files: File[]) => {
     const additions = files.map((file) => {
       const pending = pendingFromFile(file);
-      if (file.size === 0) {
-        return { ...pending, status: 'error' as const, error: '空文件无法上传' };
-      }
-      if (file.size > MAX_ATTACHMENT_BYTES) {
-        return {
-          ...pending,
-          status: 'error' as const,
-          error: `单个附件不能超过 ${formatBytes(MAX_ATTACHMENT_BYTES)}`,
-        };
-      }
-      return pending;
+      const error = validateAttachmentFile(file);
+      return error ? { ...pending, status: 'error' as const, error } : pending;
     });
     setPendingAttachments((prev) => [...prev, ...additions]);
   }, []);
@@ -88,9 +78,12 @@ export default function HomePage() {
 
   const handleRetryAttachment = useCallback((key: string) => {
     setPendingAttachments((prev) =>
-      prev.map((item) =>
-        item.key === key ? { ...item, status: 'ready' as const, error: undefined } : item,
-      ),
+      prev.map((item) => {
+        if (item.key !== key || !item.file) return item;
+        const error = validateAttachmentFile(item.file);
+        if (error) return { ...item, status: 'error' as const, error };
+        return { ...item, status: 'ready' as const, error: undefined };
+      }),
     );
   }, []);
 
@@ -119,7 +112,10 @@ export default function HomePage() {
         );
         // 首页首条消息：会话由 createSession 入队远端创建，等其落库后再上传附件。
         await waitForRemoteWrites();
-        if (!mountedRef.current) return;
+        if (!mountedRef.current) {
+          deleteSession(session.id);
+          return;
+        }
         const results = await Promise.all(
           readyFiles.map(async (item) => {
             const controller = new AbortController();
@@ -140,6 +136,7 @@ export default function HomePage() {
               void deleteAttachmentRemote(session.id, result.meta.id).catch(() => undefined);
             }
           }
+          deleteSession(session.id);
           return;
         }
         const failures = results.filter(

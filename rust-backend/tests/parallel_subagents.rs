@@ -632,6 +632,7 @@ async fn concurrent_message_seq_allocation_stays_unique_across_connections() {
                 tools: None,
                 segments: None,
                 parent_ref: None,
+                attachments: Vec::new(),
                 created_at: repo::now_iso(),
             };
             repo::insert_message_next_seq(&pool, &mut message)

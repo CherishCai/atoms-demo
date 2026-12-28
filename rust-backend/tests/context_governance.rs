@@ -287,6 +287,65 @@ async fn rolling_summary_model_failure_falls_back_to_local_summary() {
 }
 
 #[tokio::test]
+async fn new_message_seq_stays_above_dialog_summary_cursor_after_tail_delete() {
+    let pool = test_pool().await;
+    let sid = "ses_tail_delete";
+    seed_session(&pool, sid).await;
+    for i in 1..=5 {
+        insert_msg(
+            &pool,
+            sid,
+            i,
+            if i % 2 == 0 { "user" } else { "agent" },
+            &format!("历史消息 {i}"),
+        )
+        .await;
+    }
+    let items: Vec<(i64, String)> = (1..=5).map(|i| (i, format!("历史消息 {i}"))).collect();
+    let summary =
+        session_context::apply_rolling_summary(&pool, sid, SCOPE_DIALOG, &items, 1, 10, 80, None)
+            .await
+            .expect("summary persisted");
+    assert_eq!(summary.covered_upto, "4");
+
+    // 删除尾部消息：MAX(seq) 回落到 3，低于已持久化的 covered_upto=4。
+    repo::delete_message(&pool, &format!("m_{sid}_4"))
+        .await
+        .unwrap();
+    repo::delete_message(&pool, &format!("m_{sid}_5"))
+        .await
+        .unwrap();
+
+    let mut next = multiagent_backend::models::Message {
+        id: "m_after_delete".to_string(),
+        session_id: sid.to_string(),
+        seq: 0,
+        role: "user".to_string(),
+        agent_id: None,
+        content: "删除后新增的消息".to_string(),
+        status: "done".to_string(),
+        kind: Some("normal".to_string()),
+        task_ref: None,
+        run_ref: None,
+        question: None,
+        assignment: None,
+        tools: None,
+        segments: None,
+        parent_ref: None,
+        created_at: TS.to_string(),
+        attachments: Vec::new(),
+    };
+    repo::insert_message_next_seq(&pool, &mut next)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.seq, 5,
+        "new message must not reuse a seq covered by the summary cursor"
+    );
+    assert!(next.seq > summary.covered_upto.parse::<i64>().unwrap());
+}
+
+#[tokio::test]
 async fn follow_up_uses_summary_incremental_window_and_retrieved_files() {
     let (t, llm) = app_with_llm(governance_config(), false).await;
     let sid = "ses_fu";

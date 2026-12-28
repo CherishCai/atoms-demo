@@ -83,13 +83,19 @@ pub async fn insert_message_next_seq(
 ) -> Result<(), AppError> {
     // BEGIN IMMEDIATE 在事务开始即取得写锁，配合 SQLite busy_timeout 串行化并发分配的 MAX(seq) + INSERT，
     // 避免并发子 Agent 创建消息时两个连接读到相同 MAX(seq) 触发唯一索引冲突。
+    // 同时保证新 seq 不低于对话摘要覆盖游标：删除尾部消息后 MAX(seq) 可能回落，若复用游标以内的 seq
+    // 会让新消息被摘要游标过滤掉（追问历史与增量摘要静默丢失）。
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let (max,): (Option<i64>,) =
-        sqlx::query_as("SELECT MAX(seq) FROM messages WHERE session_id = ?")
-            .bind(&message.session_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    message.seq = max.unwrap_or(0) + 1;
+    let (max, covered): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT MAX(seq) FROM messages WHERE session_id = ?), \
+         (SELECT CAST(covered_upto AS INTEGER) FROM session_summaries \
+          WHERE session_id = ? AND scope = 'dialog')",
+    )
+    .bind(&message.session_id)
+    .bind(&message.session_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    message.seq = max.unwrap_or(0).max(covered.unwrap_or(0)).max(0) + 1;
     insert_message_on(&mut tx, message).await?;
     tx.commit().await?;
     Ok(())

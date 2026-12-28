@@ -1082,7 +1082,7 @@ pub(super) async fn execute_run(
         .any(|m| m.role == "user");
 
     let run_id = new_id("run");
-    let ctx = RunContext {
+    let mut ctx = RunContext {
         pool: pool.clone(),
         hub,
         delay_ms,
@@ -1642,7 +1642,8 @@ pub(super) async fn execute_run(
                 let workspace_files = repo::list_files(&ctx.pool, &ctx.session_id)
                     .await
                     .unwrap_or_default();
-                let workspace_query = format!("{} {}", ctx.prompt, review_result);
+                let prompt_with_attachments = ctx.prompt_with_attachments();
+                let workspace_query = format!("{prompt_with_attachments} {review_result}");
                 let workspace_list = crate::context_retrieval::render_file_list(
                     &workspace_query,
                     &workspace_files,
@@ -1650,7 +1651,7 @@ pub(super) async fn execute_run(
                 );
                 let user_prompt = format!(
                     "用户需求：{}\n\n评审意见：\n{}\n\n前序产出摘要：\n{}\n\n当前工作区产物：\n{}\n\n请修复上述问题（必要时修改文件并运行验证）。{}",
-                    ctx.prompt,
+                    prompt_with_attachments,
                     clip_text(&review_result, 1500),
                     review_context,
                     workspace_list,
@@ -1745,7 +1746,7 @@ pub(super) async fn execute_run(
                 };
                 let user_prompt = format!(
                     "用户需求：{}\n\n编码 Agent 的修复说明：\n{}\n\n请复检修复结果，验证工作区产物文件是否已更新，并给出复检结论。{}",
-                    ctx.prompt,
+                    ctx.prompt_with_attachments(),
                     clip_text(&fix_result, 2000),
                     history_block
                 );

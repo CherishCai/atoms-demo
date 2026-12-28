@@ -13,7 +13,7 @@
 - **本地持久化**：本地演示模式数据默认存放在浏览器 IndexedDB（数据库 `atoms-workspace` / store `snapshots` / key `main` 的 JSON 快照，异步节流写入并支持配额降级裁剪与告警）；IndexedDB 不可用（如 jsdom / 旧浏览器）时回退 `localStorage`（键 `atoms.multiagent.v1`），首次启用 IndexedDB 时会自动迁移旧 `localStorage` 合法快照并在 IndexedDB 写入成功后清理旧键；IndexedDB 打开/写入发生非配额错误时回退 `localStorage`，两者均失败时提示「本地存储不可用」；启动异步水合完成前不落盘，且若用户已产生新变更则丢弃迟到旧快照。
 - **附件上传（会话附件）**：首页与会话页输入框剪贴按钮为真实 `<input type="file" multiple>` 选择器（不再是 ComingSoon 占位）；选中文件后显示待发送 chips（文件名、大小、上传中 / 失败状态、移除与失败重试），上传中或失败未处理时禁用发送。
   - **远端模式**：会话页选中即上传 `POST /api/sessions/{id}/attachments`（multipart 字段 `file`）；首页首条消息在创建会话并等待远端落库后、启动运行前上传，失败时回滚本次创建的空会话并保留文件 chips 供重试 / 移除。发送时把已上传附件 id 随消息提交（AG-UI `forwardedProps.attachmentIds`，旧版 `POST /api/sessions/{id}/stream` 使用 `attachment_ids`），后端在同一轮运行中把附件绑定到新建的用户消息并内嵌到 `GET /api/sessions/{id}/messages` 响应；消息气泡展示附件 chips，远端附件可点击下载（`fetch` 携带 `Authorization: Bearer` 头取 blob 后保存，令牌不放入 URL）。
-  - **工作区物化与 Agent 上下文**：文本类附件（文本 MIME 或常见文本扩展名、合法 UTF-8、无 NUL、≤500000 字符）在同一事务内物化为会话工作区文件 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，写入 `file_artifacts` 与 `upload` 版本快照，可被 `list_files` / `read_file` / `run_command` 与沙箱 `/workspace` 使用，也受工作区快照 / 恢复管理）；二进制 / 图片仅保存字节并保留下载能力，不污染工作区。附件清单（文件名、类型、大小、物化路径或“仅附件存储”说明）注入真实模型首轮各阶段与多轮追问上下文；删除附件同时移除其物化副本。
+  - **工作区物化与 Agent 上下文**：文本类附件（文本 MIME 或常见文本扩展名、合法 UTF-8、无 NUL、≤500000 字符）在同一事务内物化为会话工作区文件 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，写入 `file_artifacts` 与 `upload` 版本快照，可被 `list_files` / `read_file` / `run_command` 与沙箱 `/workspace` 使用，也受工作区快照 / 恢复管理）；二进制 / 图片仅保存字节并保留下载能力，不污染工作区。附件清单（文件名、类型、大小、物化路径或“仅附件存储”说明）注入真实模型首轮各阶段（含修复复检）与多轮追问上下文；删除附件时仅移除仍保持上传原样的物化副本（版本 1 且 `source=upload`、正文与附件一致），已被模型 / 用户原位编辑的工作区文件及其版本历史保留。
   - **安全与限制**：字节存 SQLite BLOB（不按用户文件名落宿主机路径），文件名剥离目录 / 穿越 / 控制字符并限制长度（仅显示与工作区相对路径使用）；下载始终 `Content-Disposition: attachment`（ASCII 回退 + RFC 5987 `filename*=UTF-8''`），HTML / SVG / XML / JS 等危险 MIME 强制 `application/octet-stream` 并附加 CSP `sandbox; default-src 'none'`，不做内联渲染；空文件返回 400，单文件超限 / 会话总量超限返回 413 `payload_too_large`，会话数量超限返回 400 `attachment_limit_exceeded`（默认上限 10 MiB / 20 个 / 50 MiB，可用 `ATTACHMENT_MAX_BYTES` / `ATTACHMENT_MAX_PER_SESSION` / `ATTACHMENT_MAX_TOTAL_BYTES` 调整）；失败上传不残留附件记录或工作区文件；所有附件接口受 `API_TOKEN` 鉴权与 `no-store` 保护。
   - **本地 mock / 离线模式**：不发起上传，仅构造附件元数据（`origin: local`）随用户消息保存到本地持久化快照并在时间线展示；消息附件不可下载。离线降级（远端探测失败）时同样退回本地元数据，不阻塞发送。
   - **状态收束**：切换会话 / 刷新 / 卸载会中止在途上传请求并清空待发送 chips；移除已上传但未发送的附件会尽力调用 `DELETE /api/sessions/{id}/attachments/{aid}`，队列消息保留并展示其附件并在发送时一并提交。
@@ -46,7 +46,7 @@
 
 ## 4. 多轮追问细节
 
-- 同一会话再次发送消息时走「后续追问」流程：主控结合「早期滚动摘要 + 最近对话窗口」（含提问卡片问答摘要）、按相关性 Top-K 检索的已产出文件摘录与最近任务列表回复；历史内容超过 `CONTEXT_SUMMARY_TRIGGER_CHARS`（默认 6000）时生成并持久化摘要（`session_summaries`），模型调用 20 秒超时单次尝试，失败 / 截断或演示模式回退确定性本地摘要。
+- 同一会话再次发送消息时走「后续追问」流程：主控结合「早期滚动摘要 + 最近对话窗口」（含提问卡片问答摘要）、按相关性 Top-K 检索的已产出文件摘录与最近任务列表回复；历史内容超过 `CONTEXT_SUMMARY_TRIGGER_CHARS`（默认 6000）时生成并持久化摘要（`session_summaries`），模型调用 20 秒超时单次尝试，失败 / 截断或演示模式回退确定性本地摘要；新消息 seq 分配不低于已持久化的对话摘要游标，删除尾部消息后不会复用游标以内的序号。
 - 不重跑提问 / 拆解 / 产物生成流程，不新增过程步骤，会话标题保持不变。
 - 真实模型在追问中可调用 5 个会话工具（`list_files` / `read_file` / `write_file` / `edit_file` / `run_command`）读取或修改文件、在沙箱中运行命令验证；主控另可调用 `dispatch_agent`（每次追问最多 3 次）按需分派子 Agent（子 Agent 仅具备 5 个会话工具，不可再次分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。
 - **追问分派**：`dispatch_agent` 或演示模式关键词路由（优先级 `coder → reviewer → research → writer`）命中时，复用任务 + 指派卡片 + 子 Agent 嵌套消息流程（`task_update` / `assignment_update` / 嵌套 `parent_ref` 消息），子 Agent 结果以 `FunctionResponse` 回填主控；主控汇总消息在最后一个分派完成后新建，保证时间线顺序为「主控工作消息 → 指派卡片 → 子 Agent 消息 → 主控汇总消息」。未命中 / 未分派时为单条主控回复。取消分派时子 Agent 消息以 `error` 收尾、任务回落 `pending`（`result = "已取消"`）、指派卡片标记 `cancelled`。
@@ -239,7 +239,7 @@ atoms-demo/
 │   └── README.md              # 前端目录与命令说明
 ├── rust-backend/              # 后端（Rust edition 2024，adk-rust + axum + sqlx/SQLite）
 │   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、agent_history、ask_user、questions、agui、title、sandbox（含 workspace 后台任务闸门）、preview、agents、auth、http_guard、routes（含 metrics）、error
-│   ├── migrations/            # 0001–0013 SQL 迁移
+│   ├── migrations/            # 0001–0014 SQL 迁移
 │   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 角色历史 / 追问分派 / 多问题卡片 / 静态托管 / HTTP 加固 / 懒加载文件 / 运维指标与并发上限 / 启动退出回收集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
 │   ├── docs/API.md            # 接口文档（REST、SSE、AG-UI 映射表、前端对接说明）
 │   ├── .env.example           # 环境变量示例
@@ -270,7 +270,7 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.95.0 / 1.100.1） | 通过 |
-| 后端 `cargo test` | 集成分支全量复跑后更新（含 `parallel_subagents`、`context_governance`、`attachments_api` 新增集成测试） |
+| 后端 `cargo test` | **420 项全部通过**：242 单元 + 集成 178 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `attachments_api` 9 + `auth_api` 13 + `context_governance` 5 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `parallel_subagents` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 + `workspace_checkpoints` 4 + `write_approval` 6 = 178 项） |
 | HTTP 加固与统一错误信封 | 集成测试通过：静态页面 / 资源 / SPA 回退带安全头与前端 CSP（`img-src` / `connect-src` / `frame-src` 放开 http(s)，不放行 ws/wss）；`/api` 带 `Cache-Control: no-store` 且无静态 CSP；未知 API 404、405（保留 `Allow`）、畸形 JSON 400、缺少字段 422、415、413 与已有 JSON 错误均保持统一 `{"error":{"code","message"}}` 信封；与 CORS 响应头共存 |
 | 文件列表元数据模式 | 集成测试通过：`?meta=1` / `?meta=true`（大小写不敏感）返回空 `content` 并保留元数据；未知 / 缺失 `meta` 回退完整模式；缺失会话 404；`GET /api/files/{id}` 仍返回完整正文 |
 | 并发上限与运行指标 | 集成测试通过：`GET /api/metrics` 字段与活跃计数、受 `API_TOKEN` 保护；`MAX_ACTIVE_RUNS=1` 时第二个会话 429 `too_many_requests`（AG-UI 与旧版 SSE 均映射），同会话 409 优先；`MAX_CONCURRENT_SANDBOX_TASKS=1` 时终端 / 运行 / 预览均 429 且预览不残留 `building` 占位；`run_command` 共享上限；后台任务闸门关闭 / 等待 / 计数与释放测试通过 |
@@ -280,8 +280,8 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 应用预览（路线 A） | 单元 + 集成 + 历史实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；历史真机 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`，单组件会话首次 86 秒、二次 13 秒就绪，含 `.tmp` 文件/目录冲突的项目会话首次 96 秒就绪；会话级 npm 缓存 + 保留 `node_modules` 复用缓存；预览构建结束后自动销毁临时联网容器 |
 | 后端直接托管前端 | 历史实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`） | 本轮本地环境无可用 podman / docker（且未设置启用环境变量），`sandbox_api` 的 `run_python_artifact_in_real_container_when_enabled` 按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 6.2.0 + `rust:1-bookworm` 复跑通过：`.py` 在只读根文件系统沙箱内运行成功，历史验证覆盖 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器 |
-| 前端 `lint` / `typecheck` / `build` | 集成分支全量复跑后更新 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | 集成分支全量复跑后更新（含并行子 Agent 交错事件归并、附件上传 / 选择 / chips / 失败重试 / 下载鉴权 / 本地 mock 元数据持久化 / 卸载中止等新增测试） |
+| 前端 `lint` / `typecheck` / `build` | 通过（本轮已复跑） |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **51 个文件 667 项全部通过**（含并行子 Agent 交错事件归并与双流式消息不串消息、附件上传 / 选择 / chips / 失败重试 / 下载鉴权 / 本地 mock 元数据持久化 / 卸载中止，以及既有编辑器 / 草稿 / 快照 / 审批 / 事件解码 / 持久化 / 设置等测试） |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎，本轮使用本地 Chromium 复跑；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮复跑 **3 passed + 1 skipped**（mock LLM + Podman 6.2.0 + `node:24-slim`）：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |

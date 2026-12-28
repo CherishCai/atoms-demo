@@ -211,15 +211,16 @@ pub async fn get_attachment_content(
     .ok_or_else(|| AppError::NotFound(format!("attachment {attachment_id} not found")))
 }
 
-/// 删除附件记录，并在同一事务内移除其物化到工作区的文件副本（不残留孤儿工作区文件）。
+/// 删除附件记录，并在同一事务内移除未被修改的物化到工作区的文件副本（不残留孤儿工作区文件）。
+/// 若模型 / 用户已原位编辑该工作区文件，则只解除附件记录，保留工作区文件及其版本历史。
 pub async fn delete_attachment(
     pool: &SqlitePool,
     session_id: &str,
     attachment_id: &str,
 ) -> Result<AttachmentMeta, AppError> {
     let mut tx = pool.begin().await?;
-    let meta = sqlx::query_as::<_, AttachmentMeta>(
-        "SELECT id, session_id, message_id, filename, mime, size_bytes, materialized_path, created_at \
+    let full = sqlx::query_as::<_, AttachmentContent>(
+        "SELECT id, session_id, message_id, filename, mime, size_bytes, materialized_path, created_at, content \
          FROM attachments WHERE id = ? AND session_id = ?",
     )
     .bind(attachment_id)
@@ -227,25 +228,47 @@ pub async fn delete_attachment(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound(format!("attachment {attachment_id} not found")))?;
+    let meta = AttachmentMeta {
+        id: full.id.clone(),
+        session_id: full.session_id.clone(),
+        message_id: full.message_id.clone(),
+        filename: full.filename.clone(),
+        mime: full.mime.clone(),
+        size_bytes: full.size_bytes,
+        materialized_path: full.materialized_path.clone(),
+        created_at: full.created_at.clone(),
+    };
     sqlx::query("DELETE FROM attachments WHERE id = ? AND session_id = ?")
         .bind(attachment_id)
         .bind(session_id)
         .execute(&mut *tx)
         .await?;
     if let Some(path) = meta.materialized_path.as_deref() {
-        // 仅删除会话内同路径的物化文件；被 Agent 重命名或改了路径的文件不受影响。
-        let file_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM file_artifacts WHERE session_id = ? AND path = ? AND deleted_at IS NULL",
+        // 仅删除仍保持上传原样（版本 1 且 source=upload、正文与附件物化文本一致）的物化文件；
+        // 被 Agent 重命名或原位编辑过的工作区文件不受影响。
+        let expected = text_content_for_workspace(&full.content, &full.mime, &full.filename);
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, content FROM file_artifacts WHERE session_id = ? AND path = ? AND deleted_at IS NULL",
         )
         .bind(session_id)
         .bind(path)
         .fetch_all(&mut *tx)
         .await?;
-        for file_id in file_ids {
-            sqlx::query("DELETE FROM file_artifacts WHERE id = ?")
-                .bind(&file_id)
-                .execute(&mut *tx)
-                .await?;
+        for (file_id, content) in rows {
+            let latest: Option<(i64, String)> = sqlx::query_as(
+                "SELECT version, source FROM file_versions WHERE file_id = ? ORDER BY version DESC LIMIT 1",
+            )
+            .bind(&file_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let untouched = expected.as_deref() == Some(content.as_str())
+                && matches!(latest, Some((1, ref source)) if source == "upload");
+            if untouched {
+                sqlx::query("DELETE FROM file_artifacts WHERE id = ?")
+                    .bind(&file_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
     }
     tx.commit().await?;

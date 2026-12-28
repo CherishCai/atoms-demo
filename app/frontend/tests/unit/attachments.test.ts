@@ -12,6 +12,7 @@ import {
   sanitizeFilename,
   shouldUploadAttachmentsRemote,
   uploadAttachmentRemote,
+  validateAttachmentFile,
 } from '@/lib/attachments';
 import { RemoteError, markBackendDegraded, resetRemoteState } from '@/lib/remoteData';
 import { clearAuthToken, resetAuthTokenCache, saveAuthToken } from '@/lib/authToken';
@@ -79,6 +80,14 @@ describe('attachment local helpers', () => {
     expect(pending.status).toBe('ready');
     expect(pending.file).toBe(file);
     expect(MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
+  });
+
+  it('validates files on selection and retry', () => {
+    expect(validateAttachmentFile(new File(['ok'], 'ok.txt', { type: 'text/plain' }))).toBeNull();
+    expect(validateAttachmentFile(new File([], 'empty.txt'))).toBe('空文件无法上传');
+    const big = new File(['x'], 'big.bin');
+    Object.defineProperty(big, 'size', { value: MAX_ATTACHMENT_BYTES + 1 });
+    expect(validateAttachmentFile(big)).toContain('单个附件不能超过');
   });
 
   it('reports upload failures without leaking raw unknown objects', () => {

@@ -4,7 +4,7 @@
  * - 本地 mock / 离线：只构造并保留附件元数据（无字节、不可下载），随消息写入本地持久化状态。
  */
 import type { AttachmentMeta, PendingAttachment } from './types';
-import { uid } from './format';
+import { formatBytes, uid } from './format';
 import { authHeaders } from './authToken';
 import {
   RemoteError,
@@ -68,6 +68,15 @@ export function sanitizeFilename(raw: string): string {
   const ext = dot > 0 && base.length - dot <= 16 ? base.slice(dot) : '';
   const stemBudget = Math.max(1, 80 - ext.length);
   return `${Array.from(ext ? base.slice(0, dot) : base).slice(0, stemBudget).join('')}${ext}`.replace(/^[.\s]+|[.\s]+$/g, '') || 'file';
+}
+
+/** 选择与重试前的前端轻量校验；返回错误文案或 `null`。 */
+export function validateAttachmentFile(file: File): string | null {
+  if (file.size === 0) return '空文件无法上传';
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    return `单个附件不能超过 ${formatBytes(MAX_ATTACHMENT_BYTES)}`;
+  }
+  return null;
 }
 
 /** 构造本地 mock / 离线模式附件元数据（无字节，仅用于时间线展示与持久化）。 */
