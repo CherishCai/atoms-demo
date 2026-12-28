@@ -119,6 +119,14 @@ export class MockAgUiEncoder {
         this.onTool(out, event.message_id, event.tool);
         break;
       }
+      case 'write_approval_update': {
+        out.push({
+          type: 'CUSTOM',
+          name: AGUI_CUSTOM.writeApprovalUpdate,
+          value: { approval: event.approval },
+        });
+        break;
+      }
       case 'step_update': {
         this.onStep(out, event.step);
         break;
@@ -256,7 +264,11 @@ export class MockAgUiEncoder {
       return;
     }
     out.push({ type: 'CUSTOM', name: AGUI_CUSTOM.toolUpdate, value: { messageId, tool } });
-    if (tool.status !== 'running' && this.openTools.delete(tool.id)) {
+    if (
+      tool.status !== 'running' &&
+      tool.status !== 'awaiting_approval' &&
+      this.openTools.delete(tool.id)
+    ) {
       out.push({ type: 'TOOL_CALL_END', toolCallId: tool.id });
       out.push({
         type: 'TOOL_CALL_RESULT',

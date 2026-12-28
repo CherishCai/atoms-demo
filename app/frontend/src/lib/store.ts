@@ -73,6 +73,9 @@ function normalize(state: WorkspaceState): WorkspaceState {
   );
   const editor = state.editor ?? null;
   const fileVersions = Array.isArray(state.file_versions) ? state.file_versions : [];
+  // Keep pending approvals pending: refreshing/reconnecting may still receive the remote
+  // decision (or a live pending event), so local reload must not settle them into cancelled.
+  const writeApprovals = Array.isArray(state.write_approvals) ? state.write_approvals : [];
   // Runs left "running" by a page reload settle into a stable failed state.
   const runs = (Array.isArray(state.runs) ? state.runs : []).map((r) =>
     r.status === 'running'
@@ -91,6 +94,7 @@ function normalize(state: WorkspaceState): WorkspaceState {
     queued,
     files,
     file_versions: fileVersions,
+    write_approvals: writeApprovals,
     editor,
     runs,
     terminal,

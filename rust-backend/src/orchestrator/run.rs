@@ -36,6 +36,44 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
     if let Err(err) = repo::set_session_status(pool, session_id, "idle").await {
         tracing::warn!("会话状态回收失败（{session_id}）：{err}");
     }
+    // 回收残留的等待中写文件审批，避免会话中断 / 服务重启后永久停在 pending。
+    if let Err(err) = repo::cancel_pending_approvals_for_session(
+        pool,
+        session_id,
+        "运行中断或服务恢复，审批已失效",
+    )
+    .await
+    {
+        tracing::warn!("收束等待中写文件审批失败（{session_id}）：{err}");
+    }
+    if let Ok(messages) = repo::list_messages(pool, session_id).await {
+        let now = repo::now_iso();
+        for message in messages {
+            let Some(serde_json::Value::Array(items)) = message.tools.clone() else {
+                continue;
+            };
+            let mut changed = false;
+            let next: Vec<serde_json::Value> = items
+                .into_iter()
+                .map(|mut tool| {
+                    if tool.get("status").and_then(serde_json::Value::as_str)
+                        == Some("awaiting_approval")
+                    {
+                        tool["status"] = serde_json::json!("error");
+                        tool["output"] = serde_json::json!("审批已取消");
+                        tool["finished_at"] = serde_json::json!(now);
+                        changed = true;
+                    }
+                    tool
+                })
+                .collect();
+            if changed {
+                let _ =
+                    repo::save_message_tools(pool, &message.id, &serde_json::Value::Array(next))
+                        .await;
+            }
+        }
+    }
     match repo::list_files(pool, session_id).await {
         Ok(files) => {
             for file in files.into_iter().filter(|f| f.status == "streaming") {

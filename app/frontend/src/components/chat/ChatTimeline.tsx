@@ -27,6 +27,8 @@ interface ChatTimelineProps {
   onResend?: (content: string) => void;
   /** Opens a tool-call detail tab in the code panel. */
   onOpenTool?: (messageId: string, tool: ToolCall) => void;
+  /** 打开写文件审批详情（ask 模式）。 */
+  onOpenApproval?: (approvalId: string) => void;
   onAnswerQuestion?: (messageId: string, answer: QuestionAnswer) => void;
 }
 
@@ -39,6 +41,7 @@ export const ChatTimeline = memo(function ChatTimeline({
   onOpenTask,
   onResend,
   onOpenTool,
+  onOpenApproval,
   onAnswerQuestion,
 }: ChatTimelineProps) {
   const endRef = useRef<HTMLDivElement>(null);
@@ -270,6 +273,7 @@ export const ChatTimeline = memo(function ChatTimeline({
                 onOpenTask={onOpenTask}
                 onResend={onResend}
                 onOpenTool={onOpenTool}
+                onOpenApproval={onOpenApproval}
                 onAnswerQuestion={onAnswerQuestion}
               />
             </div>

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Clapperboard, Gamepad2, Link2, Presentation, Video } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
@@ -6,6 +6,8 @@ import { AgentOrbit } from '@/components/common/AgentOrbit';
 import { Composer } from '@/components/chat/Composer';
 import { useComingSoon } from '@/components/common/ComingSoon';
 import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
+import { isRemoteDataEnabled } from '@/lib/remoteData';
+import type { WriteApprovalPolicy } from '@/lib/types';
 import { toast } from '@/components/ui/sonner';
 import { HOME_GREETING } from '@/components/common/workspaceIdentity';
 import { composerDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
@@ -17,9 +19,20 @@ const QUICK_PROMPTS = [
 ];
 
 const TOOLS = ['GitHub', 'Notion', 'Slack', 'Figma', 'Linear', 'Drive'];
+const WRITE_POLICY_STORAGE_KEY = 'atoms.writeApprovalPolicy.v1';
+
+function readStoredWritePolicy(): WriteApprovalPolicy {
+  try {
+    return window.localStorage.getItem(WRITE_POLICY_STORAGE_KEY) === 'ask' ? 'ask' : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
 
 export default function HomePage() {
   const [prompt, setPrompt] = useState('');
+  const [writePolicy, setWritePolicy] = useState<WriteApprovalPolicy>(readStoredWritePolicy);
+  const workspaceToolsEnabled = isRemoteDataEnabled();
   const navigate = useNavigate();
   const { openComingSoon } = useComingSoon();
   const state = useWorkspaceState();
@@ -33,7 +46,9 @@ export default function HomePage() {
 
     // Reuse the active project. If the workspace is empty, bootstrap one on the fly.
     const project = activeProject ?? createProject('我的第一个项目', '由首页输入自动创建的项目。');
-    const session = createSession(project.id, clean, 'running');
+    const session = createSession(project.id, clean, 'running', {
+      writePolicy: workspaceToolsEnabled ? writePolicy : undefined,
+    });
     addUserMessage(session.id, clean);
     // Clear the home draft before navigating away so a sent prompt is not restored later.
     writeStoredDraft(composerDraftKey('home'), '');
@@ -42,6 +57,15 @@ export default function HomePage() {
     // The session page picks up `?new=1` and drives the demo run for this message.
     navigate(`/sessions/${session.id}?new=1`);
   };
+
+  const handleChangeWritePolicy = useCallback((next: WriteApprovalPolicy) => {
+    setWritePolicy(next);
+    try {
+      window.localStorage.setItem(WRITE_POLICY_STORAGE_KEY, next);
+    } catch {
+      // localStorage 不可用时仅保留本次页面状态。
+    }
+  }, []);
 
   const handleQuick = (text: string) => {
     setPrompt(text);
@@ -72,6 +96,9 @@ export default function HomePage() {
               onVoice={() => openComingSoon('tools')}
               onSingleAgent={() => openComingSoon('single-agent')}
               draftKey="home"
+              workspaceToolsEnabled={workspaceToolsEnabled}
+              writePolicy={writePolicy}
+              onChangeWritePolicy={handleChangeWritePolicy}
             />
           </div>
 

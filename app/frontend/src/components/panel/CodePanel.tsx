@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { setEditorLeaveGuard } from '@/lib/editorLeaveGuard';
+import { setEditorDraftState, setEditorLeaveGuard } from '@/lib/editorLeaveGuard';
 import { canFormat, formatCode } from '@/lib/formatter';
 import type { FileTreeItem } from '@/lib/fileTree';
 import { FileTree } from '@/components/panel/FileTree';
@@ -44,7 +44,7 @@ function useIsMobileCodePanel(): boolean {
 }
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
 
 interface EditorNavigateEvent extends Event {
   navigationType?: string;
@@ -110,7 +110,6 @@ export function CodePanel({
   const isMobile = useIsMobileCodePanel();
   const overlayActive = fullscreen || isMobile;
   const panelRef = useRef<HTMLDivElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
   const fullscreenRef = useRef(fullscreen);
   fullscreenRef.current = fullscreen;
   const onCloseRef = useRef<() => void>(onClose);
@@ -243,7 +242,6 @@ export function CodePanel({
     if (!active) return '';
     return formatted ? formatCode(active.content, active.language) : active.content;
   }, [active, formatted]);
-  const lines = useMemo(() => (active ? displayContent.split('\n') : []), [active, displayContent]);
 
   const editingActive = editing && !!active && active.id === editingFileId;
   const hasConflict =
@@ -281,9 +279,11 @@ export function CodePanel({
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [hasUnsavedDraft]);
 
-  // 有未保存草稿时拦截站内链接跳转（侧栏 / 页头链接等）、浏览器前进后退与命令式导航守卫。
+  // 有未保存草稿时拦截站内链接跳转（侧栏 / 页头链接等）、浏览器前进后退与命令式导航守卫，
+  // 并登记草稿状态供工作区快照恢复等操作提前确认。
   useEffect(() => {
     if (!hasUnsavedDraft) return;
+    const clearDraftState = setEditorDraftState(true);
     const guard = () => confirmDiscard('当前文件有未保存的修改，确定离开当前页面？');
     const clearGuard = setEditorLeaveGuard(guard);
     const onClick = (event: MouseEvent) => {
@@ -336,6 +336,7 @@ export function CodePanel({
       document.removeEventListener('click', onClick, true);
       clearNavigationGuard?.();
       clearGuard();
+      clearDraftState();
     };
   }, [hasUnsavedDraft]);
 
@@ -452,14 +453,6 @@ export function CodePanel({
     setFormatted(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active?.content]);
-
-  // Follow the write cursor while the agent streams a file.
-  const streamingLen = active?.streaming && !formatted ? displayContent.length : -1;
-  useEffect(() => {
-    if (streamingLen < 0) return;
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [streamingLen]);
 
   const history = useFileHistory({
     active,
@@ -688,7 +681,6 @@ export function CodePanel({
 
               {/* Editor body */}
               <div
-                ref={scrollRef}
                 className="scroll-dark min-h-0 flex-1 overflow-auto"
                 data-testid="code-panel-body"
               >
@@ -724,6 +716,7 @@ export function CodePanel({
                     value={draft}
                     onChange={setDraft}
                     onSave={() => void saveEdit()}
+                    language={active.language}
                     wrap={wrap}
                     readOnly={saving || !canEdit}
                   />
@@ -732,6 +725,7 @@ export function CodePanel({
                     compareVersion={history.compareVersion ?? 0}
                     diffResult={history.diffResult}
                     diffStat={history.diffStat}
+                    language={active.language}
                     wrap={wrap}
                     onExit={history.exitCompare}
                   />
@@ -741,10 +735,8 @@ export function CodePanel({
                   <SourceCodeView
                     active={active}
                     displayContent={displayContent}
-                    lines={lines}
                     wrap={wrap}
                     formatted={formatted}
-                    scrollContainerRef={scrollRef}
                   />
                 )}
               </div>

@@ -33,6 +33,7 @@ export const AGUI_CUSTOM = {
   questionUpdate: 'question_update',
   assignmentUpdate: 'assignment_update',
   toolUpdate: 'tool_update',
+  writeApprovalUpdate: 'write_approval_update',
   thinkingDelta: 'thinking_delta',
   replayComplete: 'replay_complete',
   streamCursor: 'stream_cursor',

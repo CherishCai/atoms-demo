@@ -55,6 +55,7 @@ const QUESTION_STATUS_LABEL: Record<string, string> = {
 
 const TOOL_STATUS_LABEL: Record<string, string> = {
   running: '执行中',
+  awaiting_approval: '待审批',
   done: '完成',
   error: '失败',
 };

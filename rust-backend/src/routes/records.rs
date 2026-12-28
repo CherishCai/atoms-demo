@@ -154,7 +154,7 @@ pub(super) async fn list_file_versions(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<FileVersionMeta>>, AppError> {
-    let _ = repo::get_file(&st.pool, &id).await?;
+    let _ = repo::get_file_any(&st.pool, &id).await?;
     Ok(Json(repo::list_file_versions(&st.pool, &id).await?))
 }
 
@@ -163,7 +163,7 @@ pub(super) async fn get_file_version(
     State(st): State<AppState>,
     Path((id, version)): Path<(String, i64)>,
 ) -> Result<Json<FileVersion>, AppError> {
-    let _ = repo::get_file(&st.pool, &id).await?;
+    let _ = repo::get_file_any(&st.pool, &id).await?;
     if version <= 0 {
         return Err(AppError::BadRequest("version must be positive".into()));
     }

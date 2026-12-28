@@ -11,9 +11,10 @@ import type {
   SessionStatus,
   Task,
   WorkspaceState,
+  WriteApproval,
 } from '../types';
 import { nowIso } from '../format';
-import { applyEngineEvent } from './events';
+import { applyEngineEvent, upsertApproval } from './events';
 import { capFileVersions } from './fileVersions';
 import {
   mergeByUpdatedAt,
@@ -70,6 +71,10 @@ export type Action =
   | { type: 'apply_file_rollback'; file: FileArtifact; version?: FileVersion }
   | { type: 'apply_file_save'; file: FileArtifact; version?: FileVersion }
   | { type: 'hydrate_file_content'; file: FileArtifact }
+  | { type: 'upsert_approval'; approval: WriteApproval }
+  | { type: 'settle_local_approval'; id: string; status: WriteApproval['status']; reason?: string }
+  | { type: 'apply_checkpoint_restore'; sessionId: string; files: FileArtifact[]; removedFileIds?: string[] }
+  | { type: 'hydrate_approvals'; sessionId: string; approvals: WriteApproval[] }
   | { type: 'hydrate_persisted'; state: WorkspaceState }
   | { type: 'open_file'; sessionId: string; fileId: string }
   | { type: 'close_editor' }
@@ -127,6 +132,9 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         files: state.files.filter((f) => !sessionIds.includes(f.session_id)),
         file_versions: (state.file_versions ?? []).filter(
           (v) => !sessionIds.includes(v.session_id),
+        ),
+        write_approvals: (state.write_approvals ?? []).filter(
+          (a) => !sessionIds.includes(a.session_id),
         ),
         steps: state.steps.filter((s) => !sessionIds.includes(s.session_id)),
         queued: state.queued.filter((q) => !sessionIds.includes(q.session_id)),
@@ -251,6 +259,7 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         tasks: keepBySession(state.tasks),
         files: keepBySession(state.files),
         file_versions: keepBySession(state.file_versions ?? []),
+        write_approvals: keepBySession(state.write_approvals ?? []),
         steps: keepBySession(state.steps),
         queued: keepBySession(state.queued),
         runs: keepBySession(state.runs ?? []),
@@ -303,6 +312,7 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         files: [...state.files.filter((f) => f.session_id !== sessionId), ...files],
         // 保留该会话本地缓存的文件版本快照：远端 hydrate_session 只返回消息/任务/文件/步骤/运行记录。
         file_versions: state.file_versions ?? [],
+        write_approvals: state.write_approvals ?? [],
         steps: [...state.steps.filter((s) => s.session_id !== sessionId), ...steps],
         runs: [...(state.runs ?? []).filter((r) => r.session_id !== sessionId), ...runs],
         editor,
@@ -317,6 +327,7 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         tasks: state.tasks.filter((t) => t.session_id !== action.id),
         files: state.files.filter((f) => f.session_id !== action.id),
         file_versions: (state.file_versions ?? []).filter((v) => v.session_id !== action.id),
+        write_approvals: (state.write_approvals ?? []).filter((a) => a.session_id !== action.id),
         steps: state.steps.filter((s) => s.session_id !== action.id),
         queued: state.queued.filter((q) => q.session_id !== action.id),
         runs: (state.runs ?? []).filter((r) => r.session_id !== action.id),
@@ -374,6 +385,79 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         files: upsertFile(state.files, action.file),
         file_versions: nextVersions,
       };
+    }
+    case 'upsert_approval':
+      return {
+        ...state,
+        write_approvals: upsertApproval(state.write_approvals ?? [], action.approval),
+      };
+    case 'settle_local_approval': {
+      const decided_at = nowIso();
+      return {
+        ...state,
+        write_approvals: (state.write_approvals ?? []).map((a) =>
+          a.id === action.id && a.status === 'pending'
+            ? {
+                ...a,
+                status: action.status,
+                reason: action.reason ?? a.reason,
+                decided_at: a.decided_at ?? decided_at,
+                decided_by: a.decided_by || 'system',
+              }
+            : a,
+        ),
+      };
+    }
+    case 'apply_checkpoint_restore': {
+      const restoredById = new Map(action.files.map((f) => [f.id, f]));
+      const removed = new Set(action.removedFileIds ?? []);
+      const currentForSession = state.files.filter((f) => f.session_id === action.sessionId);
+      const merged: FileArtifact[] = [];
+      for (const file of currentForSession) {
+        if (removed.has(file.id)) continue;
+        const restored = restoredById.get(file.id);
+        merged.push(restored ?? file);
+        if (restored) restoredById.delete(file.id);
+      }
+      for (const file of action.files) {
+        if (restoredById.has(file.id) && !merged.some((f) => f.id === file.id)) {
+          merged.push(file);
+        }
+      }
+      const fileIds = new Set(merged.map((f) => f.id));
+      let editor = state.editor;
+      if (editor && editor.session_id === action.sessionId) {
+        const tabs = editor.tabs.filter((id) => fileIds.has(id));
+        if (tabs.length === 0) {
+          editor = null;
+        } else {
+          const active =
+            editor.active_file_id && fileIds.has(editor.active_file_id)
+              ? editor.active_file_id
+              : tabs[0];
+          editor = { ...editor, tabs, active_file_id: active };
+        }
+      }
+      const restoredIds = new Set(action.files.map((f) => f.id));
+      return {
+        ...state,
+        files: [...state.files.filter((f) => f.session_id !== action.sessionId), ...merged],
+        file_versions: (state.file_versions ?? []).filter((v) => !restoredIds.has(v.file_id)),
+        editor,
+      };
+    }
+    case 'hydrate_approvals': {
+      const localForSession = (state.write_approvals ?? []).filter(
+        (a) => a.session_id === action.sessionId,
+      );
+      // Server records are authoritative after refresh/reconnect (including pending -> pending
+      // or pending -> terminal transitions); keep only local pending records not yet listed.
+      const remoteIds = new Set(action.approvals.map((a) => a.id));
+      const localOnly = localForSession.filter((a) => !remoteIds.has(a.id) && a.status === 'pending');
+      const others = (state.write_approvals ?? []).filter(
+        (a) => a.session_id !== action.sessionId,
+      );
+      return { ...state, write_approvals: [...others, ...action.approvals, ...localOnly] };
     }
     case 'hydrate_file_content': {
       const existing = state.files.find((f) => f.id === action.file.id);
@@ -455,6 +539,17 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
           s.session_id === action.sessionId && s.status === 'in_progress'
             ? { ...s, status: 'pending', updated_at: now }
             : s,
+        ),
+        write_approvals: state.write_approvals?.map((a) =>
+          a.session_id === action.sessionId && a.status === 'pending'
+            ? {
+                ...a,
+                status: 'cancelled' as const,
+                reason: a.reason || '运行已中断',
+                decided_at: a.decided_at ?? now,
+                decided_by: a.decided_by || 'system',
+              }
+            : a,
         ),
       };
     }

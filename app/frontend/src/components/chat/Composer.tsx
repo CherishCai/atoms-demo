@@ -7,6 +7,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import type { WriteApprovalPolicy } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import {
   composerDraftKey,
@@ -33,6 +34,11 @@ interface ComposerProps {
   onSingleAgent?: () => void;
   /** Optional persistence key; when set, the draft survives reloads in localStorage. */
   draftKey?: string;
+  /** 远端会话：在输入框操作栏内显示写文件审批策略选择。 */
+  workspaceToolsEnabled?: boolean;
+  writePolicy?: WriteApprovalPolicy;
+  writePolicySaving?: boolean;
+  onChangeWritePolicy?: (policy: WriteApprovalPolicy) => void;
 }
 
 /**
@@ -53,6 +59,10 @@ export function Composer({
   onVoice,
   onSingleAgent,
   draftKey,
+  workspaceToolsEnabled = false,
+  writePolicy = 'auto',
+  writePolicySaving = false,
+  onChangeWritePolicy,
 }: ComposerProps) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const storageKey = draftKey ? composerDraftKey(draftKey) : null;
@@ -115,7 +125,7 @@ export function Composer({
         disabled={disabled}
         placeholder={
           queueMode
-            ? '按 Return 将消息加入队列'
+            ? '按 Return 将消息加入队列 · 本轮协作结束后自动发送'
             : '描述你想完成的任务，例如：帮我设计一个多智能体协作工作台初版…'
         }
         className={cn(
@@ -124,7 +134,7 @@ export function Composer({
         )}
       />
 
-      <div className={cn('flex items-center gap-1.5', compact ? 'px-3 pb-2.5 pt-1' : 'px-3.5 pb-3.5 pt-2')}>
+      <div className={cn('flex flex-wrap items-center gap-1.5', compact ? 'px-3 pb-2.5 pt-1' : 'px-3.5 pb-3.5 pt-2')}>
         <button
           type="button"
           onClick={onAttach}
@@ -134,7 +144,24 @@ export function Composer({
           <Plus className="h-4 w-4" aria-hidden />
         </button>
 
-        <div className="ml-auto flex items-center gap-1.5">
+        <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+          {workspaceToolsEnabled && onChangeWritePolicy && (
+            <label className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line px-2.5 text-[12.5px] font-medium text-ink-muted">
+              <span className="hidden sm:inline">写文件审批</span>
+              <select
+                aria-label="写文件审批策略"
+                value={writePolicy}
+                disabled={writePolicySaving}
+                onChange={(e) =>
+                  onChangeWritePolicy(e.target.value === 'ask' ? 'ask' : 'auto')
+                }
+                className="rounded bg-transparent text-[12.5px] font-semibold text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink/30 disabled:opacity-60"
+              >
+                <option value="auto">自动应用</option>
+                <option value="ask">写前审批</option>
+              </select>
+            </label>
+          )}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button

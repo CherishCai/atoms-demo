@@ -231,6 +231,35 @@
 
 - **元数据模式（懒加载）**：前端远端会话水合使用 `GET /api/sessions/{id}/files?meta=1` 仅拉取文件元数据（不读取正文），打开文件或导出前再调用 `GET /api/files/{id}` 获取完整正文。
 - **版本记录**：文件创建（`source=api`）、模型生成完成（`model`）、`write_file` / `edit_file` 工具更新或创建（`tool`）、代码面板手动编辑保存（`user`）、中断回收（`recovery`）与回滚（`rollback`）时自动追加版本快照；流式增量（`streaming`）不逐块记录。回滚为非破坏性：恢复目标版本正文并追加新版本，历史版本保留。Diff 由前端基于两个版本正文计算（不提供独立 diff 接口）。删除文件/会话/项目时版本记录级联清理；旧库升级迁移 `0009_file_versions.sql` 会为既有非空文件补一条 `initial` 快照。
+- **快照恢复版本**：恢复 checkpoint 也会追加 `source=restore` 的文件版本（记录 restore 来源与快照 id）；快照之后新增的文件被软删除时追加一条 `restore` 版本后写入 `deleted_at`，不物理删除文件行与历史版本（`GET /api/files/{id}/versions` 仍可查询）。
+
+### 工作区快照 Checkpoints（会话级）
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/checkpoints` | 快照列表（最新在前，`WorkspaceCheckpoint[]`：`id/session_id/kind/reason/file_count/total_bytes/created_at`；`kind=manual` 手动 / `auto` 自动） |
+| POST | `/api/sessions/{id}/checkpoints` | 创建手动快照，请求体可选 `{"reason":"..."}`（空 / 缺省为「手动快照」）→ 201 `WorkspaceCheckpoint` |
+| GET | `/api/sessions/{id}/checkpoints/{cid}` | 快照详情与文件清单（`CheckpointDetail`：元数据 + `files[]` 含 `path/name/language/summary/size_bytes/content/agent_id/task_id/status/created_at`；不存在或不属于该会话返回 404） |
+| POST | `/api/sessions/{id}/checkpoints/{cid}/restore` | 恢复整个工作区，请求体可选 `{"prune_extra": true}`（默认 `true`）；会话有活动运行或文件正在生成返回 409；不存在 / 跨会话返回 404 |
+| DELETE | `/api/sessions/{id}/checkpoints/{cid}` | 删除快照（文件明细级联删除，不影响当前工作区）→ 204 |
+
+**恢复语义**：快照内文件缺失则新建（新 `fil_*` 并追加 `restore` 版本），内容或元信息变化则更新并追加 `restore` 版本，完全一致则保持 `unchanged`；`prune_extra=true`（默认）时快照之后新增的文件被软删除（写入 `deleted_at` 并从文件列表隐藏，版本历史保留），`false` 时保留。响应 `RestoreCheckpointResponse` 返回 `checkpoint`、`restored`（恢复后的快照内文件完整对象）、分类路径 `created/updated/unchanged/deleted`、`affected[{path,action,file_id}]` 与 `prune_extra`。
+
+**自动快照与上限**：每轮协作 `execute_run` 开始前自动创建 `kind=auto`、`reason="协作开始前自动快照"` 的快照；每个会话最多保留最近 20 个自动快照（超出淘汰最旧自动），快照总数最多 50 个（超出按最旧优先淘汰）。创建 / 恢复 / 删除均受 `/api` 统一鉴权、限流与状态隔离约束。
+
+### Agent 写文件前审批（会话级策略）
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/sessions/{id}/write-policy` | 读取会话写文件审批策略 → `{"session_id","policy":"auto"\|"ask"}`；未配置默认 `auto` |
+| PUT | `/api/sessions/{id}/write-policy` | 更新策略 `{"policy":"auto"\|"ask"}`；非法值 400；其它会话保持独立 |
+| GET | `/api/sessions/{id}/approvals?status=` | 会话审批记录（最新在前，可按 `status=pending\|approved\|rejected\|expired\|cancelled` 过滤；用于审计与刷新恢复） |
+| GET | `/api/approvals/{id}` | 单条审批记录 |
+| POST | `/api/approvals/{id}` | 提交决定 `{"decision":"approve"\|"reject","reason"?}`（也接受 `approved`/`rejected`）→ 返回更新后的 `WriteApproval`；记录非 `pending`、重复提交或等待已失效返回 409；非法 decision 400；不存在 404 |
+
+- **策略语义**：`auto`（默认，保持历史行为）写文件直接应用；`ask` 下模型通过 `write_file` / `edit_file` 写文件前，编排器校验入参并计算新内容，生成 old/new 统一 diff（`--- a/path` / `+++ b/path` + hunk），先落库 `status=pending` 的审批记录（`message_id` / `tool_id` / `tool_name` / `agent_id` / `path` / `change_type=create|update` / `old_content` / `new_content` / `diff` / `requested_at`），把工具卡片状态置为 `awaiting_approval` 并携带 `approval_id`，广播 `write_approval_update` 后挂起工具执行；覆盖首轮角色工具循环、修复复检轮、多轮追问主控与 `dispatch_agent` 分派子 Agent 的全部写文件调用。
+- **决定与收束**：批准后真正落库并追加 `tool` 版本，继续 Agent 循环；拒绝不写文件，返回 `ok=false` 与拒绝原因给模型继续；等待超过 `WRITE_APPROVAL_TIMEOUT_MS`（默认 300000）自动置 `expired` 并跳过写入；会话中断 / 服务关闭 / 启动恢复会把挂起审批收束为 `cancelled` 并清理进程内等待注册表（`approvals::pending_count()==0`）。每次状态变化广播 `write_approval_update`（`approval` 为完整记录），断线重连重放事件不会重复执行写操作。审批记录记录 `decided_by`（用户提交为 `user`，超时 / 取消 / 恢复清理为 `system`）与 `decided_at` 供审计。
+- **限制**：ask 拦截工具写文件路径；模型未调用工具时由 `ensure_planned_deliverables` 触发的单文件生成回退（`stream_file`）在 ask 模式下会被跳过并发出 warning，不绕过审批落库；演示编排内置文件生成不经过审批。软删除文件对单文件读取 / 保存 / 回滚返回 404，历史版本接口仍保留查询。
 
 ### 过程步骤 Steps
 
@@ -581,7 +610,7 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 切换真实后端时：
 
 1. 前端 `src/lib/remoteData.ts` 已封装下表全部 REST 读写，远端模式下 `WorkspaceProvider` 启动即探测 `GET /api/health` 并拉取 `GET /api/projects`、`GET /api/sessions` 写入本地状态；
-2. `runAgUiSession` 在远端模式下发送 `POST {endpoint}/sessions/{id}/stream`，`AgUiDecoder` 把事件交给同一个 `applyEngineEvent`（含 `question_update`、`assignment_update`、`tool_update`）；重连 `GET /api/ag-ui/sessions/{id}/stream` 支持 `after` 游标与从前重放时的正文前缀去重，`RUN_FINISHED` 结算未完成流式消息；
+2. `runAgUiSession` 在远端模式下发送 `POST {endpoint}/sessions/{id}/stream`，`AgUiDecoder` 把事件交给同一个 `applyEngineEvent`（含 `question_update`、`assignment_update`、`tool_update`、`write_approval_update`）；重连 `GET /api/ag-ui/sessions/{id}/stream` 支持 `after` 游标与从前重放时的正文前缀去重，`RUN_FINISHED` 结算未完成流式消息；
 3. 进入会话（或刷新）时通过 `GET /api/sessions/{id}/files?meta=1` 拉取文件元数据，并通过 `GET /api/sessions/{id}/{messages,tasks,steps,runs}` 恢复完整历史（`?new=1` 待发起协作的新会话跳过，避免覆盖待发送的用户消息）；打开文件或导出前再按需调用 `GET /api/files/{id}` 加载完整正文；
 4. 提问卡片会等待用户作答（前端提交到 `POST /api/messages/{id}/answer`：单问题卡片提交 `{option_id}` / `{custom_text}` / `{skip}`，多问题卡片提交 `{answers}` 透传每题 `selected_option_ids` 与可选 `custom_text`；超时 / 跳过按默认选项继续），用户选择反映到后续规划与修复复检决策中；队列消息由前端在本轮结束后逐条发起新的 run 请求。会话已有用户消息时，新的流式请求进入多轮追问，由主控结合历史对话与已产出文件直接回复（真实模型模式可按需 `dispatch_agent` 分派子 Agent，产生任务 / 指派卡片 / 嵌套消息，主控汇总消息在最后创建）。
 5. 远端模式下新建项目 / 会话会带上本地生成的 `id` 调用 `POST /api/projects`、`POST /api/sessions`，后端沿用该 id，保证前后端记录一致；`user` 消息与 `running` 状态由流式端点统一落库，前端不重复 `POST /messages` 或提前 `PATCH status`（避免与流式端点的 `409` 校验冲突）。

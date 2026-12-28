@@ -15,6 +15,7 @@ export const MessageOutput = memo(function MessageOutput({
   tools,
   hideWaiting,
   onOpenTool,
+  onOpenApproval,
 }: {
   message: Message;
   segments: MessageSegment[];
@@ -22,6 +23,7 @@ export const MessageOutput = memo(function MessageOutput({
   tools: ToolCall[];
   hideWaiting?: boolean;
   onOpenTool?: (messageId: string, tool: ToolCall) => void;
+  onOpenApproval?: (approvalId: string) => void;
 }) {
   const [showAllProcess, setShowAllProcess] = useState(false);
   const lastSegment = segments[segments.length - 1];
@@ -32,7 +34,9 @@ export const MessageOutput = memo(function MessageOutput({
     !hasFinalSegment &&
     lastSegment &&
     ((streaming && lastSegment.type !== 'message') ||
-      (lastSegment.type === 'tool' && lastSegment.tool?.status === 'running'))
+      (lastSegment.type === 'tool' &&
+        (lastSegment.tool?.status === 'running' ||
+          lastSegment.tool?.status === 'awaiting_approval')))
       ? lastSegment
       : null;
   const processSegments =
@@ -54,7 +58,9 @@ export const MessageOutput = memo(function MessageOutput({
   }
   const visibleProcess = processSegments.slice(0, visibleProcessCount);
   const hiddenProcess = processSegments.slice(visibleProcessCount);
-  const runningTool = tools.some((t) => t.status === 'running');
+  const runningTool = tools.some(
+    (t) => t.status === 'running' || t.status === 'awaiting_approval',
+  );
   const hasVisibleSegment = segments.some(
     (s) => (s.type !== 'tool' && !!s.content?.trim()) || (s.type === 'tool' && !!s.tool),
   );
@@ -76,6 +82,7 @@ export const MessageOutput = memo(function MessageOutput({
           tools={toolListOf(segment.tool)}
           messageId={message.id}
           onOpenTool={onOpenTool}
+          onOpenApproval={onOpenApproval}
         />
       );
     }

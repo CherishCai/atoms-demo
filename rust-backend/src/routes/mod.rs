@@ -5,6 +5,7 @@ mod projects;
 mod records;
 mod runtime;
 mod settings;
+mod workspace;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -32,6 +33,11 @@ use self::runtime::{
     health, health_live, list_runs, run_session_artifact, runtime_config, terminal_command,
 };
 use self::settings::{list_agent_prompts, reset_agent_prompt, update_agent_prompt};
+use self::workspace::{
+    create_checkpoint, decide_write_approval, delete_checkpoint, get_checkpoint,
+    get_write_approval, get_write_policy, list_checkpoints, list_write_approvals,
+    restore_checkpoint, update_write_policy,
+};
 
 /// `/api` 下的全部路由。
 pub fn api_router() -> Router<AppState> {
@@ -114,6 +120,30 @@ pub fn api_router() -> Router<AppState> {
         .route("/files/{id}/versions", get(list_file_versions))
         .route("/files/{id}/versions/{version}", get(get_file_version))
         .route("/files/{id}/rollback", post(rollback_file))
+        // Session workspace checkpoints: list / create manual / detail / restore / delete
+        .route(
+            "/sessions/{id}/checkpoints",
+            get(list_checkpoints).post(create_checkpoint),
+        )
+        .route(
+            "/sessions/{id}/checkpoints/{cid}",
+            get(get_checkpoint).delete(delete_checkpoint),
+        )
+        .route(
+            "/sessions/{id}/checkpoints/{cid}/restore",
+            post(restore_checkpoint),
+        )
+        // Session write-approval policy: auto (default) | ask
+        .route(
+            "/sessions/{id}/write-policy",
+            get(get_write_policy).put(update_write_policy),
+        )
+        // Write approvals: audit list / single record / submit decision
+        .route("/sessions/{id}/approvals", get(list_write_approvals))
+        .route(
+            "/approvals/{id}",
+            get(get_write_approval).post(decide_write_approval),
+        )
         // Process steps
         .route("/sessions/{id}/steps", get(list_steps))
         .route("/steps/{id}", axum::routing::delete(delete_step))

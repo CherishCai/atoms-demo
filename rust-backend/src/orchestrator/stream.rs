@@ -867,45 +867,81 @@ impl RunContext {
                         }
                         }
                     } else if declared {
-                        let mut cancel = self.cancel.clone();
-                        tokio::select! {
-                            res = agent_tools::execute(
-                                &self.pool,
-                                &self.config,
-                                self.runtime,
-                                &self.session_id,
-                                agent_id,
-                                task_id,
-                                &name,
-                                &args,
-                            ) => res,
-                            _ = wait_cancel(&mut cancel) => {
-                                if has_card {
-                                    tool["status"] = serde_json::json!("error");
-                                    tool["output"] = serde_json::json!("已取消");
-                                    tool["finished_at"] = serde_json::json!(now_iso());
-                                    if let Some(last) = tools_list.last_mut() {
-                                        *last = tool.clone();
-                                    }
-                                    let active = self
-                                        .ensure_active_message(&mut active_msg, msg, kind)
-                                        .await?;
-                                    let _ = repo::save_message_tools(
-                                        &self.pool,
-                                        &active.id,
-                                        &serde_json::Value::Array(tools_list.clone()),
-                                    )
-                                    .await;
-                                    self.record_tool_segment(&active.id, &tool).await;
-                                    self.emit(EngineEvent::ToolUpdate {
-                                        message_id: active.id.clone(),
-                                        tool,
-                                    })
-                                    .await;
+                        let policy =
+                            match repo::get_write_policy(&self.pool, &self.session_id).await {
+                                Ok(policy) => policy,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "读取会话 {} 写文件审批策略失败，按 auto 处理：{err}",
+                                        self.session_id
+                                    );
+                                    repo::DEFAULT_WRITE_POLICY.to_string()
                                 }
-                                self.flush_active_progress(&active_msg, &acc, &mut trackers)
-                                    .await;
-                                return Ok(acc);
+                            };
+                        if policy == "ask" && agent_tools::is_write_tool(&name) {
+                            match self
+                                .execute_write_tool_with_approval(
+                                    agent_id,
+                                    task_id,
+                                    &name,
+                                    &args,
+                                    &mut tool,
+                                    has_card,
+                                    &mut active_msg,
+                                    msg,
+                                    kind,
+                                    &mut tools_list,
+                                )
+                                .await
+                            {
+                                Some(res) => res,
+                                None => {
+                                    self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                        .await;
+                                    return Ok(acc);
+                                }
+                            }
+                        } else {
+                            let mut cancel = self.cancel.clone();
+                            tokio::select! {
+                                res = agent_tools::execute(
+                                    &self.pool,
+                                    &self.config,
+                                    self.runtime,
+                                    &self.session_id,
+                                    agent_id,
+                                    task_id,
+                                    &name,
+                                    &args,
+                                ) => res,
+                                _ = wait_cancel(&mut cancel) => {
+                                    if has_card {
+                                        tool["status"] = serde_json::json!("error");
+                                        tool["output"] = serde_json::json!("已取消");
+                                        tool["finished_at"] = serde_json::json!(now_iso());
+                                        if let Some(last) = tools_list.last_mut() {
+                                            *last = tool.clone();
+                                        }
+                                        let active = self
+                                            .ensure_active_message(&mut active_msg, msg, kind)
+                                            .await?;
+                                        let _ = repo::save_message_tools(
+                                            &self.pool,
+                                            &active.id,
+                                            &serde_json::Value::Array(tools_list.clone()),
+                                        )
+                                        .await;
+                                        self.record_tool_segment(&active.id, &tool).await;
+                                        self.emit(EngineEvent::ToolUpdate {
+                                            message_id: active.id.clone(),
+                                            tool,
+                                        })
+                                        .await;
+                                    }
+                                    self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                        .await;
+                                    return Ok(acc);
+                                }
                             }
                         }
                     } else {

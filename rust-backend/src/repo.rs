@@ -30,6 +30,8 @@ pub fn byte_len(text: &str) -> i64 {
 }
 
 mod agent_prompts;
+mod approvals;
+mod checkpoints;
 mod files;
 mod messages;
 mod projects;
@@ -39,6 +41,8 @@ mod steps;
 mod tasks;
 
 pub use agent_prompts::*;
+pub use approvals::*;
+pub use checkpoints::*;
 pub use files::*;
 pub use messages::*;
 pub use projects::*;

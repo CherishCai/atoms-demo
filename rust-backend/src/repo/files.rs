@@ -15,7 +15,7 @@ pub async fn list_files(
 ) -> Result<Vec<FileArtifact>, AppError> {
     let rows = sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
-         FROM file_artifacts WHERE session_id = ? ORDER BY created_at ASC",
+         FROM file_artifacts WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at ASC",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -32,7 +32,7 @@ pub async fn list_files_meta(
 ) -> Result<Vec<FileArtifact>, AppError> {
     let rows = sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, '' AS content, status, created_at \
-         FROM file_artifacts WHERE session_id = ? ORDER BY created_at ASC",
+         FROM file_artifacts WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at ASC",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -43,6 +43,18 @@ pub async fn list_files_meta(
 pub async fn get_file(pool: &SqlitePool, id: &str) -> Result<FileArtifact, AppError> {
     sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
+         FROM file_artifacts WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("file {id} not found")))
+}
+
+/// 读取文件（包含快照恢复时被软删除的文件）：仅用于保留历史版本查询。
+pub async fn get_file_any(pool: &SqlitePool, id: &str) -> Result<FileArtifact, AppError> {
+    sqlx::query_as::<_, FileArtifact>(
+        "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
          FROM file_artifacts WHERE id = ?",
     )
     .bind(id)
@@ -51,7 +63,7 @@ pub async fn get_file(pool: &SqlitePool, id: &str) -> Result<FileArtifact, AppEr
     .ok_or_else(|| AppError::NotFound(format!("file {id} not found")))
 }
 
-async fn insert_file_on(
+pub(crate) async fn insert_file_on(
     conn: &mut sqlx::SqliteConnection,
     file: &FileArtifact,
 ) -> Result<(), AppError> {
@@ -81,7 +93,7 @@ pub async fn insert_file(pool: &SqlitePool, file: &FileArtifact) -> Result<(), A
     insert_file_on(&mut conn, file).await
 }
 
-async fn update_file_content_on(
+pub(crate) async fn update_file_content_on(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
     content: &str,
@@ -171,7 +183,7 @@ pub async fn delete_file(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
 /// 每个文件保留的最大历史版本数；超出后删除更早的版本快照，避免版本表无限增长。
 pub const MAX_FILE_VERSIONS_PER_FILE: i64 = 50;
 
-async fn append_file_version_on(
+pub(crate) async fn append_file_version_on(
     conn: &mut sqlx::SqliteConnection,
     file_id: &str,
     session_id: &str,
@@ -354,7 +366,7 @@ pub async fn update_file_content_by_user(
     let mut tx = pool.begin().await?;
     let file = sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
-         FROM file_artifacts WHERE id = ?",
+         FROM file_artifacts WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(file_id)
     .fetch_optional(&mut *tx)
@@ -417,7 +429,7 @@ pub async fn rollback_file_version(
     let mut tx = pool.begin().await?;
     let file = sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
-         FROM file_artifacts WHERE id = ?",
+         FROM file_artifacts WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(file_id)
     .fetch_optional(&mut *tx)

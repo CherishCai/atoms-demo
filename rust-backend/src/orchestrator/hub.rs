@@ -67,6 +67,7 @@ pub(super) fn event_approx_bytes(event: &EngineEvent) -> usize {
             assignment,
         } => str_bytes(message_id) + json_bytes(assignment),
         EngineEvent::ToolUpdate { message_id, tool } => str_bytes(message_id) + json_bytes(tool),
+        EngineEvent::WriteApprovalUpdate { approval } => serialized_bytes(approval),
         EngineEvent::StepUpdate { step } => serialized_bytes(step),
         EngineEvent::TaskUpdate { task } => serialized_bytes(task),
         EngineEvent::FileCreated { file } => serialized_bytes(file),

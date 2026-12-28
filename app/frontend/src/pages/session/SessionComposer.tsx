@@ -1,5 +1,5 @@
 import { Play } from 'lucide-react';
-import type { QueuedMessage } from '@/lib/types';
+import type { QueuedMessage, WriteApprovalPolicy } from '@/lib/types';
 import { Composer } from '@/components/chat/Composer';
 import { QueueBar } from '@/components/chat/QueueBar';
 import { aguiSource } from '@/lib/aguiClient';
@@ -25,6 +25,11 @@ interface SessionComposerProps {
   remoteFallback: string | null;
   remoteFallbackTitle?: string | null;
   activeRunMode: 'remote' | 'mock' | null;
+  /** 远端模式：在输入框下方显示写文件审批策略选择。 */
+  workspaceToolsEnabled?: boolean;
+  writePolicy: WriteApprovalPolicy;
+  writePolicySaving?: boolean;
+  onChangeWritePolicy: (policy: WriteApprovalPolicy) => void;
 }
 
 /** Bottom composer area: queue bar, interrupted-run banner, composer and shortcut hint. */
@@ -48,6 +53,10 @@ export function SessionComposer({
   remoteFallback,
   remoteFallbackTitle,
   activeRunMode,
+  workspaceToolsEnabled = false,
+  writePolicy,
+  writePolicySaving = false,
+  onChangeWritePolicy,
 }: SessionComposerProps) {
   // 按实际数据源展示文案（mock 回退后不误显示为远端后端）。
   const runMode = activeRunMode ?? aguiSource();
@@ -84,21 +93,23 @@ export function SessionComposer({
           onAttach={onAttach}
           onVoice={onVoice}
           onSingleAgent={onSingleAgent}
+          workspaceToolsEnabled={workspaceToolsEnabled}
+          writePolicy={writePolicy}
+          writePolicySaving={writePolicySaving}
+          onChangeWritePolicy={onChangeWritePolicy}
         />
         <p className="mt-2 text-center text-[11.5px] text-ink-muted">
-          {running
-            ? '按 Return 将消息加入队列 · 本轮协作结束后自动发送'
-            : `Enter 发送 · Shift + Enter 换行 · ${
-                remoteFallback
-                  ? remoteFallbackTitle === AUTH_REQUIRED_TITLE
-                    ? `${AUTH_REQUIRED_TITLE}：请在「连接设置」中保存访问令牌`
-                    : `${remoteFallbackTitle ?? '后端不可用'}，回复由本地演示脚本生成（演示结果）`
-                  : activeRunMode === 'mock'
-                    ? '回复由内置演示脚本生成（演示结果）'
-                    : runMode === 'remote'
-                      ? '回复由已连接后端生成'
-                      : '回复由内置演示脚本生成'
-              }`}
+          {`${running ? '' : 'Enter 发送 · Shift + Enter 换行 · '}${
+            remoteFallback
+              ? remoteFallbackTitle === AUTH_REQUIRED_TITLE
+                ? `${AUTH_REQUIRED_TITLE}：请在「连接设置」中保存访问令牌`
+                : `${remoteFallbackTitle ?? '后端不可用'}，回复由本地演示脚本生成（演示结果）`
+              : activeRunMode === 'mock'
+                ? '回复由内置演示脚本生成（演示结果）'
+                : runMode === 'remote'
+                  ? '回复由已连接后端生成'
+                  : '回复由内置演示脚本生成'
+          }`}
         </p>
       </div>
     </div>

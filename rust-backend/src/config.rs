@@ -151,6 +151,9 @@ pub struct Config {
     /// 全局同时运行中的沙箱后台任务（运行 / 终端 / 预览构建）上限
     /// （`MAX_CONCURRENT_SANDBOX_TASKS`，默认 0 表示不限制）。超过上限返回 HTTP 429。
     pub max_concurrent_sandbox_tasks: usize,
+    /// Agent 写文件前审批（ask 模式）等待用户决定的最长时间（毫秒，`WRITE_APPROVAL_TIMEOUT_MS`，默认 300000）。
+    /// 超时后自动将审批标记为 expired、跳过本次写入并把失败结果回传模型继续。
+    pub write_approval_timeout_ms: u64,
 }
 
 impl Config {
@@ -279,6 +282,9 @@ impl Config {
             max_concurrent_sandbox_tasks: lookup("MAX_CONCURRENT_SANDBOX_TASKS")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
+            write_approval_timeout_ms: lookup("WRITE_APPROVAL_TIMEOUT_MS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(300_000),
         }
     }
 }

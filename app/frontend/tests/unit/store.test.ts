@@ -58,6 +58,38 @@ describe('store', () => {
     expect(loadState().sessions[0].id).toBe('ses_demo');
   });
 
+  it('keeps pending write approvals pending across page reload for remote reconciliation', () => {
+    const ts = '2026-01-01T00:00:00.000Z';
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(
+        rawState({
+          write_approvals: [
+            {
+              id: 'appr_pending',
+              session_id: 'ses_1',
+              message_id: null,
+              tool_id: 'tool_1',
+              tool_name: 'write_file',
+              agent_id: 'lead',
+              path: 'scripts/a.py',
+              change_type: 'create',
+              old_content: '',
+              new_content: 'print(1)\n',
+              diff: '',
+              status: 'pending',
+              reason: '',
+              requested_at: ts,
+              decided_at: null,
+              decided_by: '',
+            },
+          ],
+        }),
+      ),
+    );
+    expect(loadState().write_approvals?.[0]?.status).toBe('pending');
+  });
+
   it('normalizes interrupted runs, streaming messages, cards and terminal lines', () => {
     const ts = new Date().toISOString();
     const state = rawState({

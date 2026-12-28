@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   CircleAlert,
+  Clock,
   FilePen,
   FileText,
   FileCog,
@@ -33,10 +34,12 @@ interface ToolCallListProps {
   visibleCount?: number;
   /** Opens the tool call detail in the code panel. */
   onOpenTool?: (messageId: string, tool: ToolCall) => void;
+  /** 打开写文件审批详情（ask 模式）。 */
+  onOpenApproval?: (approvalId: string) => void;
 }
 
 /** Nested tool-invocation tree under an agent message; each card expands to show 入参 / 结果. */
-export const ToolCallList = memo(function ToolCallList({ tools, messageId, visibleCount = 3, onOpenTool }: ToolCallListProps) {
+export const ToolCallList = memo(function ToolCallList({ tools, messageId, visibleCount = 3, onOpenTool, onOpenApproval }: ToolCallListProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [showAll, setShowAll] = useState(false);
   if (tools.length === 0) return null;
@@ -53,6 +56,7 @@ export const ToolCallList = memo(function ToolCallList({ tools, messageId, visib
           const Icon = iconFor(tool.name);
           const open = !!expanded[tool.id];
           const running = tool.status === 'running';
+          const awaiting = tool.status === 'awaiting_approval';
           const failed = tool.status === 'error';
           const isLast = i === shown.length - 1 && hidden === 0;
           return (
@@ -68,12 +72,15 @@ export const ToolCallList = memo(function ToolCallList({ tools, messageId, visib
                 className={cn(
                   'absolute left-0 top-[9px] flex h-3.5 w-3.5 items-center justify-center rounded-full border',
                   running && 'border-run/50 bg-run/10',
+                  awaiting && 'border-run/50 bg-run/10',
                   failed && 'border-destructive/40 bg-destructive/10',
-                  !running && !failed && 'border-ok/40 bg-ok/10',
+                  !running && !awaiting && !failed && 'border-ok/40 bg-ok/10',
                 )}
               >
                 {running ? (
                   <Loader2 className="h-2.5 w-2.5 animate-spin text-run" />
+                ) : awaiting ? (
+                  <Clock className="h-2.5 w-2.5 text-run" />
                 ) : failed ? (
                   <CircleAlert className="h-2.5 w-2.5 text-destructive" />
                 ) : (
@@ -99,14 +106,32 @@ export const ToolCallList = memo(function ToolCallList({ tools, messageId, visib
                   <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink">
                     {tool.action} <span className="text-ink-muted">{tool.target}</span>
                   </span>
-                  <span className="shrink-0 text-[11px] text-ink-muted">
-                    {running ? '执行中' : failed ? '失败' : '完成'}
+                  <span
+                    className={cn(
+                      'shrink-0 text-[11px]',
+                      awaiting ? 'font-semibold text-run' : 'text-ink-muted',
+                    )}
+                  >
+                    {running ? '执行中' : awaiting ? '待审批' : failed ? '失败' : '完成'}
                   </span>
                   <ChevronDown
                     className={cn('h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform', open && 'rotate-180')}
                     aria-hidden
                   />
                 </button>
+                {tool.approval_id && onOpenApproval && (
+                  <div className="border-t border-line px-2.5 py-1.5">
+                    <button
+                      type="button"
+                      onClick={() => tool.approval_id && onOpenApproval(tool.approval_id)}
+                      data-testid={`open-approval-${tool.approval_id}`}
+                      className="inline-flex items-center gap-1 rounded-md border border-run/30 bg-run/10 px-2 py-0.5 text-[11px] font-semibold text-run transition-colors hover:bg-run/20"
+                    >
+                      <Clock className="h-3 w-3" aria-hidden />
+                      {awaiting ? '查看审批详情' : '查看审批记录'}
+                    </button>
+                  </div>
+                )}
                 {open && (
                   <div className="space-y-2 border-t border-line px-2.5 py-2 text-[11.5px]">
                     <div>

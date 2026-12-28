@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
+import { EditorView } from '@codemirror/view';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CodePanel, type CodeTab } from '@/components/panel/CodePanel';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
@@ -26,6 +27,29 @@ const tabs: CodeTab[] = [
 afterEach(() => {
   vi.restoreAllMocks();
 });
+
+/** Returns the CodeMirror view backing a rendered editor or source view element. */
+function viewForElement(element: HTMLElement): EditorView {
+  const content = element.classList.contains('cm-content')
+    ? element
+    : element.querySelector<HTMLElement>('.cm-content');
+  const view = EditorView.findFromDOM(content ?? element);
+  if (!view) throw new Error('CodeMirror view not found');
+  return view;
+}
+
+function editorText(element: HTMLElement): string {
+  return viewForElement(element).state.doc.toString();
+}
+
+/** Replaces the full document through a CodeMirror transaction (equivalent to typing). */
+function setEditorText(element: HTMLElement, value: string) {
+  const view = viewForElement(element);
+  act(() => {
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } });
+  });
+}
+
 
 function setup(overrides: Partial<React.ComponentProps<typeof CodePanel>> = {}) {
   const props = {
@@ -245,10 +269,10 @@ describe('CodePanel', () => {
     expect(formatButton).toHaveAttribute('aria-pressed', 'true');
     const body = screen.getByTestId('code-panel-body');
     expect(body).toHaveTextContent('"name": "x"');
-    expect(body.querySelectorAll('[data-line-number]')).toHaveLength(7);
+    expect(viewForElement(body).state.doc.lines).toBe(7);
     // Toggle back returns to the raw one-line content.
     fireEvent.click(formatButton);
-    expect(body.querySelectorAll('[data-line-number]')).toHaveLength(1);
+    expect(viewForElement(body).state.doc.lines).toBe(1);
 
     const wrapButton = screen.getByRole('button', { name: '自动换行' });
     expect(wrapButton).toHaveAttribute('aria-pressed', 'false');
@@ -346,11 +370,11 @@ describe('CodePanel editing', () => {
     expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
     const editor = screen.getByLabelText('编辑文件内容');
-    expect(editor).toHaveValue(tabs[0].content);
+    expect(editorText(editor)).toBe(tabs[0].content);
     expect(screen.getByRole('button', { name: '保存文件内容' })).toBeDisabled();
 
     const updated = '# 调研报告\n\n## 背景\n已手动更新';
-    fireEvent.change(editor, { target: { value: updated } });
+    setEditorText(editor, updated);
     expect(screen.getByTestId('code-editor-dirty')).toHaveTextContent('未保存');
     expect(screen.getByRole('button', { name: '运行当前文件' })).toBeDisabled();
     const save = screen.getByRole('button', { name: '保存文件内容' });
@@ -369,7 +393,7 @@ describe('CodePanel editing', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
     const editor = screen.getByLabelText('编辑文件内容');
-    fireEvent.change(editor, { target: { value: 'changed' } });
+    setEditorText(editor, 'changed');
     fireEvent.keyDown(editor, { key: 's', metaKey: true });
     await waitFor(() => expect(onSaveContent).toHaveBeenCalledWith('fil_1', 'changed'));
     await waitFor(() =>
@@ -378,7 +402,7 @@ describe('CodePanel editing', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
     const secondEditor = screen.getByLabelText('编辑文件内容');
-    fireEvent.change(secondEditor, { target: { value: 'discarded' } });
+    setEditorText(secondEditor, 'discarded');
     fireEvent.click(screen.getByRole('button', { name: '取消编辑' }));
     expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
     expect(screen.getByTestId('code-panel-body')).toHaveTextContent('# 调研报告');
@@ -389,10 +413,10 @@ describe('CodePanel editing', () => {
     const onSaveContent = vi.fn().mockRejectedValue(new Error('保存失败：磁盘只读'));
     setup({ onSaveContent });
     fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
-    fireEvent.change(screen.getByLabelText('编辑文件内容'), { target: { value: 'v2' } });
+    setEditorText(screen.getByLabelText('编辑文件内容'), 'v2');
     fireEvent.click(screen.getByRole('button', { name: '保存文件内容' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('保存失败：磁盘只读');
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('v2');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('v2');
   });
 
   it('hides the edit button for streaming files or when no save callback is provided', () => {
@@ -459,9 +483,10 @@ describe('CodePanel async save guards', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
     const editor = screen.getByLabelText('编辑文件内容');
-    fireEvent.change(editor, { target: { value: 'changed while saving' } });
+    setEditorText(editor, 'changed while saving');
     fireEvent.click(screen.getByRole('button', { name: '保存文件内容' }));
-    expect(editor).toHaveAttribute('readonly');
+    expect(editor).toHaveAttribute('contenteditable', 'false');
+    expect(editor).toHaveAttribute('aria-readonly', 'true');
     expect(screen.getByRole('button', { name: '取消编辑' })).toBeDisabled();
 
     // 保存请求尚未返回时切到另一个文件，随后完成保存：不得把新文件重置/写坏。
@@ -487,7 +512,7 @@ const fileTreeFiles = [
 function enterEditAndChange(value: string) {
   fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
   const editor = screen.getByLabelText('编辑文件内容');
-  fireEvent.change(editor, { target: { value } });
+  setEditorText(editor, value);
   return editor;
 }
 
@@ -505,18 +530,18 @@ describe('CodePanel unsaved draft guards', () => {
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(confirmSpy.mock.calls[0]?.[0]).toContain('未保存');
     expect(props.onSelect).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('local draft');
 
     const tree = screen.getByTestId('file-tree');
     fireEvent.click(within(tree).getByRole('button', { name: '打开文件 rust-backend/src/models.rs' }));
     expect(confirmSpy).toHaveBeenCalledTimes(2);
     expect(props.onOpenFile).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('local draft');
 
     fireEvent.click(screen.getByRole('button', { name: '关闭 调研报告.md' }));
     expect(confirmSpy).toHaveBeenCalledTimes(3);
     expect(props.onCloseTab).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('local draft');
   });
 
   it('discards the draft and invokes callbacks after confirming switch, tree open, or close', () => {
@@ -565,7 +590,7 @@ describe('CodePanel unsaved draft guards', () => {
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(props.onOpenFile).toHaveBeenCalledWith('fil_2');
 
-    fireEvent.change(screen.getByLabelText('编辑文件内容'), { target: { value: 'dirty draft' } });
+    setEditorText(screen.getByLabelText('编辑文件内容'), 'dirty draft');
     fireEvent.click(screen.getByRole('button', { name: '关闭 models.rs' }));
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(props.onCloseTab).toHaveBeenCalledWith('fil_2');
@@ -580,7 +605,7 @@ describe('CodePanel unsaved draft guards', () => {
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(confirmSpy.mock.calls[0]?.[0]).toContain('未保存');
     expect(props.onClose).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('close draft');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('close draft');
 
     confirmSpy.mockReturnValue(true);
     fireEvent.click(screen.getByRole('button', { name: '关闭代码面板' }));
@@ -608,7 +633,7 @@ describe('CodePanel unsaved draft guards', () => {
 
     // 父级按 onSelect 切回原文件后草稿仍在。
     rerender(<CodePanel {...base} activeId="fil_1" />);
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('external switch draft');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('external switch draft');
   });
 
   it('keeps the draft when an external switch to a read-only file is cancelled', () => {
@@ -631,7 +656,7 @@ describe('CodePanel unsaved draft guards', () => {
     expect(onSelect).toHaveBeenCalledWith('fil_1');
 
     rerender(<CodePanel {...base} activeId="fil_1" />);
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('draft before read-only switch');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('draft before read-only switch');
   });
 
   it('keeps the draft and leave guards after cancelling an external switch to a read-only or tool tab', () => {
@@ -680,7 +705,7 @@ describe('CodePanel unsaved draft guards', () => {
 
     // 切回原编辑文件时草稿仍完整保留。
     rerender(<CodePanel {...base} activeId="fil_1" />);
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('draft before read-only switch');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('draft before read-only switch');
   });
 
   it('asks again and clears an unrecoverable draft when the edited file leaves the tabs', () => {
@@ -774,9 +799,7 @@ describe('CodePanel unsaved draft guards', () => {
     try {
       setup({ onSaveContent: vi.fn() });
       fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
-      fireEvent.change(screen.getByLabelText('编辑文件内容'), {
-        target: { value: 'unsaved draft' },
-      });
+      setEditorText(screen.getByLabelText('编辑文件内容'), 'unsaved draft');
       expect(listeners.size).toBe(1);
 
       const blocked = Object.assign(new Event('navigate', { cancelable: true }), {
@@ -821,7 +844,7 @@ describe('CodePanel unsaved draft guards', () => {
     window.dispatchEvent(unchanged);
     expect(unchanged.defaultPrevented).toBe(false);
 
-    fireEvent.change(screen.getByLabelText('编辑文件内容'), { target: { value: 'unsaved' } });
+    setEditorText(screen.getByLabelText('编辑文件内容'), 'unsaved');
     const dirty = new Event('beforeunload', { cancelable: true });
     window.dispatchEvent(dirty);
     expect(dirty.defaultPrevented).toBe(true);
@@ -871,7 +894,7 @@ describe('CodePanel external update conflicts', () => {
     expect(screen.getByTestId('code-panel-conflict')).toHaveTextContent(
       '文件已被更新，继续保存将覆盖最新内容',
     );
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('local draft');
 
     const save = screen.getByRole('button', { name: '保存文件内容' });
     expect(save).not.toBeDisabled();
@@ -879,7 +902,7 @@ describe('CodePanel external update conflicts', () => {
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(confirmSpy.mock.calls[0]?.[0]).toContain('覆盖最新内容');
     expect(onSaveContent).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+    expect(editorText(screen.getByLabelText('编辑文件内容'))).toBe('local draft');
 
     // 冲突条的“仍然保存”已由用户显式确认，不再重复弹窗，直接保存草稿。
     fireEvent.click(screen.getByRole('button', { name: '仍然保存' }));
@@ -1016,7 +1039,7 @@ describe('CodePanel on-demand content loading', () => {
   });
 });
 
-describe('CodePanel large-file windowing', () => {
+describe('CodePanel large-file protection', () => {
   const LARGE_LINE_COUNT = 2000;
   const largeContent = Array.from({ length: LARGE_LINE_COUNT }, (_, i) => `const line_${i + 1} = ${i + 1};`).join('\n');
   const largeTab: CodeTab = {
@@ -1028,79 +1051,48 @@ describe('CodePanel large-file windowing', () => {
     kind: 'file',
   };
 
-  function lineNumbersIn(body: HTMLElement): number[] {
-    return Array.from(body.querySelectorAll<HTMLElement>('[data-line-number]')).map((el) =>
-      Number(el.getAttribute('data-line-number')),
-    );
-  }
-
-  function spacerHeight(body: HTMLElement, testId: string): number {
-    const el = body.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
-    if (!el) return 0;
-    return Number.parseFloat(el.style.height) || 0;
-  }
-
-  it('renders only the visible window for a large unwrapped file and updates on scroll', async () => {
+  it('renders large files through CodeMirror with native viewport virtualization', () => {
     setup({ tabs: [largeTab], activeId: 'fil_large' });
     const body = screen.getByTestId('code-panel-body');
-    expect(body.querySelector('[data-virtualized="true"]')).not.toBeNull();
-
-    const initialLines = lineNumbersIn(body);
-    expect(initialLines.length).toBeGreaterThan(0);
-    expect(initialLines.length).toBeLessThan(200);
-    expect(initialLines[0]).toBe(1);
-    expect(initialLines).not.toContain(LARGE_LINE_COUNT);
-    // 占位高度保持完整滚动高度（2000 行 * 20px）。
-    expect(
-      spacerHeight(body, 'source-spacer-top') +
-        initialLines.length * 20 +
-        spacerHeight(body, 'source-spacer-bottom'),
-    ).toBe(LARGE_LINE_COUNT * 20);
-
-    Object.defineProperty(body, 'clientHeight', { configurable: true, value: 400 });
-    Object.defineProperty(body, 'scrollHeight', { configurable: true, value: LARGE_LINE_COUNT * 20 });
-    body.scrollTop = 200 * 20;
-    fireEvent.scroll(body);
-
-    await waitFor(() => expect(lineNumbersIn(body)).toContain(201));
-    const scrolledLines = lineNumbersIn(body);
-    expect(scrolledLines.length).toBeLessThan(200);
-    expect(scrolledLines).not.toContain(1);
-    expect(scrolledLines).not.toContain(LARGE_LINE_COUNT);
-    expect(scrolledLines.every((n) => n >= 150 && n <= 280)).toBe(true);
-    expect(
-      spacerHeight(body, 'source-spacer-top') +
-        scrolledLines.length * 20 +
-        spacerHeight(body, 'source-spacer-bottom'),
-    ).toBe(LARGE_LINE_COUNT * 20);
+    expect(body.querySelector('[data-renderer="codemirror"]')).not.toBeNull();
+    expect(body.querySelector('.cm-editor')).not.toBeNull();
+    expect(body.querySelector('[data-highlighting="on"]')).not.toBeNull();
+    const view = viewForElement(body);
+    expect(view.state.doc.lines).toBe(LARGE_LINE_COUNT);
+    expect(view.state.doc.line(201).text).toBe('const line_201 = 201;');
+    // CodeMirror renders a viewport slice rather than one DOM node per line.
+    expect(body.querySelectorAll('.cm-line').length).toBeLessThan(LARGE_LINE_COUNT);
   });
 
-  it('renders small files fully without virtualization', () => {
+  it('renders small files fully with line numbers and wrap state', () => {
     setup();
     const body = screen.getByTestId('code-panel-body');
-    expect(body.querySelector('[data-virtualized="false"]')).not.toBeNull();
-    expect(body.querySelector('[data-testid="source-spacer-top"]')).toBeNull();
-    expect(body.querySelector('[data-testid="source-spacer-bottom"]')).toBeNull();
-    expect(lineNumbersIn(body)).toEqual([1, 2, 3, 4]);
+    expect(body.querySelector('[data-renderer="codemirror"]')).not.toBeNull();
+    const view = viewForElement(body);
+    expect(view.state.doc.lines).toBe(4);
+    expect(view.state.doc.toString()).toBe(tabs[0].content);
+    expect(body.querySelectorAll('.cm-lineNumbers .cm-gutterElement').length).toBeGreaterThan(0);
+    expect(body.querySelector('[data-wrap="off"]')).not.toBeNull();
   });
 
-  it('falls back to full rendering when line wrapping is enabled for a large file', () => {
+  it('toggles line wrapping through a compartment without recreating the EditorView', () => {
     setup({ tabs: [largeTab], activeId: 'fil_large' });
     const body = screen.getByTestId('code-panel-body');
-    expect(lineNumbersIn(body).length).toBeLessThan(200);
+    const view = viewForElement(body);
+    expect(view.contentDOM.classList.contains('cm-lineWrapping')).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: '自动换行' }));
     expect(body.querySelector('[data-wrap="on"]')).not.toBeNull();
-    expect(body.querySelector('[data-virtualized="false"]')).not.toBeNull();
-    expect(body.querySelector('[data-testid="source-spacer-top"]')).toBeNull();
-    expect(lineNumbersIn(body)).toHaveLength(LARGE_LINE_COUNT);
+    expect(viewForElement(body)).toBe(view);
+    expect(view.contentDOM.classList.contains('cm-lineWrapping')).toBe(true);
 
     fireEvent.click(screen.getByRole('button', { name: '自动换行' }));
-    expect(body.querySelector('[data-virtualized="true"]')).not.toBeNull();
-    expect(lineNumbersIn(body).length).toBeLessThan(200);
+    expect(body.querySelector('[data-wrap="off"]')).not.toBeNull();
+    expect(viewForElement(body)).toBe(view);
+    expect(view.contentDOM.classList.contains('cm-lineWrapping')).toBe(false);
   });
 
-  it('keeps full rendering while a large file is streaming', () => {
+  it('highlights streaming files live and keeps the streaming indicator', () => {
     const streamingTab: CodeTab = {
       ...largeTab,
       streaming: true,
@@ -1108,7 +1100,19 @@ describe('CodePanel large-file windowing', () => {
     };
     setup({ tabs: [streamingTab], activeId: streamingTab.id });
     const body = screen.getByTestId('code-panel-body');
-    expect(body.querySelector('[data-virtualized="false"]')).not.toBeNull();
-    expect(lineNumbersIn(body)).toHaveLength(500);
+    expect(body.querySelector('[data-renderer="codemirror"]')).not.toBeNull();
+    expect(viewForElement(body).state.doc.lines).toBe(500);
+  });
+
+  it('turns off syntax parsing for extremely large readonly files', () => {
+    const hugeTab: CodeTab = {
+      ...largeTab,
+      content: 'x'.repeat(500_001),
+    };
+    setup({ tabs: [hugeTab], activeId: 'fil_large' });
+    const body = screen.getByTestId('code-panel-body');
+    const wrapper = body.querySelector<HTMLElement>('[data-renderer="codemirror"]');
+    expect(wrapper).toHaveAttribute('data-highlighting', 'off');
+    expect(viewForElement(body).state.doc.length).toBe(500_001);
   });
 });

@@ -5,6 +5,7 @@ import type {
   ProcessStep,
   Task,
   WorkspaceState,
+  WriteApproval,
 } from '../types';
 import { byteLength, nowIso } from '../format';
 import { appendTextSegment, resolveMessageSegments, upsertToolSegment } from '../messageSegments';
@@ -24,6 +25,30 @@ import {
 import { capFileVersions } from './fileVersions';
 
 export { MAX_LOCAL_FILE_VERSIONS } from './fileVersions';
+
+/** 按 id upsert 审批记录：已决终态不被迟到的 pending 事件回退。 */
+export function upsertApproval(list: WriteApproval[], approval: WriteApproval): WriteApproval[] {
+  const idx = list.findIndex((a) => a.id === approval.id);
+  if (idx === -1) return [...list, approval];
+  const existing = list[idx]!;
+  if (existing.status !== 'pending' && approval.status === 'pending') return list;
+  const next = list.slice();
+  next[idx] = approval;
+  return next;
+}
+
+function settlePendingApprovals(list: WriteApproval[] | undefined, sessionId: string, at: string): WriteApproval[] | undefined {
+  if (!list) return list;
+  let changed = false;
+  const next = list.map((a) => {
+    if (a.session_id === sessionId && a.status === 'pending') {
+      changed = true;
+      return { ...a, status: 'cancelled' as const, reason: a.reason || '运行已结束', decided_at: a.decided_at ?? at, decided_by: a.decided_by || 'system' };
+    }
+    return a;
+  });
+  return changed ? next : list;
+}
 
 export function applyEngineEvent(
   state: WorkspaceState,
@@ -114,6 +139,11 @@ export function applyEngineEvent(
         messages: state.messages.map((m) =>
           m.id === event.message_id ? { ...m, assignment: event.assignment } : m,
         ),
+      };
+    case 'write_approval_update':
+      return {
+        ...state,
+        write_approvals: upsertApproval(state.write_approvals ?? [], event.approval),
       };
     case 'tool_update':
       return {
@@ -296,6 +326,7 @@ export function applyEngineEvent(
         sessions: state.sessions.map((s) =>
           s.id === event.session_id ? { ...s, status: 'done', updated_at: now } : s,
         ),
+        write_approvals: settlePendingApprovals(state.write_approvals, event.session_id, now),
         terminal: closeOpenTerminalLines(state.terminal ?? [], event.session_id),
       };
     }
@@ -342,6 +373,19 @@ export function applyEngineEvent(
             ? { ...s, status: 'pending', updated_at: now }
             : s,
         ),
+        write_approvals: state.write_approvals
+          ? state.write_approvals.map((a) =>
+              affects(a.session_id) && a.status === 'pending'
+                ? {
+                    ...a,
+                    status: 'cancelled' as const,
+                    reason: a.reason || '运行异常结束',
+                    decided_at: a.decided_at ?? now,
+                    decided_by: a.decided_by || 'system',
+                  }
+                : a,
+            )
+          : state.write_approvals,
         terminal: closeOpenTerminalLines(state.terminal ?? [], target),
       };
     }

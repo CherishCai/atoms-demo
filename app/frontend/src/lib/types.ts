@@ -74,7 +74,7 @@ export interface QuestionAnswer {
   expired?: boolean;
 }
 
-export type ToolStatus = 'running' | 'done' | 'error';
+export type ToolStatus = 'running' | 'awaiting_approval' | 'done' | 'error';
 
 /** A single tool invocation attached to an agent message (rendered as a nested tree). */
 export interface ToolCall {
@@ -94,6 +94,8 @@ export interface ToolCall {
   status: ToolStatus;
   started_at: string;
   finished_at?: string;
+  /** ask 模式下关联的写文件审批 id（供工具卡片定位审批详情）。 */
+  approval_id?: string;
 }
 
 export type AssignmentStatus = 'pending' | 'accepted' | 'done' | 'cancelled';
@@ -202,6 +204,86 @@ export interface FileVersion extends FileVersionMeta {
   content: string;
 }
 
+/** 会话级写文件审批策略：auto（自动应用，默认）| ask（写前审批）。 */
+export type WriteApprovalPolicy = 'auto' | 'ask';
+
+/** 写文件审批状态：pending → approved / rejected / expired / cancelled。 */
+export type WriteApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
+
+/** Agent 写文件前审批记录（与后端 `write_approvals` 对齐）。 */
+export interface WriteApproval {
+  id: string;
+  session_id: string;
+  message_id?: string | null;
+  tool_id?: string | null;
+  tool_name: string;
+  agent_id: string;
+  path: string;
+  /** create | update */
+  change_type: string;
+  old_content: string;
+  new_content: string;
+  /** 后端生成的统一 diff 文本（UI 仍用 diffLines 渲染行级对比）。 */
+  diff: string;
+  status: WriteApprovalStatus;
+  reason: string;
+  requested_at: string;
+  decided_at?: string | null;
+  decided_by?: string;
+}
+
+/** 会话级工作区快照元数据（列表接口不含文件明细）。 */
+export interface WorkspaceCheckpoint {
+  id: string;
+  session_id: string;
+  /** manual | auto */
+  kind: 'manual' | 'auto' | string;
+  reason: string;
+  file_count: number;
+  total_bytes: number;
+  created_at: string;
+}
+
+/** 快照内单个文件的快照（含正文）。 */
+export interface CheckpointFile {
+  checkpoint_id: string;
+  file_id?: string;
+  path: string;
+  name: string;
+  language: string;
+  summary: string;
+  size_bytes: number;
+  content: string;
+  agent_id?: string;
+  task_id?: string;
+  status?: string;
+  created_at: string;
+}
+
+/** 快照详情：元数据 + 文件清单。 */
+export interface CheckpointDetail extends WorkspaceCheckpoint {
+  files: CheckpointFile[];
+}
+
+export interface RestoreAffectedFile {
+  path: string;
+  /** created | updated | deleted | unchanged */
+  action: string;
+  file_id?: string | null;
+}
+
+/** 恢复快照结果：受影响文件列表（created / updated / deleted / unchanged）与恢复后的快照内文件。 */
+export interface RestoreCheckpointResponse {
+  checkpoint: WorkspaceCheckpoint;
+  restored: FileArtifact[];
+  created: string[];
+  updated: string[];
+  unchanged: string[];
+  deleted: string[];
+  affected: RestoreAffectedFile[];
+  prune_extra: boolean;
+}
+
 /** Code panel state: open file tabs and the active tab (driven by AG-UI `editor_open` events). */
 export interface EditorState {
   session_id: string;
@@ -284,6 +366,8 @@ export interface WorkspaceState {
   files: FileArtifact[];
   /** Local demo-mode file version history (remote mode reads versions from the backend). */
   file_versions?: FileVersion[];
+  /** 写文件审批记录（事件 / 远端刷新恢复；仅 ask 模式下出现 pending）。 */
+  write_approvals?: WriteApproval[];
   steps: ProcessStep[];
   queued: QueuedMessage[];
   /** Code panel (file tabs + active file); `null` when closed. */
@@ -312,6 +396,7 @@ export type EngineEvent =
   | { type: 'question_update'; message_id: string; question: Clarification }
   | { type: 'assignment_update'; message_id: string; assignment: Assignment }
   | { type: 'tool_update'; message_id: string; tool: ToolCall }
+  | { type: 'write_approval_update'; approval: WriteApproval }
   | { type: 'step_update'; step: ProcessStep }
   | { type: 'task_update'; task: Task }
   | { type: 'file_created'; file: FileArtifact }
