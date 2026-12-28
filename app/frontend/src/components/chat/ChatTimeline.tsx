@@ -1,9 +1,20 @@
-import { memo, useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Message, ProcessStep, QuestionAnswer, ToolCall } from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { MessageBubble } from './MessageBubble';
 
 const EMPTY_STEPS: ProcessStep[] = [];
+
+/** 超过该条数后启用窗口化渲染，避免长会话一次性挂载全部消息节点。 */
+const VIRTUALIZE_MESSAGE_THRESHOLD = 40;
+/** 消息项间距（Tailwind gap-5 = 20px）。 */
+const ITEM_GAP = 20;
+/** 未测量消息的估算高度（与 .timeline-item 的 contain-intrinsic-size 保持一致）。 */
+const ITEM_ESTIMATE_HEIGHT = 140;
+/** 视口上下额外渲染的缓冲像素。 */
+const OVERSCAN_PX = 240;
+/** 容器尚未布局（如首帧/jsdom）时使用的视口高度回退值。 */
+const DEFAULT_VIEWPORT_HEIGHT = 600;
 
 interface ChatTimelineProps {
   messages: Message[];
@@ -33,35 +44,10 @@ export const ChatTimeline = memo(function ChatTimeline({
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
-
-  const stepsByRun = useMemo(() => {
-    const map = new Map<string, ProcessStep[]>();
-    for (const step of steps) {
-      const key = runKeyOfStep(step);
-      const group = map.get(key);
-      if (group) group.push(step);
-      else map.set(key, [step]);
-    }
-    for (const group of map.values()) group.sort((a, b) => a.seq - b.seq);
-    return map;
-  }, [steps]);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const onScroll = () => {
-      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-      stickRef.current = distance < 96;
-    };
-    el.addEventListener('scroll', onScroll, { passive: true });
-    return () => el.removeEventListener('scroll', onScroll);
-  }, []);
-
-  useEffect(() => {
-    if (!stickRef.current) return;
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, steps]);
+  /** 已渲染消息的实测高度（含内容，不含间距）；未测量时使用估算高度。 */
+  const measuredRef = useRef<Map<string, number>>(new Map());
+  const [measureVersion, setMeasureVersion] = useState(0);
+  const [viewport, setViewport] = useState({ top: 0, height: 0 });
 
   // 没有正文 / 工具 / 分段 / 卡片载荷的已完成 Agent 消息（如提问卡片之前的空占位）不渲染。
   const visibleMessages = useMemo(
@@ -77,6 +63,141 @@ export const ChatTimeline = memo(function ChatTimeline({
       }),
     [messages],
   );
+  const hasMessages = visibleMessages.length > 0;
+
+  const stepsByRun = useMemo(() => {
+    const map = new Map<string, ProcessStep[]>();
+    for (const step of steps) {
+      const key = runKeyOfStep(step);
+      const group = map.get(key);
+      if (group) group.push(step);
+      else map.set(key, [step]);
+    }
+    for (const group of map.values()) group.sort((a, b) => a.seq - b.seq);
+    return map;
+  }, [steps]);
+
+  useEffect(() => {
+    // 空会话时滚动容器尚未挂载；首条消息出现后必须重新绑定监听，否则用户上滚也无法停止 sticky 滚动。
+    if (!hasMessages) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    let frame: number | null = null;
+    const syncViewport = () => {
+      const next = { top: el.scrollTop, height: el.clientHeight };
+      setViewport((prev) =>
+        prev.top === next.top && prev.height === next.height ? prev : next,
+      );
+    };
+    const onScroll = () => {
+      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+      stickRef.current = distance < 96;
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        syncViewport();
+      });
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
+  }, [hasMessages]);
+
+  // 在绘制前滚动到底部并同步视口窗口，避免长会话先闪出顶部窗口再跳到末尾。
+  // 实测高度更新会改变总高度，因此也依赖 measureVersion，在测量后重新对齐底部。
+  useLayoutEffect(() => {
+    if (!stickRef.current) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    const next = { top: el.scrollTop, height: el.clientHeight };
+    setViewport((prev) => (prev.top === next.top && prev.height === next.height ? prev : next));
+  }, [messages, steps, measureVersion]);
+
+  const offsets = useMemo(() => {
+    const list = new Array<number>(visibleMessages.length + 1);
+    list[0] = 0;
+    for (let i = 0; i < visibleMessages.length; i += 1) {
+      const id = visibleMessages[i]?.id ?? '';
+      const measured = measuredRef.current.get(id);
+      const height = measured ?? ITEM_ESTIMATE_HEIGHT;
+      list[i + 1] = list[i]! + height + ITEM_GAP;
+    }
+    return list;
+    // measureVersion 用于在实测高度更新后重建偏移表。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleMessages, measureVersion]);
+  const totalHeight = visibleMessages.length > 0 ? offsets[visibleMessages.length]! - ITEM_GAP : 0;
+
+  const virtualized = visibleMessages.length > VIRTUALIZE_MESSAGE_THRESHOLD;
+  const { start, end } = useMemo(() => {
+    if (!virtualized) return { start: 0, end: visibleMessages.length };
+    const count = visibleMessages.length;
+    const height = viewport.height > 0 ? viewport.height : DEFAULT_VIEWPORT_HEIGHT;
+    const maxTop = Math.max(0, totalHeight - height);
+    const top = Math.max(0, Math.min(viewport.top, maxTop));
+    let first = 0;
+    while (first < count && offsets[first + 1]! <= top - OVERSCAN_PX) first += 1;
+    let last = first;
+    const limit = top + height + OVERSCAN_PX;
+    while (last < count && offsets[last]! < limit) last += 1;
+    if (last <= first) last = Math.min(count, first + 1);
+    return { start: first, end: last };
+  }, [virtualized, visibleMessages.length, viewport.height, viewport.top, totalHeight, offsets]);
+
+  // 实测当前渲染项的 DOM 高度，修正窗口边界与占位高度；仅在高度变化时触发重渲染。
+  // 同时监听容器与消息项尺寸变化（窗口缩放、卡片折叠/展开），避免高度缓存过期。
+  useLayoutEffect(() => {
+    if (!virtualized) return;
+    const container = scrollRef.current;
+    const root = endRef.current?.parentElement;
+    if (!root || !container) return;
+    let frame: number | null = null;
+    const measure = () => {
+      let changed = false;
+      const nodes = root.querySelectorAll<HTMLElement>('[data-message-id]');
+      nodes.forEach((node) => {
+        const id = node.getAttribute('data-message-id');
+        if (!id) return;
+        const height = Math.round(node.getBoundingClientRect().height);
+        if (height <= 0) return;
+        const rounded = Math.max(1, height);
+        if (measuredRef.current.get(id) !== rounded) {
+          measuredRef.current.set(id, rounded);
+          changed = true;
+        }
+      });
+      if (changed) setMeasureVersion((v) => v + 1);
+      const next = { top: container.scrollTop, height: container.clientHeight };
+      setViewport((prev) => (prev.top === next.top && prev.height === next.height ? prev : next));
+      if (stickRef.current) container.scrollTop = container.scrollHeight;
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        measure();
+      });
+    });
+    observer.observe(container);
+    root.querySelectorAll<HTMLElement>('[data-message-id]').forEach((node) => observer.observe(node));
+    return () => {
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [virtualized, visibleMessages, start, end]);
+
+  useLayoutEffect(() => {
+    if (!virtualized) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const next = { top: el.scrollTop, height: el.clientHeight };
+    setViewport((prev) => (prev.top === next.top && prev.height === next.height ? prev : next));
+  }, [virtualized]);
 
   const visibleIds = useMemo(() => new Set(visibleMessages.map((m) => m.id)), [visibleMessages]);
 
@@ -97,7 +218,7 @@ export const ChatTimeline = memo(function ChatTimeline({
     return last ? `最新回复已完成（第 ${last.seq} 条）` : '';
   }, [visibleMessages, running]);
 
-  if (visibleMessages.length === 0) {
+  if (!hasMessages) {
     return (
       <div className="flex h-full min-h-[240px] flex-col items-center justify-center px-6 text-center">
         <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-surface">
@@ -119,6 +240,11 @@ export const ChatTimeline = memo(function ChatTimeline({
     );
   }
 
+  const topSpacer = virtualized && start > 0 ? Math.max(0, offsets[start]! - ITEM_GAP) : 0;
+  const bottomSpacer =
+    virtualized && end < visibleMessages.length ? Math.max(0, totalHeight - offsets[end]!) : 0;
+  const renderedMessages = virtualized ? visibleMessages.slice(start, end) : visibleMessages;
+
   return (
     <>
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
@@ -128,10 +254,14 @@ export const ChatTimeline = memo(function ChatTimeline({
         ref={scrollRef}
         className="scroll-thin h-full overflow-y-auto px-4 py-5 sm:px-6"
         aria-label="会话消息时间线"
+        data-virtualized={virtualized ? 'true' : 'false'}
       >
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
-          {visibleMessages.map((m) => (
-            <div key={m.id} className="timeline-item">
+          {topSpacer > 0 && (
+            <div data-testid="timeline-spacer-top" aria-hidden style={{ height: topSpacer }} />
+          )}
+          {renderedMessages.map((m) => (
+            <div key={m.id} className="timeline-item" data-message-id={m.id}>
               <MessageBubble
                 message={m}
                 runSteps={m.run_ref ? stepsByRun.get(m.run_ref) ?? EMPTY_STEPS : EMPTY_STEPS}
@@ -144,6 +274,13 @@ export const ChatTimeline = memo(function ChatTimeline({
               />
             </div>
           ))}
+          {bottomSpacer > 0 && (
+            <div
+              data-testid="timeline-spacer-bottom"
+              aria-hidden
+              style={{ height: bottomSpacer }}
+            />
+          )}
           <div ref={endRef} aria-hidden />
         </div>
       </div>

@@ -1,10 +1,37 @@
 import { useState } from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TerminalPanel } from '@/components/panel/TerminalPanel';
 import { SandboxDock } from '@/components/panel/SandboxDock';
 import { PreviewPanel } from '@/components/panel/PreviewPanel';
-import type { RunRecord, TerminalLine } from '@/lib/types';
+import type { FileArtifact, RunRecord, TerminalLine } from '@/lib/types';
+import { useSandboxActions, type UseSandboxActionsOptions } from '@/pages/session/useSandboxActions';
+
+const runArtifactMock = vi.hoisted(() =>
+  vi.fn((_opts?: { onRemoteRejected?: (status: number, message: string) => void }) =>
+    new Promise<void>(() => {}),
+  ),
+);
+const runTerminalCommandMock = vi.hoisted(() =>
+  vi.fn((_opts?: { onRemoteRejected?: (status: number, message: string) => void }) =>
+    new Promise<void>(() => {}),
+  ),
+);
+const toastMock = vi.hoisted(() => vi.fn());
+
+vi.mock('@/lib/sandboxClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/sandboxClient')>();
+  return {
+    ...actual,
+    runArtifact: runArtifactMock,
+    runTerminalCommand: runTerminalCommandMock,
+  };
+});
+
+vi.mock('@/components/ui/sonner', () => ({
+  toast: toastMock,
+  Toaster: () => null,
+}));
 
 const ts = '2026-01-01T00:00:00.000Z';
 
@@ -311,6 +338,130 @@ describe('TerminalPanel', () => {
     const input = screen.getByLabelText('终端命令输入');
     fireEvent.change(input, { target: { value: 'c' } });
     expect(screen.queryByRole('listbox', { name: '命令建议' })).not.toBeInTheDocument();
+  });
+
+  it('clears prompt input, draft and history cursor when the session changes', () => {
+    const sessionLines: TerminalLine[] = [
+      { id: 'h1', session_id: 'ses_a', stream: 'input', text: '$ ls\n' },
+      { id: 'h2', session_id: 'ses_a', stream: 'input', text: '$ pwd\n' },
+    ];
+    const { rerender } = render(
+      <TerminalPanel {...baseProps} lines={sessionLines} sessionId="ses_a" />,
+    );
+    const input = screen.getByLabelText('终端命令输入');
+    fireEvent.change(input, { target: { value: 'draft-a' } });
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(input).toHaveValue('pwd');
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(input).toHaveValue('ls');
+
+    // 切换到会话 B：输入、历史游标与草稿都应重置。
+    rerender(<TerminalPanel {...baseProps} lines={sessionLines} sessionId="ses_b" />);
+    expect(input).toHaveValue('');
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(input).toHaveValue('pwd');
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(input).toHaveValue('');
+  });
+});
+
+describe('useSandboxActions session isolation', () => {
+  const file: FileArtifact = {
+    id: 'fil_1',
+    session_id: 'ses_a',
+    name: 'main.py',
+    path: 'main.py',
+    language: 'python',
+    size_bytes: 10,
+    summary: '',
+    content: 'print(1)',
+    status: 'done',
+    created_at: ts,
+  };
+
+  function makeOptions(sessionId: string): UseSandboxActionsOptions {
+    return {
+      sessionId,
+      files: [file],
+      runsSource: [],
+      terminalSource: [],
+      applyEngineEvent: vi.fn(),
+      handleBackendFallback: vi.fn(),
+      setMobilePanel: vi.fn(),
+      setDockTab: vi.fn(),
+    };
+  }
+
+  it('resets run options, busy flags and terminal state when sessionId changes', () => {
+    runArtifactMock.mockClear();
+    runTerminalCommandMock.mockClear();
+    const { result, rerender } = renderHook((props) => useSandboxActions(props), {
+      initialProps: makeOptions('ses_a'),
+    });
+
+    act(() => {
+      result.current.setRunArgs('--top 3');
+      result.current.handleRunModeChange('command');
+      result.current.setRunCustomCommand('python3 main.py');
+    });
+    expect(result.current.runArgs).toBe('--top 3');
+    expect(result.current.runCommandMode).toBe('command');
+    expect(result.current.runCustomCommand).toBe('python3 main.py');
+
+    act(() => {
+      result.current.handleRunWithOptions();
+      result.current.handleTerminalSubmit('ls');
+    });
+    expect(result.current.runBusy).toBe(true);
+    expect(result.current.terminalBusy).toBe(true);
+    expect(runArtifactMock).toHaveBeenCalledTimes(1);
+    expect(runTerminalCommandMock).toHaveBeenCalledTimes(1);
+
+    rerender(makeOptions('ses_b'));
+
+    expect(result.current.runArgs).toBe('');
+    expect(result.current.runCommandMode).toBe('args');
+    expect(result.current.runCustomCommand).toBe('');
+    expect(result.current.runBusy).toBe(false);
+    expect(result.current.terminalBusy).toBe(false);
+  });
+
+  it('maps remote rejection statuses for run and terminal to toast titles with the server message', async () => {
+    const cases: Array<[number, string]> = [
+      [401, '需要访问令牌'],
+      [403, '远端请求被拒绝'],
+      [404, '远端无此会话'],
+      [409, '会话正在运行'],
+      [429, '请求过于频繁'],
+      [503, '服务暂不可用'],
+      [418, '远端请求被拒绝'],
+    ];
+    toastMock.mockClear();
+    runArtifactMock.mockImplementationOnce(async (opts) => {
+      for (const [status] of cases) opts?.onRemoteRejected?.(status, `run-${status}`);
+    });
+    runTerminalCommandMock.mockImplementationOnce(async (opts) => {
+      for (const [status] of cases) opts?.onRemoteRejected?.(status, `terminal-${status}`);
+    });
+    const { result, unmount } = renderHook(() => useSandboxActions(makeOptions('ses_a')));
+
+    act(() => {
+      result.current.handleRunWithOptions();
+    });
+    await waitFor(() => expect(result.current.runBusy).toBe(false));
+    for (const [status, title] of cases) {
+      expect(toastMock).toHaveBeenCalledWith(title, { description: `run-${status}` });
+    }
+
+    toastMock.mockClear();
+    act(() => {
+      result.current.handleTerminalSubmit('ls');
+    });
+    await waitFor(() => expect(result.current.terminalBusy).toBe(false));
+    for (const [status, title] of cases) {
+      expect(toastMock).toHaveBeenCalledWith(title, { description: `terminal-${status}` });
+    }
+    unmount();
   });
 });
 

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SettingsPage from '@/pages/SettingsPage';
@@ -210,6 +210,38 @@ describe('SettingsPage connection settings', () => {
 
     // Testing alone does not persist the address.
     expect(window.localStorage.getItem(CONNECTION_OVERRIDE_KEY)).toBeNull();
+  });
+
+  it('ignores stale connection test results after the address changes', async () => {
+    const slowHealth = deferred<Response>();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/projects')) return jsonResponse([]);
+      if (url.startsWith('http://127.0.0.1:8080/api/health')) return slowHealth.promise;
+      if (url.startsWith('http://127.0.0.1:8081/api/health')) {
+        return jsonResponse({ status: 'ok', sandbox_image: 'image-b' });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const main = renderSettings();
+    const address = main.getByLabelText('后端地址');
+    fireEvent.change(address, { target: { value: 'http://127.0.0.1:8080' } });
+    fireEvent.click(main.getByRole('button', { name: '测试连接' }));
+
+    fireEvent.change(address, { target: { value: 'http://127.0.0.1:8081' } });
+    fireEvent.click(main.getByRole('button', { name: '测试连接' }));
+
+    const result = await main.findByTestId('connection-result');
+    expect(result).toHaveAttribute('data-status', 'ok');
+    expect(result).toHaveTextContent('http://127.0.0.1:8081');
+
+    await act(async () => {
+      slowHealth.resolve(jsonResponse({ status: 'ok', sandbox_image: 'image-a' }));
+      await Promise.resolve();
+    });
+    expect(main.getByTestId('connection-result')).toHaveTextContent('http://127.0.0.1:8081');
+    expect(main.queryByText(/image-a/)).toBeNull();
   });
 
   it('shows the failure reason and startup hint when the backend is unreachable', async () => {

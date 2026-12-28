@@ -6,7 +6,13 @@ import { InfoPanel, type PanelTab } from '@/components/panel/InfoPanel';
 import { CodePanel } from '@/components/panel/CodePanel';
 import { SandboxDock, type DockTab } from '@/components/panel/SandboxDock';
 import { useComingSoon } from '@/components/common/ComingSoon';
-import { useWorkspace } from '@/lib/workspace';
+import {
+  isFileContentPending,
+  useWorkspaceActions,
+  useWorkspaceRemoteStatus,
+  useWorkspaceState,
+} from '@/lib/workspace';
+import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
 import type { QuestionAnswer, RunRecord } from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { hasUnfinishedSteps } from '@/lib/sessionSteps';
@@ -32,8 +38,8 @@ export default function SessionPage() {
   const { sessionId = '' } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
+  const state = useWorkspaceState();
   const {
-    state,
     addUserMessage,
     enqueueMessage,
     removeQueued,
@@ -48,15 +54,15 @@ export default function SessionPage() {
     clearTerminal,
     notifyRemoteFallback,
     dismissRemoteFallback,
-    remoteFallback,
     refreshSession,
     waitForRemoteWrites,
-    remoteLoading,
     listFileVersions,
     getFileVersion,
     rollbackFileVersion,
     saveFileContent,
-  } = useWorkspace();
+    loadFileContent,
+  } = useWorkspaceActions();
+  const { remoteFallback, remoteFallbackTitle, remoteLoading } = useWorkspaceRemoteStatus();
   const { openComingSoon } = useComingSoon();
 
   const draftStorageKey = sessionId ? sessionDraftKey(sessionId) : null;
@@ -75,8 +81,15 @@ export default function SessionPage() {
   const previewButtonRef = useRef<HTMLButtonElement>(null);
   const terminalButtonRef = useRef<HTMLButtonElement>(null);
 
-  const session = state.sessions.find((s) => s.id === sessionId);
-  const project = state.projects.find((p) => p.id === session?.project_id);
+  const session = useMemo(
+    () => state.sessions.find((s) => s.id === sessionId),
+    [state.sessions, sessionId],
+  );
+  const projectId = session?.project_id;
+  const project = useMemo(
+    () => state.projects.find((p) => p.id === projectId),
+    [state.projects, projectId],
+  );
 
   const messages = useMemo(
     () =>
@@ -127,7 +140,14 @@ export default function SessionPage() {
     return { steps: [...latest].sort((a, b) => a.seq - b.seq), sessionSteps: list };
   }, [state.steps, sessionId]);
 
-  const latestRunKey = steps.length ? runKeyOfStep(steps[0]) : null;
+  const { latestRunKey, doneCount, currentStep } = useMemo(
+    () => ({
+      latestRunKey: steps.length ? runKeyOfStep(steps[0]) : null,
+      doneCount: steps.filter((s) => s.status === 'done').length,
+      currentStep: steps.find((s) => s.status === 'in_progress'),
+    }),
+    [steps],
+  );
   const lastUserMessage = useMemo(
     () => [...messages].reverse().find((m) => m.role === 'user'),
     [messages],
@@ -213,7 +233,10 @@ export default function SessionPage() {
   const stableStop = useCallback(() => stopRef.current(), []);
 
   /** 上一轮被停止仍有未完成步骤；若之后已有完成的主控回复（后续追问轮），旧步骤不再算作当前中断。 */
-  const unfinishedSteps = hasUnfinishedSteps(steps, messages, running);
+  const unfinishedSteps = useMemo(
+    () => hasUnfinishedSteps(steps, messages, running),
+    [steps, messages, running],
+  );
 
   const {
     runs,
@@ -315,34 +338,55 @@ export default function SessionPage() {
   }, [session, project, messages, tasks, files, steps, runs]);
 
   /** Exports the current session (timeline, tasks, files, steps and runs) as a Markdown or JSON download. */
-  const handleExport = useCallback((format: SessionExportFormat) => {
-    const snap = exportSnapshotRef.current;
-    if (!snap.session) return;
-    const content = buildSessionExport(
-      {
-        session: snap.session,
-        project: snap.project,
-        messages: snap.messages,
-        tasks: snap.tasks,
-        files: snap.files,
-        steps: snap.steps,
-        runs: snap.runs,
-        exportedAt: new Date().toISOString(),
-      },
-      format,
-    );
-    const filename = sessionExportFilename(snap.session.title, format);
-    const mime = format === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
-    const ok = downloadText(filename, content, mime);
-    if (ok) {
-      toast.success(`已导出 ${filename}`, {
-        description:
-          format === 'json' ? '包含完整结构化会话数据' : '包含任务清单、产出文件与完整会话记录',
-      });
-    } else {
-      toast.error('导出失败', { description: '当前环境不支持文件下载' });
-    }
-  }, []);
+  const handleExport = useCallback(
+    async (format: SessionExportFormat) => {
+      const initialSnap = exportSnapshotRef.current;
+      if (!initialSnap.session) return;
+      const pendingFiles = initialSnap.files.filter(isFileContentPending);
+      if (pendingFiles.length > 0) {
+        // 先按需加载当前会话所有待加载的文件正文，避免导出空正文；失败仍继续导出。
+        const results = await Promise.allSettled(
+          pendingFiles.map((file) => loadFileContent(file.id)),
+        );
+        const failures = results.filter((result) => result.status === 'rejected');
+        // 等待 React 提交 hydrate 后的工作区状态，确保导出使用最新正文。
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (failures.length > 0) {
+          toast.error('部分文件正文加载失败', {
+            description: '已继续导出，未加载正文的文件内容可能为空',
+          });
+        }
+      }
+      const snap = exportSnapshotRef.current;
+      if (!snap.session) return;
+      const content = buildSessionExport(
+        {
+          session: snap.session,
+          project: snap.project,
+          messages: snap.messages,
+          tasks: snap.tasks,
+          files: snap.files,
+          steps: snap.steps,
+          runs: snap.runs,
+          exportedAt: new Date().toISOString(),
+        },
+        format,
+      );
+      const filename = sessionExportFilename(snap.session.title, format);
+      const mime =
+        format === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
+      const ok = downloadText(filename, content, mime);
+      if (ok) {
+        toast.success(`已导出 ${filename}`, {
+          description:
+            format === 'json' ? '包含完整结构化会话数据' : '包含任务清单、产出文件与完整会话记录',
+        });
+      } else {
+        toast.error('导出失败', { description: '当前环境不支持文件下载' });
+      }
+    },
+    [loadFileContent],
+  );
 
   const openTask = useCallback((taskId: string) => {
     setActiveTaskId(taskId);
@@ -368,7 +412,10 @@ export default function SessionPage() {
     [mobilePanel],
   );
 
-  const onBack = useCallback(() => navigate('/'), [navigate]);
+  const onBack = useCallback(() => {
+    if (!confirmEditorLeave()) return;
+    navigate('/');
+  }, [navigate]);
   const onTogglePreview = useCallback(() => {
     if (dockTab === 'preview') {
       setDockTab(null);
@@ -419,6 +466,15 @@ export default function SessionPage() {
     [files],
   );
 
+  // 传递文件大小：代码面板据此识别 meta 水合后的待加载正文（空文件不触发按需加载）。
+  const codePanelTabs = useMemo(() => {
+    const byId = new Map(files.map((f) => [f.id, f]));
+    return codeTabs.map((tab) => {
+      const file = byId.get(tab.id);
+      return file ? { ...tab, size_bytes: file.size_bytes } : tab;
+    });
+  }, [codeTabs, files]);
+
   const runControls = useMemo(
     () => ({
       defaultCommand: runTargetFile ? defaultRunCommand(runTargetFile) : undefined,
@@ -445,9 +501,6 @@ export default function SessionPage() {
   if (!session) {
     return <SessionEmptyState loading={remoteLoading} onBack={onBack} />;
   }
-
-  const doneCount = steps.filter((s) => s.status === 'done').length;
-  const currentStep = steps.find((s) => s.status === 'in_progress');
 
   return (
     <AppShell>
@@ -480,6 +533,7 @@ export default function SessionPage() {
 
             <div className={cn('min-h-0 flex-1', dockTab && 'hidden', mobilePanel && 'max-xl:hidden')}>
               <ChatTimeline
+                key={sessionId}
                 messages={messages}
                 steps={sessionSteps}
                 activeRunKey={latestRunKey}
@@ -545,6 +599,7 @@ export default function SessionPage() {
               onVoice={onVoice}
               onSingleAgent={onSingleAgent}
               remoteFallback={remoteFallback}
+              remoteFallbackTitle={remoteFallbackTitle}
               activeRunMode={activeRunMode}
             />
           </section>
@@ -580,7 +635,7 @@ export default function SessionPage() {
               aria-label="代码面板"
             >
               <CodePanel
-                tabs={codeTabs}
+                tabs={codePanelTabs}
                 activeId={activeCodeTabId}
                 onSelect={selectCodeTab}
                 onCloseTab={closeCodeTab}
@@ -593,6 +648,7 @@ export default function SessionPage() {
                 onGetVersion={getFileVersion}
                 onRollbackVersion={rollbackFileVersion}
                 onSaveContent={saveFileContent}
+                onLoadContent={loadFileContent}
               />
             </aside>
           )}

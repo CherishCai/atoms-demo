@@ -90,10 +90,7 @@ export const ToolCallList = memo(function ToolCallList({ tools, messageId, visib
               <div className="overflow-hidden rounded-[10px] border border-line bg-canvas">
                 <button
                   type="button"
-                  onClick={() => {
-                    toggle(tool.id);
-                    if (messageId) onOpenTool?.(messageId, tool);
-                  }}
+                  onClick={() => toggle(tool.id)}
                   aria-expanded={open}
                   aria-label={`查看 ${tool.action} ${tool.target} 详情`}
                   className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-secondary/60"

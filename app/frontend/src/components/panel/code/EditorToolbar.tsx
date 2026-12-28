@@ -118,7 +118,7 @@ export function EditorToolbar({
             <button
               type="button"
               onClick={onSaveEdit}
-              disabled={!dirty || saving}
+              disabled={!dirty || saving || !canEdit}
               aria-label="保存文件内容"
               title="保存修改（Ctrl/Cmd + S）"
               className="inline-flex h-6 items-center gap-1 rounded bg-[#3b82f6] px-2 text-[11px] font-semibold text-white transition-colors hover:bg-[#2f6fd8] disabled:opacity-40"

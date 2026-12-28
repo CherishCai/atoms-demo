@@ -229,6 +229,7 @@ export function SandboxDock({
       <div ref={panelRef} className="min-h-0 flex-1">
         {tab === 'terminal' ? (
           <TerminalPanel
+            sessionId={sessionId}
             lines={terminalLines}
             runtimeLabel={runtimeLabel}
             busy={terminalBusy}

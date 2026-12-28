@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CodePanel, type CodeTab } from '@/components/panel/CodePanel';
+import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
 
 const tabs: CodeTab[] = [
   {
@@ -21,6 +22,10 @@ const tabs: CodeTab[] = [
     kind: 'file',
   },
 ];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 function setup(overrides: Partial<React.ComponentProps<typeof CodePanel>> = {}) {
   const props = {
@@ -442,6 +447,7 @@ function StatefulCodePanel({
 
 describe('CodePanel async save guards', () => {
   it('makes the editor read-only while saving and keeps another file opened mid-save intact', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
     let resolveSave!: () => void;
     const onSaveContent = vi.fn(
       () =>
@@ -470,5 +476,639 @@ describe('CodePanel async save guards', () => {
     expect(screen.getByTestId('code-panel-body')).toHaveTextContent('pub struct Task');
     expect(screen.getByRole('button', { name: '编辑文件' })).toBeInTheDocument();
     expect(onSaveContent).toHaveBeenCalledWith('fil_1', 'changed while saving');
+  });
+});
+
+const fileTreeFiles = [
+  { id: 'fil_1', name: '调研报告.md', path: 'docs/调研报告.md', language: 'markdown' },
+  { id: 'fil_2', name: 'models.rs', path: 'rust-backend/src/models.rs', language: 'rust' },
+];
+
+function enterEditAndChange(value: string) {
+  fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+  const editor = screen.getByLabelText('编辑文件内容');
+  fireEvent.change(editor, { target: { value } });
+  return editor;
+}
+
+describe('CodePanel unsaved draft guards', () => {
+  it('asks before switching tabs, opening tree files, or closing the dirty tab and keeps the draft on cancel', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const props = setup({
+      onSaveContent: vi.fn(),
+      onOpenFile: vi.fn(),
+      files: fileTreeFiles,
+    });
+    enterEditAndChange('local draft');
+
+    fireEvent.click(screen.getByRole('tab', { name: /models.rs/ }));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('未保存');
+    expect(props.onSelect).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+
+    const tree = screen.getByTestId('file-tree');
+    fireEvent.click(within(tree).getByRole('button', { name: '打开文件 rust-backend/src/models.rs' }));
+    expect(confirmSpy).toHaveBeenCalledTimes(2);
+    expect(props.onOpenFile).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭 调研报告.md' }));
+    expect(confirmSpy).toHaveBeenCalledTimes(3);
+    expect(props.onCloseTab).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+  });
+
+  it('discards the draft and invokes callbacks after confirming switch, tree open, or close', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const props = setup({
+      onSaveContent: vi.fn(),
+      onOpenFile: vi.fn(),
+      files: fileTreeFiles,
+    });
+
+    enterEditAndChange('draft 1');
+    fireEvent.click(screen.getByRole('tab', { name: /models.rs/ }));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(props.onSelect).toHaveBeenCalledWith('fil_2');
+    expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
+
+    enterEditAndChange('draft 2');
+    fireEvent.click(screen.getByRole('button', { name: '关闭 调研报告.md' }));
+    expect(confirmSpy).toHaveBeenCalledTimes(2);
+    expect(props.onCloseTab).toHaveBeenCalledWith('fil_1');
+    expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
+
+    enterEditAndChange('draft 3');
+    const tree = screen.getByTestId('file-tree');
+    fireEvent.click(within(tree).getByRole('button', { name: '打开文件 rust-backend/src/models.rs' }));
+    expect(confirmSpy).toHaveBeenCalledTimes(3);
+    expect(props.onOpenFile).toHaveBeenCalledWith('fil_2');
+    expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
+  });
+
+  it('does not prompt when clean or when closing a non-active tab', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const props = setup({
+      onSaveContent: vi.fn(),
+      onOpenFile: vi.fn(),
+      files: fileTreeFiles,
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /models.rs/ }));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(props.onSelect).toHaveBeenCalledWith('fil_2');
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    const tree = screen.getByTestId('file-tree');
+    fireEvent.click(within(tree).getByRole('button', { name: '打开文件 rust-backend/src/models.rs' }));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(props.onOpenFile).toHaveBeenCalledWith('fil_2');
+
+    fireEvent.change(screen.getByLabelText('编辑文件内容'), { target: { value: 'dirty draft' } });
+    fireEvent.click(screen.getByRole('button', { name: '关闭 models.rs' }));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(props.onCloseTab).toHaveBeenCalledWith('fil_2');
+  });
+
+  it('asks before closing the panel while dirty and keeps the draft on cancel', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const props = setup({ onSaveContent: vi.fn() });
+    enterEditAndChange('close draft');
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭代码面板' }));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('未保存');
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('close draft');
+
+    confirmSpy.mockReturnValue(true);
+    fireEvent.click(screen.getByRole('button', { name: '关闭代码面板' }));
+    expect(confirmSpy).toHaveBeenCalledTimes(2);
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('confirms before an external active-file switch and restores the draft on cancel', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const onSaveContent = vi.fn();
+    const onSelect = vi.fn();
+    const base = {
+      tabs,
+      onSelect,
+      onCloseTab: vi.fn(),
+      onClose: vi.fn(),
+      onSaveContent,
+    };
+    const { rerender } = render(<CodePanel {...base} activeId="fil_1" />);
+    enterEditAndChange('external switch draft');
+
+    rerender(<CodePanel {...base} activeId="fil_2" />);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith('fil_1');
+
+    // 父级按 onSelect 切回原文件后草稿仍在。
+    rerender(<CodePanel {...base} activeId="fil_1" />);
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('external switch draft');
+  });
+
+  it('keeps the draft when an external switch to a read-only file is cancelled', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const onSaveContent = vi.fn();
+    const onSelect = vi.fn();
+    const streamingTabs = [tabs[0], { ...tabs[1], streaming: true }];
+    const base = {
+      tabs: streamingTabs,
+      onSelect,
+      onCloseTab: vi.fn(),
+      onClose: vi.fn(),
+      onSaveContent,
+    };
+    const { rerender } = render(<CodePanel {...base} activeId="fil_1" />);
+    enterEditAndChange('draft before read-only switch');
+
+    rerender(<CodePanel {...base} activeId="fil_2" />);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith('fil_1');
+
+    rerender(<CodePanel {...base} activeId="fil_1" />);
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('draft before read-only switch');
+  });
+
+  it('keeps the draft and leave guards after cancelling an external switch to a read-only or tool tab', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const onSaveContent = vi.fn();
+    const onSelect = vi.fn();
+    const streamingTab: CodeTab = { ...tabs[1], streaming: true };
+    const toolTab: CodeTab = {
+      id: 'tool_1',
+      name: '工具调用',
+      path: 'tool/1',
+      language: 'text',
+      content: 'tool output',
+      kind: 'tool',
+    };
+    const base = {
+      tabs: [tabs[0], streamingTab, toolTab],
+      onSelect,
+      onCloseTab: vi.fn(),
+      onClose: vi.fn(),
+      onSaveContent,
+    };
+    const { rerender } = render(<CodePanel {...base} activeId="fil_1" />);
+    enterEditAndChange('draft before read-only switch');
+
+    // 外部切到只读/流式页签：取消放弃草稿；父组件未按 onSelect 切回原文件。
+    rerender(<CodePanel {...base} activeId="fil_2" />);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith('fil_1');
+
+    // 草稿仍在：beforeunload 与命令式站内导航守卫仍然生效。
+    const beforeUnload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(true);
+    expect(confirmEditorLeave()).toBe(false);
+    confirmSpy.mockClear();
+
+    // 外部再切到工具页签并取消回退，草稿保护依旧生效。
+    rerender(<CodePanel {...base} activeId="tool_1" />);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenLastCalledWith('fil_1');
+    const secondBeforeUnload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(secondBeforeUnload);
+    expect(secondBeforeUnload.defaultPrevented).toBe(true);
+    expect(confirmEditorLeave()).toBe(false);
+
+    // 切回原编辑文件时草稿仍完整保留。
+    rerender(<CodePanel {...base} activeId="fil_1" />);
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('draft before read-only switch');
+  });
+
+  it('asks again and clears an unrecoverable draft when the edited file leaves the tabs', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const onSaveContent = vi.fn();
+    const thirdTab: CodeTab = {
+      ...tabs[1],
+      id: 'fil_3',
+      name: 'other.rs',
+      path: 'rust-backend/src/other.rs',
+    };
+    const remainingTabs = [tabs[1], thirdTab];
+    const base = {
+      onSelect: vi.fn(),
+      onCloseTab: vi.fn(),
+      onClose: vi.fn(),
+      onSaveContent,
+    };
+    const { rerender } = render(<CodePanel {...base} tabs={tabs} activeId="fil_1" />);
+    enterEditAndChange('orphan draft');
+
+    // 原编辑文件已从 tabs 移除：第一次取消回退后无法恢复，需要再次明确确认。
+    rerender(<CodePanel {...base} tabs={remainingTabs} activeId="fil_2" />);
+    expect(confirmSpy).toHaveBeenCalledTimes(2);
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('确定放弃并切换');
+    expect(confirmSpy.mock.calls[1]?.[0]).toContain('无法恢复');
+
+    // 第二次也取消：继续保留草稿保护。
+    const beforeUnload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(true);
+    expect(confirmEditorLeave()).toBe(false);
+
+    // 再次外部切换并确认放弃：清理悬空编辑态与离开守卫。
+    confirmSpy.mockReturnValue(true);
+    rerender(<CodePanel {...base} tabs={remainingTabs} activeId="fil_3" />);
+    expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
+    const afterDiscard = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(afterDiscard);
+    expect(afterDiscard.defaultPrevented).toBe(false);
+    expect(confirmEditorLeave()).toBe(true);
+  });
+
+  it('blocks saving while the edited file is streaming, including conflict-strip and Ctrl/Cmd+S', () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const onSaveContent = vi.fn().mockResolvedValue(undefined);
+    const base = {
+      tabs,
+      activeId: 'fil_1',
+      onSelect: vi.fn(),
+      onCloseTab: vi.fn(),
+      onClose: vi.fn(),
+      onSaveContent,
+    };
+    const { rerender } = render(<CodePanel {...base} />);
+    enterEditAndChange('local draft');
+
+    // 同一文件被外部更新且进入 streaming：确认放弃时选择取消，保留只读编辑态。
+    rerender(
+      <CodePanel
+        {...base}
+        tabs={[{ ...tabs[0], content: '外部更新', streaming: true }, tabs[1]]}
+      />,
+    );
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(screen.getByTestId('code-panel-conflict')).toBeInTheDocument();
+    const stillSave = screen.getByRole('button', { name: '仍然保存' });
+    expect(stillSave).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存文件内容' })).toBeDisabled();
+
+    const editor = screen.getByLabelText('编辑文件内容');
+    fireEvent.keyDown(editor, { key: 's', metaKey: true });
+    expect(onSaveContent).not.toHaveBeenCalled();
+  });
+
+  it('blocks browser history traversal with unsaved draft through the Navigation API', () => {
+    const listeners = new Set<(event: Event) => void>();
+    const fakeNavigation = {
+      addEventListener: vi.fn((type: string, listener: EventListener) => {
+        if (type === 'navigate') listeners.add(listener);
+      }),
+      removeEventListener: vi.fn((type: string, listener: EventListener) => {
+        if (type === 'navigate') listeners.delete(listener);
+      }),
+    };
+    Object.defineProperty(window, 'navigation', {
+      configurable: true,
+      value: fakeNavigation,
+    });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      setup({ onSaveContent: vi.fn() });
+      fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+      fireEvent.change(screen.getByLabelText('编辑文件内容'), {
+        target: { value: 'unsaved draft' },
+      });
+      expect(listeners.size).toBe(1);
+
+      const blocked = Object.assign(new Event('navigate', { cancelable: true }), {
+        navigationType: 'traverse',
+        destination: { url: `${window.location.origin}/other` },
+      });
+      listeners.forEach((listener) => listener(blocked));
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(blocked.defaultPrevented).toBe(true);
+
+      confirmSpy.mockReturnValue(true);
+      const allowed = Object.assign(new Event('navigate', { cancelable: true }), {
+        navigationType: 'traverse',
+        destination: { url: `${window.location.origin}/other` },
+      });
+      listeners.forEach((listener) => listener(allowed));
+      expect(allowed.defaultPrevented).toBe(false);
+
+      const push = Object.assign(new Event('navigate', { cancelable: true }), {
+        navigationType: 'push',
+        destination: { url: `${window.location.origin}/other` },
+      });
+      listeners.forEach((listener) => listener(push));
+      expect(push.defaultPrevented).toBe(false);
+
+      fireEvent.click(screen.getByRole('button', { name: '取消编辑' }));
+      expect(listeners.size).toBe(0);
+    } finally {
+      Reflect.deleteProperty(window, 'navigation');
+    }
+  });
+
+  it('prevents beforeunload only while the draft is dirty', () => {
+    setup({ onSaveContent: vi.fn() });
+
+    const clean = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(clean);
+    expect(clean.defaultPrevented).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    const unchanged = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(unchanged);
+    expect(unchanged.defaultPrevented).toBe(false);
+
+    fireEvent.change(screen.getByLabelText('编辑文件内容'), { target: { value: 'unsaved' } });
+    const dirty = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(dirty);
+    expect(dirty.defaultPrevented).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: '取消编辑' }));
+    const afterCancel = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(afterCancel);
+    expect(afterCancel.defaultPrevented).toBe(false);
+  });
+});
+
+const EXTERNAL_CONTENT = '# 调研报告\n\n## 背景\n外部更新内容';
+
+function ExternalUpdatePanel({
+  onSaveContent,
+}: {
+  onSaveContent: (fileId: string, content: string) => Promise<void>;
+}) {
+  const [content, setContent] = useState(tabs[0].content);
+  return (
+    <>
+      <button type="button" onClick={() => setContent(EXTERNAL_CONTENT)}>
+        模拟外部更新
+      </button>
+      <CodePanel
+        tabs={[{ ...tabs[0], content }, tabs[1]]}
+        activeId="fil_1"
+        onSelect={vi.fn()}
+        onCloseTab={vi.fn()}
+        onClose={vi.fn()}
+        onSaveContent={onSaveContent}
+      />
+    </>
+  );
+}
+
+describe('CodePanel external update conflicts', () => {
+  it('shows a conflict notice on external updates and requires confirmation before overwriting', async () => {
+    const onSaveContent = vi.fn().mockResolvedValue(undefined);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    render(<ExternalUpdatePanel onSaveContent={onSaveContent} />);
+
+    enterEditAndChange('local draft');
+    expect(screen.queryByTestId('code-panel-conflict')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '模拟外部更新' }));
+    expect(screen.getByTestId('code-panel-conflict')).toHaveTextContent(
+      '文件已被更新，继续保存将覆盖最新内容',
+    );
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+
+    const save = screen.getByRole('button', { name: '保存文件内容' });
+    expect(save).not.toBeDisabled();
+    fireEvent.click(save);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('覆盖最新内容');
+    expect(onSaveContent).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('编辑文件内容')).toHaveValue('local draft');
+
+    // 冲突条的“仍然保存”已由用户显式确认，不再重复弹窗，直接保存草稿。
+    fireEvent.click(screen.getByRole('button', { name: '仍然保存' }));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onSaveContent).toHaveBeenCalledWith('fil_1', 'local draft'));
+    await waitFor(() =>
+      expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId('code-panel-conflict')).not.toBeInTheDocument();
+  });
+
+  it('confirms before closing the out-of-date edit via the normal save button', async () => {
+    const onSaveContent = vi.fn().mockResolvedValue(undefined);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    render(<ExternalUpdatePanel onSaveContent={onSaveContent} />);
+
+    enterEditAndChange('local draft');
+    fireEvent.click(screen.getByRole('button', { name: '模拟外部更新' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存文件内容' }));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onSaveContent).toHaveBeenCalledWith('fil_1', 'local draft'));
+  });
+
+  it('reloads the latest external content and discards the draft from the conflict notice', () => {
+    const onSaveContent = vi.fn().mockResolvedValue(undefined);
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    render(<ExternalUpdatePanel onSaveContent={onSaveContent} />);
+
+    enterEditAndChange('local draft');
+    fireEvent.click(screen.getByRole('button', { name: '模拟外部更新' }));
+    expect(screen.getByTestId('code-panel-conflict')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '重新加载最新内容' }));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(onSaveContent).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText('编辑文件内容')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('code-panel-conflict')).not.toBeInTheDocument();
+    expect(screen.getByTestId('code-panel-body')).toHaveTextContent('外部更新内容');
+  });
+});
+
+describe('CodePanel on-demand content loading', () => {
+  const pendingTab: CodeTab = { ...tabs[0], content: '' };
+
+  function baseProps(overrides: Partial<React.ComponentProps<typeof CodePanel>> = {}) {
+    return {
+      tabs: [pendingTab],
+      activeId: pendingTab.id,
+      onSelect: vi.fn(),
+      onCloseTab: vi.fn(),
+      onClose: vi.fn(),
+      onRun: vi.fn(),
+      runBusy: false,
+      onSaveContent: vi.fn().mockResolvedValue(undefined),
+      ...overrides,
+    };
+  }
+
+  it('loads pending content once, shows a loading placeholder and disables body-dependent actions', async () => {
+    let resolveLoad!: () => void;
+    const onLoadContent = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+    const props = baseProps({ onLoadContent });
+    const { rerender } = render(<CodePanel {...props} />);
+
+    expect(onLoadContent).toHaveBeenCalledTimes(1);
+    expect(onLoadContent).toHaveBeenCalledWith(pendingTab.id);
+    expect(screen.getByTestId('code-panel-content-loading')).toHaveTextContent(
+      '正在加载文件内容…',
+    );
+    expect(screen.queryByRole('button', { name: '编辑文件' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '格式化代码' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '复制文件内容' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '下载当前文件' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '运行当前文件' })).toBeDisabled();
+
+    await act(async () => {
+      resolveLoad();
+    });
+    rerender(<CodePanel {...props} tabs={[{ ...pendingTab, content: tabs[0].content }]} />);
+
+    expect(screen.queryByTestId('code-panel-content-loading')).not.toBeInTheDocument();
+    expect(screen.getByTestId('code-panel-body')).toHaveTextContent('# 调研报告');
+    expect(screen.getByRole('button', { name: '编辑文件' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '复制文件内容' })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: '下载当前文件' })).not.toBeDisabled();
+    expect(onLoadContent).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not request again after a successful load even when the file stays empty', async () => {
+    const onLoadContent = vi.fn().mockResolvedValue(undefined);
+    const props = baseProps({ onLoadContent });
+    const { rerender } = render(<CodePanel {...props} />);
+
+    await waitFor(() => expect(onLoadContent).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.queryByTestId('code-panel-content-loading')).not.toBeInTheDocument(),
+    );
+    expect(screen.getByTestId('code-panel-body')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '编辑文件' })).toBeInTheDocument();
+    expect(onLoadContent).toHaveBeenCalledTimes(1);
+
+    rerender(<CodePanel {...props} />);
+    expect(onLoadContent).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows an error and retries the failed load', async () => {
+    const onLoadContent = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('后端暂不可用'))
+      .mockResolvedValueOnce(undefined);
+    const props = baseProps({ onLoadContent });
+    const { rerender } = render(<CodePanel {...props} />);
+
+    const alert = await screen.findByTestId('code-panel-content-error');
+    expect(alert).toHaveTextContent('文件内容加载失败');
+    expect(alert).toHaveTextContent('后端暂不可用');
+    expect(screen.getByRole('button', { name: '复制文件内容' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '编辑文件' })).not.toBeInTheDocument();
+    expect(onLoadContent).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '重试加载文件内容' }));
+    await waitFor(() => expect(onLoadContent).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.queryByTestId('code-panel-content-error')).not.toBeInTheDocument(),
+    );
+
+    rerender(<CodePanel {...props} tabs={[{ ...pendingTab, content: tabs[0].content }]} />);
+    expect(screen.getByTestId('code-panel-body')).toHaveTextContent('# 调研报告');
+  });
+});
+
+describe('CodePanel large-file windowing', () => {
+  const LARGE_LINE_COUNT = 2000;
+  const largeContent = Array.from({ length: LARGE_LINE_COUNT }, (_, i) => `const line_${i + 1} = ${i + 1};`).join('\n');
+  const largeTab: CodeTab = {
+    id: 'fil_large',
+    name: 'huge.ts',
+    path: 'src/huge.ts',
+    language: 'typescript',
+    content: largeContent,
+    kind: 'file',
+  };
+
+  function lineNumbersIn(body: HTMLElement): number[] {
+    return Array.from(body.querySelectorAll<HTMLElement>('[data-line-number]')).map((el) =>
+      Number(el.getAttribute('data-line-number')),
+    );
+  }
+
+  function spacerHeight(body: HTMLElement, testId: string): number {
+    const el = body.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+    if (!el) return 0;
+    return Number.parseFloat(el.style.height) || 0;
+  }
+
+  it('renders only the visible window for a large unwrapped file and updates on scroll', async () => {
+    setup({ tabs: [largeTab], activeId: 'fil_large' });
+    const body = screen.getByTestId('code-panel-body');
+    expect(body.querySelector('[data-virtualized="true"]')).not.toBeNull();
+
+    const initialLines = lineNumbersIn(body);
+    expect(initialLines.length).toBeGreaterThan(0);
+    expect(initialLines.length).toBeLessThan(200);
+    expect(initialLines[0]).toBe(1);
+    expect(initialLines).not.toContain(LARGE_LINE_COUNT);
+    // 占位高度保持完整滚动高度（2000 行 * 20px）。
+    expect(
+      spacerHeight(body, 'source-spacer-top') +
+        initialLines.length * 20 +
+        spacerHeight(body, 'source-spacer-bottom'),
+    ).toBe(LARGE_LINE_COUNT * 20);
+
+    Object.defineProperty(body, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(body, 'scrollHeight', { configurable: true, value: LARGE_LINE_COUNT * 20 });
+    body.scrollTop = 200 * 20;
+    fireEvent.scroll(body);
+
+    await waitFor(() => expect(lineNumbersIn(body)).toContain(201));
+    const scrolledLines = lineNumbersIn(body);
+    expect(scrolledLines.length).toBeLessThan(200);
+    expect(scrolledLines).not.toContain(1);
+    expect(scrolledLines).not.toContain(LARGE_LINE_COUNT);
+    expect(scrolledLines.every((n) => n >= 150 && n <= 280)).toBe(true);
+    expect(
+      spacerHeight(body, 'source-spacer-top') +
+        scrolledLines.length * 20 +
+        spacerHeight(body, 'source-spacer-bottom'),
+    ).toBe(LARGE_LINE_COUNT * 20);
+  });
+
+  it('renders small files fully without virtualization', () => {
+    setup();
+    const body = screen.getByTestId('code-panel-body');
+    expect(body.querySelector('[data-virtualized="false"]')).not.toBeNull();
+    expect(body.querySelector('[data-testid="source-spacer-top"]')).toBeNull();
+    expect(body.querySelector('[data-testid="source-spacer-bottom"]')).toBeNull();
+    expect(lineNumbersIn(body)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('falls back to full rendering when line wrapping is enabled for a large file', () => {
+    setup({ tabs: [largeTab], activeId: 'fil_large' });
+    const body = screen.getByTestId('code-panel-body');
+    expect(lineNumbersIn(body).length).toBeLessThan(200);
+
+    fireEvent.click(screen.getByRole('button', { name: '自动换行' }));
+    expect(body.querySelector('[data-wrap="on"]')).not.toBeNull();
+    expect(body.querySelector('[data-virtualized="false"]')).not.toBeNull();
+    expect(body.querySelector('[data-testid="source-spacer-top"]')).toBeNull();
+    expect(lineNumbersIn(body)).toHaveLength(LARGE_LINE_COUNT);
+
+    fireEvent.click(screen.getByRole('button', { name: '自动换行' }));
+    expect(body.querySelector('[data-virtualized="true"]')).not.toBeNull();
+    expect(lineNumbersIn(body).length).toBeLessThan(200);
+  });
+
+  it('keeps full rendering while a large file is streaming', () => {
+    const streamingTab: CodeTab = {
+      ...largeTab,
+      streaming: true,
+      content: Array.from({ length: 500 }, (_, i) => `line ${i + 1}`).join('\n'),
+    };
+    setup({ tabs: [streamingTab], activeId: streamingTab.id });
+    const body = screen.getByTestId('code-panel-body');
+    expect(body.querySelector('[data-virtualized="false"]')).not.toBeNull();
+    expect(lineNumbersIn(body)).toHaveLength(500);
   });
 });

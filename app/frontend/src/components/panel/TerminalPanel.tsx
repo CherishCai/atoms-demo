@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useParams } from 'react-router-dom';
 import { CheckCircle2, CircleAlert, Eraser, Loader2, Play, RotateCw, SquareTerminal, X } from 'lucide-react';
 import type { RunRecord, TerminalLine } from '@/lib/types';
 import { completeCommand, historyFromLines, stepHistory, suggestCommands } from '@/lib/terminalHistory';
@@ -20,6 +21,8 @@ export interface RunCommandControls {
 }
 
 interface TerminalPanelProps {
+  /** Current session id; resets local prompt input / history when switching sessions. */
+  sessionId?: string;
   lines: TerminalLine[];
   runtimeLabel: string;
   busy?: boolean;
@@ -64,6 +67,7 @@ const RUN_STATUS_META: Record<
  * (↑ / ↓, derived from the persisted transcript) and offers command / file suggestions.
  */
 export function TerminalPanel({
+  sessionId,
   lines,
   runtimeLabel,
   busy,
@@ -84,6 +88,16 @@ export function TerminalPanel({
   const bodyRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const lastLen = lines.reduce((n, l) => n + l.text.length, 0);
+  // 会话隔离：优先使用显式 sessionId，其次读取当前路由的会话参数；
+  // 组件脱离路由渲染时再从运行记录 / 终端行推导当前会话。
+  const routeParams = useParams();
+  const routeSessionId = typeof routeParams.sessionId === 'string' ? routeParams.sessionId : undefined;
+  const sessionKey =
+    sessionId ??
+    routeSessionId ??
+    run?.session_id ??
+    lines.find((line) => line.session_id)?.session_id ??
+    '';
   const history = useMemo(() => historyFromLines(lines), [lines]);
   const runInProgress = Boolean(runBusy) || run?.status === 'running';
   const controlsBusy = runInProgress || Boolean(busy);
@@ -104,6 +118,13 @@ export function TerminalPanel({
     const el = bodyRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [lastLen]);
+
+  // 切换会话时清空未提交输入、历史游标与草稿，避免把会话 A 的终端输入带到会话 B。
+  useEffect(() => {
+    setInput('');
+    setHistoryCursor(null);
+    draftRef.current = '';
+  }, [sessionKey]);
 
   // Entering fullscreen focuses the prompt so the user can type right away.
   useEffect(() => {

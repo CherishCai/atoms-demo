@@ -72,6 +72,40 @@ describe('ProjectsPage session management', () => {
     expect(main.getByText('多智能体协作初版方案')).toBeInTheDocument();
   });
 
+  it('does not commit a rename on Enter while the IME is composing', () => {
+    const main = renderProjects();
+    fireEvent.click(main.getByRole('button', { name: '重命名会话 多智能体协作初版方案' }));
+    const input = main.getByLabelText('重命名会话 多智能体协作初版方案') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '输入法选词中的标题' } });
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+
+    // 组合期间 Enter 只上屏候选词，不提交也不关闭输入框（aria-label 仍指向旧标题）。
+    expect(main.getByLabelText('重命名会话 多智能体协作初版方案')).toBeInTheDocument();
+    expect(input).toHaveValue('输入法选词中的标题');
+    expect(main.queryByText('输入法选词中的标题')).not.toBeInTheDocument();
+
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(main.getByText('输入法选词中的标题')).toBeInTheDocument();
+  });
+
+  it('does not create a project on Enter while the IME is composing', () => {
+    const main = renderProjects();
+    fireEvent.click(main.getByRole('button', { name: '新建项目' }));
+    const nameInput = screen.getByLabelText('项目名称') as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: '输入法项目' } });
+    fireEvent.compositionStart(nameInput);
+    fireEvent.keyDown(nameInput, { key: 'Enter', isComposing: true });
+
+    expect(screen.getByRole('heading', { name: '新建项目' })).toBeInTheDocument();
+    expect(main.queryByRole('heading', { name: '输入法项目' })).not.toBeInTheDocument();
+
+    fireEvent.compositionEnd(nameInput);
+    fireEvent.keyDown(nameInput, { key: 'Enter' });
+    expect(main.getByRole('heading', { name: '输入法项目' })).toBeInTheDocument();
+  });
+
   it('asks for confirmation before deleting a session', () => {
     const main = renderProjects();
     fireEvent.click(main.getByRole('button', { name: '删除会话 多智能体协作初版方案' }));

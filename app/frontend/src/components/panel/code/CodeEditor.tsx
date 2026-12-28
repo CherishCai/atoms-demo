@@ -24,7 +24,7 @@ export function CodeEditor({
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
       event.preventDefault();
-      onSave?.();
+      if (!readOnly) onSave?.();
     }
   };
 

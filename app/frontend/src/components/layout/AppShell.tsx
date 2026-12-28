@@ -1,13 +1,13 @@
 import { useCallback, useState, type ReactNode } from 'react';
 import { Menu } from 'lucide-react';
 import { Sidebar } from './Sidebar';
-import { useWorkspace } from '@/lib/workspace';
+import { useWorkspaceRemoteStatus } from '@/lib/workspace';
 
 /** Application frame: left navigation and the main content canvas. */
 export function AppShell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { remoteFallback, dismissRemoteFallback } = useWorkspace();
+  const { remoteFallback, remoteFallbackTitle, dismissRemoteFallback } = useWorkspaceRemoteStatus();
   const handleCloseMobile = useCallback(() => setMobileOpen(false), []);
   const handleToggleCollapsed = useCallback(() => setCollapsed((c) => !c), []);
 
@@ -45,7 +45,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               data-testid="backend-fallback-notice"
             >
               <span className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-ink">
-                后端不可用，已回退本地演示
+                {remoteFallbackTitle ?? '后端不可用，已回退本地演示'}
                 <span className="block text-[11.5px] text-ink-muted">{remoteFallback}</span>
               </span>
               <button

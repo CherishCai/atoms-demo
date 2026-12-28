@@ -3,6 +3,7 @@ import type { QueuedMessage } from '@/lib/types';
 import { Composer } from '@/components/chat/Composer';
 import { QueueBar } from '@/components/chat/QueueBar';
 import { aguiSource } from '@/lib/aguiClient';
+import { AUTH_REQUIRED_TITLE } from '@/lib/workspace/remoteSync';
 
 interface SessionComposerProps {
   queued: QueuedMessage[];
@@ -22,6 +23,7 @@ interface SessionComposerProps {
   onVoice: () => void;
   onSingleAgent: () => void;
   remoteFallback: string | null;
+  remoteFallbackTitle?: string | null;
   activeRunMode: 'remote' | 'mock' | null;
 }
 
@@ -44,6 +46,7 @@ export function SessionComposer({
   onVoice,
   onSingleAgent,
   remoteFallback,
+  remoteFallbackTitle,
   activeRunMode,
 }: SessionComposerProps) {
   // 按实际数据源展示文案（mock 回退后不误显示为远端后端）。
@@ -87,7 +90,9 @@ export function SessionComposer({
             ? '按 Return 将消息加入队列 · 本轮协作结束后自动发送'
             : `Enter 发送 · Shift + Enter 换行 · ${
                 remoteFallback
-                  ? '后端不可用，回复由本地演示脚本生成（演示结果）'
+                  ? remoteFallbackTitle === AUTH_REQUIRED_TITLE
+                    ? `${AUTH_REQUIRED_TITLE}：请在「连接设置」中保存访问令牌`
+                    : `${remoteFallbackTitle ?? '后端不可用'}，回复由本地演示脚本生成（演示结果）`
                   : activeRunMode === 'mock'
                     ? '回复由内置演示脚本生成（演示结果）'
                     : runMode === 'remote'

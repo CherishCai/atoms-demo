@@ -112,6 +112,12 @@ export function AgentPromptsSection() {
   };
 
   const handleReset = async (entry: AgentPromptEntry) => {
+    const draft = drafts[entry.id] ?? entry.prompt;
+    const dirty = draft.trim() !== entry.prompt.trim();
+    if (dirty) {
+      const message = `「${entry.name}」有未保存的修改，恢复默认将丢弃当前草稿并恢复为内置默认提示词，确定继续吗？`;
+      if (typeof window === 'undefined' || !window.confirm(message)) return;
+    }
     const generation = requestGenRef.current;
     setBusy((prev) => ({ ...prev, [entry.id]: 'reset' }));
     setActionError(null);

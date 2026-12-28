@@ -5,7 +5,7 @@ import { AppShell } from '@/components/layout/AppShell';
 import { AgentOrbit } from '@/components/common/AgentOrbit';
 import { Composer } from '@/components/chat/Composer';
 import { useComingSoon } from '@/components/common/ComingSoon';
-import { useWorkspace } from '@/lib/workspace';
+import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
 import { toast } from '@/components/ui/sonner';
 import { HOME_GREETING } from '@/components/common/workspaceIdentity';
 import { composerDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
@@ -22,7 +22,8 @@ export default function HomePage() {
   const [prompt, setPrompt] = useState('');
   const navigate = useNavigate();
   const { openComingSoon } = useComingSoon();
-  const { state, createProject, createSession, addUserMessage } = useWorkspace();
+  const state = useWorkspaceState();
+  const { createProject, createSession, addUserMessage } = useWorkspaceActions();
 
   const activeProject = state.projects.find((p) => p.id === state.active_project_id) ?? state.projects[0];
 

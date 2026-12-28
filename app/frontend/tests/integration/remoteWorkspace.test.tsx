@@ -1,10 +1,10 @@
-import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
-import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
+import { WorkspaceProvider, isFileContentPending, useWorkspace } from '@/lib/workspace';
 import { WRITE_RETRY_BASE_MS } from '@/lib/workspace/remoteSync';
-import { resetRemoteState } from '@/lib/remoteData';
+import { remoteOperational, resetRemoteState } from '@/lib/remoteData';
 import SessionPage from '@/pages/SessionPage';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import type {
@@ -219,7 +219,14 @@ function mockBackend(initial: Partial<BackendState> = {}) {
     }
     if (path === '/api/sessions/ses_remote/messages') return json([message]);
     if (path === '/api/sessions/ses_remote/tasks') return json([task]);
-    if (path === '/api/sessions/ses_remote/files') return json([file]);
+    if (path === '/api/sessions/ses_remote/files') {
+      const isMeta = url.searchParams.get('meta') === '1';
+      return json(isMeta ? [{ ...file, content: '' }] : [file]);
+    }
+    if (path.startsWith('/api/files/') && method === 'GET') {
+      const id = path.split('/').pop()!;
+      return json({ ...file, id });
+    }
     if (path.startsWith('/api/files/') && method === 'PATCH') {
       const status = state.filePatchStatus ?? 200;
       if (status >= 400) {
@@ -500,7 +507,10 @@ describe('remote workspace data layer', () => {
       message,
     ]);
     expect(result.current.state.tasks.filter((t) => t.session_id === session.id)).toEqual([task]);
-    expect(result.current.state.files.filter((f) => f.session_id === session.id)).toEqual([file]);
+    // meta 模式只返回元数据：正文为空但 size_bytes 等元数据保留。
+    expect(result.current.state.files.filter((f) => f.session_id === session.id)).toEqual([
+      { ...file, content: '' },
+    ]);
     expect(result.current.state.steps.filter((s) => s.session_id === session.id)).toEqual([step]);
     expect(result.current.state.runs?.filter((r) => r.session_id === session.id)).toEqual([run]);
   });
@@ -711,6 +721,39 @@ describe('SessionPage remote hydration', () => {
     expect(await screen.findByText('远端历史消息')).toBeInTheDocument();
     expect(screen.queryByTestId('backend-fallback-notice')).not.toBeInTheDocument();
   });
+
+  it('loads the full body on demand when opening a meta-hydrated file in the code panel', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [session] });
+    render(
+      <MemoryRouter initialEntries={[`/sessions/${session.id}`]}>
+        <WorkspaceProvider>
+          <ComingSoonProvider>
+            <Routes>
+              <Route path="/sessions/:sessionId" element={<SessionPage />} />
+            </Routes>
+          </ComingSoonProvider>
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: /文件/ }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: '在代码面板打开 远端报告.md' }),
+    );
+
+    const codePanel = await screen.findByTestId('code-panel');
+    await waitFor(() =>
+      expect(within(codePanel).getByTestId('code-panel-body')).toHaveTextContent('# 远端报告'),
+    );
+    expect(
+      backend.calls.filter((c) => c.method === 'GET' && c.path === `/api/files/${file.id}`),
+    ).toHaveLength(1);
+    // Meta 列表用于水合，正文通过 GET /api/files/{id} 按需加载。
+    expect(
+      backend.calls.some((c) => c.method === 'GET' && c.path === `/api/sessions/${session.id}/files`),
+    ).toBe(true);
+  });
 });
 
 describe('SessionPage remote reconnect on refresh', () => {
@@ -896,7 +939,34 @@ describe('remote file save degradation rules', () => {
       await expect(result.current.saveFileContent(file.id, 'new2')).rejects.toThrow();
     });
     expect(calls.filter((c) => c.method === 'PATCH').length).toBe(before + 1);
-    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe(file.content);
+    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe('');
+  });
+
+  it('treats a 401 file save as auth failure without degrading to local saves', async () => {
+    const { calls } = mockBackend({
+      projects: [project],
+      sessions: [session],
+      filePatchStatus: 401,
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    await act(async () => {
+      await expect(result.current.saveFileContent(file.id, 'first')).rejects.toThrow();
+    });
+    await waitFor(() => expect(result.current.remoteFallbackTitle).toBe('需要访问令牌'));
+    const before = calls.filter((c) => c.method === 'PATCH').length;
+    expect(before).toBe(1);
+
+    // 401 不应把远端标记为离线降级：第二次保存仍应尝试远端 PATCH，而不是静默生成本地版本。
+    await act(async () => {
+      await expect(result.current.saveFileContent(file.id, 'second')).rejects.toThrow();
+    });
+    expect(calls.filter((c) => c.method === 'PATCH').length).toBe(before + 1);
+    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe('');
   });
 
   it('degrades to local mode when the save request fails with 5xx', async () => {
@@ -915,5 +985,160 @@ describe('remote file save degradation rules', () => {
       await expect(result.current.saveFileContent(file.id, 'new')).rejects.toThrow();
     });
     await waitFor(() => expect(result.current.remoteFallback).not.toBeNull());
+  });
+});
+
+describe('remote file content on-demand loading', () => {
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  const fileGetCalls = (backend: ReturnType<typeof mockBackend>) =>
+    backend.calls.filter((c) => c.method === 'GET' && c.path === `/api/files/${file.id}`);
+
+  it('hydrates meta files with empty content and preserves size_bytes', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [session] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    const meta = result.current.state.files.find((f) => f.id === file.id);
+    expect(meta).toMatchObject({ content: '', size_bytes: file.size_bytes, status: 'done' });
+    expect(meta && isFileContentPending(meta)).toBe(true);
+    expect(fileGetCalls(backend)).toHaveLength(0);
+  });
+
+  it('loads full content on demand, updates the file and skips repeated requests', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [session] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    await act(async () => {
+      await result.current.loadFileContent(file.id);
+    });
+
+    const loaded = result.current.state.files.find((f) => f.id === file.id);
+    expect(loaded).toMatchObject({ content: file.content, size_bytes: file.size_bytes });
+    expect(loaded && isFileContentPending(loaded)).toBe(false);
+    expect(fileGetCalls(backend)).toHaveLength(1);
+
+    // 已加载正文后再次调用直接返回，不重复请求远端。
+    await act(async () => {
+      await result.current.loadFileContent(file.id);
+    });
+    expect(fileGetCalls(backend)).toHaveLength(1);
+  });
+
+  it('dedupes concurrent requests for the same file', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [session] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    await act(async () => {
+      await Promise.all([
+        result.current.loadFileContent(file.id),
+        result.current.loadFileContent(file.id),
+      ]);
+    });
+    expect(fileGetCalls(backend)).toHaveLength(1);
+    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe(file.content);
+  });
+
+  it('treats network/5xx failures as degradation and rejects to the caller', async () => {
+    const backend = mockBackend({
+      projects: [project],
+      sessions: [session],
+      writeFailures: [{ method: 'GET', path: `/api/files/${file.id}`, status: 500, message: 'file down' }],
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    await act(async () => {
+      await expect(result.current.loadFileContent(file.id)).rejects.toThrow(/file down/);
+    });
+    await waitFor(() => expect(result.current.remoteFallback).toBe('file down'));
+    expect(remoteOperational()).toBe(false);
+    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe('');
+    expect(fileGetCalls(backend)).toHaveLength(1);
+  });
+
+  it('shows the auth prompt on 401 without degrading and keeps retrying remote on consecutive 401s', async () => {
+    const backend = mockBackend({
+      projects: [project],
+      sessions: [session],
+      writeFailures: [
+        {
+          method: 'GET',
+          path: `/api/files/${file.id}`,
+          status: 401,
+          message: '缺少或无效的访问令牌',
+        },
+      ],
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+
+    await act(async () => {
+      await expect(result.current.loadFileContent(file.id)).rejects.toThrow(/访问令牌/);
+    });
+    await waitFor(() => expect(result.current.remoteFallbackTitle).toBe('需要访问令牌'));
+    expect(result.current.remoteFallback).toBe('缺少或无效的访问令牌');
+    expect(remoteOperational()).toBe(true);
+    expect(fileGetCalls(backend)).toHaveLength(1);
+
+    // 401 不降级：第二次请求仍会真正尝试远端，而不是静默回退本地。
+    await act(async () => {
+      await expect(result.current.loadFileContent(file.id)).rejects.toThrow(/访问令牌/);
+    });
+    expect(fileGetCalls(backend)).toHaveLength(2);
+    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe('');
+  });
+
+  it('preserves loaded content when refreshSession returns same-size meta content', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [session] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+    await act(async () => {
+      await result.current.loadFileContent(file.id);
+    });
+    expect(fileGetCalls(backend)).toHaveLength(1);
+    expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe(file.content);
+
+    await act(async () => {
+      await result.current.refreshSession(session.id);
+    });
+    const afterRefresh = result.current.state.files.find((f) => f.id === file.id);
+    expect(afterRefresh?.content).toBe(file.content);
+    expect(afterRefresh && isFileContentPending(afterRefresh)).toBe(false);
+
+    await act(async () => {
+      await result.current.loadFileContent(file.id);
+    });
+    expect(fileGetCalls(backend)).toHaveLength(1);
   });
 });

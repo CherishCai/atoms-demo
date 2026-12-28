@@ -50,7 +50,12 @@ export function CreateProjectDialog({
               placeholder="例如：AI 多智能体工程"
               maxLength={40}
               className="h-10 rounded-xl border-line bg-canvas text-[14px] focus-visible:ring-brand"
-              onKeyDown={(e) => e.key === 'Enter' && onCreate()}
+              onKeyDown={(e) => {
+                // 中文输入法选词时按 Enter 只确认候选词，不应提交创建表单。
+                if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                e.preventDefault();
+                onCreate();
+              }}
             />
           </div>
           <div>

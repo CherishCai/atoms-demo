@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -27,7 +27,7 @@ import {
 import { testBackendConnection, type ConnectionTestResult } from '@/lib/connection';
 import { clearAuthToken, getAuthToken, saveAuthToken } from '@/lib/authToken';
 import { isRemoteDataEnabled, remoteApiBase, resetRemoteState } from '@/lib/remoteData';
-import { useWorkspace } from '@/lib/workspace';
+import { useWorkspaceActions } from '@/lib/workspace';
 import { cn } from '@/lib/utils';
 
 /** 从 AG-UI 端点反推后端根地址（去掉 `/ag-ui`、`/api` 后缀）。 */
@@ -42,7 +42,7 @@ const INVALID_ADDRESS_MESSAGE =
   '请输入以 http:// 或 https:// 开头的后端地址，例如 http://127.0.0.1:8080';
 
 export default function SettingsPage() {
-  const { refreshRemoteWorkspace } = useWorkspace();
+  const { refreshRemoteWorkspace } = useWorkspaceActions();
 
   const [address, setAddress] = useState(
     () => getConnectionOverride() || baseFromEndpoint(getAgUiEndpoint()),
@@ -54,6 +54,19 @@ export default function SettingsPage() {
   const [tokenInput, setTokenInput] = useState(() => getAuthToken());
   const [savedToken, setSavedToken] = useState(() => getAuthToken());
   const [tokenError, setTokenError] = useState<string | null>(null);
+  /** 连接测试请求代次：地址 / 令牌变化或重复点击后忽略过期响应。 */
+  const testGenerationRef = useRef(0);
+
+  const invalidateTest = () => {
+    testGenerationRef.current += 1;
+    setTesting(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      testGenerationRef.current += 1;
+    };
+  }, []);
 
   const override = getConnectionOverride();
   const endpoint = getAgUiEndpoint();
@@ -76,13 +89,16 @@ export default function SettingsPage() {
       setResult({ ok: false, base: '', reason: '后端地址无效' });
       return;
     }
+    const generation = (testGenerationRef.current += 1);
     setError(null);
     setTesting(true);
     setResult(null);
     try {
-      setResult(await testBackendConnection(normalizedInput));
+      const next = await testBackendConnection(normalizedInput);
+      if (testGenerationRef.current !== generation) return;
+      setResult(next);
     } finally {
-      setTesting(false);
+      if (testGenerationRef.current === generation) setTesting(false);
     }
   };
 
@@ -94,6 +110,7 @@ export default function SettingsPage() {
     }
     saveConnectionOverride(normalizedInput);
     resetRemoteState();
+    invalidateTest();
     setSavedBase(normalizedInput);
     setAddress(normalizedInput);
     setError(null);
@@ -107,6 +124,7 @@ export default function SettingsPage() {
   const handleReset = () => {
     clearConnectionOverride();
     resetRemoteState();
+    invalidateTest();
     setSavedBase('');
     setResult(null);
     setError(null);
@@ -133,6 +151,7 @@ export default function SettingsPage() {
     setTokenInput(saved);
     setSavedToken(saved);
     resetRemoteState();
+    invalidateTest();
     setResult(null);
     toast(saved ? '访问令牌已保存' : '访问令牌为空', {
       description: saved
@@ -148,6 +167,7 @@ export default function SettingsPage() {
     setSavedToken('');
     setTokenError(null);
     resetRemoteState();
+    invalidateTest();
     setResult(null);
     toast('已清除访问令牌', { description: '后续请求不再携带鉴权头' });
     if (isRemoteDataEnabled()) void refreshRemoteWorkspace();
@@ -265,6 +285,7 @@ export default function SettingsPage() {
               spellCheck={false}
               value={address}
               onChange={(event) => {
+                invalidateTest();
                 setAddress(event.target.value);
                 if (error) setError(null);
                 if (tokenError) setTokenError(null);

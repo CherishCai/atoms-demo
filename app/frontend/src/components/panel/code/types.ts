@@ -8,6 +8,8 @@ export interface CodeTab {
   path: string;
   language: string;
   content: string;
+  /** Declared file size in bytes; used to detect meta-only hydration with a pending body. */
+  size_bytes?: number;
   /** True while the agent is still writing the file — content updates live. */
   streaming?: boolean;
   /** Tool-call and process-step detail tabs are rendered as read-only documents. */
@@ -37,4 +39,6 @@ export interface CodePanelProps {
   onRollbackVersion?: (fileId: string, version: number) => Promise<FileVersionMeta | void>;
   /** Saves manual edits for a file artifact (appends a version snapshot). */
   onSaveContent?: (fileId: string, content: string) => Promise<FileVersionMeta | void>;
+  /** Loads a file artifact's full content on demand when meta hydration returned an empty body. */
+  onLoadContent?: (fileId: string) => Promise<void>;
 }

@@ -13,7 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { useWorkspace } from '@/lib/workspace';
+import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
+import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
 import { relativeTime } from '@/lib/format';
 import { useComingSoon } from '@/components/common/ComingSoon';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -53,7 +54,8 @@ const NAV_ITEMS = [
 ];
 
 export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobile }: SidebarProps) {
-  const { state, setActiveSession, setActiveProject } = useWorkspace();
+  const state = useWorkspaceState();
+  const { setActiveSession, setActiveProject } = useWorkspaceActions();
   const { openComingSoon } = useComingSoon();
   const navigate = useNavigate();
   const location = useLocation();
@@ -120,9 +122,20 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
     [state.sessions],
   );
 
+  const go = (path: string) => {
+    if (!confirmEditorLeave()) return;
+    navigate(path);
+  };
+
   const openSession = (id: string) => {
+    const targetPath = `/sessions/${id}`;
+    if (location.pathname === targetPath) {
+      setActiveSession(id);
+      return;
+    }
+    if (!confirmEditorLeave()) return;
     setActiveSession(id);
-    navigate(`/sessions/${id}`);
+    navigate(targetPath);
   };
 
   return (
@@ -155,7 +168,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
         >
           <button
             type="button"
-            onClick={() => navigate('/')}
+            onClick={() => go('/')}
             className={cn(
               'flex shrink-0 items-center gap-2 rounded-lg px-1 py-1 text-ink',
               collapsed && 'lg:px-0 lg:py-0',
@@ -274,7 +287,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
               <span className="text-[11.5px] font-semibold tracking-wide text-ink-muted">项目</span>
               <button
                 type="button"
-                onClick={() => navigate('/projects?new=1')}
+                onClick={() => go('/projects?new=1')}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-sidebar-accent hover:text-ink"
                 aria-label="新建项目"
               >
@@ -292,6 +305,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
                       <button
                         type="button"
                         onClick={() => {
+                          if (!confirmEditorLeave()) return;
                           setActiveProject(p.id);
                           navigate('/projects');
                         }}
@@ -375,7 +389,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
             </span>
             <button
               type="button"
-              onClick={() => navigate('/settings')}
+              onClick={() => go('/settings')}
               className={cn(
                 'flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-sidebar-accent hover:text-ink',
                 location.pathname.startsWith('/settings') && 'bg-sidebar-accent text-ink',

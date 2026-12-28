@@ -324,13 +324,17 @@ describe('ToolCallList', () => {
     expect(screen.getByRole('button', { name: /收起/ })).toBeInTheDocument();
   });
 
-  it('calls onOpenTool from the detail button and the card header', () => {
+  it('expands from the card header without opening the code panel, and opens it from the detail button', () => {
     const onOpenTool = vi.fn();
     render(<ToolCallList tools={[tool(1)]} messageId="msg_1" onOpenTool={onOpenTool} />);
-    fireEvent.click(screen.getByRole('button', { name: '查看 读取文件 file_1.md 详情' }));
-    expect(onOpenTool).toHaveBeenCalledWith('msg_1', expect.objectContaining({ id: 'tool_1' }));
+    const header = screen.getByRole('button', { name: '查看 读取文件 file_1.md 详情' });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+    expect(onOpenTool).not.toHaveBeenCalled();
+
     fireEvent.click(screen.getByRole('button', { name: /在代码面板查看/ }));
-    expect(onOpenTool).toHaveBeenCalledTimes(2);
+    expect(onOpenTool).toHaveBeenCalledTimes(1);
+    expect(onOpenTool).toHaveBeenCalledWith('msg_1', expect.objectContaining({ id: 'tool_1' }));
   });
 });
 
@@ -536,5 +540,122 @@ describe('ChatTimeline question split', () => {
     expect(screen.getAllByText('主控调度')).toHaveLength(2);
     expect(screen.getByText('已按你的选择继续实现。')).toBeInTheDocument();
     expect(screen.getByText(/问题已确认/)).toBeInTheDocument();
+  });
+});
+
+describe('ChatTimeline sticky scroll', () => {
+  const base = { session_id: 'ses_demo', role: 'agent' as const, agent_id: 'lead' as const, created_at: ts };
+
+  it('tracks user scroll after the first message mounts and stops forcing bottom when scrolled up', () => {
+    const first: Message = { ...base, id: 'm_1', seq: 1, content: '第一条回复', status: 'done', kind: 'normal' };
+    const second: Message = { ...base, id: 'm_2', seq: 2, content: '第二条回复', status: 'done', kind: 'normal' };
+    const third: Message = { ...base, id: 'm_3', seq: 3, content: '第三条回复', status: 'done', kind: 'normal' };
+
+    const { rerender } = render(<ChatTimeline messages={[]} />);
+    expect(screen.getByText('还没有对话')).toBeInTheDocument();
+
+    rerender(<ChatTimeline messages={[first]} />);
+    const scroller = screen.getByLabelText('会话消息时间线');
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 });
+
+    // 用户向上滚动远离底部：之后的新消息不应再强制滚到底部。
+    scroller.scrollTop = 100;
+    fireEvent.scroll(scroller);
+    rerender(<ChatTimeline messages={[first, second]} />);
+    expect(scroller.scrollTop).toBe(100);
+
+    // 用户滚回底部附近：重新恢复 sticky 滚动。
+    scroller.scrollTop = 850;
+    fireEvent.scroll(scroller);
+    rerender(<ChatTimeline messages={[first, second, third]} />);
+    expect(scroller.scrollTop).toBe(1000);
+  });
+});
+
+describe('ChatTimeline long-list windowing', () => {
+  const base = { session_id: 'ses_demo', role: 'agent' as const, agent_id: 'lead' as const, created_at: ts };
+  const makeMessages = (count: number): Message[] =>
+    Array.from({ length: count }, (_, i) => ({
+      ...base,
+      id: `m_${i + 1}`,
+      seq: i + 1,
+      content: `消息 ${i + 1}`,
+      status: 'done' as const,
+      kind: 'normal' as const,
+    }));
+
+  it('renders only a window of a 200-message list and follows scroll to bottom and top', async () => {
+    const messages = makeMessages(200);
+    render(<ChatTimeline messages={messages} />);
+    const scroller = screen.getByLabelText('会话消息时间线');
+    expect(scroller).toHaveAttribute('data-virtualized', 'true');
+
+    const renderedIds = () =>
+      Array.from(scroller.querySelectorAll<HTMLElement>('[data-message-id]')).map((el) =>
+        el.getAttribute('data-message-id'),
+      );
+
+    expect(renderedIds().length).toBeGreaterThan(0);
+    expect(renderedIds().length).toBeLessThan(30);
+    expect(screen.getByText('消息 1')).toBeInTheDocument();
+    expect(screen.queryByText('消息 200')).not.toBeInTheDocument();
+    expect(scroller.querySelector('[data-testid="timeline-spacer-bottom"]')).not.toBeNull();
+
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 31980 });
+
+    // 滚动到底部：末尾消息进入窗口，顶部消息被裁掉。
+    scroller.scrollTop = 31980 - 600;
+    fireEvent.scroll(scroller);
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 32));
+    });
+    expect(screen.getByText('消息 200')).toBeInTheDocument();
+    expect(screen.queryByText('消息 1')).not.toBeInTheDocument();
+    expect(renderedIds().length).toBeLessThan(30);
+
+    // 滚动回顶部：首条消息重新渲染。
+    scroller.scrollTop = 0;
+    fireEvent.scroll(scroller);
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 32));
+    });
+    expect(screen.getByText('消息 1')).toBeInTheDocument();
+    expect(screen.queryByText('消息 200')).not.toBeInTheDocument();
+  });
+
+  it('keeps sticky auto-scroll to the newest message on append and updates in place', async () => {
+    const messages = makeMessages(200);
+    const { rerender } = render(<ChatTimeline messages={messages} />);
+    const scroller = screen.getByLabelText('会话消息时间线');
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 31980, writable: true });
+
+    rerender(<ChatTimeline messages={[...messages, { ...makeMessages(201)[200]! }]} />);
+    expect(scroller.scrollTop).toBe(31980);
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    });
+    expect(screen.getByText('消息 201')).toBeInTheDocument();
+    expect(screen.queryByText('消息 1')).not.toBeInTheDocument();
+
+    // 更新末条消息内容：窗口内就地刷新，不新增渲染项。
+    const updated = messages.map((m, i) => (i === 199 ? { ...m, content: '消息 200 已更新' } : m));
+    rerender(<ChatTimeline messages={updated} />);
+    expect(screen.getByText('消息 200 已更新')).toBeInTheDocument();
+  });
+
+  it('keeps small conversations fully rendered with empty state unchanged', () => {
+    const { rerender } = render(<ChatTimeline messages={[]} />);
+    expect(screen.getByText('还没有对话')).toBeInTheDocument();
+
+    const small = makeMessages(3);
+    rerender(<ChatTimeline messages={small} />);
+    const scroller = screen.getByLabelText('会话消息时间线');
+    expect(scroller).toHaveAttribute('data-virtualized', 'false');
+    expect(scroller.querySelectorAll('[data-message-id]')).toHaveLength(3);
+    expect(screen.getByText('消息 1')).toBeInTheDocument();
+    expect(screen.getByText('消息 3')).toBeInTheDocument();
   });
 });

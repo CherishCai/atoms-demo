@@ -6,6 +6,7 @@ import { WorkspaceProvider } from '@/lib/workspace';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import PageFallback from '@/components/layout/PageFallback';
+import NotFoundPage from './pages/NotFoundPage';
 
 const Index = lazy(() => import('./pages/Index'));
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
@@ -22,6 +23,7 @@ const AppRoutes = () => (
       <Route path="/settings" element={<SettingsPage />} />
       <Route path="/coming-soon/settings" element={<SettingsPage />} />
       <Route path="/coming-soon/:feature" element={<ComingSoonPage />} />
+      <Route path="*" element={<NotFoundPage />} />
     </Routes>
   </Suspense>
 );

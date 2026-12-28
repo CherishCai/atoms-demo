@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, FolderKanban, FolderPlus, MessagesSquare, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
-import { useWorkspace } from '@/lib/workspace';
+import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
 import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -17,8 +17,8 @@ import {
 export default function ProjectsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const state = useWorkspaceState();
   const {
-    state,
     createProject,
     deleteProject,
     setActiveProject,
@@ -26,7 +26,7 @@ export default function ProjectsPage() {
     updateSession,
     deleteSession,
     addUserMessage,
-  } = useWorkspace();
+  } = useWorkspaceActions();
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [name, setName] = useState('');
@@ -392,6 +392,8 @@ export default function ProjectsPage() {
                                   value={renameValue}
                                   onChange={(e) => setRenameValue(e.target.value)}
                                   onKeyDown={(e) => {
+                                    // 输入法组合期间（如中文选词）的按键不触发提交或取消。
+                                    if (e.nativeEvent.isComposing) return;
                                     if (e.key === 'Enter') {
                                       e.preventDefault();
                                       commitRename(s.id, s.title);

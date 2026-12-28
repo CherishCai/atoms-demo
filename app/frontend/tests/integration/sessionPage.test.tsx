@@ -8,7 +8,8 @@ import { WorkspaceProvider } from '@/lib/workspace';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import { createSeedState } from '@/lib/seed';
 import { saveState } from '@/lib/store';
-import type { EngineEvent, FileArtifact } from '@/lib/types';
+import { resetRemoteState } from '@/lib/remoteData';
+import type { EngineEvent, FileArtifact, Project, Session } from '@/lib/types';
 
 function renderSession(path = '/sessions/ses_demo') {
   return render(
@@ -303,7 +304,11 @@ describe('SessionPage integration', () => {
   it('shows the code panel when a tool call detail is opened from the timeline', async () => {
     renderSession();
     const toolBtn = screen.getAllByRole('button', { name: /查看 检索资料 需求关键词 详情/ })[0];
+    // 点击卡片头部只展开详情，不直接抢占打开代码面板。
     fireEvent.click(toolBtn);
+    expect(toolBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.queryByTestId('code-panel')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /在代码面板查看/ }));
     const codePanel = await screen.findByTestId('code-panel');
     expect(codePanel).toHaveTextContent('工具调用详情 · search_notes');
     expect(codePanel).toHaveTextContent('"scope": "docs/**"');
@@ -430,6 +435,174 @@ describe('SessionPage integration', () => {
     // 旧运行流被取消后不能把新会话的运行态卡在 busy。
     expect(screen.queryByTestId('run-status')).not.toBeInTheDocument();
     expect(screen.getByLabelText('终端命令输入')).toBeEnabled();
+  });
+});
+
+describe('SessionPage export with pending remote file content', () => {
+  const ts = '2026-01-01T00:00:00.000Z';
+  const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+  const project: Project = {
+    id: 'prj_remote_export',
+    name: '远端导出项目',
+    description: '',
+    created_at: ts,
+    updated_at: ts,
+  };
+  const session: Session = {
+    id: 'ses_remote_export',
+    project_id: project.id,
+    title: '远端导出会话',
+    status: 'done',
+    created_at: ts,
+    updated_at: ts,
+  };
+  const metaFile: FileArtifact = {
+    id: 'fil_remote_export',
+    session_id: session.id,
+    name: '导出报告.md',
+    path: 'docs/导出报告.md',
+    language: 'markdown',
+    size_bytes: 24,
+    summary: '远端文件',
+    content: '',
+    status: 'done',
+    created_at: ts,
+  };
+  const fullContent = '# 导出正文\n完整远端正文内容';
+  const fullFile: FileArtifact = { ...metaFile, content: fullContent };
+
+  function json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  function setupBackend(options: { fileGetStatus?: number } = {}) {
+    const calls: Array<{ method: string; path: string }> = [];
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const path = url.pathname;
+      calls.push({ method, path });
+      if (path === '/api/health') return json({ status: 'ok' });
+      if (path === '/api/projects') return json([project]);
+      if (path === '/api/sessions') return json([session]);
+      if (path === `/api/sessions/${session.id}/messages`) {
+        return json([
+          {
+            id: 'msg_export_1',
+            session_id: session.id,
+            seq: 1,
+            role: 'user',
+            content: '远端导出历史消息',
+            status: 'done',
+            created_at: ts,
+          },
+        ]);
+      }
+      if (path === `/api/sessions/${session.id}/tasks`) return json([]);
+      if (path === `/api/sessions/${session.id}/files`) {
+        return json(url.searchParams.get('meta') === '1' ? [metaFile] : [fullFile]);
+      }
+      if (path === `/api/files/${metaFile.id}` && method === 'GET') {
+        if (options.fileGetStatus) {
+          return json(
+            { error: { code: 'internal_error', message: '文件正文加载失败' } },
+            options.fileGetStatus,
+          );
+        }
+        return json(fullFile);
+      }
+      if (path === `/api/sessions/${session.id}/steps`) return json([]);
+      if (path === `/api/sessions/${session.id}/runs`) return json([]);
+      return json({ error: { code: 'not_found', message: `unhandled ${method} ${path}` } }, 404);
+    });
+    return { calls, spy };
+  }
+
+  async function exportMarkdown() {
+    const created: Blob[] = [];
+    const createObjectURL = vi.fn((blob: Blob) => {
+      created.push(blob);
+      return 'blob:session-export';
+    });
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    Object.assign(URL, { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      const trigger = screen.getByRole('button', { name: '导出会话' });
+      fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: 'mouse' });
+      const markdownItem = await screen.findByRole('menuitem', { name: /导出为 Markdown/ });
+      fireEvent.click(markdownItem);
+      await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+      return await created[0].text();
+    } finally {
+      click.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  }
+
+  it('loads pending files before generating the export content', async () => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    try {
+      const backend = setupBackend();
+      render(
+        <MemoryRouter initialEntries={[`/sessions/${session.id}`]}>
+          <WorkspaceProvider>
+            <ComingSoonProvider>
+              <Routes>
+                <Route path="/sessions/:sessionId" element={<SessionPage />} />
+              </Routes>
+            </ComingSoonProvider>
+          </WorkspaceProvider>
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByRole('heading', { name: '远端导出会话' })).toBeInTheDocument();
+      expect(await screen.findByText('远端导出历史消息')).toBeInTheDocument();
+
+      const markdown = await exportMarkdown();
+      expect(markdown).toContain(fullContent);
+      expect(backend.calls.filter((c) => c.path === `/api/files/${metaFile.id}`)).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      resetRemoteState();
+    }
+  });
+
+  it('still exports when loading a pending file fails', async () => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    try {
+      setupBackend({ fileGetStatus: 500 });
+      render(
+        <MemoryRouter initialEntries={[`/sessions/${session.id}`]}>
+          <WorkspaceProvider>
+            <ComingSoonProvider>
+              <Routes>
+                <Route path="/sessions/:sessionId" element={<SessionPage />} />
+              </Routes>
+            </ComingSoonProvider>
+          </WorkspaceProvider>
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByRole('heading', { name: '远端导出会话' })).toBeInTheDocument();
+      expect(await screen.findByText('远端导出历史消息')).toBeInTheDocument();
+
+      const markdown = await exportMarkdown();
+      expect(markdown).toContain('docs/导出报告.md');
+      expect(markdown).toContain('导出报告.md');
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      resetRemoteState();
+    }
   });
 });
 

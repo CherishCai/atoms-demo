@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { setEditorLeaveGuard } from '@/lib/editorLeaveGuard';
 import { canFormat, formatCode } from '@/lib/formatter';
 import type { FileTreeItem } from '@/lib/fileTree';
 import { FileTree } from '@/components/panel/FileTree';
@@ -44,6 +46,16 @@ function useIsMobileCodePanel(): boolean {
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+interface EditorNavigateEvent extends Event {
+  navigationType?: string;
+  destination?: { url?: string };
+}
+
+function confirmDiscard(message: string): boolean {
+  if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true;
+  return window.confirm(message);
+}
+
 function focusableIn(root: HTMLElement | null): HTMLElement[] {
   if (!root) return [];
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
@@ -73,6 +85,7 @@ export function CodePanel({
   onGetVersion,
   onRollbackVersion,
   onSaveContent,
+  onLoadContent,
 }: CodePanelProps) {
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
   const [view, setView] = useState<'source' | 'preview'>('source');
@@ -80,19 +93,32 @@ export function CodePanel({
   const [wrap, setWrap] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [editing, setEditing] = useState(false);
+  /** 正在编辑的文件 id：外部切换活动文件时据此识别并保留/确认草稿。 */
+  const [editingFileId, setEditingFileId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+  /** 进入编辑态时的文件内容，用于判断用户改动与外部更新冲突。 */
+  const [baseline, setBaseline] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  /** 按文件跟踪按需加载正文的状态（loading / loaded / error），loaded 用于空文件避免重复请求。 */
+  const [contentLoadById, setContentLoadById] = useState<
+    Record<string, { status: 'loading' | 'loaded' | 'error'; error?: string }>
+  >({});
+  const contentLoadInFlightRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const panelActionsRef = useRef<HTMLDivElement>(null);
   const isMobile = useIsMobileCodePanel();
   const overlayActive = fullscreen || isMobile;
   const panelRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fullscreenRef = useRef(fullscreen);
   fullscreenRef.current = fullscreen;
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  const onCloseRef = useRef<() => void>(onClose);
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
   const activeIdRef = useRef(active?.id);
   activeIdRef.current = active?.id;
+  const prevActiveIdRef = useRef(active?.id);
   /** 编辑会话令牌：切换文件 / 重新进入或取消编辑后自增，用于丢弃异步保存的过期回调。 */
   const editTokenRef = useRef(0);
 
@@ -127,41 +153,255 @@ export function CodePanel({
 
   const activeFileId = active && (active.kind ?? 'file') === 'file' ? active.id : null;
 
+  const requestLoadContent = useCallback(
+    (fileId: string) => {
+      if (!onLoadContent || contentLoadInFlightRef.current.has(fileId)) return;
+      contentLoadInFlightRef.current.add(fileId);
+      setContentLoadById((prev) => ({ ...prev, [fileId]: { status: 'loading' } }));
+      void (async () => {
+        try {
+          await onLoadContent(fileId);
+          if (!mountedRef.current) return;
+          setContentLoadById((prev) => ({ ...prev, [fileId]: { status: 'loaded' } }));
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setContentLoadById((prev) => ({
+            ...prev,
+            [fileId]: {
+              status: 'error',
+              error: err instanceof Error && err.message ? err.message : '文件内容加载失败',
+            },
+          }));
+        } finally {
+          contentLoadInFlightRef.current.delete(fileId);
+        }
+      })();
+    },
+    [onLoadContent],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  /** 活动文件待加载正文（非流式、声明有正文体积且正文为空），且调用方提供了按需加载回调。 */
+  const declaredContentSize = active?.size_bytes === undefined || active.size_bytes > 0;
+  const contentPending =
+    !!activeFileId && !!active && (active.kind ?? 'file') === 'file' &&
+    !active.streaming && active.content === '' && declaredContentSize && !!onLoadContent;
+  const activeContentLoad = activeFileId ? contentLoadById[activeFileId] : undefined;
+  const contentLoading =
+    contentPending && (activeContentLoad === undefined || activeContentLoad.status === 'loading');
+  const contentLoadError =
+    contentPending && activeContentLoad?.status === 'error'
+      ? activeContentLoad.error ?? '文件内容加载失败'
+      : null;
+  /** 正文尚未可用（加载中或加载失败）：依赖正文的编辑 / 格式化 / 复制 / 下载等操作需禁用。 */
+  const contentUnavailable = contentLoading || !!contentLoadError;
+
+  // 内容通过其他途径到达（流式 / 编辑 / 刷新水合）后清除 loaded 标记：
+  // 若后续 refreshSession 重新把正文覆盖为空，仍可再次触发按需加载。
+  useEffect(() => {
+    if (!activeFileId || !active || active.content === '') return;
+    setContentLoadById((prev) => {
+      if (!(activeFileId in prev)) return prev;
+      const next = { ...prev };
+      delete next[activeFileId];
+      return next;
+    });
+  }, [activeFileId, active]);
+
+  // 活动文件处于 pending 时自动加载一次；loading / loaded / error 状态不重复请求。
+  useEffect(() => {
+    if (!activeFileId || !contentPending || !onLoadContent) return;
+    if (activeContentLoad) return;
+    requestLoadContent(activeFileId);
+  }, [activeFileId, contentPending, activeContentLoad, onLoadContent, requestLoadContent]);
+
+  // 复制 / 下载按钮由 PanelActions 渲染，内容不可用时通过原生 disabled 禁用并拦截点击。
+  useEffect(() => {
+    const root = panelActionsRef.current;
+    if (!root) return;
+    const buttons = root.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="复制文件内容"], button[aria-label="下载当前文件"]',
+    );
+    buttons.forEach((button) => {
+      button.disabled = contentUnavailable;
+      if (contentUnavailable) button.setAttribute('aria-disabled', 'true');
+      else button.removeAttribute('aria-disabled');
+    });
+  }, [contentUnavailable, active?.id]);
+
   // markdown files default to the source view while streaming; preview is one click away.
   const isMarkdown = active?.language === 'markdown';
-  const showPreview = isMarkdown && view === 'preview' && !formatted;
-  const formattable = !!active && canFormat(active.language);
+  const showPreview = isMarkdown && view === 'preview' && !formatted && !contentUnavailable;
+  const formattable = !!active && canFormat(active.language) && !contentUnavailable;
   const displayContent = useMemo(() => {
     if (!active) return '';
     return formatted ? formatCode(active.content, active.language) : active.content;
   }, [active, formatted]);
   const lines = useMemo(() => (active ? displayContent.split('\n') : []), [active, displayContent]);
 
+  const editingActive = editing && !!active && active.id === editingFileId;
+  const hasConflict =
+    editingActive &&
+    !!active &&
+    active.content !== baseline &&
+    draft !== active.content;
+  const dirty = editingActive && !!active && draft !== active.content;
+  /**
+   * 未保存草稿判定不依赖 active 是否仍指向 editingFileId：
+   * 外部切换取消、父组件未能切回原文件或 active 暂时变化时，离开守卫与草稿保护仍需生效。
+   */
+  const hasUnsavedDraft = editing && draft !== baseline;
+  const hasUnsavedDraftRef = useRef(hasUnsavedDraft);
+  hasUnsavedDraftRef.current = hasUnsavedDraft;
+
+  const clearEditState = () => {
+    editTokenRef.current += 1;
+    setEditing(false);
+    setEditingFileId(null);
+    setDraft('');
+    setBaseline('');
+    setSaving(false);
+    setSaveError(null);
+  };
+
+  // 有未保存改动时，离开页面需要浏览器确认。
   useEffect(() => {
+    if (!hasUnsavedDraft) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedDraft]);
+
+  // 有未保存草稿时拦截站内链接跳转（侧栏 / 页头链接等）、浏览器前进后退与命令式导航守卫。
+  useEffect(() => {
+    if (!hasUnsavedDraft) return;
+    const guard = () => confirmDiscard('当前文件有未保存的修改，确定离开当前页面？');
+    const clearGuard = setEditorLeaveGuard(guard);
+    const onClick = (event: MouseEvent) => {
+      const target = event.target as Element | null;
+      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') ?? '';
+      if (!href.startsWith('/') || href.startsWith('#')) return;
+      if (!guard()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    document.addEventListener('click', onClick, true);
+    // Navigation API 在浏览器真正切换历史条目前派发可取消的 navigate 事件；取消后地址栏与草稿均保持不变。
+    const navigation = (
+      window as unknown as {
+        navigation?: {
+          addEventListener: (type: 'navigate', listener: (event: EditorNavigateEvent) => void) => void;
+          removeEventListener: (type: 'navigate', listener: (event: EditorNavigateEvent) => void) => void;
+        };
+      }
+    ).navigation;
+    let clearNavigationGuard: (() => void) | null = null;
+    if (navigation) {
+      const onNavigate = (event: EditorNavigateEvent) => {
+        if (event.navigationType !== 'traverse' || event.defaultPrevented || !event.cancelable) return;
+        const destination = event.destination?.url;
+        if (destination) {
+          try {
+            const target = new URL(destination, window.location.href);
+            const current = window.location;
+            if (
+              target.pathname === current.pathname &&
+              target.search === current.search &&
+              target.hash === current.hash
+            ) {
+              return;
+            }
+          } catch {
+            // 无法解析目标地址时仍按离开处理。
+          }
+        }
+        if (!guard()) event.preventDefault();
+      };
+      navigation.addEventListener('navigate', onNavigate);
+      clearNavigationGuard = () => navigation.removeEventListener('navigate', onNavigate);
+    }
+    return () => {
+      document.removeEventListener('click', onClick, true);
+      clearNavigationGuard?.();
+      clearGuard();
+    };
+  }, [hasUnsavedDraft]);
+
+  // 活动文件变化：区分内部已确认切换与外部（agent / 路由变化）切换，外部切换时确认或回退。
+  useEffect(() => {
+    const nextId = active?.id;
+    const prevId = prevActiveIdRef.current;
+    if (nextId === prevId) return;
+    prevActiveIdRef.current = nextId;
+    if (editingFileId && nextId === editingFileId) return;
+    if (hasUnsavedDraft && editingFileId) {
+      if (!confirmDiscard('当前文件有未保存的修改，确定放弃并切换？')) {
+        if (tabs.some((t) => t.id === editingFileId)) {
+          onSelectRef.current(editingFileId);
+          return;
+        }
+        // 原编辑文件已不在当前页签中，无法切回：明确确认后清理编辑态；取消则继续保留草稿保护。
+        if (!confirmDiscard('原编辑文件已关闭，无法恢复未保存的修改，确定放弃草稿并继续？')) {
+          return;
+        }
+      }
+    }
     editTokenRef.current += 1;
     setView('source');
     setFormatted(false);
     setEditing(false);
+    setEditingFileId(null);
     setDraft('');
+    setBaseline('');
     setSaving(false);
     setSaveError(null);
-  }, [active?.id]);
+  }, [active?.id, editingFileId, hasUnsavedDraft, tabs]);
 
-  // 文件进入流式写入或切换为只读页签时，放弃编辑态，避免覆盖模型输出。
+  // 草稿被手动改成与最新文件内容一致时同步基线，避免残留过期冲突状态。
+  useEffect(() => {
+    if (editingActive && active && draft === active.content && baseline !== active.content) {
+      setBaseline(active.content);
+    }
+  }, [editingActive, active, draft, baseline]);
+
+  // 文件进入流式写入或变为只读页签时，先确认是否放弃未保存草稿；取消则暂留草稿并只读展示。
   const canEdit =
     !!active &&
     !!onSaveContent &&
     (active.kind ?? 'file') === 'file' &&
-    !active.streaming;
+    !active.streaming &&
+    !contentUnavailable;
   useEffect(() => {
-    if (!canEdit && editing) {
+    // 仅在活动文件仍是正在编辑的文件时处理；外部切换取消回退期间 active 暂时变化不得清空草稿。
+    if (!editing || !editingFileId || active?.id !== editingFileId) return;
+    if (!canEdit) {
+      if (
+        hasUnsavedDraftRef.current &&
+        !confirmDiscard('文件正在更新或不可编辑，确定放弃未保存的修改？')
+      ) {
+        return;
+      }
       editTokenRef.current += 1;
       setEditing(false);
+      setEditingFileId(null);
       setDraft('');
+      setBaseline('');
       setSaving(false);
       setSaveError(null);
     }
-  }, [canEdit, editing]);
+  }, [canEdit, editing, editingFileId, active?.id]);
 
   // Fullscreen and the narrow-view overlay behave as a modal dialog: Esc exits,
   // Tab stays inside the panel, and focus returns to the previous control on close.
@@ -232,12 +472,42 @@ export function CodePanel({
     },
   });
 
-  const dirty = editing && !!active && draft !== active.content;
-  const effectiveContent = editing ? draft : displayContent;
+  const effectiveContent = editingActive ? draft : displayContent;
+
+  const discardEdit = () => {
+    clearEditState();
+  };
+
+  const handleClosePanel = () => {
+    if (hasUnsavedDraft && !confirmDiscard('当前文件有未保存的修改，确定放弃并关闭？')) return;
+    if (hasUnsavedDraft) discardEdit();
+    onClose();
+  };
+  onCloseRef.current = handleClosePanel;
 
   const handleTreeOpen = (id: string) => {
+    if (hasUnsavedDraft && id !== editingFileId && id !== active?.id) {
+      if (!confirmDiscard('当前文件有未保存的修改，确定放弃并切换？')) return;
+      discardEdit();
+    }
     if (onOpenFile) onOpenFile(id);
     else onSelect(id);
+  };
+
+  const handleSelect = (id: string) => {
+    if (hasUnsavedDraft && id !== editingFileId && id !== active?.id) {
+      if (!confirmDiscard('当前文件有未保存的修改，确定放弃并切换？')) return;
+      discardEdit();
+    }
+    onSelect(id);
+  };
+
+  const handleCloseTab = (id: string) => {
+    if (hasUnsavedDraft && id === editingFileId) {
+      if (!confirmDiscard('当前文件有未保存的修改，确定放弃并关闭？')) return;
+      discardEdit();
+    }
+    onCloseTab(id);
   };
 
   const toggleFormat = () => {
@@ -249,8 +519,10 @@ export function CodePanel({
   const startEdit = () => {
     if (!canEdit || !active) return;
     editTokenRef.current += 1;
+    setBaseline(active.content);
     setDraft(active.content);
     setEditing(true);
+    setEditingFileId(active.id);
     setFormatted(false);
     setView('source');
     setSaveError(null);
@@ -259,16 +531,24 @@ export function CodePanel({
 
   const cancelEdit = () => {
     if (saving) return;
-    editTokenRef.current += 1;
-    setEditing(false);
-    setDraft('');
-    setSaveError(null);
+    discardEdit();
   };
 
-  const saveEdit = async () => {
-    if (!active || !onSaveContent || !dirty || saving) return;
+  const reloadLatest = () => {
+    discardEdit();
+  };
+
+  const saveEdit = async (options?: { skipConflictConfirm?: boolean }) => {
+    if (!active || !onSaveContent || !dirty || saving || !canEdit) return;
     if (draft.length > MAX_EDITABLE_FILE_CHARS) {
       setSaveError(`文件内容过大（最多 ${MAX_EDITABLE_FILE_CHARS} 字符）`);
+      return;
+    }
+    if (
+      hasConflict &&
+      !options?.skipConflictConfirm &&
+      !confirmDiscard('文件已被更新，继续保存将覆盖最新内容，确定仍然保存？')
+    ) {
       return;
     }
     const fileId = active.id;
@@ -278,8 +558,7 @@ export function CodePanel({
     try {
       await onSaveContent(fileId, draft);
       if (editTokenRef.current === token && activeIdRef.current === fileId) {
-        setEditing(false);
-        setDraft('');
+        clearEditState();
       }
     } catch (err) {
       if (editTokenRef.current === token && activeIdRef.current === fileId) {
@@ -312,18 +591,35 @@ export function CodePanel({
         <FileTabBar
           tabs={tabs}
           activeId={active?.id}
-          onSelect={onSelect}
-          onCloseTab={onCloseTab}
+          onSelect={handleSelect}
+          onCloseTab={handleCloseTab}
         />
-        <PanelActions
-          active={active}
-          displayContent={effectiveContent}
-          onRun={onRun}
-          runBusy={runBusy || editing}
-          fullscreen={fullscreen}
-          onToggleFullscreen={() => setFullscreen((v) => !v)}
-          onClose={onClose}
-        />
+        <div
+          ref={panelActionsRef}
+          className="flex shrink-0"
+          onClickCapture={(event) => {
+            if (!contentUnavailable) return;
+            const target = event.target as Element | null;
+            if (
+              target?.closest?.(
+                'button[aria-label="复制文件内容"], button[aria-label="下载当前文件"]',
+              )
+            ) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
+        >
+          <PanelActions
+            active={active}
+            displayContent={effectiveContent}
+            onRun={onRun}
+            runBusy={runBusy || editing || contentUnavailable}
+            fullscreen={fullscreen}
+            onToggleFullscreen={() => setFullscreen((v) => !v)}
+            onClose={handleClosePanel}
+          />
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1">
@@ -361,19 +657,75 @@ export function CodePanel({
                 }}
               />
 
+              {hasConflict && (
+                <div
+                  role="status"
+                  data-testid="code-panel-conflict"
+                  className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[#f59e0b]/30 bg-[#f59e0b]/10 px-3 py-1.5 text-[11.5px] text-[#fbbf24]"
+                >
+                  <span className="min-w-0 flex-1">文件已被更新，继续保存将覆盖最新内容</span>
+                  <button
+                    type="button"
+                    onClick={reloadLatest}
+                    aria-label="重新加载最新内容"
+                    title="放弃当前草稿并载入最新文件内容"
+                    className="inline-flex h-6 items-center rounded px-2 text-[11px] font-medium text-[#fbbf24] transition-colors hover:bg-white/10"
+                  >
+                    重新加载最新内容
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void saveEdit({ skipConflictConfirm: true })}
+                    disabled={saving || !canEdit}
+                    aria-label="仍然保存"
+                    title="确认后用当前草稿覆盖最新内容"
+                    className="inline-flex h-6 items-center rounded bg-[#f59e0b] px-2 text-[11px] font-semibold text-black transition-colors hover:bg-[#fbbf24] disabled:opacity-40"
+                  >
+                    仍然保存
+                  </button>
+                </div>
+              )}
+
               {/* Editor body */}
               <div
                 ref={scrollRef}
                 className="scroll-dark min-h-0 flex-1 overflow-auto"
                 data-testid="code-panel-body"
               >
-                {editing && active ? (
+                {contentLoading ? (
+                  <div
+                    role="status"
+                    data-testid="code-panel-content-loading"
+                    className="flex h-full items-center justify-center gap-2 text-[13px] text-[#9d9d9d]"
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                    正在加载文件内容…
+                  </div>
+                ) : contentLoadError ? (
+                  <div
+                    role="alert"
+                    data-testid="code-panel-content-error"
+                    className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center text-[13px] text-[#f48771]"
+                  >
+                    <span>文件内容加载失败：{contentLoadError}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (active?.id) requestLoadContent(active.id);
+                      }}
+                      aria-label="重试加载文件内容"
+                      className="inline-flex h-7 items-center rounded bg-[#3b82f6] px-3 text-[12px] font-semibold text-white transition-colors hover:bg-[#2f6fd8]"
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : editingActive && active ? (
                   <CodeEditor
                     value={draft}
                     onChange={setDraft}
                     onSave={() => void saveEdit()}
                     wrap={wrap}
-                    readOnly={saving}
+                    readOnly={saving || !canEdit}
                   />
                 ) : history.showDiff && history.versionDetail ? (
                   <DiffView
@@ -392,6 +744,7 @@ export function CodePanel({
                     lines={lines}
                     wrap={wrap}
                     formatted={formatted}
+                    scrollContainerRef={scrollRef}
                   />
                 )}
               </div>

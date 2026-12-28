@@ -3,7 +3,21 @@ import { expect, test, type Page } from '@playwright/test';
 /** Fresh workspace state: clear persisted data, reload and wait for the app shell. */
 async function resetWorkspace(page: Page, path = '/') {
   await page.goto(path);
-  await page.evaluate(() => window.localStorage.clear());
+  await page.evaluate(async () => {
+    window.localStorage.clear();
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.deleteDatabase('atoms-workspace');
+      const timer = window.setTimeout(() => reject(new Error('删除 IndexedDB 超时')), 5000);
+      request.onsuccess = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      request.onerror = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+    });
+  });
   await page.goto(path);
   await expect(page.locator('body')).toBeVisible();
 }
@@ -328,6 +342,15 @@ test.describe('多智能体协作工作台主流程', () => {
             sandbox_runtime: 'none',
             sandbox_image: 'rust:latest',
           }),
+        });
+      });
+
+      // 测试连接会继续访问受保护接口验证访问令牌。
+      await page.route('**/api/projects', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify([]),
         });
       });
 
