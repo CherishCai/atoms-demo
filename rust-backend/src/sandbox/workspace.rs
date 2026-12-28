@@ -73,3 +73,13 @@ pub fn remove_session_workdir(config: &Config, session_id: &str) -> Result<(), S
         ))
     }
 }
+
+/// 异步清理会话在宿主机上的沙箱与预览目录：把完整同步删除操作移到 blocking 线程池，
+/// 避免递归删除 node_modules 等大目录时阻塞 tokio worker。
+pub async fn remove_session_workdir_async(config: &Config, session_id: &str) -> Result<(), String> {
+    let config = config.clone();
+    let session_id = session_id.to_string();
+    tokio::task::spawn_blocking(move || remove_session_workdir(&config, &session_id))
+        .await
+        .map_err(|err| format!("清理会话工作目录任务失败：{err}"))?
+}

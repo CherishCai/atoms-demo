@@ -222,6 +222,34 @@ pub fn status_from_disk(config: &Config, session_id: &str) -> PreviewStatus {
     meta
 }
 
+/// 异步包装：把预览产物目录解析（canonical / 元数据 / 目录扫描）移到 blocking 线程池。
+pub async fn asset_for_async(config: &Config, session_id: &str) -> Option<PreviewAsset> {
+    let config = config.clone();
+    let session_id = session_id.to_string();
+    let log_id = session_id.clone();
+    match tokio::task::spawn_blocking(move || asset_for(&config, &session_id)).await {
+        Ok(asset) => asset,
+        Err(err) => {
+            tracing::warn!("解析预览产物任务失败（{log_id}）：{err}");
+            None
+        }
+    }
+}
+
+/// 异步包装：把预览磁盘元数据读取与产物校验移到 blocking 线程池。
+pub async fn status_from_disk_async(config: &Config, session_id: &str) -> PreviewStatus {
+    let config = config.clone();
+    let session_id = session_id.to_string();
+    let log_id = session_id.clone();
+    match tokio::task::spawn_blocking(move || status_from_disk(&config, &session_id)).await {
+        Ok(status) => status,
+        Err(err) => {
+            tracing::warn!("读取预览状态任务失败（{log_id}）：{err}");
+            PreviewStatus::idle(&log_id)
+        }
+    }
+}
+
 /// 对预览路径逐段做百分号编码（保留 `/`），用于中文 / 空格入口的 Location 响应头。
 pub fn encode_path_for_url(path: &str) -> String {
     let mut out = String::new();

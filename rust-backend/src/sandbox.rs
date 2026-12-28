@@ -818,6 +818,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_session_workdir_async_cleans_dirs_manifest_and_skips_invalid_id() {
+        let base =
+            std::env::temp_dir().join(format!("atoms-rm-async-{}", crate::repo::new_id("t")));
+        let workdir = base.join("sandboxes");
+        let cache = base.join("npm-cache");
+        let cfg = config_from(&[
+            ("SANDBOX_WORKDIR", workdir.to_str().unwrap()),
+            ("SANDBOX_NPM_CACHE_DIR", cache.to_str().unwrap()),
+        ]);
+        for sid in ["ses_a", "ses_b"] {
+            std::fs::create_dir_all(workdir.join(sid).join("node_modules/pkg")).unwrap();
+            std::fs::write(workdir.join(sid).join("app.py"), "print(1)").unwrap();
+            std::fs::create_dir_all(cache.join(sid)).unwrap();
+            std::fs::write(cache.join(sid).join("cache.bin"), "x").unwrap();
+        }
+        let manifest = manifest_path(&cfg, "ses_a");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, r#"["app.py"]"#).unwrap();
+
+        remove_session_workdir_async(&cfg, "ses_a")
+            .await
+            .expect("cleanup should succeed");
+        assert!(!workdir.join("ses_a").exists());
+        assert!(!cache.join("ses_a").exists());
+        assert!(!manifest.exists());
+        assert!(workdir.join("ses_b/app.py").exists());
+        assert!(cache.join("ses_b/cache.bin").exists());
+
+        // 非法会话 id 直接跳过，不影响其他会话目录。
+        remove_session_workdir_async(&cfg, "../ses_b")
+            .await
+            .expect("invalid id should be skipped");
+        assert!(workdir.join("ses_b/app.py").exists());
+        assert!(cache.join("ses_b/cache.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn ensure_container_is_noop_when_simulated() {
         let cfg = simulated_config();
         let result = ensure_container(

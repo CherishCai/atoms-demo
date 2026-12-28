@@ -10,8 +10,8 @@ use crate::sandbox::{self, Runtime};
 
 use super::plan::{PreviewPlan, choose_plan, write_react_project};
 use super::{
-    BUILD_TIMEOUT, META_FILE, PreviewStatus, finish, preview_root, react_app_dir, react_dist_dir,
-    runtime_label, session_root, static_dir,
+    BUILD_TIMEOUT, META_FILE, PreviewStatus, finish, persist_status_async, preview_root,
+    react_app_dir, react_dist_dir, runtime_label, session_root, static_dir,
 };
 
 // ===================== 构建流程 =====================
@@ -233,23 +233,32 @@ async fn build_in_preview_container(
     result
 }
 
-/// 路径是普通文件且本身不是符号链接。
+/// 路径是普通文件且本身不是符号链接（仅应在 blocking 线程或测试中调用）。
 fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
         .unwrap_or(false)
 }
 
-fn detect_project_output(project_root: &Path) -> Option<PathBuf> {
-    ["dist", "build", "out"]
-        .iter()
-        .map(|name| project_root.join(name))
-        .find(|dir| {
-            std::fs::symlink_metadata(dir)
-                .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-                .unwrap_or(false)
-                && is_regular_file(&dir.join("index.html"))
-        })
+async fn is_regular_file_async(path: &Path) -> bool {
+    tokio::fs::symlink_metadata(path)
+        .await
+        .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+async fn detect_project_output(project_root: &Path) -> Option<PathBuf> {
+    for name in ["dist", "build", "out"] {
+        let dir = project_root.join(name);
+        let is_dir = tokio::fs::symlink_metadata(&dir)
+            .await
+            .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_dir && is_regular_file_async(&dir.join("index.html")).await {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 /// 是否 Vite 工程（package.json 依赖 / build 脚本提及 vite，或存在 `vite.config.*`）。
@@ -282,7 +291,7 @@ pub(super) fn is_vite_project(files: &[(String, String)], root: &str, package_pa
         .any(|(path, _)| sandbox::sandbox_rel_path(path).starts_with(&prefix))
 }
 
-/// 执行一次预览构建：清理旧产物 → 写入项目/模板/静态文件 →（Node 场景）启网容器内 `npm install && npm run build`。
+/// 执行一次预览构建并持久化最终状态。
 pub async fn build_preview(
     config: &Config,
     runtime: Runtime,
@@ -290,8 +299,28 @@ pub async fn build_preview(
     files: &[(String, String)],
     image: &str,
 ) -> PreviewStatus {
+    let status = build_preview_inner(config, runtime, session_id, files, image).await;
+    persist_status_async(config, session_id, &status).await;
+    status
+}
+
+/// 构建主体：清理旧产物 → 写入项目/模板/静态文件 →（Node 场景）启网容器内 `npm install && npm run build`。
+async fn build_preview_inner(
+    config: &Config,
+    runtime: Runtime,
+    session_id: &str,
+    files: &[(String, String)],
+    image: &str,
+) -> PreviewStatus {
     let rt = runtime_label(runtime);
-    if let Err(err) = clean_old_outputs(config, session_id) {
+    let clean = {
+        let config = config.clone();
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || clean_old_outputs(&config, &session_id))
+            .await
+            .unwrap_or_else(|err| Err(format!("清理旧预览产物任务失败：{err}")))
+    };
+    if let Err(err) = clean {
         return finish(
             config,
             session_id,
@@ -313,30 +342,38 @@ pub async fn build_preview(
 
     match plan {
         PreviewPlan::Static { entry } => {
-            let base = session_root(config, session_id);
-            let dir = static_dir(config, session_id);
-            let normalized: Vec<String> = files
-                .iter()
-                .map(|(path, _)| sandbox::sandbox_rel_path(path))
-                .collect();
-            let result = (|| -> Result<String, String> {
-                for ((_, content), rel) in files.iter().zip(normalized.iter()) {
-                    if sandbox::has_child_conflict(rel, &normalized) {
-                        tracing::warn!(
-                            "会话 {session_id} 静态预览文件路径与目录冲突，跳过文件：{rel}"
-                        );
-                        continue;
+            let result = {
+                let config = config.clone();
+                let session_id = session_id.to_string();
+                let files = files.to_vec();
+                let entry = entry.clone();
+                tokio::task::spawn_blocking(move || -> Result<String, String> {
+                    let base = session_root(&config, &session_id);
+                    let dir = static_dir(&config, &session_id);
+                    let normalized: Vec<String> = files
+                        .iter()
+                        .map(|(path, _)| sandbox::sandbox_rel_path(path))
+                        .collect();
+                    for ((_, content), rel) in files.iter().zip(normalized.iter()) {
+                        if sandbox::has_child_conflict(rel, &normalized) {
+                            tracing::warn!(
+                                "会话 {session_id} 静态预览文件路径与目录冲突，跳过文件：{rel}"
+                            );
+                            continue;
+                        }
+                        safe_fs::write_file_under(&base, &dir, rel, content.as_bytes())?;
                     }
-                    safe_fs::write_file_under(&base, &dir, rel, content.as_bytes())?;
-                }
-                if !is_regular_file(&dir.join(&entry)) {
-                    return Err(format!("入口文件不存在：{entry}"));
-                }
-                Ok(format!(
-                    "静态预览已就绪：{} 个文件，入口 {entry}",
-                    files.len()
-                ))
-            })();
+                    if !is_regular_file(&dir.join(&entry)) {
+                        return Err(format!("入口文件不存在：{entry}"));
+                    }
+                    Ok(format!(
+                        "静态预览已就绪：{} 个文件，入口 {entry}",
+                        files.len()
+                    ))
+                })
+                .await
+                .unwrap_or_else(|err| Err(format!("写入静态预览文件任务失败：{err}")))
+            };
             match result {
                 Ok(log) => finish(
                     config,
@@ -365,7 +402,17 @@ pub async fn build_preview(
                     ),
                 );
             }
-            if let Err(err) = write_project_files(config, session_id, files) {
+            let write_result = {
+                let config = config.clone();
+                let session_id = session_id.to_string();
+                let files = files.to_vec();
+                tokio::task::spawn_blocking(move || {
+                    write_project_files(&config, &session_id, &files)
+                })
+                .await
+                .unwrap_or_else(|err| Err(format!("写入项目预览文件任务失败：{err}")))
+            };
+            if let Err(err) = write_result {
                 return finish(
                     config,
                     session_id,
@@ -430,7 +477,7 @@ pub async fn build_preview(
             } else {
                 react_app_dir(config, session_id).join(&root)
             };
-            let Some(out_dir_abs) = detect_project_output(&project_root) else {
+            let Some(out_dir_abs) = detect_project_output(&project_root).await else {
                 return finish(
                     config,
                     session_id,
@@ -470,7 +517,17 @@ pub async fn build_preview(
                     ),
                 );
             }
-            if let Err(err) = write_react_project(config, session_id, &source_content) {
+            let write_result = {
+                let config = config.clone();
+                let session_id = session_id.to_string();
+                let source_content = source_content.clone();
+                tokio::task::spawn_blocking(move || {
+                    write_react_project(&config, &session_id, &source_content)
+                })
+                .await
+                .unwrap_or_else(|err| Err(format!("写入 React 模板任务失败：{err}")))
+            };
+            if let Err(err) = write_result {
                 return finish(
                     config,
                     session_id,
@@ -506,7 +563,7 @@ pub async fn build_preview(
                 );
             }
             let dist = react_dist_dir(config, session_id);
-            if !is_regular_file(&dist.join("index.html")) {
+            if !is_regular_file_async(&dist.join("index.html")).await {
                 return finish(
                     config,
                     session_id,

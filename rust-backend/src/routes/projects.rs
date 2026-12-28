@@ -96,7 +96,7 @@ pub(super) async fn delete_project(
         if let Err(err) = sandbox::remove_container(st.runtime, &session.id).await {
             tracing::warn!("删除项目 {id} 时清理会话 {} 容器失败：{err}", session.id);
         }
-        if let Err(err) = sandbox::remove_session_workdir(&st.config, &session.id) {
+        if let Err(err) = sandbox::remove_session_workdir_async(&st.config, &session.id).await {
             tracing::warn!(
                 "删除项目 {id} 时清理会话 {} 工作目录失败：{err}",
                 session.id
@@ -190,7 +190,7 @@ pub(super) async fn delete_session(
     if let Err(err) = sandbox::remove_container(st.runtime, &id).await {
         tracing::warn!("删除会话 {id} 后清理容器失败：{err}");
     }
-    if let Err(err) = sandbox::remove_session_workdir(&st.config, &id) {
+    if let Err(err) = sandbox::remove_session_workdir_async(&st.config, &id).await {
         tracing::warn!("删除会话 {id} 后清理工作目录失败：{err}");
     }
     st.previews

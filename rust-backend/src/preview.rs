@@ -161,13 +161,20 @@ fn read_meta(config: &Config, session_id: &str) -> Option<PreviewStatus> {
     serde_json::from_str(&text).ok()
 }
 
-/// 将预览状态写入磁盘元数据（供路由层后台任务在异常分支复用）。
-pub fn persist_status(config: &Config, session_id: &str, status: &PreviewStatus) {
-    write_meta(config, session_id, status);
+/// 异步写入预览状态：把磁盘写入移到 blocking 线程池，避免阻塞 tokio worker。
+pub async fn persist_status_async(config: &Config, session_id: &str, status: &PreviewStatus) {
+    let config = config.clone();
+    let session_id = session_id.to_string();
+    let log_session = session_id.clone();
+    let status = status.clone();
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || write_meta(&config, &session_id, &status)).await
+    {
+        tracing::warn!("写入预览状态任务失败（{log_session}）：{err}");
+    }
 }
 
-fn finish(config: &Config, session_id: &str, status: PreviewStatus) -> PreviewStatus {
-    write_meta(config, session_id, &status);
+fn finish(_config: &Config, _session_id: &str, status: PreviewStatus) -> PreviewStatus {
     status
 }
 
@@ -176,8 +183,8 @@ mod build;
 mod plan;
 
 pub use assets::{
-    PreviewAsset, asset_for, encode_path_for_url, inject_preview_shim, mime_for, preview_csp,
-    resolve_relative_path, status_from_disk,
+    PreviewAsset, asset_for, asset_for_async, encode_path_for_url, inject_preview_shim, mime_for,
+    preview_csp, resolve_relative_path, status_from_disk, status_from_disk_async,
 };
 pub use build::build_preview;
 pub use plan::{PreviewPlan, choose_plan, ensure_default_export, react_project_files};
@@ -404,6 +411,33 @@ mod tests {
         assert!(files.contains_key("package.json"));
         assert!(files.contains_key("vite.config.ts"));
         assert!(!files.keys().any(|k| k.contains("..")));
+    }
+
+    #[tokio::test]
+    async fn async_preview_asset_wrappers_resolve_static_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "atoms-preview-async-asset-{}",
+            crate::repo::new_id("t")
+        ));
+        let config = Config::from_lookup(|key| {
+            (key == "SANDBOX_WORKDIR").then(|| dir.to_string_lossy().into_owned())
+        });
+        let static_root = static_dir(&config, "ses_assets_async");
+        std::fs::create_dir_all(static_root.join("nested")).unwrap();
+        std::fs::write(static_root.join("nested/landing.html"), "<h1>hi</h1>").unwrap();
+
+        let asset = asset_for_async(&config, "ses_assets_async")
+            .await
+            .expect("static preview asset");
+        assert_eq!(asset.entry, "nested/landing.html");
+        assert!(asset.root.ends_with(".preview/static"));
+        assert_eq!(
+            status_from_disk_async(&config, "ses_assets_async")
+                .await
+                .status,
+            "idle"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

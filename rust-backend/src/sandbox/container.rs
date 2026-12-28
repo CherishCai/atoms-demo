@@ -437,19 +437,13 @@ async fn image_exists(bin: &str, image: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn ensure_container_with_image(
+/// 同步准备宿主机会话工作目录：创建目录、按清单清理旧产物、写入本次会话文件并更新清单、准备 npm 缓存目录。
+/// 仅应在 blocking 线程中调用（由 `prepare_container_workdir_async` 调度）。
+fn prepare_container_workdir(
     config: &Config,
-    runtime: Runtime,
     session_id: &str,
     files: &[(String, String)],
-    image: &str,
-    network_enabled: bool,
-) -> Result<Option<String>, String> {
-    if runtime == Runtime::Simulated {
-        return Ok(None);
-    }
-    let bin = runtime.as_str();
-    let name = container_name(session_id);
+) -> Result<(String, Option<String>), String> {
     let host_dir = host_workdir(config, session_id);
     let host_root = std::path::PathBuf::from(&host_dir);
     std::fs::create_dir_all(&host_root).map_err(|e| format!("创建沙箱目录失败: {e}"))?;
@@ -504,6 +498,42 @@ async fn ensure_container_with_image(
         written_paths.push(rel.clone());
     }
     write_manifest(&manifest, &written_paths)?;
+    let npm_cache_dir = host_npm_cache_dir(config, session_id);
+    if let Some(dir) = npm_cache_dir.as_deref() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建共享 npm 缓存目录失败: {e}"))?;
+    }
+    Ok((host_dir, npm_cache_dir))
+}
+
+/// 异步包装：把工作目录准备（大批量文件写入 / 清单清理 / 创建缓存目录）移到 blocking 线程池。
+async fn prepare_container_workdir_async(
+    config: &Config,
+    session_id: &str,
+    files: &[(String, String)],
+) -> Result<(String, Option<String>), String> {
+    let config = config.clone();
+    let session_id = session_id.to_string();
+    let files = files.to_vec();
+    tokio::task::spawn_blocking(move || prepare_container_workdir(&config, &session_id, &files))
+        .await
+        .map_err(|e| format!("准备沙箱目录任务失败：{e}"))?
+}
+
+async fn ensure_container_with_image(
+    config: &Config,
+    runtime: Runtime,
+    session_id: &str,
+    files: &[(String, String)],
+    image: &str,
+    network_enabled: bool,
+) -> Result<Option<String>, String> {
+    if runtime == Runtime::Simulated {
+        return Ok(None);
+    }
+    let bin = runtime.as_str();
+    let name = container_name(session_id);
+    let (host_dir, npm_cache_dir) =
+        prepare_container_workdir_async(config, session_id, files).await?;
     // 容器已存在：检查是否在运行，且创建时使用的镜像 / 网络模式 / 共享 npm 缓存 /
     // 预览清代理标记 / 只读根加固标记 / 会话归属标签是否与当前配置一致。
     let network_mode = effective_network_label(config, network_enabled);
@@ -513,10 +543,6 @@ async fn ensure_container_with_image(
     } else {
         "0"
     };
-    let npm_cache_dir = host_npm_cache_dir(config, session_id);
-    if let Some(dir) = npm_cache_dir.as_deref() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建共享 npm 缓存目录失败: {e}"))?;
-    }
     let cache_label_value = npm_cache_dir.as_deref().unwrap_or("");
     let workdir_label_value = absolute_host_path(&config.sandbox_workdir)
         .to_string_lossy()
@@ -799,4 +825,62 @@ pub(super) fn orphan_container_names_for_workdir(
         }
     }
     orphans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn prepare_container_workdir_async_writes_files_cleans_stale_and_prepares_cache() {
+        let base =
+            std::env::temp_dir().join(format!("atoms-container-prep-{}", crate::repo::new_id("t")));
+        let workdir = base.join("sandboxes");
+        let cache = base.join("npm-cache");
+        let workdir_str = workdir.to_string_lossy().into_owned();
+        let cache_str = cache.to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |key| match key {
+            "SANDBOX_WORKDIR" => Some(workdir_str.clone()),
+            "SANDBOX_NPM_CACHE_DIR" => Some(cache_str.clone()),
+            _ => None,
+        });
+        let session_id = "ses_prep";
+        let host_dir = host_workdir(&config, session_id);
+        let host_root = std::path::PathBuf::from(&host_dir);
+        std::fs::create_dir_all(&host_root).unwrap();
+        std::fs::write(host_root.join("stale.txt"), "old").unwrap();
+        let manifest = manifest_path(&config, session_id);
+        write_manifest(&manifest, &["stale.txt".to_string()]).unwrap();
+
+        let files = vec![
+            ("src/main.rs".to_string(), "fn main() {}".to_string()),
+            ("docs/设计.md".to_string(), "# 设计".to_string()),
+        ];
+        let (returned_dir, cache_dir) =
+            prepare_container_workdir_async(&config, session_id, &files)
+                .await
+                .expect("prepare workdir");
+        assert_eq!(returned_dir, host_dir);
+        assert!(
+            !host_root.join("stale.txt").exists(),
+            "stale manifest entry should be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(host_root.join("src/main.rs")).unwrap(),
+            "fn main() {}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(host_root.join("docs/设计.md")).unwrap(),
+            "# 设计"
+        );
+        let entries = read_manifest(&manifest);
+        assert!(entries.contains(&"src/main.rs".to_string()));
+        assert!(entries.contains(&"docs/设计.md".to_string()));
+        assert!(!entries.contains(&"stale.txt".to_string()));
+        let cache_dir = cache_dir.expect("npm cache dir");
+        assert_eq!(cache_dir, host_npm_cache_dir(&config, session_id).unwrap());
+        assert!(std::path::Path::new(&cache_dir).is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

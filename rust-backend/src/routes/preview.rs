@@ -2,12 +2,16 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 use crate::error::AppError;
 use crate::preview::{self, PreviewStatus};
 use crate::repo;
 use crate::sandbox;
 use crate::state::AppState;
+
+/// 单个预览静态文件响应的最大读取字节数，避免异常超大文件把内存打满。
+const MAX_PREVIEW_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 // ===================== 静态预览（路线 A） =====================
 
@@ -25,7 +29,7 @@ pub(super) async fn get_preview(
         .cloned();
     Ok(Json(match cached {
         Some(status) => status,
-        None => preview::status_from_disk(&st.config, &id),
+        None => preview::status_from_disk_async(&st.config, &id).await,
     }))
 }
 
@@ -112,7 +116,7 @@ pub(super) async fn start_preview(
                     format!("读取会话文件失败：{err}"),
                     String::new(),
                 );
-                preview::persist_status(&config, &session_id, &status);
+                preview::persist_status_async(&config, &session_id, &status).await;
                 let mut map = previews.lock().unwrap_or_else(|e| e.into_inner());
                 map.insert(session_id.clone(), status);
                 guard.armed = false;
@@ -128,7 +132,7 @@ pub(super) async fn start_preview(
         let status = preview::build_preview(&config, runtime, &session_id, &mounted, &image).await;
         // 构建期间会话被删除时清理产物并丢弃结果，不再写入已删会话的预览状态。
         if repo::get_session(&pool, &session_id).await.is_err() {
-            if let Err(err) = sandbox::remove_session_workdir(&config, &session_id) {
+            if let Err(err) = sandbox::remove_session_workdir_async(&config, &session_id).await {
                 tracing::warn!("清理已删除会话 {session_id} 的工作目录失败：{err}");
             }
             let mut map = previews.lock().unwrap_or_else(|e| e.into_inner());
@@ -189,7 +193,8 @@ pub(super) async fn delete_preview(
         }
     }
     let root = preview::preview_root(&st.config, &id);
-    let _ = crate::safe_fs::remove_entry_no_follow(&root);
+    let _ =
+        tokio::task::spawn_blocking(move || crate::safe_fs::remove_entry_no_follow(&root)).await;
     st.previews
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -214,7 +219,7 @@ async fn preview_response(st: &AppState, id: &str, requested: &str) -> Response 
     if repo::get_session(&st.pool, id).await.is_err() {
         return plain_text(axum::http::StatusCode::NOT_FOUND, "session not found");
     }
-    let Some(asset) = preview::asset_for(&st.config, id) else {
+    let Some(asset) = preview::asset_for_async(&st.config, id).await else {
         return plain_text(axum::http::StatusCode::NOT_FOUND, "preview not built");
     };
     let csp = preview::preview_csp(&st.config.cors_origin);
@@ -243,13 +248,19 @@ async fn preview_response(st: &AppState, id: &str, requested: &str) -> Response 
     let Some(target) = preview::resolve_relative_path(&asset.root, rel) else {
         return plain_text(axum::http::StatusCode::NOT_FOUND, "not found");
     };
-    if target.is_file() {
-        return serve_preview_file(&asset.root, &target, &csp).await;
-    }
-    if target.is_dir() {
-        let index = target.join("index.html");
-        if index.is_file() {
-            return serve_preview_file(&asset.root, &index, &csp).await;
+    if let Ok(meta) = tokio::fs::metadata(&target).await {
+        if meta.is_file() {
+            return serve_preview_file(&asset.root, &target, &csp).await;
+        }
+        if meta.is_dir() {
+            let index = target.join("index.html");
+            let is_file = tokio::fs::metadata(&index)
+                .await
+                .map(|index_meta| index_meta.is_file())
+                .unwrap_or(false);
+            if is_file {
+                return serve_preview_file(&asset.root, &index, &csp).await;
+            }
         }
     }
     // SPA 回退：无扩展名的前端路由回退到入口 HTML；静态资源缺失返回 404。
@@ -257,7 +268,11 @@ async fn preview_response(st: &AppState, id: &str, requested: &str) -> Response 
     if !last.contains('.') {
         let entry = preview::resolve_relative_path(&asset.root, &asset.entry)
             .unwrap_or_else(|| asset.root.join("index.html"));
-        if entry.is_file() {
+        let entry_is_file = tokio::fs::metadata(&entry)
+            .await
+            .map(|entry_meta| entry_meta.is_file())
+            .unwrap_or(false);
+        if entry_is_file {
             return serve_preview_file(&asset.root, &entry, &csp).await;
         }
     }
@@ -278,65 +293,79 @@ async fn serve_preview_file(
     if !target_canon.starts_with(&root_canon) {
         return plain_text(axum::http::StatusCode::BAD_REQUEST, "invalid preview path");
     }
-    match tokio::fs::read(&target_canon).await {
-        Ok(bytes) => {
-            let mime = preview::mime_for(&target_canon.to_string_lossy());
-            // HTML 入口注入存储兜底脚本：响应 CSP 以 opaque origin 沙箱运行，localStorage 需内存版实现。
-            let body: Vec<u8> = if mime.starts_with("text/html") {
-                match String::from_utf8(bytes) {
-                    Ok(html) => preview::inject_preview_shim(&html).into_bytes(),
-                    Err(err) => err.into_bytes(),
-                }
-            } else {
-                bytes
-            };
-            let mut response = ([(axum::http::header::CONTENT_TYPE, mime)], body).into_response();
-            let headers = response.headers_mut();
-            headers.insert(
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
-            headers.insert(
-                axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                axum::http::HeaderValue::from_static("nosniff"),
-            );
-            if mime.starts_with("text/html") {
-                let csp_value = axum::http::HeaderValue::from_str(csp).unwrap_or_else(|_| {
-                    axum::http::HeaderValue::from_static(
-                        "sandbox allow-scripts allow-forms allow-modals; \
-                         default-src 'self' data: blob:; \
-                         script-src 'self' 'unsafe-inline'; \
-                         style-src 'self' 'unsafe-inline'; \
-                         img-src 'self' data: blob:; \
-                         font-src 'self' data:; \
-                         connect-src 'self'; \
-                         form-action 'none'; \
-                         base-uri 'self'; \
-                         object-src 'none'; \
-                         frame-ancestors 'self'",
-                    )
-                });
-                headers.insert(axum::http::header::CONTENT_SECURITY_POLICY, csp_value);
-                headers.insert(
-                    axum::http::header::REFERRER_POLICY,
-                    axum::http::HeaderValue::from_static("no-referrer"),
-                );
-            } else {
-                // 预览页运行在 opaque origin：Vite 的 module script 以 CORS 模式加载，静态资源需允许跨源读取；
-                // HTML 文档本身不放开 ACAO，避免被跨源页面 fetch 读取。
-                headers.insert(
-                    axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                    axum::http::HeaderValue::from_static("*"),
-                );
-                headers.insert(
-                    axum::http::header::HeaderName::from_static("cross-origin-resource-policy"),
-                    axum::http::HeaderValue::from_static("cross-origin"),
-                );
-            }
-            response
-        }
-        Err(_) => plain_text(axum::http::StatusCode::NOT_FOUND, "not found"),
+    let file = match tokio::fs::File::open(&target_canon).await {
+        Ok(file) => file,
+        Err(_) => return plain_text(axum::http::StatusCode::NOT_FOUND, "not found"),
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_PREVIEW_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .is_err()
+    {
+        return plain_text(axum::http::StatusCode::NOT_FOUND, "not found");
     }
+    if bytes.len() as u64 > MAX_PREVIEW_FILE_BYTES {
+        return plain_text(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "preview file too large",
+        );
+    }
+    let mime = preview::mime_for(&target_canon.to_string_lossy());
+    // HTML 入口注入存储兜底脚本：响应 CSP 以 opaque origin 沙箱运行，localStorage 需内存版实现。
+    let body: Vec<u8> = if mime.starts_with("text/html") {
+        match String::from_utf8(bytes) {
+            Ok(html) => preview::inject_preview_shim(&html).into_bytes(),
+            Err(err) => err.into_bytes(),
+        }
+    } else {
+        bytes
+    };
+    let mut response = ([(axum::http::header::CONTENT_TYPE, mime)], body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    if mime.starts_with("text/html") {
+        let csp_value = axum::http::HeaderValue::from_str(csp).unwrap_or_else(|_| {
+            axum::http::HeaderValue::from_static(
+                "sandbox allow-scripts allow-forms allow-modals; \
+                 default-src 'self' data: blob:; \
+                 script-src 'self' 'unsafe-inline'; \
+                 style-src 'self' 'unsafe-inline'; \
+                 img-src 'self' data: blob:; \
+                 font-src 'self' data:; \
+                 connect-src 'self'; \
+                 form-action 'none'; \
+                 base-uri 'self'; \
+                 object-src 'none'; \
+                 frame-ancestors 'self'",
+            )
+        });
+        headers.insert(axum::http::header::CONTENT_SECURITY_POLICY, csp_value);
+        headers.insert(
+            axum::http::header::REFERRER_POLICY,
+            axum::http::HeaderValue::from_static("no-referrer"),
+        );
+    } else {
+        // 预览页运行在 opaque origin：Vite 的 module script 以 CORS 模式加载，静态资源需允许跨源读取；
+        // HTML 文档本身不放开 ACAO，避免被跨源页面 fetch 读取。
+        headers.insert(
+            axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            axum::http::HeaderValue::from_static("*"),
+        );
+        headers.insert(
+            axum::http::header::HeaderName::from_static("cross-origin-resource-policy"),
+            axum::http::HeaderValue::from_static("cross-origin"),
+        );
+    }
+    response
 }
 
 fn plain_text(status: axum::http::StatusCode, message: &'static str) -> Response {

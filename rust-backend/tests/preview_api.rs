@@ -434,6 +434,39 @@ async fn session_without_previewable_files_fails_with_clear_reason() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn preview_file_response_serves_exact_64mib_and_rejects_oversized_file() {
+    let (t, workdir) = app_with_workdir("limit").await;
+    let sid =
+        create_session_with_file(&t.app, "web/index.html", "<!doctype html><h1>limit</h1>").await;
+    let (status, body) =
+        post_preview_and_wait(&t.app, &format!("/api/sessions/{sid}/preview")).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let static_root = workdir.join(&sid).join(".preview/static/web");
+    fs::create_dir_all(&static_root).unwrap();
+    const LIMIT: usize = 64 * 1024 * 1024;
+    fs::write(static_root.join("exact.bin"), vec![b'e'; LIMIT]).unwrap();
+    fs::write(static_root.join("oversize.bin"), vec![b'o'; LIMIT + 1]).unwrap();
+
+    let (status, _, body) = send(
+        &t.app,
+        req_get(&format!("/api/sessions/{sid}/preview/web/exact.bin")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), LIMIT);
+
+    let (status, _, _) = send(
+        &t.app,
+        req_get(&format!("/api/sessions/{sid}/preview/web/oversize.bin")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let _ = fs::remove_dir_all(&workdir);
+}
+
+#[tokio::test]
 async fn preview_rejects_symlinks_escaping_session_dir() {
     use std::os::unix::fs::symlink;
 
