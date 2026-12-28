@@ -72,6 +72,8 @@ export default function SessionPage() {
   const [dockTab, setDockTab] = useState<DockTab | null>(null);
   /** True while the dock fills the content area (terminal fullscreen mode, Esc exits). */
   const [dockFullscreen, setDockFullscreen] = useState(false);
+  const previewButtonRef = useRef<HTMLButtonElement>(null);
+  const terminalButtonRef = useRef<HTMLButtonElement>(null);
 
   const session = state.sessions.find((s) => s.id === sessionId);
   const project = state.projects.find((p) => p.id === session?.project_id);
@@ -379,6 +381,7 @@ export default function SessionPage() {
   const onToggleTerminal = useCallback(() => {
     if (dockTab === 'terminal') {
       setDockTab(null);
+      setDockFullscreen(false);
     } else {
       setMobilePanel(null);
       setDockTab('terminal');
@@ -387,9 +390,13 @@ export default function SessionPage() {
   const onTogglePanel = useCallback(() => setPanelOpen((v) => !v), []);
   const onSelectTask = useCallback((id: string) => setActiveTaskId(id), []);
   const onCloseDock = useCallback(() => {
+    const closingTab = dockTab;
     setDockFullscreen(false);
     setDockTab(null);
-  }, []);
+    // 关闭抽屉（含全屏态关闭）后把焦点交还页头对应的预览 / 终端切换按钮，避免焦点落到 body。
+    if (closingTab === 'preview') previewButtonRef.current?.focus();
+    else if (closingTab === 'terminal') terminalButtonRef.current?.focus();
+  }, [dockTab]);
   const onToggleDockFullscreen = useCallback(() => setDockFullscreen((v) => !v), []);
   const onTerminalClear = useCallback(() => clearTerminal(sessionId), [clearTerminal, sessionId]);
   const fileNameForRun = useCallback(
@@ -457,6 +464,8 @@ export default function SessionPage() {
               onBack={onBack}
               onTogglePreview={onTogglePreview}
               onToggleTerminal={onToggleTerminal}
+              previewButtonRef={previewButtonRef}
+              terminalButtonRef={terminalButtonRef}
               onExport={handleExport}
               panelOpen={panelOpen}
               onTogglePanel={onTogglePanel}

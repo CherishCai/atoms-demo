@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, type Ref } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -34,6 +34,8 @@ interface SessionHeaderProps {
   onBack: () => void;
   onTogglePreview: () => void;
   onToggleTerminal: () => void;
+  previewButtonRef?: Ref<HTMLButtonElement>;
+  terminalButtonRef?: Ref<HTMLButtonElement>;
   onExport: (format: SessionExportFormat) => void;
   panelOpen: boolean;
   onTogglePanel: () => void;
@@ -56,6 +58,8 @@ export const SessionHeader = memo(function SessionHeader({
   onBack,
   onTogglePreview,
   onToggleTerminal,
+  previewButtonRef,
+  terminalButtonRef,
   onExport,
   panelOpen,
   onTogglePanel,
@@ -103,6 +107,7 @@ export const SessionHeader = memo(function SessionHeader({
 
       <div className="flex items-center gap-1.5">
         <button
+          ref={previewButtonRef}
           type="button"
           onClick={onTogglePreview}
           className={cn(
@@ -118,6 +123,7 @@ export const SessionHeader = memo(function SessionHeader({
           <span className="hidden sm:inline">预览</span>
         </button>
         <button
+          ref={terminalButtonRef}
           type="button"
           onClick={onToggleTerminal}
           className={cn(

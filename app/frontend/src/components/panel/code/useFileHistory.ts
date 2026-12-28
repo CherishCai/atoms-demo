@@ -32,99 +32,135 @@ export function useFileHistory({
   const [rollbackBusy, setRollbackBusy] = useState(false);
   const activeIdRef = useRef(active?.id);
   activeIdRef.current = active?.id;
+  // Monotonic request generations: only the latest list / detail / rollback request may
+  // update state or reset its loading flag, even if older responses resolve out of order.
+  const listGenerationRef = useRef(0);
+  const detailGenerationRef = useRef(0);
+  const rollbackGenerationRef = useRef(0);
 
   useEffect(() => {
+    // Switching files invalidates every in-flight request for the previous file.
+    listGenerationRef.current += 1;
+    detailGenerationRef.current += 1;
+    rollbackGenerationRef.current += 1;
     setHistoryOpen(false);
     setVersions([]);
     setVersionsLoading(false);
     setVersionsError(null);
     setCompareVersion(null);
     setVersionDetail(null);
+    setVersionLoading(false);
     setConfirmRollback(null);
     setRollbackBusy(false);
   }, [active?.id]);
 
   const loadVersions = async (fileId: string) => {
     if (!onListVersions) return;
+    const generation = ++listGenerationRef.current;
+    const isCurrent = () =>
+      activeIdRef.current === fileId && listGenerationRef.current === generation;
     setVersionsLoading(true);
     setVersionsError(null);
     try {
       const list = await onListVersions(fileId);
-      if (activeIdRef.current !== fileId) return;
+      if (!isCurrent()) return;
       setVersions(list);
     } catch (err) {
-      if (activeIdRef.current !== fileId) return;
+      if (!isCurrent()) return;
       setVersionsError(err instanceof Error ? err.message : '加载版本历史失败');
     } finally {
-      if (activeIdRef.current === fileId) setVersionsLoading(false);
+      if (isCurrent()) setVersionsLoading(false);
     }
   };
 
   const toggleHistory = async () => {
     if (!active || !onListVersions) return;
     if (historyOpen) {
-      setHistoryOpen(false);
-      setCompareVersion(null);
-      setVersionDetail(null);
-      setConfirmRollback(null);
+      closeHistory();
       return;
     }
+    detailGenerationRef.current += 1;
+    rollbackGenerationRef.current += 1;
     setHistoryOpen(true);
     setCompareVersion(null);
     setVersionDetail(null);
     setConfirmRollback(null);
+    setVersionLoading(false);
+    setRollbackBusy(false);
     await loadVersions(active.id);
   };
 
   const toggleCompare = async (version: number) => {
     if (!active || !onGetVersion) return;
     if (compareVersion === version) {
+      detailGenerationRef.current += 1;
       setCompareVersion(null);
       setVersionDetail(null);
+      setVersionLoading(false);
       return;
     }
     const fileId = active.id;
+    const generation = ++detailGenerationRef.current;
+    const isCurrent = () =>
+      activeIdRef.current === fileId && detailGenerationRef.current === generation;
     setVersionLoading(true);
     setVersionsError(null);
     try {
       const detail = await onGetVersion(fileId, version);
-      if (activeIdRef.current !== fileId) return;
+      if (!isCurrent()) return;
       setVersionDetail(detail);
       setCompareVersion(version);
       onCompareLoaded();
     } catch (err) {
-      if (activeIdRef.current !== fileId) return;
+      if (!isCurrent()) return;
       setVersionsError(err instanceof Error ? err.message : '加载版本内容失败');
     } finally {
-      if (activeIdRef.current === fileId) setVersionLoading(false);
+      if (isCurrent()) setVersionLoading(false);
     }
   };
 
   const exitCompare = () => {
+    detailGenerationRef.current += 1;
+    setVersionLoading(false);
     setCompareVersion(null);
     setVersionDetail(null);
   };
 
   const closeHistory = () => {
+    // Closing the drawer invalidates in-flight requests and clears loading / error flags.
+    listGenerationRef.current += 1;
+    detailGenerationRef.current += 1;
+    rollbackGenerationRef.current += 1;
     setHistoryOpen(false);
     setCompareVersion(null);
     setVersionDetail(null);
     setConfirmRollback(null);
+    setVersionsError(null);
+    setVersionsLoading(false);
+    setVersionLoading(false);
+    setRollbackBusy(false);
   };
 
   const doRollback = async (version: number) => {
     if (!active || !onRollbackVersion) return;
     const fileId = active.id;
+    const generation = ++rollbackGenerationRef.current;
+    const isCurrent = () =>
+      activeIdRef.current === fileId && rollbackGenerationRef.current === generation;
     setRollbackBusy(true);
     setVersionsError(null);
     try {
       const created = await onRollbackVersion(fileId, version);
-      if (activeIdRef.current !== fileId) return;
+      if (!isCurrent()) return;
       setConfirmRollback(null);
       setCompareVersion(null);
       setVersionDetail(null);
+      detailGenerationRef.current += 1;
+      setVersionLoading(false);
       if (created) {
-        // 用回滚产生的版本元数据直接更新列表，避免异步刷新拿到旧顺序 / 旧列表。
+        // 失效在飞的旧列表请求，并直接用回滚产生的版本元数据更新列表，避免异步刷新拿到旧顺序 / 旧列表。
+        listGenerationRef.current += 1;
+        setVersionsLoading(false);
         setVersions((prev) =>
           [created, ...prev.filter((v) => v.version !== created.version)].sort(
             (a, b) => b.version - a.version,
@@ -133,12 +169,13 @@ export function useFileHistory({
       } else if (onListVersions) {
         await loadVersions(fileId);
       }
+      if (!isCurrent()) return;
       toast(`已回滚到 v${version}`);
     } catch (err) {
-      if (activeIdRef.current !== fileId) return;
+      if (!isCurrent()) return;
       setVersionsError(err instanceof Error ? err.message : '回滚失败');
     } finally {
-      if (activeIdRef.current === fileId) setRollbackBusy(false);
+      if (isCurrent()) setRollbackBusy(false);
     }
   };
 

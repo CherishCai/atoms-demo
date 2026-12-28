@@ -134,6 +134,38 @@ describe('SessionPage integration', () => {
     await waitFor(() => expect(screen.queryByTestId('sandbox-dock')).not.toBeInTheDocument());
   });
 
+  it('exits terminal fullscreen when closing the dock from the header before opening preview', async () => {
+    renderSession();
+    const terminalToggle = screen.getByRole('button', { name: '打开终端' });
+    fireEvent.click(terminalToggle);
+    expect(await screen.findByTestId('terminal-panel')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '全屏显示' }));
+    expect(screen.getByTestId('sandbox-dock')).toHaveAttribute('data-fullscreen', 'true');
+
+    // The header terminal toggle closes the dock and must also leave fullscreen.
+    fireEvent.click(screen.getByRole('button', { name: '打开终端' }));
+    await waitFor(() => expect(screen.queryByTestId('sandbox-dock')).not.toBeInTheDocument());
+
+    // Opening preview afterwards must not inherit the stale fullscreen state.
+    fireEvent.click(screen.getByRole('button', { name: '打开预览' }));
+    const previewDock = await screen.findByTestId('sandbox-dock');
+    expect(previewDock).toHaveAttribute('data-fullscreen', 'false');
+    expect(previewDock).toHaveAttribute('data-dock-layout', 'fill');
+  });
+
+  it('restores focus to the header terminal button when closing fullscreen from inside the dock', async () => {
+    renderSession();
+    fireEvent.click(screen.getByRole('button', { name: '打开终端' }));
+    expect(await screen.findByTestId('terminal-panel')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '全屏显示' }));
+    expect(screen.getByTestId('sandbox-dock')).toHaveAttribute('data-fullscreen', 'true');
+
+    fireEvent.click(screen.getByRole('button', { name: '收起运行与终端面板' }));
+    await waitFor(() => expect(screen.queryByTestId('sandbox-dock')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: '打开终端' })).toHaveFocus();
+  });
+
   it('opens the terminal from the header button and persists terminal lines on close', async () => {
     renderSession();
     const timeline = screen.getByLabelText('会话消息时间线');

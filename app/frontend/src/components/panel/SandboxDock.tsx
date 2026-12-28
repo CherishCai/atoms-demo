@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Eye, Maximize2, Minimize2, SquareTerminal, X } from 'lucide-react';
 import type { RunRecord, TerminalLine } from '@/lib/types';
 import { sandboxLabel } from '@/lib/sandboxClient';
@@ -6,6 +7,19 @@ import { PreviewPanel } from './PreviewPanel';
 import { TerminalPanel, type RunCommandControls } from './TerminalPanel';
 
 export type DockTab = 'terminal' | 'preview';
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function focusableIn(root: HTMLElement | null): HTMLElement[] {
+  if (!root) return [];
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.tabIndex < 0) return false;
+    if (el.closest('[hidden]') || el.closest('[aria-hidden="true"]')) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
+}
 
 interface SandboxDockProps {
   tab: DockTab;
@@ -59,9 +73,76 @@ export function SandboxDock({
   const latestRun = runs.length ? runs[runs.length - 1] : null;
   const running = latestRun?.status === 'running';
   const runtimeLabel = latestRun ? sandboxLabel(latestRun) : 'Podman 容器 · 会话隔离';
+  const dockRef = useRef<HTMLElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const fullscreenTriggerRef = useRef<HTMLElement | null>(null);
+
+  // Fullscreen behaves as a modal dialog: move focus into the dock, keep Tab inside it,
+  // and restore focus to the trigger when fullscreen ends (Esc, toggle or close).
+  useEffect(() => {
+    if (!fullscreen) return;
+    const el = dockRef.current;
+    if (!el) return;
+    const active = document.activeElement;
+    if (!fullscreenTriggerRef.current) {
+      fullscreenTriggerRef.current =
+        active instanceof HTMLElement && !el.contains(active) ? active : null;
+    }
+    // The terminal prompt focuses itself when entering fullscreen; only move focus if
+    // nothing inside the dock has claimed it yet.
+    if (!el.contains(document.activeElement)) {
+      const initial = focusableIn(el)[0] ?? el;
+      initial?.focus();
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const items = focusableIn(el);
+      if (items.length === 0) {
+        e.preventDefault();
+        el.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const focused = document.activeElement;
+      const outside = !(focused instanceof Node) || !el.contains(focused);
+      if (e.shiftKey && (outside || focused === first)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (outside || focused === last)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      const trigger = fullscreenTriggerRef.current;
+      fullscreenTriggerRef.current = null;
+      if (trigger && trigger.isConnected) trigger.focus();
+    };
+  }, [fullscreen]);
+
+  // 全屏切换页签时，旧面板（例如终端输入框）卸载会使焦点悬空；重新聚焦到当前页签面板的首个可聚焦元素。
+  useEffect(() => {
+    if (!fullscreen) return;
+    const el = dockRef.current;
+    const panel = panelRef.current;
+    if (!el) return;
+    if (panel?.contains(document.activeElement)) return;
+    const initial =
+      (panel ? focusableIn(panel)[0] : undefined) ?? focusableIn(el)[0] ?? el;
+    initial?.focus();
+  }, [tab, fullscreen]);
+
+  const handleToggleFullscreen = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (!fullscreen) fullscreenTriggerRef.current = event.currentTarget;
+    onToggleFullscreen?.();
+  };
 
   return (
     <section
+      ref={dockRef}
       className={cn(
         'flex flex-col bg-[#1e1e1e] text-[#d4d4d4]',
         fullscreen
@@ -71,7 +152,10 @@ export function SandboxDock({
       data-testid="sandbox-dock"
       data-fullscreen={fullscreen ? 'true' : 'false'}
       data-dock-layout={fullscreen ? 'fullscreen' : 'fill'}
-      aria-label="运行与终端"
+      role={fullscreen ? 'dialog' : undefined}
+      aria-modal={fullscreen ? true : undefined}
+      aria-label={fullscreen ? (tab === 'terminal' ? '全屏终端' : '全屏预览') : '运行与终端'}
+      tabIndex={fullscreen ? -1 : undefined}
     >
       <div className="flex shrink-0 items-stretch border-b border-black/50 bg-[#1b1b1b]">
         <div className="flex items-stretch" role="tablist" aria-label="运行与终端">
@@ -118,7 +202,7 @@ export function SandboxDock({
           {onToggleFullscreen && (
             <button
               type="button"
-              onClick={onToggleFullscreen}
+              onClick={handleToggleFullscreen}
               className="flex w-9 items-center justify-center text-[#9d9d9d] transition-colors hover:bg-white/10 hover:text-white"
               aria-label={fullscreen ? '退出全屏' : '全屏显示'}
               aria-pressed={fullscreen}
@@ -142,7 +226,7 @@ export function SandboxDock({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1">
+      <div ref={panelRef} className="min-h-0 flex-1">
         {tab === 'terminal' ? (
           <TerminalPanel
             lines={terminalLines}

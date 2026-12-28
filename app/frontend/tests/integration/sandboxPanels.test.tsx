@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TerminalPanel } from '@/components/panel/TerminalPanel';
@@ -391,6 +392,84 @@ describe('SandboxDock', () => {
     const fullDock = screen.getByTestId('sandbox-dock');
     expect(fullDock).toHaveAttribute('data-dock-layout', 'fullscreen');
     expect(fullDock.className).toContain('fixed inset-0');
+  });
+
+  it('exposes fullscreen as a modal dialog with focus trap and focus restoration', () => {
+    function FullscreenHarness() {
+      const [fullscreen, setFullscreen] = useState(false);
+      return (
+        <SandboxDock
+          {...baseProps}
+          fullscreen={fullscreen}
+          onToggleFullscreen={() => setFullscreen((v) => !v)}
+        />
+      );
+    }
+
+    render(<FullscreenHarness />);
+    const dock = screen.getByTestId('sandbox-dock');
+    expect(dock).toHaveAttribute('aria-label', '运行与终端');
+    expect(dock).not.toHaveAttribute('role');
+    expect(dock).not.toHaveAttribute('aria-modal');
+
+    const fullscreenButton = screen.getByRole('button', { name: '全屏显示' });
+    fullscreenButton.focus();
+    fireEvent.click(fullscreenButton);
+
+    const dialog = screen.getByRole('dialog', { name: '全屏终端' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog).toHaveAttribute('data-fullscreen', 'true');
+    // The terminal prompt keeps initial focus instead of being overridden by the dock.
+    expect(screen.getByLabelText('终端命令输入')).toHaveFocus();
+
+    const focusables = Array.from(
+      dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'),
+    );
+    expect(focusables.length).toBeGreaterThan(0);
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    last.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(first);
+    first.focus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(last);
+
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }));
+    const restored = screen.getByTestId('sandbox-dock');
+    expect(restored).not.toHaveAttribute('aria-modal');
+    expect(restored).not.toHaveAttribute('role');
+    expect(restored).toHaveAttribute('aria-label', '运行与终端');
+    expect(screen.getByRole('button', { name: '全屏显示' })).toHaveFocus();
+  });
+
+  it('labels fullscreen preview correctly and keeps focus inside the dock across tab switches', () => {
+    function FullscreenTabHarness() {
+      const [fullscreen, setFullscreen] = useState(false);
+      const [tab, setTab] = useState<'terminal' | 'preview'>('terminal');
+      return (
+        <SandboxDock
+          {...baseProps}
+          tab={tab}
+          onTabChange={setTab}
+          sessionId="ses_1"
+          fullscreen={fullscreen}
+          onToggleFullscreen={() => setFullscreen((v) => !v)}
+        />
+      );
+    }
+    render(<FullscreenTabHarness />);
+    fireEvent.click(screen.getByRole('button', { name: '全屏显示' }));
+    expect(screen.getByRole('dialog', { name: '全屏终端' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /预览/ }));
+    const previewDialog = screen.getByRole('dialog', { name: '全屏预览' });
+    expect(previewDialog).toHaveAttribute('aria-modal', 'true');
+    expect(screen.getByTestId('preview-panel').contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole('tab', { name: /预览/ }));
+
+    fireEvent.click(screen.getByRole('tab', { name: /终端/ }));
+    expect(screen.getByRole('dialog', { name: '全屏终端' })).toBeInTheDocument();
   });
 
   it('hides the fullscreen button when no handler is provided', () => {
