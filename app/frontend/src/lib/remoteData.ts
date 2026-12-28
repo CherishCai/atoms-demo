@@ -339,7 +339,7 @@ export async function probeBackendDetailed(force = false): Promise<ProbeResult> 
   if (probeInFlight && probeInFlight.base === base) return probeInFlight.promise;
   const generation = probeGeneration;
   const promise = (async (): Promise<ProbeResult> => {
-    let result: ProbeResult = { ok: false };
+    let result: ProbeResult;
     try {
       result = await withRequestTimeout(async (signal) => {
         const url = apiUrl('/health');

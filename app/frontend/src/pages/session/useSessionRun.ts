@@ -186,7 +186,7 @@ export function useSessionRun({
     const pending = refreshSession(sessionId);
     initialRefreshRef.current = pending;
     void pending;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react/exhaustive-deps
   }, [sessionId]);
 
   /** Remote backend unreachable: show a persistent notice and a toast, then keep the demo running. */

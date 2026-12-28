@@ -153,7 +153,7 @@ export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
     const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
     if (idx < 0) return;
     event.preventDefault();
-    let next = idx;
+    let next: number;
     if (event.key === 'ArrowDown') next = (idx + 1) % buttons.length;
     else if (event.key === 'ArrowUp') next = (idx - 1 + buttons.length) % buttons.length;
     else if (event.key === 'Home') next = 0;

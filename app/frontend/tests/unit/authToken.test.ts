@@ -132,7 +132,7 @@ describe('auth header injection on remote requests', () => {
 
     await listProjects();
     const init = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
-    expect((init?.headers as Record<string, string>).Authorization).toBeUndefined();
+    expect((init?.headers as Record<string, string> | undefined)?.Authorization).toBeUndefined();
   });
 
   it('adds Authorization to the connection health test request', async () => {
@@ -183,13 +183,13 @@ describe('auth header injection on remote requests', () => {
     );
     expect(String(projectsCall?.[0])).toBe('http://192.168.1.20:8080/api/projects');
     const projectsInit = projectsCall?.[1] as RequestInit | undefined;
-    expect((projectsInit?.headers as Record<string, string>).Authorization).toBeUndefined();
+    expect((projectsInit?.headers as Record<string, string> | undefined)?.Authorization).toBeUndefined();
 
     const healthResult = await testBackendConnection('http://192.168.1.20:8080');
     expect(healthResult.ok).toBe(true);
     const healthCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/api/health'));
     const healthInit = healthCall?.[1] as RequestInit | undefined;
-    expect((healthInit?.headers as Record<string, string>).Authorization).toBeUndefined();
+    expect((healthInit?.headers as Record<string, string> | undefined)?.Authorization).toBeUndefined();
 
     // 未显式传目标的 authHeaders() 也会根据当前不安全的连接配置拒绝注入。
     expect(authHeaders()).toEqual({});

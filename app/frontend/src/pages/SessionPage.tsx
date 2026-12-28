@@ -193,7 +193,7 @@ export default function SessionPage() {
   useEffect(() => {
     setActiveSession(sessionId);
     if (session) setActiveProject(session.project_id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react/exhaustive-deps
   }, [sessionId]);
 
   // 远端模式：读取会话写文件审批策略并恢复审批记录（刷新 / 重连后未决审批可继续处理）。

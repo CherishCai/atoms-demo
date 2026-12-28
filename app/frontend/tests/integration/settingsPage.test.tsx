@@ -645,7 +645,7 @@ describe('SettingsPage connection settings', () => {
     );
     expect(String(call?.[0])).toBe('http://192.168.1.20:8080/api/health');
     const init = call?.[1] as RequestInit | undefined;
-    expect((init?.headers as Record<string, string>).Authorization).toBeUndefined();
+    expect((init?.headers as Record<string, string> | undefined)?.Authorization).toBeUndefined();
   });
 
   it('allows saving a token for https targets without warnings', () => {

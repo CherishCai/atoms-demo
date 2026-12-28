@@ -532,7 +532,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react/exhaustive-deps
   }, []);
 
   // 运行时配置可能晚于应用挂载才到达（例如启动超时后重试/恢复成功）：

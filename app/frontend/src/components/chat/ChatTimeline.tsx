@@ -130,7 +130,7 @@ export const ChatTimeline = memo(function ChatTimeline({
     }
     return list;
     // measureVersion 用于在实测高度更新后重建偏移表。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react/exhaustive-deps
   }, [visibleMessages, measureVersion]);
   const totalHeight = visibleMessages.length > 0 ? offsets[visibleMessages.length]! - ITEM_GAP : 0;
 
