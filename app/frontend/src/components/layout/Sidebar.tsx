@@ -6,12 +6,14 @@ import {
   FolderKanban,
   Home,
   Layers,
+  LogOut,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   Settings,
   X,
 } from 'lucide-react';
+import { useAuth } from '@/lib/authContext';
 import { cn } from '@/lib/utils';
 import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
@@ -56,6 +58,7 @@ const NAV_ITEMS = [
 export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobile }: SidebarProps) {
   const state = useWorkspaceState();
   const { setActiveSession, setActiveProject } = useWorkspaceActions();
+  const { authEnabled, username, logout } = useAuth();
   const { openComingSoon } = useComingSoon();
   const navigate = useNavigate();
   const location = useLocation();
@@ -408,6 +411,20 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
               <Bell className="h-4 w-4" aria-hidden />
               <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-brand" aria-hidden />
             </button>
+            {authEnabled && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!confirmEditorLeave()) return;
+                  void logout();
+                }}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-sidebar-accent hover:text-ink"
+                aria-label="退出登录"
+                title={username ? `退出登录（${username}）` : '退出登录'}
+              >
+                <LogOut className="h-4 w-4" aria-hidden />
+              </button>
+            )}
           </div>
         </div>
       </aside>

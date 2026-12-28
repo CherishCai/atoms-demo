@@ -5,6 +5,7 @@ import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { WorkspaceProvider } from '@/lib/workspace';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
+import AuthGate from '@/components/auth/AuthGate';
 import PageFallback from '@/components/layout/PageFallback';
 import NotFoundPage from './pages/NotFoundPage';
 
@@ -33,11 +34,13 @@ const App = () => (
     <Toaster />
     <BrowserRouter>
       <ErrorBoundary>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <AppRoutes />
-          </ComingSoonProvider>
-        </WorkspaceProvider>
+        <AuthGate>
+          <WorkspaceProvider>
+            <ComingSoonProvider>
+              <AppRoutes />
+            </ComingSoonProvider>
+          </WorkspaceProvider>
+        </AuthGate>
       </ErrorBoundary>
     </BrowserRouter>
   </TooltipProvider>

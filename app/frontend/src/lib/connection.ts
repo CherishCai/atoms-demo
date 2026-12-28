@@ -5,6 +5,7 @@
  */
 import { normalizeBackendBase } from './config';
 import { authHeaders } from './authToken';
+import { authFetch } from './auth';
 
 /** 健康检查超时时间（毫秒）。 */
 export const HEALTH_TIMEOUT_MS = 8_000;
@@ -67,7 +68,7 @@ export async function testBackendConnection(
   let health: BackendHealth | undefined;
   try {
     const url = `${base}/api/health`;
-    const response = await fetch(url, {
+    const response = await authFetch(url, {
       signal: controller.signal,
       headers: { Accept: 'application/json', ...authHeaders(url) },
     });
@@ -89,7 +90,7 @@ export async function testBackendConnection(
 
     // 健康检查是公开端点：继续访问受保护接口，实际验证访问令牌是否有效。
     const authUrl = `${base}/api/projects`;
-    const authResponse = await fetch(authUrl, {
+    const authResponse = await authFetch(authUrl, {
       signal: controller.signal,
       headers: { Accept: 'application/json', ...authHeaders(authUrl) },
     });

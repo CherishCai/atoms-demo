@@ -1,5 +1,6 @@
 import { getAgUiEndpoint } from './config';
 import { authHeaders } from './authToken';
+import { authFetch } from './auth';
 import { RemoteHttpError } from './aguiClient';
 import { nowIso } from './format';
 import { apiBaseFromEndpoint, sleep } from './sandboxShared';
@@ -104,7 +105,7 @@ async function previewRemote(
   });
   try {
     const url = `${base}/sessions/${encodeURIComponent(sessionId)}/preview`;
-    const request = fetch(url, {
+    const request = authFetch(url, {
       method,
       headers: { Accept: 'application/json', ...authHeaders(url) },
       signal: controller.signal,

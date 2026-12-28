@@ -6,6 +6,7 @@
 import type { AttachmentMeta, PendingAttachment } from './types';
 import { formatBytes, uid } from './format';
 import { authHeaders } from './authToken';
+import { authFetch } from './auth';
 import {
   RemoteError,
   isRemoteDataEnabled,
@@ -144,7 +145,7 @@ export async function uploadAttachmentRemote(
   const url = attachmentUrl(sessionId);
   const form = new FormData();
   form.append('file', file, file.name || 'file');
-  const response = await fetch(url, {
+  const response = await authFetch(url, {
     method: 'POST',
     headers: { ...authHeaders(url) },
     body: form,
@@ -160,7 +161,7 @@ export async function uploadAttachmentRemote(
 /** 列出会话附件元数据（`GET /api/sessions/{id}/attachments`）。 */
 export async function listAttachmentsRemote(sessionId: string): Promise<AttachmentMeta[]> {
   const url = attachmentUrl(sessionId);
-  const response = await fetch(url, { headers: { ...authHeaders(url) } });
+  const response = await authFetch(url, { headers: { ...authHeaders(url) } });
   if (!response.ok) throw new RemoteError(await readError(response), response.status);
   const list = (await response.json()) as AttachmentMeta[];
   return list.map(withRemoteOrigin);
@@ -169,7 +170,7 @@ export async function listAttachmentsRemote(sessionId: string): Promise<Attachme
 /** 删除会话附件（`DELETE /api/sessions/{id}/attachments/{aid}`）。 */
 export async function deleteAttachmentRemote(sessionId: string, attachmentId: string): Promise<void> {
   const url = attachmentUrl(sessionId, `/${encodeURIComponent(attachmentId)}`);
-  const response = await fetch(url, { method: 'DELETE', headers: { ...authHeaders(url) } });
+  const response = await authFetch(url, { method: 'DELETE', headers: { ...authHeaders(url) } });
   if (!response.ok) throw new RemoteError(await readError(response), response.status);
 }
 
@@ -180,7 +181,7 @@ export async function fetchAttachmentBlob(
   signal?: AbortSignal,
 ): Promise<Blob> {
   const url = attachmentUrl(sessionId, `/${encodeURIComponent(attachmentId)}/download`);
-  const response = await fetch(url, {
+  const response = await authFetch(url, {
     method: 'GET',
     headers: { ...authHeaders(url) },
     signal,

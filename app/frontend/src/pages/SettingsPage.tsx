@@ -4,10 +4,12 @@ import {
   CheckCircle2,
   KeyRound,
   Loader2,
+  LogOut,
   Plug,
   RotateCcw,
   Save,
   Server,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
@@ -27,6 +29,8 @@ import {
 import { testBackendConnection, type ConnectionTestResult } from '@/lib/connection';
 import { clearAuthToken, getAuthToken, saveAuthToken } from '@/lib/authToken';
 import { isRemoteDataEnabled, remoteApiBase, resetRemoteState } from '@/lib/remoteData';
+import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
+import { useAuth } from '@/lib/authContext';
 import { useWorkspaceActions } from '@/lib/workspace';
 import { cn } from '@/lib/utils';
 
@@ -42,6 +46,7 @@ const INVALID_ADDRESS_MESSAGE =
   '请输入以 http:// 或 https:// 开头的后端地址，例如 http://127.0.0.1:8080';
 
 export default function SettingsPage() {
+  const { authEnabled, username, logout } = useAuth();
   const { refreshRemoteWorkspace } = useWorkspaceActions();
 
   const [address, setAddress] = useState(
@@ -447,6 +452,42 @@ export default function SettingsPage() {
           )}
         </section>
 
+        {authEnabled && (
+          <section
+            className="mt-4 rounded-2xl border border-line bg-surface p-5"
+            aria-labelledby="account-session-heading"
+          >
+            <div className="flex items-center gap-2">
+              <span
+                className="flex h-8 w-8 items-center justify-center rounded-xl bg-brand-soft text-brand"
+                aria-hidden
+              >
+                <ShieldCheck className="h-4 w-4" />
+              </span>
+              <h2 id="account-session-heading" className="text-[16px] font-bold text-ink">
+                登录会话
+              </h2>
+            </div>
+            <p className="mt-3 text-[13px] leading-relaxed text-ink-muted">
+              当前以管理员{' '}
+              <code className="font-mono-num text-ink">{username ?? 'admin'}</code> 登录；登录态保存在
+              HttpOnly + SameSite=Strict 会话 Cookie 中，退出后服务端会话立即失效。
+            </p>
+            <Button
+              type="button"
+              onClick={() => {
+                if (!confirmEditorLeave()) return;
+                void logout();
+              }}
+              variant="ghost"
+              className="mt-3 h-9 rounded-full px-3.5 text-[13px] font-semibold text-ink-muted hover:bg-secondary hover:text-ink"
+            >
+              <LogOut className="h-4 w-4" aria-hidden />
+              退出登录
+            </Button>
+          </section>
+        )}
+
         {/* 访问令牌 */}
         <section
           className="mt-4 rounded-2xl border border-line bg-surface p-5"
@@ -492,7 +533,7 @@ export default function SettingsPage() {
                 setTokenInput(event.target.value);
                 if (tokenError) setTokenError(null);
               }}
-              placeholder="后端未设置 API_TOKEN 时留空"
+              placeholder="后端启用管理员登录时无需填写；仅启用 API_TOKEN 时填写"
               aria-describedby="api-token-help"
               className="mt-2 h-10 rounded-xl border-line bg-canvas font-mono-num text-[13px]"
             />
@@ -500,7 +541,7 @@ export default function SettingsPage() {
               与后端环境变量 <code className="font-mono-num text-ink">API_TOKEN</code> 保持一致即可。保存后写入浏览器本地存储，
               后续远端 API 请求会自动携带 <code className="font-mono-num text-ink">Authorization: Bearer</code> 请求头；
               令牌仅会发送到 HTTPS、同源或本机回环地址，且以明文保存在浏览器本地存储，请仅在可信设备上使用；
-              后端未启用鉴权时无需填写。
+              后端启用 <code className="font-mono-num text-ink">AUTH_ENABLED</code> 管理员登录时请直接使用登录页，无需填写。
             </p>
             {insecureTarget && (
               <p

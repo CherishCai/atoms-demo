@@ -4,6 +4,7 @@ import { parseSse, RemoteHttpError } from './aguiClient';
 import { remoteRejectedMessage } from './remoteData';
 import { getAgUiEndpoint } from './config';
 import { authHeaders } from './authToken';
+import { authFetch } from './auth';
 import { nowIso, uid } from './format';
 
 /**
@@ -312,7 +313,7 @@ async function runArtifactRemote(opts: RunArtifactOptions, endpoint: string): Pr
   const { controller, dispose } = linkAbort(opts);
   try {
     const url = `${base}/sessions/${encodeURIComponent(opts.sessionId)}/run`;
-    const response = await fetch(url, {
+    const response = await authFetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -568,7 +569,7 @@ async function terminalRemote(opts: TerminalOptions, endpoint: string): Promise<
   const { controller, dispose } = linkAbort(opts);
   try {
     const url = `${base}/sessions/${encodeURIComponent(opts.sessionId)}/terminal`;
-    const response = await fetch(url, {
+    const response = await authFetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
