@@ -382,6 +382,92 @@ fn tool_running_closes_open_text_before_tool_call_events() {
 }
 
 #[test]
+fn text_streaming_continues_after_tool_call_within_same_message() {
+    let mut mapper = opened_mapper();
+    mapper.map(&EngineEvent::MessageStart {
+        message: msg("msg_s", "agent", Some("research"), None, "", "streaming"),
+    });
+    let before = mapper.map(&EngineEvent::MessageDelta {
+        message_id: "msg_s".into(),
+        delta: "先检索资料".into(),
+    });
+    assert!(same_types(&before, &[text_start(), text_content()]));
+
+    let running = mapper.map(&EngineEvent::ToolUpdate {
+        message_id: "msg_s".into(),
+        tool: json!({
+            "id": "tool_1",
+            "name": "search_notes",
+            "status": "running",
+            "input": "{}"
+        }),
+    });
+    assert!(same_types(
+        &running,
+        &[custom(), text_end(), tool_start(), tool_args()]
+    ));
+
+    let done = mapper.map(&EngineEvent::ToolUpdate {
+        message_id: "msg_s".into(),
+        tool: json!({
+            "id": "tool_1",
+            "name": "search_notes",
+            "status": "done",
+            "output": "命中 3 条"
+        }),
+    });
+    assert!(same_types(&done, &[custom(), tool_end(), tool_result()]));
+
+    // 工具关闭了文本分段但消息未结束：后续正文重开分段并继续下发。
+    let after = mapper.map(&EngineEvent::MessageDelta {
+        message_id: "msg_s".into(),
+        delta: "检索完成，共 3 条".into(),
+    });
+    assert!(same_types(&after, &[text_start(), text_content()]));
+
+    let end = mapper.map(&EngineEvent::MessageEnd {
+        message_id: "msg_s".into(),
+        kind: Some("normal".into()),
+    });
+    assert!(same_types(&end, &[text_end(), custom()]));
+
+    // 工具调用前后的正文都在事件流中，且 START / END 始终成对。
+    let mut events = Vec::new();
+    events.extend(before);
+    events.extend(running);
+    events.extend(done);
+    events.extend(after);
+    events.extend(end);
+    let texts: Vec<String> = events
+        .iter()
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("TEXT_MESSAGE_CONTENT"))
+        .filter_map(|v| v.get("delta").and_then(|d| d.as_str()).map(str::to_string))
+        .collect();
+    assert_eq!(texts, vec!["先检索资料", "检索完成，共 3 条"]);
+    let starts = events
+        .iter()
+        .filter(|e| same_type(e, &text_start()))
+        .count();
+    let ends = events.iter().filter(|e| same_type(e, &text_end())).count();
+    assert_eq!(starts, 2);
+    assert_eq!(ends, 2);
+}
+
+#[test]
+fn non_streaming_message_delta_is_still_dropped() {
+    let mut mapper = opened_mapper();
+    mapper.map(&EngineEvent::MessageStart {
+        message: msg("msg_u", "user", None, None, "你好", "done"),
+    });
+    let late = mapper.map(&EngineEvent::MessageDelta {
+        message_id: "msg_u".into(),
+        delta: "迟到".into(),
+    });
+    assert!(late.is_empty());
+}
+
+#[test]
 fn tool_running_without_open_text_skips_text_end() {
     let mut mapper = opened_mapper();
     let out = mapper.map(&EngineEvent::ToolUpdate {

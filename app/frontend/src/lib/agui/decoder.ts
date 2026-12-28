@@ -21,8 +21,6 @@ interface MessageTrack {
   complete: boolean;
   /** 流式消息由后端 CUSTOM `message_end` 显式收尾；TEXT_MESSAGE_END 只代表文本分段关闭（如工具调用前）。 */
   awaitCustomEnd: boolean;
-  /** 由已有消息快照预置的 track：本次连接尚未看到该消息的 START，收到 START 时需要从空内容重新开始。 */
-  seeded: boolean;
 }
 
 /**
@@ -30,7 +28,8 @@ interface MessageTrack {
  *
  * - 标准 `TEXT_MESSAGE_*` / `TOOL_CALL_*` / `STEP_*` / `RUN_*` 事件用于通用后端；
  * - `CUSTOM` 事件携带完整业务对象（消息、提问/指派卡片、任务、文件、步骤），保证无损映射；
- * - 同一 id 的文本消息只开启一次，与 AG-UI 顺序规则一致。
+ * - 同一 id 的文本消息在整条消息结束前可因工具调用关闭并重开文本分段（再次 `TEXT_MESSAGE_START`），
+ *   解码器只重新打开分段，不重复产出 `message_start`。
  */
 export class AgUiDecoder {
   private readonly ctx: AgUiDecodeContext;
@@ -55,7 +54,6 @@ export class AgUiDecoder {
         closed: !streaming,
         complete: !streaming,
         awaitCustomEnd: streaming,
-        seeded: true,
       });
     }
   }
@@ -87,6 +85,16 @@ export class AgUiDecoder {
         break;
       }
       case 'TEXT_MESSAGE_START': {
+        const existing = this.messages.get(String(e.messageId ?? ''));
+        if (existing) {
+          // 已存在（含重连预置的快照）的流式消息：完整重放的正文重置由 CUSTOM message 负责；
+          // 这里只重开文本分段，不重复 message_start，也不清空已水合正文 / 工具 / 分段。
+          if (!existing.complete) {
+            existing.closed = false;
+            existing.opened = true;
+          }
+          break;
+        }
         this.ensureMessage(e, out);
         break;
       }
@@ -167,31 +175,6 @@ export class AgUiDecoder {
     if (e.role === 'user' && this.ctx.skipUserEcho) return;
     const role = e.role === 'user' ? 'user' : e.role === 'system' ? 'system' : 'agent';
     const agentId = typeof e.name === 'string' && isAgentId(e.name) ? e.name : undefined;
-    const existing = this.messages.get(id);
-    if (existing && !existing.seeded) return;
-    if (existing) {
-      // 从 run 起点完整重放时（刷新页面 / 首次 attach），已有消息会先收到 START：
-      // 将内容重置为空后由后续 TEXT_MESSAGE_CONTENT 重建，避免在已水合内容上重复追加。
-      const message: Message = {
-        ...existing.message,
-        role,
-        agent_id: agentId ?? existing.message.agent_id,
-        content: '',
-        status: 'streaming',
-        tools: undefined,
-        segments: undefined,
-      };
-      this.messages.set(id, {
-        message,
-        opened: true,
-        closed: false,
-        complete: false,
-        awaitCustomEnd: false,
-        seeded: false,
-      });
-      out.push({ type: 'message_start', message });
-      return;
-    }
     const message: Message = {
       id,
       session_id: this.ctx.sessionId,
@@ -208,7 +191,6 @@ export class AgUiDecoder {
       closed: false,
       complete: false,
       awaitCustomEnd: false,
-      seeded: false,
     });
     out.push({ type: 'message_start', message });
   }
@@ -227,7 +209,6 @@ export class AgUiDecoder {
             closed: true,
             complete: true,
             awaitCustomEnd: false,
-            seeded: false,
           });
           break;
         }
@@ -238,7 +219,6 @@ export class AgUiDecoder {
           closed: !streaming,
           complete: !streaming,
           awaitCustomEnd: streaming,
-          seeded: false,
         });
         out.push({ type: 'message_start', message });
         break;

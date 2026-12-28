@@ -154,6 +154,86 @@ describe('AgUiDecoder messages', () => {
     ).toEqual([]);
   });
 
+  it('reopens a streaming message segment after TEXT_MESSAGE_END and keeps streaming deltas', () => {
+    const d = decoder();
+    const started = d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.message,
+      value: { message: message({ status: 'streaming' }) },
+    });
+    expect(started.map((e) => e.type)).toEqual(['message_start']);
+    expect(d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' })).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: '先读取文件' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_1', delta: '先读取文件' }]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' })).toEqual([]);
+
+    // 工具调用后重开同一消息的文本分段：不重复 message_start，后续增量继续产出。
+    expect(d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' })).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: '读取完成' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_1', delta: '读取完成' }]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' })).toEqual([]);
+
+    // 分段关闭后未重开时仍丢弃裸增量；整条消息仅在 CUSTOM message_end 收尾一次。
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: '不重开' }),
+    ).toEqual([]);
+    expect(
+      d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.messageEnd,
+        value: { messageId: 'msg_1', kind: 'normal' },
+      }),
+    ).toEqual([{ type: 'message_end', message_id: 'msg_1', kind: 'normal' }]);
+    // 已完成的消息重连/重放时再次收到 START / CONTENT 不会重复产出。
+    expect(d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' })).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: '重复' }),
+    ).toEqual([]);
+  });
+
+  it('does not emit duplicate message_start or message_end when reopening an existing streaming track', () => {
+    const d = decoder();
+    const all = [
+      ...d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.message,
+        value: { message: message({ status: 'streaming', content: '' }) },
+      }),
+      ...d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' }),
+      ...d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: 'A' }),
+      ...d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' }),
+      ...d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' }),
+      ...d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: 'B' }),
+      ...d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' }),
+      ...d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.messageEnd,
+        value: { messageId: 'msg_1', kind: 'normal' },
+      }),
+    ];
+    expect(all.filter((e) => e.type === 'message_start')).toHaveLength(1);
+    expect(all.filter((e) => e.type === 'message_end')).toHaveLength(1);
+    expect(
+      all.filter((e) => e.type === 'message_delta').map((e) => (e as { delta: string }).delta),
+    ).toEqual(['A', 'B']);
+  });
+
+  it('ignores replayed standard TEXT_MESSAGE_* for an already complete synthetic message', () => {
+    const d = decoder();
+    const first = [
+      ...d.push({ type: 'TEXT_MESSAGE_START', messageId: 'remote_1', role: 'assistant' }),
+      ...d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'remote_1', delta: 'Hi' }),
+      ...d.push({ type: 'TEXT_MESSAGE_END', messageId: 'remote_1' }),
+    ];
+    expect(first.filter((e) => e.type === 'message_start')).toHaveLength(1);
+    expect(first.filter((e) => e.type === 'message_end')).toHaveLength(1);
+    expect(d.push({ type: 'TEXT_MESSAGE_START', messageId: 'remote_1', role: 'assistant' })).toEqual([]);
+    expect(d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'remote_1', delta: 'Hi' })).toEqual([]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'remote_1' })).toEqual([]);
+  });
+
   it('synthesizes a message from standard TEXT_MESSAGE_* events', () => {
     const d = decoder();
     const started = d.push({
@@ -223,7 +303,42 @@ describe('AgUiDecoder reconnect with existing messages', () => {
     expect(existing.status).toBe('streaming');
   });
 
-  it('restarts an existing streaming message when a full standard TEXT_MESSAGE_* replay begins', () => {
+  it('reopens a seeded tool-progress streaming message without resetting hydrated content', () => {
+    const doneTool = tool({ status: 'done', output: 'ok' });
+    const existing = message({
+      id: 'msg_tool',
+      content: '先读取文件',
+      status: 'streaming',
+      tools: [doneTool],
+      segments: [
+        { id: 's1', type: 'message', content: '先读取文件' },
+        { id: 's2', type: 'tool', tool: doneTool },
+      ],
+    });
+    const d = new AgUiDecoder({
+      sessionId: 'ses_1',
+      nextSeq: 1,
+      existingMessages: [existing],
+    });
+    // 游标落在工具调用后的重开分段：START 只重开分段，不能清零已有正文或重复 message_start。
+    expect(d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_tool', role: 'assistant' })).toEqual(
+      [],
+    );
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_tool', delta: '\n\n分析完成' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_tool', delta: '\n\n分析完成' }]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_tool' })).toEqual([]);
+    expect(
+      d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.messageEnd,
+        value: { messageId: 'msg_tool', kind: 'normal' },
+      }),
+    ).toEqual([{ type: 'message_end', message_id: 'msg_tool', kind: 'normal' }]);
+    expect(existing.content).toBe('先读取文件');
+  });
+
+  it('reopens a seeded streaming message segment without resetting hydrated content', () => {
     const d = new AgUiDecoder({
       sessionId: 'ses_1',
       nextSeq: 1,
@@ -234,24 +349,19 @@ describe('AgUiDecoder reconnect with existing messages', () => {
       messageId: 'msg_stream',
       role: 'assistant',
     });
-    // 重新从空内容开始，后续重放完整重建正文，避免在已水合内容上重复追加。
-    expect(started).toHaveLength(1);
-    expect(started[0]).toMatchObject({
-      type: 'message_start',
-      message: { id: 'msg_stream', content: '', status: 'streaming', seq: 1 },
-    });
-    const deltas = ['你', '好', '世', '界'].flatMap((delta) =>
-      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_stream', delta }),
-    );
-    expect(deltas).toEqual([
-      { type: 'message_delta', message_id: 'msg_stream', delta: '你' },
-      { type: 'message_delta', message_id: 'msg_stream', delta: '好' },
-      { type: 'message_delta', message_id: 'msg_stream', delta: '世' },
-      { type: 'message_delta', message_id: 'msg_stream', delta: '界' },
-    ]);
-    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_stream' })).toEqual([
-      { type: 'message_end', message_id: 'msg_stream', kind: undefined },
-    ]);
+    // 完整重放的正文重置由 CUSTOM message 负责；分段重开的 START 不能清空已水合正文或重复 message_start。
+    expect(started).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_stream', delta: '界' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_stream', delta: '界' }]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_stream' })).toEqual([]);
+    expect(
+      d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.messageEnd,
+        value: { messageId: 'msg_stream', kind: 'normal' },
+      }),
+    ).toEqual([{ type: 'message_end', message_id: 'msg_stream', kind: 'normal' }]);
   });
 
   it('resets an existing streaming message on CUSTOM message replay and ignores later full-text duplicates', () => {
@@ -456,6 +566,47 @@ describe('MockAgUiEncoder', () => {
     });
     expect(done.map((e) => e.type)).toEqual(['CUSTOM', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']);
     expect(done[2]).toMatchObject({ toolCallId: 'tool_1', content: 'ok' });
+  });
+
+  it('keeps streaming text after a tool call and reopens the text segment legally', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    enc.push({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    enc.push({ type: 'message_start', message: message({ id: 'm1', status: 'streaming' }) });
+    enc.push({ type: 'message_delta', message_id: 'm1', delta: '先读取文件' });
+    const toolEvents = enc.push({ type: 'tool_update', message_id: 'm1', tool: tool() });
+    expect(toolEvents.map((e) => e.type)).toEqual([
+      'CUSTOM',
+      'TEXT_MESSAGE_END',
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+    ]);
+    enc.push({
+      type: 'tool_update',
+      message_id: 'm1',
+      tool: tool({ status: 'done', output: 'ok' }),
+    });
+    const after = enc.push({ type: 'message_delta', message_id: 'm1', delta: '读取完成' });
+    expect(after.map((e) => e.type)).toEqual(['TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT']);
+    const end = enc.push({ type: 'message_end', message_id: 'm1', kind: 'normal' });
+    expect(end.map((e) => e.type)).toEqual(['TEXT_MESSAGE_END', 'CUSTOM']);
+    expect(end[1]).toMatchObject({ name: AGUI_CUSTOM.messageEnd, value: { messageId: 'm1' } });
+
+    const dec = decoder();
+    const decoded: EngineEvent[] = [];
+    const send = (event: EngineEvent) => {
+      for (const ev of enc.push(event)) decoded.push(...dec.push(ev));
+    };
+    send({ type: 'message_start', message: message({ id: 'm2', status: 'streaming' }) });
+    send({ type: 'message_delta', message_id: 'm2', delta: '先说一句' });
+    send({ type: 'tool_update', message_id: 'm2', tool: tool() });
+    send({ type: 'tool_update', message_id: 'm2', tool: tool({ status: 'done', output: 'ok' }) });
+    send({ type: 'message_delta', message_id: 'm2', delta: '工具后正文' });
+    send({ type: 'message_end', message_id: 'm2', kind: 'normal' });
+    expect(decoded.filter((e) => e.type === 'message_start')).toHaveLength(1);
+    expect(decoded.filter((e) => e.type === 'message_end')).toHaveLength(1);
+    expect(
+      decoded.filter((e) => e.type === 'message_delta').map((e) => (e as { delta: string }).delta),
+    ).toEqual(['先说一句', '工具后正文']);
   });
 
   it('round-trips thinking deltas as CUSTOM events between message and tool events', () => {

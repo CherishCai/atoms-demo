@@ -9,9 +9,10 @@
 //!
 //! 事件类型与 SSE 编码直接使用 `ag-ui` crate（`ag_ui::Event`、`ag_ui::axum::SseResponse`）。
 //!
-//! 顺序要点：AG-UI 要求同一 id 的文本消息只能开启一次，且 `TOOL_CALL_START` 之前必须先关闭文本消息。
-//! 编排器中「流式消息」的正文总是在工具调用之后才输出，因此此类消息在收到首段正文时才开启
-//! `TEXT_MESSAGE_START`；工具调用全部结束后再开启并流式输出正文。
+//! 顺序要点：`TOOL_CALL_START` 之前必须先关闭文本消息；同一 id 的文本消息在整条消息结束（`MessageEnd`）
+//! 前若因工具调用关闭了文本分段，后续正文到达时会重新开启一个 `TEXT_MESSAGE_START` / `TEXT_MESSAGE_END`
+//! 分段继续输出（`Streaming` 消息的 `MessageEnd` 才对应 CUSTOM `message_end` 收尾）。
+//! 编排器中「流式消息」的正文总是在首段正文到达时才开启文本分段。
 
 use ag_ui::Event;
 use async_stream::stream;

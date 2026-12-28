@@ -12,9 +12,11 @@ struct MessageState {
     role: TextMessageRole,
     name: Option<String>,
     metadata: JsonObject,
-    /// 是否已发出 `TEXT_MESSAGE_START`。
+    /// 是否为流式消息（流式消息在工具调用关闭文本分段后仍可重开分段继续输出）。
+    streaming: bool,
+    /// 当前文本分段是否已发出 `TEXT_MESSAGE_START`。
     opened: bool,
-    /// 是否已发出 `TEXT_MESSAGE_END`（同一 id 不能再次开启）。
+    /// 当前文本分段是否已发出 `TEXT_MESSAGE_END`。
     closed: bool,
     /// 是否已处理真正的 `MessageEnd`（避免重复下发 CUSTOM `message_end`）。
     ended: bool,
@@ -142,12 +144,24 @@ impl AgUiMapper {
             )),
             EngineEvent::MessageStart { message } => self.on_message_start(&mut out, message),
             EngineEvent::MessageDelta { message_id, delta } => {
-                let closed = match self.messages.get(message_id) {
-                    Some(state) => state.closed,
+                let (reopen, blocked) = match self.messages.get(message_id) {
+                    Some(state) => {
+                        let blocked = state.ended || (state.closed && !state.streaming);
+                        let reopen = state.closed && state.streaming && !state.ended;
+                        (reopen, blocked)
+                    }
                     None => return out,
                 };
-                if closed {
+                if blocked {
                     return out;
+                }
+                if reopen {
+                    // 工具调用会关闭文本分段但消息本身尚未结束（`MessageEnd` 未到）：
+                    // 后续正文重新开启同一消息的文本分段，保证工具调用后的内容仍能流式下发。
+                    if let Some(state) = self.messages.get_mut(message_id) {
+                        state.opened = false;
+                        state.closed = false;
+                    }
                 }
                 self.ensure_open(&mut out, message_id);
                 if self.open_messages.contains(message_id) {
@@ -312,6 +326,7 @@ impl AgUiMapper {
                 role,
                 name,
                 metadata: meta_of(message),
+                streaming: message.status == "streaming",
                 opened: false,
                 closed: false,
                 ended: false,

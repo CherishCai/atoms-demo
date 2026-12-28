@@ -7,6 +7,8 @@ interface MockMessageMeta {
   name?: string;
   status: RunStatus;
   content: string;
+  /** 是否已经为这条流式消息开启过文本分段（用于 message_end 只在从未开启时补空分段）。 */
+  segmented: boolean;
   /** 卡片类消息（提问 / 指派 / 进度）不参与文本消息生命周期。 */
   card: boolean;
 }
@@ -52,6 +54,7 @@ export class MockAgUiEncoder {
           name: m.agent_id && m.agent_id !== 'lead' ? m.agent_id : undefined,
           status: m.status,
           content: m.content,
+          segmented: false,
           card: m.kind === 'question' || m.kind === 'assignment' || m.kind === 'activity',
         });
         if (m.kind === 'question' || m.kind === 'assignment' || m.kind === 'activity') break;
@@ -81,8 +84,13 @@ export class MockAgUiEncoder {
         const meta = this.messageMeta.get(event.message_id);
         if (!meta || meta.card) break;
         if (meta.status === 'streaming') {
-          this.openText(out, event.message_id);
-          this.closeText(out, event.message_id);
+          if (this.openMessages.has(event.message_id)) {
+            this.closeText(out, event.message_id);
+          } else if (!meta.segmented) {
+            // 空流式消息也要成对出现 START / END。
+            this.openText(out, event.message_id);
+            this.closeText(out, event.message_id);
+          }
         }
         out.push({
           type: 'CUSTOM',
@@ -215,14 +223,13 @@ export class MockAgUiEncoder {
     const meta = this.messageMeta.get(messageId);
     if (!meta || this.openMessages.has(messageId)) return;
     this.openMessages.add(messageId);
+    meta.segmented = true;
     out.push({ type: 'TEXT_MESSAGE_START', messageId, role: meta.role, name: meta.name });
   }
 
   private closeText(out: AgUiEvent[], messageId: string): void {
     if (!this.openMessages.delete(messageId)) return;
     out.push({ type: 'TEXT_MESSAGE_END', messageId });
-    const meta = this.messageMeta.get(messageId);
-    if (meta) meta.status = 'done';
   }
 
   private closeAll(out: AgUiEvent[]): void {
