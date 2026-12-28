@@ -121,7 +121,7 @@ cargo run
 
 > 失败回退：计划 JSON 解析失败回退演示计划、单个文件生成失败写入对应语言注释的占位内容、阶段调用失败回退演示文案，以上均发送非终止 `warning`（前端 toast 轻提示，整轮仍可完成）；仅致命错误才终止会话并回收状态。`/api/health` 的 `llm_mode` 可确认当前是否真实模式。
 >
-> 工具调用：真实模型在修复复检轮、多轮追问与追问分派子 Agent 中通过 OpenAI function calling 使用 `list_files` / `read_file` / `write_file` / `edit_file` / `run_command` 五个会话工具；主控追问另可用 `dispatch_agent`（每次追问最多分派 3 次，产生任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅 5 个会话工具且不可再分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。最多 256 轮模型调用 / 256 次工具调用；达到任一上限会发送 `warning` 并以 toast「工具调用已终止」提示原因，同时在回复末尾追加终止说明后正常结束；`write_file` 落库并推送文件事件，`run_command` 在会话沙箱容器中执行（受终端白名单限制，容器不可用时回退模拟执行），工具结果以 `FunctionResponse` 回传模型。各角色模型请求注入自身历史工作轨迹（`agent_history`，≤4000 字、最近 6 个任务，子 Agent 互不可见）；首轮调研 / 写作 / 编码 / 评审阶段同样通过会话工具写入交付文件（每个任务可规划 1–5 个 `deliverables`，首个为主交付文件；模型未写出计划文件时回退单文件生成与占位内容）；修复复检轮通过工具把修改写回已有产物并追加版本，复检轮可读取 / 运行验证最新文件。
+> 工具调用：真实模型在修复复检轮、多轮追问与追问分派子 Agent 中通过 OpenAI function calling 使用 `list_files` / `read_file` / `write_file` / `edit_file` / `run_command` 五个会话工具；主控追问另可用 `dispatch_agent`（每次追问最多分派 3 次，产生任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅 5 个会话工具且不可再分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。最多 256 轮模型调用 / 256 次工具调用；达到任一上限会发送 `warning` 并以 toast「工具调用已终止」提示原因，同时在回复末尾追加终止说明后正常结束；`write_file` 落库并推送文件事件，`run_command` 在会话沙箱容器中执行（受终端白名单限制；仅模拟运行时走模拟执行，真实运行时容器准备或执行失败会返回错误），工具结果以 `FunctionResponse` 回传模型。各角色模型请求注入自身历史工作轨迹（`agent_history`，≤4000 字、最近 6 个任务，子 Agent 互不可见）；首轮调研 / 写作 / 编码 / 评审阶段同样通过会话工具写入交付文件（每个任务可规划 1–5 个 `deliverables`，首个为主交付文件；模型未写出计划文件时回退单文件生成与占位内容）；修复复检轮通过工具把修改写回已有产物并追加版本，复检轮可读取 / 运行验证最新文件。
 >
 > 提问交互：演示模式保留首轮两张固定单问题模板卡片并等待用户选择（最长 60 秒；`demo_delay_ms=0` 的全速演示/测试模式自动按默认选项继续），选中的初版方向会写入规划提示词；第二张卡片选「只记录问题，暂不修复」或「先交付」时跳过修复复检轮。真实模型模式改为主控按需调用 `AskUserQuestion` 发多问题卡片（1–4 题、单选 / 多选 / 自定义，答案提交 `POST /api/messages/{id}/answer` 的 `answers` 数组，规范字段 `selected_option_ids`；每次工具循环最多 2 次，评审后决策循环最多 1 次），评审后在内部工具循环中解析决策 JSON `{"action":"fix"|"skip","note":"..."}`（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON / 失败发 `warning` 并按 `fix` 继续）。同一会话继续发消息走主控结合上下文的追问回复（真实模型可 `dispatch_agent` 分派并产生任务 / 指派卡片 / 子 Agent 消息与产物文件，演示模式按关键词路由分派），不重跑两轮编排的提问 / 拆解流程。
 >
@@ -142,7 +142,7 @@ cargo run
 - 真实后端 Node / 预览 e2e（默认跳过）：`E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 pnpm exec playwright test tests/e2e/react-preview.spec.ts`（需后端运行 + Podman/Docker + Node 镜像；真实模型用例还需 `LLM_ENABLED=true`）。
 - 应用预览（路线 A）：`POST /api/sessions/{id}/preview` 构建，`GET /api/sessions/{id}/preview/` 同源 iframe 托管；React 单组件套用内置 Vite 模板，带 `package.json` build 脚本的完整项目按项目自身配置构建（`npm run build` 失败时 Vite 项目回退 `vite build`），静态 `.html` 直接复制托管；预览构建自动为容器启用默认网络、清空 Podman / 系统注入代理（避免失效代理拖满 240 秒）、使用受限重试与请求超时的 npm 参数并使用会话级 `SANDBOX_NPM_CACHE_DIR` 缓存；会话文件同时存在 `.tmp` 与 `.tmp/*` 时跳过冲突文件；构建完成后销毁临时容器；预览响应带 CSP `sandbox`（opaque origin）并注入内存版 localStorage 兜底。
 
-> 容器运行时不可用时会自动回退「模拟运行」，界面显示「模拟运行（未检测到 podman / docker）」。
+> 启动时未检测到可用容器运行时（或 `SANDBOX_ENABLED=false`）时会自动使用「模拟运行」，界面显示「模拟运行（未检测到 podman / docker）」；已启用真实运行时后容器准备 / 启动或执行失败会显式失败，不会回退模拟。
 
 ### 2.5 其他常用变量
 - `DEMO_DELAY_MS`（默认 30，演示节奏）、`CORS_ORIGIN`（默认空，仅同源；`*` 仅限本地开发）、`HOST` / `PORT`、`AGUI_ENDPOINT`（默认空）。
@@ -190,7 +190,7 @@ cargo run
 1. **工具循环有明确上限与终止信号**：最多 256 轮模型调用 / 256 次工具调用，达到上限会发 `warning`（前端 toast 标题「工具调用已终止」+ 原因）+ 回复内引用块说明，并正常 `message_end` / `session_done`；前端对缺失终止事件的远端流会补发 `error` 收尾。
 2. **真实模型模式产物由模型规划与工具写入**：首轮每个任务可规划 1–5 个 `deliverables`（首个为主交付文件，兼容旧单文件 `deliverable`），首轮角色通过会话工具写入文件并自验证（模型未写出时回退单文件生成与占位内容）；修复复检轮与复检、后续追问均可通过工具修改 / 新增文件并运行沙箱命令；追问 `dispatch_agent` 每次最多 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；串行模型调用耗时取决于模型速度并消耗 API 额度。
 3. **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；调用失败时按级别回退并发送非终止 `warning`。
-4. **沙箱依赖本机容器运行时与镜像**：默认 `rust:1-bookworm` 与前端会话的 `node:24-bookworm` 需提前拉取；Node 镜像不可用时回退默认镜像，运行时或镜像均不可用时自动回退模拟运行。
+4. **沙箱依赖本机容器运行时与镜像**：默认 `rust:1-bookworm` 与前端会话的 `node:24-bookworm` 需提前拉取；Node 镜像不可用时回退默认镜像；启动时未检测到可用运行时（`SANDBOX_ENABLED=false`、`SANDBOX_RUNTIME=none` 或 podman / docker 均不可用）时使用模拟运行，已启用真实运行时后容器准备 / 启动或执行失败会显式失败。
 5. **远端数据层与本地存储并存**：连上后端后仍保留浏览器本地存储，切换连接来源时以远端数据水合为准。
 6. **真实后端浏览器端到端自动化覆盖有限**：默认前端 e2e 仍走本地 mock；Node 沙箱 / React 预览链路已由 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，含真实模型 2048 提示词用例）覆盖，其余真实模型链路仍通过后端集成测试与接口级实测验证。
 7. **终端命令白名单为演示级防护**：已移除 `sh`/`bash`，仍保留 `node` / `python3` / `rustc` 等运行时，运行与终端共用同一套白名单；命令按 shell 语义解析（引号 / 转义内的 `; | &` 属于参数、重定向不拆分、支持 `VAR=value` 前缀），支持 `env` 嵌套命令校验、仅在同一条命令 `rustc -o /tmp/app` 构建后放行 `/tmp/app`，并拦截命令替换、`find -exec`、`sed e` / `-f`、危险环境变量等绕过方式；依赖容器隔离（默认 `--network none` 无网络、进程与内存限制；`SANDBOX_NETWORK_ENABLED=true` 会开放默认网络出站请求，请按需开启）；面向多人环境建议改为命令模板白名单。

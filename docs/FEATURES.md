@@ -123,7 +123,7 @@
 - **容器与镜像一致性**：容器带 `atoms.image=<镜像>`、`atoms.network=<none|default>`、`atoms.npm_cache=<会话缓存路径>` 与 `atoms.workdir=<工作目录根路径>` 标签；若已有运行中的同名容器镜像、网络模式或会话级 npm 缓存配置不一致，自动删除并重建（产物挂载在宿主机目录，不丢失）。模拟沙箱模式不创建容器，镜像选择与网络模式逻辑仍可测试。
 - **会话级 npm 缓存挂载**：`SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）按会话创建 `<根目录>/<session_id>`，以 `-v <绝对路径>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到沙箱容器；留空则不挂载。预览容器通过 `atoms.proxy_cleared=1` 标签区分旧容器，配置不一致时自动重建；预览构建完成后立即销毁临时联网容器。
 - 容器以 `sleep infinity` 保活，默认 `--network none` 无网络并应用内存 / CPU / 进程限制（`SANDBOX_NETWORK_ENABLED=true` 时使用运行时默认网络，可发起出站请求；不发布入站端口）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）。
-- `SANDBOX_ENABLED=false` 或未检测到可用运行时（`SANDBOX_RUNTIME=none`）时自动回退模拟运行 / 模拟终端，接口与事件行为一致。
+- `SANDBOX_ENABLED=false` 或启动时未检测到可用运行时（`SANDBOX_RUNTIME=none` 或 podman / docker 均不可用）时自动回退模拟运行 / 模拟终端，接口与事件行为一致；已启用真实运行时但容器准备 / 启动或执行失败时显式失败（`/run` 落库 `failed` 与非零退出码、`/terminal` 非零退出码、`run_command` 返回 `ok=false`），不会静默回退模拟成功。
 - 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`（默认镜像，默认 `rust:1-bookworm`）、`SANDBOX_IMAGE_NODE`（前端会话镜像，默认 `node:24-bookworm`）、`SANDBOX_NETWORK_ENABLED`（默认 `false` 即 `--network none`；`true` 使用运行时默认网络，切换后已有容器下次运行自动重建）、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）、`SANDBOX_NPM_CACHE_DIR`（npm 缓存根目录，默认 `data/npm-cache`，按会话子目录挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，留空禁用）、`SANDBOX_READ_ONLY_ROOT`（默认 `true`，只读根文件系统 + `tmpfs /tmp` + `HOME=/tmp` + `CARGO_HOME=/tmp/cargo`）、`SANDBOX_TMPFS_SIZE`（默认 `64m`）、`SANDBOX_DISK_LIMIT_MB`（默认 `512`，真实运行时命令执行前工作区体积上限，`0` 关闭；预览构建路径暂未纳入）、`SANDBOX_PREVIEW_NETWORK`（预览/联网容器 `--network` 值，默认空=运行时默认网络，可设 `none` 或专用网络名）、`SANDBOX_NPM_IGNORE_SCRIPTS`（默认 `false`，为预览 `npm install` 追加 `--ignore-scripts`）。只读根与专用网络需在真实 podman/docker 环境验证。
 
 ### 后端直接托管前端（单服务）
@@ -166,7 +166,7 @@
 ### Tools 工具调用
 
 - 真实模型通过 OpenAI 兼容 function calling 提供工具，声明见 `rust-backend/src/agent_tools.rs`（多问题卡片校验与格式化见 `src/ask_user.rs`，角色历史见 `src/agent_history.rs`）：
-  - 会话工具（首轮各角色、修复复检轮、复检、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`edit_file`（对已有文件按 `old_string` / `new_string` 精确替换，默认要求唯一匹配否则报错并提示补充上下文或 `replace_all=true`，版本化落库并推送 `file_update` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；容器不可用时回退模拟执行）；
+  - 会话工具（首轮各角色、修复复检轮、复检、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`edit_file`（对已有文件按 `old_string` / `new_string` 精确替换，默认要求唯一匹配否则报错并提示补充上下文或 `replace_all=true`，版本化落库并推送 `file_update` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；仅模拟运行时走模拟执行，真实运行时容器准备或执行失败返回 `ok=false` 与错误说明）；
   - `dispatch_agent`（仅主控追问声明）：参数 `agent`（research / writer / coder / reviewer）+ `title` + `description`，建任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅用 5 个会话工具并注入自身历史，结果回填主控；每次追问最多 3 次，非法角色 / 参数 / 超限返回错误结果；
   - `AskUserQuestion`（仅主控声明，规划前澄清 / 评审后决策 / 追问可用）：1–4 题、每题 2–4 个非空选项，支持 `multiSelect` 与自定义输入；发布多问题提问卡片并回填逐题答案，不渲染工具卡片；每次工具循环最多 2 次（评审后决策循环最多 1 次）。
 - 工具集按阶段与角色收敛：子 Agent 仅 5 个会话工具，主控追问为 7 个工具（5 会话 + `dispatch_agent` + `AskUserQuestion`），规划前澄清与评审后决策仅 `AskUserQuestion`；未声明的工具调用只返回错误 `FunctionResponse`，不执行也不生成工具卡片。
@@ -272,7 +272,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - **真实模型模式的产物形态**：首轮每个任务可规划 1–5 个交付文件（首个为主交付文件，兼容旧单文件格式），由模型通过会话工具写入（模型未写出时回退单文件生成与占位内容）；修复复检轮与复检通过工具写回 / 验证已有产物；各阶段模型调用串行执行，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
 - **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；模型输出长度与质量受模型与提示词约束，失败时按级别回退演示计划 / 占位内容 / 演示文案并发送 `warning`。
 - **自动化前端 e2e 覆盖范围**：默认套件（6 条）仍走本地 mock；真实后端 Node / React 预览链路已有 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，含真实模型 2048 提示词用例），其余真实模型链路（如 Python / Rust 产物运行）仍通过后端集成测试与接口级实测验证。
-- **工具调用范围与限制**：会话工具在修复复检轮与多轮追问（含追问分派子 Agent）启用；规划前澄清与评审后决策仅声明 `AskUserQuestion`；`dispatch_agent` 每次追问最多 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；沙箱运行时不可用时自动回退模拟执行。
+- **工具调用范围与限制**：会话工具在修复复检轮与多轮追问（含追问分派子 Agent）启用；规划前澄清与评审后决策仅声明 `AskUserQuestion`；`dispatch_agent` 每次追问最多 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；仅模拟运行时下自动回退模拟执行，真实运行时容器准备 / 启动或执行失败返回 `ok=false` 与失败原因。
 - **前端本地缓存与远端数据并存**：远端模式下项目 / 会话列表、会话历史在启动与进入会话时从后端恢复，同时仍写入 `localStorage` 作为离线缓存；`user` 消息与运行态由 AG-UI 流式端点统一落库；后端不可用时整条链路回退本地 mock / `localStorage`。
 - **沙箱为演示级隔离**：单会话单容器、无交互式 PTY、命令级白名单，生产使用前需按需加固。
 - **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；预览响应带 CSP `sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'`（并追加 `CORS_ORIGIN` 中显式配置的前端来源），iframe 不再授予 `allow-same-origin`；模型生成的页面运行在 opaque origin 下，无法读取主应用存储 / 调用同源 API，localStorage 由注入脚本在内存中模拟（刷新后不保留）。仍建议仅在可信环境运行模型生成代码。

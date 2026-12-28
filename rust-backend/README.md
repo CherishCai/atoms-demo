@@ -199,7 +199,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `read_file` | 读取文件当前内容 | 按路径匹配，不存在时返回可用文件列表 |
 | `write_file` | 创建或覆盖文件 | 路径清洗（去除 `..` / 非法字符），落库并推送 `file_created` / `file_update` / `editor_open` 事件到代码面板；单文件上限 50 万字符 |
 | `edit_file` | 对已有文件精确片段替换 | `old_string` / `new_string` 默认要求唯一匹配（否则报错提示补充上下文或 `replace_all=true`），版本化落库并推送 `file_update` 事件；单文件上限 50 万字符 |
-| `run_command` | 在会话沙箱容器 `/workspace` 执行命令 | 复用 `validate_terminal_command` 白名单与 `ensure_container` / `exec_stream`；返回输出与退出码，容器不可用时回退模拟执行 |
+| `run_command` | 在会话沙箱容器 `/workspace` 执行命令 | 复用 `validate_terminal_command` 白名单与 `ensure_container` / `exec_stream`；返回输出与退出码，仅模拟运行时走模拟执行，真实运行时容器准备或执行失败返回 `ok=false` 与错误说明 |
 | `dispatch_agent` | （仅主控追问）分派子 Agent 处理追问任务 | 参数 `agent`（research / writer / coder / reviewer）+ `title` + `description`；建任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅用 5 个会话工具并注入自身历史；结果回填主控；每次追问最多 3 次，非法角色 / 参数 / 超限返回错误结果 |
 | `AskUserQuestion` | （仅主控）发多问题提问卡片 | 1–4 题、每题 2–4 个非空选项，支持 `multiSelect` 与自定义输入；发布 `kind=question` 多问题卡片并等待 `POST /api/messages/{id}/answer`，逐题答案格式化后回填模型；不渲染工具卡片；每次工具循环最多 2 次（评审后决策循环最多 1 次） |
 
@@ -312,7 +312,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 安装 [podman](https://podman.io/) 或 [docker](https://docs.docker.com/get-docker/)；
 - 拉取沙箱镜像：`podman pull rust:1-bookworm node:24-bookworm` 或 `docker pull` 对应镜像（默认的官方 Rust 镜像自带 `python3`（3.11）与 `rustc`/`cargo`，可直接运行模型生成的 `.py` 与 `.rs` 产物；前端需求会话使用 `SANDBOX_IMAGE_NODE` 的 Node 镜像运行 `.js` 产物，未拉取或启动失败时自动回退默认镜像；也可通过 `SANDBOX_IMAGE` / `SANDBOX_IMAGE_NODE` 改用其他镜像）；
 - 镜像选择：会话首条用户消息命中前端关键词（如 `前端 / react / vue / 页面 / 界面 / 组件 / node / javascript / typescript / html / css / vite` 等）时使用 `SANDBOX_IMAGE_NODE`，其余使用 `SANDBOX_IMAGE`；容器带 `atoms.image=<镜像>` 标签，已有运行中容器与当前镜像不一致时自动重建（产物挂载宿主机目录，不丢失）；
-- `SANDBOX_RUNTIME=auto`（默认）优先 podman、回退 docker；两者都检测不到、镜像缺失或容器启动失败时**不报错中断**，而是自动回退「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧完全一致。`SANDBOX_ENABLED=false` 或 `SANDBOX_RUNTIME=none` 则强制模拟。
+- `SANDBOX_RUNTIME=auto`（默认）优先 podman、回退 docker；`SANDBOX_ENABLED=false`、`SANDBOX_RUNTIME=none` 或启动时两者都检测不到时使用「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧保持一致。一旦启用真实运行时，镜像缺失、容器准备 / 启动或执行失败会显式失败：`/run` 记录 `failed` 与非零退出码并保留错误说明，`/terminal` 输出错误说明并以非零退出码结束，`run_command` 返回 `ok=false`，不会静默回退模拟成功。
 
 **adk-rust 能力核实**
 
@@ -338,7 +338,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 - 三类接口的 SSE 帧均为 AG-UI `CUSTOM`（`data: {"type":"CUSTOM","name":"...","value":{...}}`，不加 `event:` 行），前端 `AgUiDecoder` 可直接解码；
 - 默认命令按文件类型推导（使用容器 `/workspace` 下的完整相对路径，与写入路径一致）：`.py` → `python3 '<path>'`；`.js` / `.mjs` / `.cjs` → `node '<path>'`；`.rs` → `rustc --crate-type bin -o /tmp/app '<path>' && /tmp/app`；`.md` → `wc -l '<path>' && head -n 20 '<path>'`；`.json` → `cat '<path>' | head -n 40`；其他 → `ls -la && head -n 30 '<path>'`；产物按原始相对路径写入（保留中文与空格文件名，剔除 `..` 路径穿越）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `rust:1-bookworm` 的 `/usr/local/cargo/bin`）；
-- 每次运行落库 `run_records`（命令、状态、输出、退出码、容器 id、时间），`/api/health` 额外返回 `sandbox_runtime` / `sandbox_image` / `sandbox_enabled`。
+- 每次运行落库 `run_records`（命令、状态、输出、退出码、容器 id、时间），真实运行时容器准备 / 启动失败也会记录为 `failed` 与非零退出码并保留错误说明；`/api/health` 额外返回 `sandbox_runtime` / `sandbox_image` / `sandbox_enabled`。
 
 ## 数据表
 
@@ -357,6 +357,6 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 后端不托管在 Atoms 平台内，需自行部署运行。
 - 已在 Rust 1.100.1 环境通过 `cargo build` 与全量 `cargo test`（本轮集成后 290 项；CI 固定 Rust 1.95.0）；真实 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）已实机联调，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）已实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载与沙箱网络开关逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 本轮以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖；平台系统配置中的 Agent 系统提示词接口、边界校验、文件库重启持久化与覆盖生效由 `tests/agent_prompts_api.rs` 与 `tests/llm_artifacts.rs::custom_agent_prompts_override_defaults_in_llm_requests` 覆盖。
 - 真实模型模式首轮每个任务可规划 1–5 个交付文件（首个为主交付文件），由角色模型通过会话工具写入并可自验证（模型未写出时回退单文件生成与占位内容）；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；追问子 Agent 分派上限 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；各阶段模型调用串行执行，耗时取决于模型速度并消耗 API 额度。
-- `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；沙箱运行时不可用时工具命令回退模拟执行。
+- `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；仅模拟运行时下工具命令走模拟执行，真实运行时容器准备 / 启动或执行失败返回 `ok=false` 与失败原因。
 - 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。
 - 沙箱是单会话单容器、命令级白名单的轻量实现：已支持只读根文件系统、`tmpfs`、能力裁剪、资源限制与工作区磁盘保护，但仍不提供交互式 PTY（终端是一次命令一次 SSE 流）、不做镜像预热与并发排队；生产使用前请按需进一步加固（如 rootless 运行时、更严格的 seccomp、磁盘级配额；预览构建路径暂未纳入 `SANDBOX_DISK_LIMIT_MB` 检查）。
