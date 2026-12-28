@@ -14,9 +14,101 @@ use crate::models::EngineEvent;
 /// 事件重放历史上限：超出后丢弃最旧事件（订阅者自动跳到窗口起点），避免超长运行无限占用内存。
 pub(super) const MAX_HUB_EVENTS: usize = 20_000;
 
+/// 事件历史近似体积上限（16 MiB）：事件可携带完整文件正文 / 工具载荷，
+/// 仅限制事件条数无法约束内存，超出后同样从队首淘汰最旧事件。
+pub(super) const MAX_HUB_BYTES: usize = 16 * 1024 * 1024;
+
+/// 单条事件的固定开销近似（事件类型标签与序列化键名）。
+const EVENT_BASE_BYTES: usize = 32;
+
+fn str_bytes(value: &str) -> usize {
+    value.len()
+}
+
+fn opt_str_bytes(value: &Option<String>) -> usize {
+    value.as_deref().map(str::len).unwrap_or(0)
+}
+
+fn json_bytes(value: &serde_json::Value) -> usize {
+    serde_json::to_string(value).map(|s| s.len()).unwrap_or(0)
+}
+
+fn serialized_bytes<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_string(value).map(|s| s.len()).unwrap_or(0)
+}
+
+/// 估算事件在内存中的近似字节占用：按各变体的字符串 / 文件正文 / JSON 载荷长度累加。
+pub(super) fn event_approx_bytes(event: &EngineEvent) -> usize {
+    let payload = match event {
+        EngineEvent::SessionStatus { session_id, status } => {
+            str_bytes(session_id) + str_bytes(status)
+        }
+        EngineEvent::SessionTitle {
+            session_id,
+            title,
+            source,
+        } => str_bytes(session_id) + str_bytes(title) + str_bytes(source),
+        EngineEvent::MessageStart { message } => serialized_bytes(message),
+        EngineEvent::MessageDelta { message_id, delta } => str_bytes(message_id) + str_bytes(delta),
+        EngineEvent::ThinkingDelta { message_id, delta } => {
+            str_bytes(message_id) + str_bytes(delta)
+        }
+        EngineEvent::ReplayComplete => 0,
+        EngineEvent::StreamCursor { index, run_id } => {
+            std::mem::size_of_val(index) + str_bytes(run_id)
+        }
+        EngineEvent::MessageEnd { message_id, kind } => str_bytes(message_id) + opt_str_bytes(kind),
+        EngineEvent::QuestionUpdate {
+            message_id,
+            question,
+        } => str_bytes(message_id) + json_bytes(question),
+        EngineEvent::AssignmentUpdate {
+            message_id,
+            assignment,
+        } => str_bytes(message_id) + json_bytes(assignment),
+        EngineEvent::ToolUpdate { message_id, tool } => str_bytes(message_id) + json_bytes(tool),
+        EngineEvent::StepUpdate { step } => serialized_bytes(step),
+        EngineEvent::TaskUpdate { task } => serialized_bytes(task),
+        EngineEvent::FileCreated { file } => serialized_bytes(file),
+        EngineEvent::FileDelta { file_id, delta } => str_bytes(file_id) + str_bytes(delta),
+        EngineEvent::FileUpdate { file } => serialized_bytes(file),
+        EngineEvent::EditorOpen {
+            session_id,
+            file_id,
+        } => str_bytes(session_id) + str_bytes(file_id),
+        EngineEvent::RunStarted { run } => serialized_bytes(run),
+        EngineEvent::RunOutput {
+            run_id,
+            stream,
+            delta,
+        } => str_bytes(run_id) + str_bytes(stream) + str_bytes(delta),
+        EngineEvent::RunFinished { run } => serialized_bytes(run),
+        EngineEvent::TerminalOutput {
+            session_id,
+            stream,
+            delta,
+        } => str_bytes(session_id) + str_bytes(stream) + str_bytes(delta),
+        EngineEvent::TerminalDone {
+            session_id,
+            command,
+            exit_code,
+        } => str_bytes(session_id) + str_bytes(command) + std::mem::size_of_val(exit_code),
+        EngineEvent::SessionDone { session_id } => str_bytes(session_id),
+        EngineEvent::Warning { message } => str_bytes(message),
+        EngineEvent::Error {
+            message,
+            session_id,
+        } => str_bytes(message) + opt_str_bytes(session_id),
+    };
+    EVENT_BASE_BYTES.saturating_add(payload)
+}
+
 /// 单次运行的事件历史与订阅通知：客户端断开不再取消运行，刷新后可从历史起点重放并继续监听。
 struct HubState {
-    events: VecDeque<EngineEvent>,
+    /// 事件队列与其近似字节占用成对保存，淘汰时直接扣减计数。
+    events: VecDeque<(EngineEvent, usize)>,
+    /// 当前队列内事件的近似字节总和。
+    approx_bytes: usize,
     /// 下一条事件将分配到的绝对序号（含已被丢弃的旧事件），供订阅者计算游标。
     next_index: u64,
     finished: bool,
@@ -26,19 +118,29 @@ struct HubState {
 pub(super) struct EventHub {
     state: Mutex<HubState>,
     version: watch::Sender<u64>,
+    max_events: usize,
+    max_bytes: usize,
 }
 
 impl EventHub {
     pub(super) fn new() -> Arc<Self> {
+        Self::with_limits(MAX_HUB_EVENTS, MAX_HUB_BYTES)
+    }
+
+    /// 可配置上限的构造器（单测用于缩小窗口验证淘汰与游标语义）。
+    fn with_limits(max_events: usize, max_bytes: usize) -> Arc<Self> {
         let (version, _) = watch::channel(0u64);
         Arc::new(Self {
             state: Mutex::new(HubState {
                 events: VecDeque::new(),
+                approx_bytes: 0,
                 next_index: 0,
                 finished: false,
                 generation: 0,
             }),
             version,
+            max_events,
+            max_bytes,
         })
     }
 
@@ -47,16 +149,26 @@ impl EventHub {
             event,
             EngineEvent::SessionDone { .. } | EngineEvent::Error { .. }
         );
+        let event_bytes = event_approx_bytes(&event);
         let generation = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.finished {
                 return;
             }
-            if state.events.len() >= MAX_HUB_EVENTS {
-                state.events.pop_front();
-            }
-            state.events.push_back(event);
+            state.events.push_back((event, event_bytes));
+            state.approx_bytes = state.approx_bytes.saturating_add(event_bytes);
             state.next_index = state.next_index.wrapping_add(1);
+            // 同时满足事件数与字节预算，且始终至少保留最新一条事件。
+            while state.events.len() > self.max_events || state.approx_bytes > self.max_bytes {
+                if state.events.len() <= 1 {
+                    break;
+                }
+                if let Some((_, evicted_bytes)) = state.events.pop_front() {
+                    state.approx_bytes = state.approx_bytes.saturating_sub(evicted_bytes);
+                } else {
+                    break;
+                }
+            }
             if terminal {
                 state.finished = true;
             }
@@ -84,7 +196,11 @@ impl EventHub {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.version.subscribe();
         (
-            state.events.iter().cloned().collect(),
+            state
+                .events
+                .iter()
+                .map(|(event, _)| event.clone())
+                .collect(),
             state.next_index,
             state.finished,
             rx,
@@ -102,13 +218,30 @@ pub(super) struct ActiveRun {
     pub(super) hub: Arc<EventHub>,
 }
 
-/// 同一会话已有活动运行时再次启动返回的错误（映射为 HTTP 409）。
-#[derive(Debug, Clone, Copy)]
-pub struct RunAlreadyActive;
+/// 启动运行被拒绝的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStartError {
+    /// 同一会话已有活动运行（映射为 HTTP 409）。
+    AlreadyActive,
+    /// 全局活跃协作会话数已达 `max_active_runs` 上限（映射为 HTTP 429）。
+    TooManyActive,
+    /// 服务正在优雅退出（映射为 HTTP 503）。
+    ShuttingDown,
+}
+
+/// 兼容旧类型名：仅覆盖类型位置（如 `Result<_, RunAlreadyActive>`）；
+/// 旧代码若用 `Err(RunAlreadyActive)` 做值/模式匹配，需迁移为 `RunStartError::AlreadyActive`。
+pub type RunAlreadyActive = RunStartError;
 
 pub(super) fn active_runs() -> &'static Mutex<HashMap<String, ActiveRun>> {
     static ACTIVE: OnceLock<Mutex<HashMap<String, ActiveRun>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 当前全局活跃协作会话数量（供 `/api/metrics` 与测试查询）。
+pub fn active_run_count() -> usize {
+    let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
+    runs.len()
 }
 
 /// 返回指定会话当前活动运行的事件流与运行令牌（不存在则返回 None）。
@@ -229,8 +362,12 @@ pub(super) fn subscribe_hub_with_warmup(
                     }
                     if cursor < state.next_index {
                         let skip = (cursor - base) as usize;
-                        let events: Vec<EngineEvent> =
-                            state.events.iter().skip(skip).cloned().collect();
+                        let events: Vec<EngineEvent> = state
+                            .events
+                            .iter()
+                            .skip(skip)
+                            .map(|(event, _)| event.clone())
+                            .collect();
                         Some(events)
                     } else {
                         None
@@ -369,4 +506,225 @@ pub(super) async fn wait_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
         return;
     }
     let _ = rx.changed().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::FileArtifact;
+    use futures_util::{Stream, StreamExt};
+    use std::time::Duration;
+
+    fn warning(message: &str) -> EngineEvent {
+        EngineEvent::Warning {
+            message: message.to_string(),
+        }
+    }
+
+    fn approx_bytes_in_state(hub: &EventHub) -> usize {
+        hub.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .approx_bytes
+    }
+
+    async fn collect_replay(stream: impl Stream<Item = EngineEvent>) -> (Vec<String>, Vec<u64>) {
+        let mut stream = Box::pin(stream);
+        let mut messages = Vec::new();
+        let mut cursors = Vec::new();
+        loop {
+            match stream.next().await.expect("replay event") {
+                EngineEvent::StreamCursor { index, run_id } => {
+                    assert_eq!(run_id, "run_test");
+                    cursors.push(index);
+                }
+                EngineEvent::ReplayComplete => break,
+                EngineEvent::Warning { message } => messages.push(message),
+                other => panic!("unexpected replay event: {other:?}"),
+            }
+        }
+        (messages, cursors)
+    }
+
+    #[test]
+    fn event_approx_bytes_counts_strings_files_and_json_payloads() {
+        let small = EngineEvent::MessageDelta {
+            message_id: "msg_1".into(),
+            delta: "x".into(),
+        };
+        let large = EngineEvent::MessageDelta {
+            message_id: "msg_1".into(),
+            delta: "x".repeat(4096),
+        };
+        assert_eq!(
+            event_approx_bytes(&large) - event_approx_bytes(&small),
+            4095
+        );
+
+        let file_event = EngineEvent::FileUpdate {
+            file: FileArtifact {
+                id: "file_1".into(),
+                session_id: "ses_1".into(),
+                task_id: None,
+                agent_id: None,
+                name: "report.md".into(),
+                path: "report.md".into(),
+                language: "markdown".into(),
+                size_bytes: 0,
+                summary: "summary".into(),
+                content: "a".repeat(10_000),
+                status: "done".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+        };
+        assert!(
+            event_approx_bytes(&file_event) >= 10_000,
+            "file content must be counted in the byte budget"
+        );
+
+        let question_event = EngineEvent::QuestionUpdate {
+            message_id: "msg_q".into(),
+            question: serde_json::json!({ "prompt": "q".repeat(2048) }),
+        };
+        assert!(
+            event_approx_bytes(&question_event) >= 2048,
+            "JSON payload must be counted in the byte budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn byte_budget_evicts_oldest_and_keeps_latest() {
+        let unit = event_approx_bytes(&warning("e000"));
+        let hub = EventHub::with_limits(100, unit * 3);
+        for i in 0..5 {
+            hub.publish(warning(&format!("e{i:03}")));
+        }
+        let (replay, next_index, finished, _) = hub.snapshot();
+        assert_eq!(next_index, 5, "absolute cursor must count evicted events");
+        assert!(!finished);
+        assert_eq!(replay.len(), 3, "byte budget should cap retained events");
+        let messages: Vec<String> = replay
+            .into_iter()
+            .map(|event| match event {
+                EngineEvent::Warning { message } => message,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(messages, vec!["e002", "e003", "e004"]);
+        assert_eq!(approx_bytes_in_state(&hub), unit * 3);
+
+        // 单条事件超过字节预算时至少保留最新 1 条；后续小事件发布后淘汰该超大事件。
+        let hub = EventHub::with_limits(100, 128);
+        let huge = "h".repeat(1024);
+        hub.publish(warning(&huge));
+        let (replay, next_index, _, _) = hub.snapshot();
+        assert_eq!(next_index, 1);
+        assert_eq!(replay.len(), 1);
+        match &replay[0] {
+            EngineEvent::Warning { message } => assert_eq!(message, &huge),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let huge_bytes = event_approx_bytes(&warning(&huge));
+        assert!(huge_bytes > 128);
+        assert_eq!(approx_bytes_in_state(&hub), huge_bytes);
+
+        hub.publish(warning("small"));
+        let (replay, next_index, _, _) = hub.snapshot();
+        assert_eq!(next_index, 2);
+        assert_eq!(replay.len(), 1);
+        match &replay[0] {
+            EngineEvent::Warning { message } => assert_eq!(message, "small"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(
+            approx_bytes_in_state(&hub),
+            event_approx_bytes(&warning("small"))
+        );
+    }
+
+    #[tokio::test]
+    async fn event_count_limit_applies_with_custom_limits() {
+        let hub = EventHub::with_limits(3, 1024 * 1024);
+        for i in 0..5 {
+            hub.publish(warning(&format!("c{i}")));
+        }
+        let (replay, next_index, _, _) = hub.snapshot();
+        assert_eq!(replay.len(), 3);
+        assert_eq!(next_index, 5);
+    }
+
+    #[tokio::test]
+    async fn byte_budget_window_preserves_cursors_and_replay() {
+        let unit = event_approx_bytes(&warning("r000"));
+        let hub = EventHub::with_limits(100, unit * 3);
+        for i in 0..5u64 {
+            hub.publish(warning(&format!("r{i:03}")));
+        }
+
+        // 窗口为 r002/r003/r004，next_index=5，base=2；重放游标从 base 开始。
+        let mut sub = Box::pin(subscribe_hub(
+            hub.clone(),
+            true,
+            None,
+            Some("run_test".into()),
+        ));
+        let mut messages = Vec::new();
+        let mut cursors = Vec::new();
+        loop {
+            match sub.next().await.expect("replay event") {
+                EngineEvent::StreamCursor { index, run_id } => {
+                    assert_eq!(run_id, "run_test");
+                    cursors.push(index);
+                }
+                EngineEvent::ReplayComplete => break,
+                EngineEvent::Warning { message } => messages.push(message),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(messages, vec!["r002", "r003", "r004"]);
+        assert_eq!(cursors, vec![3, 4, 5]);
+
+        // 游标落在窗口内时只重放其后事件。
+        let (messages, cursors) = collect_replay(subscribe_hub(
+            hub.clone(),
+            true,
+            Some(4),
+            Some("run_test".into()),
+        ))
+        .await;
+        assert_eq!(messages, vec!["r004"]);
+        assert_eq!(cursors, vec![5]);
+
+        // 游标早于窗口起点时夹到 base，仍覆盖当前窗口内全部事件。
+        let (messages, cursors) = collect_replay(subscribe_hub(
+            hub.clone(),
+            true,
+            Some(0),
+            Some("run_test".into()),
+        ))
+        .await;
+        assert_eq!(messages, vec!["r002", "r003", "r004"]);
+        assert_eq!(cursors, vec![3, 4, 5]);
+
+        // 重放后继续接收实时事件，窗口淘汰不破坏绝对序号游标。
+        hub.publish(EngineEvent::SessionDone {
+            session_id: "ses_bounded".into(),
+        });
+        let mut saw_done = false;
+        let mut last_cursor = 5;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = sub.next().await {
+                match event {
+                    EngineEvent::StreamCursor { index, .. } => last_cursor = index,
+                    EngineEvent::SessionDone { .. } => saw_done = true,
+                    EngineEvent::Warning { .. } => {}
+                    other => panic!("unexpected live event: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("stream should end after terminal event");
+        assert!(saw_done, "stream should deliver terminal event then end");
+        assert_eq!(last_cursor, 6);
+    }
 }

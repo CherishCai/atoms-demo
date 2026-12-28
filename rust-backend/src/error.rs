@@ -9,6 +9,9 @@ pub enum AppError {
     NotFound(String),
     BadRequest(String),
     Conflict(String),
+    /// 资源并发达到上限（全局活跃运行 / 沙箱后台任务），映射为 HTTP 429。
+    TooManyRequests(String),
+    Unavailable(String),
     Internal(String),
 }
 
@@ -24,6 +27,8 @@ impl std::fmt::Display for AppError {
             AppError::NotFound(msg) => write!(f, "not found: {msg}"),
             AppError::BadRequest(msg) => write!(f, "bad request: {msg}"),
             AppError::Conflict(msg) => write!(f, "conflict: {msg}"),
+            AppError::TooManyRequests(msg) => write!(f, "too many requests: {msg}"),
+            AppError::Unavailable(msg) => write!(f, "unavailable: {msg}"),
             AppError::Internal(msg) => write!(f, "internal error: {msg}"),
         }
     }
@@ -43,6 +48,10 @@ impl IntoResponse for AppError {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            AppError::TooManyRequests(msg) => {
+                (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", msg)
+            }
+            AppError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", msg),
             AppError::Internal(msg) => {
                 // 内部错误（数据库 / 文件系统细节）只写日志，不向客户端泄露实现细节。
                 tracing::error!("internal error: {msg}");

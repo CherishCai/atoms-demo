@@ -9,8 +9,14 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adk_rust::prelude::{Content, Llm, LlmRequest};
+
+/// 会话标题总结单次模型调用超时（20 秒），远短于通用模型调用，避免标题接口最坏长期阻塞。
+pub const TITLE_LLM_TIMEOUT: Duration = Duration::from_secs(20);
+/// 会话标题总结最多尝试次数：单次失败即回退本地规则，不重试。
+pub const TITLE_LLM_ATTEMPTS: usize = 1;
 
 /// 首条消息 ≤ 该词数时直接作为标题。
 pub const MAX_DIRECT_WORDS: usize = 10;
@@ -355,11 +361,23 @@ where
     TitleResult::new(local_title(&clean), SOURCE_FALLBACK)
 }
 
-/// 调用 adk-rust OpenAI 兼容客户端总结标题（非流式，一次请求）。
+/// 调用 adk-rust OpenAI 兼容客户端总结标题（非流式，一次请求；20 秒超时、单次尝试）。
 pub async fn summarize_with_llm(
     client: &Arc<dyn Llm>,
     model: &str,
     prompt: &str,
+) -> Result<String, String> {
+    summarize_with_llm_with_options(client, model, prompt, TITLE_LLM_TIMEOUT, TITLE_LLM_ATTEMPTS)
+        .await
+}
+
+/// 可指定超时与尝试次数的标题总结实现（供测试短超时回退路径复用）。
+async fn summarize_with_llm_with_options(
+    client: &Arc<dyn Llm>,
+    model: &str,
+    prompt: &str,
+    timeout: Duration,
+    max_attempts: usize,
 ) -> Result<String, String> {
     let system = "你是会话标题生成器。根据用户的第一条需求总结一个少于 10 个词的中文会话标题。\
                   只返回标题文本本身，不要引号、书名号、序号、解释或标点。";
@@ -371,7 +389,8 @@ pub async fn summarize_with_llm(
             Content::new("user").with_text(user),
         ],
     );
-    let collected = crate::agents::collect_text_with_retry(client, request).await?;
+    let collected =
+        crate::agents::collect_text_with_options(client, request, timeout, max_attempts).await?;
     if let Some(reason) = collected.truncation_reason() {
         // 标题总结被截断时回退本地规则，避免把半截标题展示给用户。
         return Err(reason);
@@ -405,6 +424,50 @@ pub async fn generate_title(prompt: &str, llm: Option<&Arc<dyn Llm>>, model: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adk_rust::prelude::LlmResponse;
+
+    /// 永不返回的假模型：验证标题总结在短超时后回退本地规则且不重试。
+    struct HangingTitleLlm;
+
+    #[adk_rust::async_trait]
+    impl Llm for HangingTitleLlm {
+        fn name(&self) -> &str {
+            "hanging-title-llm"
+        }
+
+        async fn generate_content(
+            &self,
+            _req: LlmRequest,
+            _stream: bool,
+        ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
+            std::future::pending::<adk_rust::Result<adk_rust::LlmResponseStream>>().await
+        }
+    }
+
+    /// 返回固定文本的假模型：验证真实标题总结链路仍能正常产出标题。
+    struct StaticTitleLlm(&'static str);
+
+    #[adk_rust::async_trait]
+    impl Llm for StaticTitleLlm {
+        fn name(&self) -> &str {
+            "static-title-llm"
+        }
+
+        async fn generate_content(
+            &self,
+            _req: LlmRequest,
+            _stream: bool,
+        ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
+            let text = self.0;
+            let stream = futures_util::stream::iter(vec![Ok(LlmResponse {
+                content: Some(Content::new("model").with_text(text)),
+                partial: false,
+                turn_complete: true,
+                ..Default::default()
+            })]);
+            Ok(Box::pin(stream))
+        }
+    }
 
     #[tokio::test]
     async fn counts_cjk_chars_and_english_words() {
@@ -490,6 +553,38 @@ mod tests {
         assert_eq!(disabled.title, "Rust React 多智能体协作工");
         assert!(count_words(&disabled.title) <= MAX_TITLE_WORDS);
         assert!(disabled.title.chars().count() <= MAX_TITLE_CHARS);
+    }
+
+    #[tokio::test]
+    async fn title_summary_uses_short_timeout_and_falls_back_without_retry() {
+        assert_eq!(TITLE_LLM_TIMEOUT, Duration::from_secs(20));
+        assert_eq!(TITLE_LLM_ATTEMPTS, 1);
+
+        let prompt = "帮我做一个 Rust + React 的多智能体协作工作台";
+        assert!(should_summarize(prompt));
+        let client: Arc<dyn Llm> = Arc::new(HangingTitleLlm);
+        let result = generate_title_with(prompt, |p| {
+            let client = client.clone();
+            async move {
+                summarize_with_llm_with_options(
+                    &client,
+                    "fake-model",
+                    &p,
+                    Duration::from_millis(40),
+                    TITLE_LLM_ATTEMPTS,
+                )
+                .await
+            }
+        })
+        .await;
+        assert_eq!(result.source, SOURCE_FALLBACK);
+        assert_eq!(result.title, local_title(prompt));
+
+        // 通过 generate_title 的真实入口（挂起模型使用默认 20 秒超时，这里仅验证静态成功路径）。
+        let ok_client: Arc<dyn Llm> = Arc::new(StaticTitleLlm("「标题：多智能体协作方案」。"));
+        let ok = generate_title(prompt, Some(&ok_client), "fake-model").await;
+        assert_eq!(ok.source, SOURCE_LLM);
+        assert_eq!(ok.title, "多智能体协作方案");
     }
 
     #[tokio::test]

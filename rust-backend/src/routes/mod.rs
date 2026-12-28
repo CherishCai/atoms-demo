@@ -1,4 +1,5 @@
 mod collab;
+mod metrics;
 mod preview;
 mod projects;
 mod records;
@@ -15,6 +16,7 @@ use self::collab::{
     agui_attach_session, agui_stream_session, answer_question, interrupt_session, stream_session,
     stream_session_get,
 };
+use self::metrics::metrics;
 use self::preview::{delete_preview, get_preview, preview_file, preview_index, start_preview};
 use self::projects::{
     create_project, create_session, delete_project, delete_session, generate_session_title,
@@ -36,6 +38,8 @@ pub fn api_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/health/live", get(health_live))
+        // 运行指标（受鉴权保护，不加入公开白名单）
+        .route("/metrics", get(metrics))
         .route("/agents", get(list_agents))
         // 运行时配置：前端启动时读取（AGUI_ENDPOINT 留空表示使用本地 mock 数据源）
         .route("/config", get(runtime_config))

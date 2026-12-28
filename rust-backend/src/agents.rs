@@ -10,7 +10,11 @@ use crate::models::AgentRole;
 pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn llm_timeout_message() -> String {
-    format!("模型调用超时（超过 {} 秒）", LLM_REQUEST_TIMEOUT.as_secs())
+    timeout_message(LLM_REQUEST_TIMEOUT)
+}
+
+fn timeout_message(timeout: Duration) -> String {
+    format!("模型调用超时（超过 {} 秒）", timeout.as_secs())
 }
 
 /// 非流式模型调用的结果：区分完整输出与中途失败后保留下来的部分内容。
@@ -41,10 +45,24 @@ pub async fn collect_text_with_retry(
     client: &Arc<dyn Llm>,
     request: LlmRequest,
 ) -> std::result::Result<CollectedText, String> {
+    collect_text_with_options(client, request, LLM_REQUEST_TIMEOUT, 2).await
+}
+
+/// 可指定单次超时与最多尝试次数的非流式模型调用（`max_attempts = 1` 表示失败不重试）。
+///
+/// 与 [`collect_text_with_retry`] 共享同一套流式收集与截断语义，供短超时场景（如会话标题总结）
+/// 复用；每次尝试都重新计算完整的单次超时预算。
+pub async fn collect_text_with_options(
+    client: &Arc<dyn Llm>,
+    request: LlmRequest,
+    timeout: Duration,
+    max_attempts: usize,
+) -> std::result::Result<CollectedText, String> {
+    let attempts = max_attempts.max(1);
     let mut last_err = String::new();
-    for attempt in 0..2 {
+    for attempt in 0..attempts {
         // 单次尝试的总截止时间覆盖「发起请求 + 读完整个流」；流中途超时也会保留已生成内容，与流式路径一致。
-        let deadline = tokio::time::Instant::now() + LLM_REQUEST_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut acc = String::new();
         let mut failed = false;
         match tokio::time::timeout_at(deadline, client.generate_content(request.clone(), false))
@@ -68,7 +86,7 @@ pub async fn collect_text_with_retry(
                     }
                     Ok(None) => break,
                     Err(_) => {
-                        last_err = llm_timeout_message();
+                        last_err = timeout_message(timeout);
                         failed = true;
                         break;
                     }
@@ -79,7 +97,7 @@ pub async fn collect_text_with_retry(
                 failed = true;
             }
             Err(_) => {
-                last_err = llm_timeout_message();
+                last_err = timeout_message(timeout);
                 failed = true;
             }
         }
@@ -98,7 +116,7 @@ pub async fn collect_text_with_retry(
                 error: Some(last_err),
             });
         }
-        if attempt == 0 {
+        if attempt + 1 < attempts {
             tracing::warn!("模型调用失败，重试一次：{last_err}");
         }
     }
@@ -308,6 +326,39 @@ mod tests {
         )
     }
 
+    /// 永不返回的假模型，用于验证超时与尝试次数控制。
+    struct FakeHangingLlm {
+        count: AtomicUsize,
+    }
+
+    impl FakeHangingLlm {
+        fn new() -> Self {
+            Self {
+                count: AtomicUsize::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+    }
+
+    #[adk_rust::async_trait]
+    impl Llm for FakeHangingLlm {
+        fn name(&self) -> &str {
+            "fake-hanging-llm"
+        }
+
+        async fn generate_content(
+            &self,
+            _req: LlmRequest,
+            _stream: bool,
+        ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<adk_rust::Result<adk_rust::LlmResponseStream>>().await
+        }
+    }
+
     #[tokio::test]
     async fn collect_text_marks_partial_output_truncated_and_preserves_content() {
         let fake = FakeNonStreamLlm::new(vec![FakeCall::Stream(vec![
@@ -391,5 +442,46 @@ mod tests {
 
         assert!(err.contains("fake second failure"), "err: {err}");
         assert_eq!(llm.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn collect_text_with_options_honors_custom_timeout_and_attempts() {
+        let fake = Arc::new(FakeHangingLlm::new());
+        let client: Arc<dyn Llm> = fake.clone();
+        let err = collect_text_with_options(&client, test_request(), Duration::from_millis(40), 1)
+            .await
+            .expect_err("hanging model should time out");
+        assert!(err.contains("模型调用超时"), "err: {err}");
+        assert_eq!(fake.call_count(), 1, "single attempt must not retry");
+
+        let fake = Arc::new(FakeHangingLlm::new());
+        let client: Arc<dyn Llm> = fake.clone();
+        let err = collect_text_with_options(&client, test_request(), Duration::from_millis(20), 0)
+            .await
+            .expect_err("attempts are clamped to at least one");
+        assert!(err.contains("模型调用超时"), "err: {err}");
+        assert_eq!(fake.call_count(), 1, "zero attempts should clamp to one");
+
+        let fake = Arc::new(FakeHangingLlm::new());
+        let client: Arc<dyn Llm> = fake.clone();
+        let err = collect_text_with_options(&client, test_request(), Duration::from_millis(20), 2)
+            .await
+            .expect_err("hanging model should fail after retry");
+        assert!(err.contains("模型调用超时"), "err: {err}");
+        assert_eq!(fake.call_count(), 2, "two attempts should retry once");
+    }
+
+    #[tokio::test]
+    async fn collect_text_with_options_single_attempt_does_not_retry_failures() {
+        let fake = Arc::new(FakeNonStreamLlm::new(vec![
+            FakeCall::Fail("fake single failure"),
+            FakeCall::Stream(vec![FakeItem::Text("不应到达")]),
+        ]));
+        let client: Arc<dyn Llm> = fake.clone();
+        let err = collect_text_with_options(&client, test_request(), Duration::from_secs(1), 1)
+            .await
+            .expect_err("single attempt must fail");
+        assert!(err.contains("fake single failure"), "err: {err}");
+        assert_eq!(fake.call_count(), 1);
     }
 }

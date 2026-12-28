@@ -610,6 +610,17 @@ async fn run_command(
         Ok(command) => command,
         Err(err) => return ToolResult::err(format!("命令被拒绝：{err}")),
     };
+    // 与运行 / 终端 / 预览共享后台任务闸门与全局并发上限，退出等待也会覆盖工具命令。
+    let _background_guard =
+        match sandbox::track_background_task_with_limit(config.max_concurrent_sandbox_tasks) {
+            Ok(guard) => guard,
+            Err(sandbox::BackgroundTaskError::ShuttingDown) => {
+                return ToolResult::err("服务正在关闭，无法执行命令");
+            }
+            Err(sandbox::BackgroundTaskError::Busy) => {
+                return ToolResult::err("沙箱后台任务数已达上限，请稍后重试");
+            }
+        };
     let files = match repo::list_files(pool, session_id).await {
         Ok(files) => files,
         Err(err) => {

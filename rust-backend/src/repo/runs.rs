@@ -37,6 +37,18 @@ pub async fn insert_run(pool: &SqlitePool, run: &RunRecord) -> Result<(), AppErr
     Ok(())
 }
 
+/// 把残留的 `running` 运行记录回收为 `failed`：保留已有的退出码 / 结束时间，缺失时补 130 与当前时间。
+pub async fn fail_stale_running_runs(pool: &SqlitePool) -> Result<u64, AppError> {
+    let now = super::now_iso();
+    let result = sqlx::query(
+        "UPDATE run_records SET status = 'failed', exit_code = COALESCE(exit_code, 130), finished_at = COALESCE(finished_at, ?) WHERE status = 'running'",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn update_run(
     pool: &SqlitePool,
     id: &str,

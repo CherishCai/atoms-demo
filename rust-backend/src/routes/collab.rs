@@ -18,11 +18,36 @@ use crate::state::AppState;
 
 // ===================== SSE 流式协作 =====================
 
+/// 把编排启动失败原因映射为 HTTP 错误：同会话冲突 409，全局并发上限 429，优雅退出 503。
+fn map_run_start_error(err: orchestrator::RunStartError) -> AppError {
+    match err {
+        orchestrator::RunStartError::AlreadyActive => {
+            AppError::Conflict("session is already running".into())
+        }
+        orchestrator::RunStartError::TooManyActive => {
+            AppError::TooManyRequests("当前活跃协作会话数已达上限，请稍后重试".into())
+        }
+        orchestrator::RunStartError::ShuttingDown => {
+            AppError::Unavailable("服务正在关闭，无法启动新的协作运行".into())
+        }
+    }
+}
+
+fn ensure_not_shutting_down() -> Result<(), AppError> {
+    if orchestrator::is_shutting_down() {
+        return Err(AppError::Unavailable(
+            "服务正在关闭，无法启动新的协作运行".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn sse_response(
     st: &AppState,
     session_id: String,
     prompt: String,
 ) -> Result<Response, AppError> {
+    ensure_not_shutting_down()?;
     let stream = orchestrator::run_session_stream(
         st.pool.clone(),
         session_id,
@@ -34,7 +59,7 @@ async fn sse_response(
         st.runtime,
     )
     .await
-    .map_err(|_| AppError::Conflict("session is already running".into()))?;
+    .map_err(map_run_start_error)?;
     Ok(Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
@@ -50,6 +75,7 @@ pub(super) async fn stream_session(
     Path(id): Path<String>,
     Json(body): Json<RunSessionRequest>,
 ) -> Result<Response, AppError> {
+    ensure_not_shutting_down()?;
     let session = repo::get_session(&st.pool, &id).await?;
     let prompt = body.prompt.trim().to_string();
     if prompt.is_empty() {
@@ -72,6 +98,7 @@ pub(super) async fn stream_session_get(
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
 ) -> Result<Response, AppError> {
+    ensure_not_shutting_down()?;
     let session = repo::get_session(&st.pool, &id).await?;
     let prompt = q.prompt.trim().to_string();
     if prompt.is_empty() {
@@ -94,6 +121,7 @@ pub(super) async fn agui_stream_session(
     headers: axum::http::HeaderMap,
     AgUiInput(input): AgUiInput,
 ) -> Result<Response, AppError> {
+    ensure_not_shutting_down()?;
     let session = repo::get_session(&st.pool, &id).await?;
     let prompt = input
         .messages
@@ -148,7 +176,7 @@ pub(super) async fn agui_stream_session(
         st.runtime,
     )
     .await
-    .map_err(|_| AppError::Conflict("session is already running".into()))?;
+    .map_err(map_run_start_error)?;
     let agui_stream = agui::map_stream(events, thread_id, run_id);
     Ok(response
         .keep_alive(Duration::from_secs(15))

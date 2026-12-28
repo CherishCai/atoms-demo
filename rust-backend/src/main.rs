@@ -40,6 +40,14 @@ async fn main() {
     if recovered > 0 {
         tracing::warn!("启动时回收了 {recovered} 个残留的 running 会话");
     }
+    // 启动时回收上次进程残留的 running 沙箱运行记录，避免历史记录永久停留在 running。
+    match multiagent_backend::repo::fail_stale_running_runs(&pool).await {
+        Ok(count) if count > 0 => {
+            tracing::warn!("启动时回收了 {count} 条残留的 running 运行记录");
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!("启动时回收残留 running 运行记录失败：{err}"),
+    }
 
     // 编排模式切换：默认内置演示编排（不调用外部服务）；LLM_ENABLED=true 且提供 LLM_API_KEY 时，
     // 用 adk-rust 的 OpenAI 兼容客户端调用 LLM_BASE_URL 上的 /chat/completions（LLM_MODEL 指定模型）。
@@ -114,6 +122,7 @@ async fn main() {
         ),
     }
 
+    let shutdown_pool = pool.clone();
     let state = AppState::new(pool, config.clone(), llm, sandbox_runtime);
     let app = build_app(state);
 
@@ -130,14 +139,14 @@ async fn main() {
     // 通过 ConnectInfo 提供真实客户端地址（速率限制按 IP 计数；未启用限流时无影响）。
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
     if let Err(err) = axum::serve(listener, service)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown_pool))
         .await
     {
         eprintln!("服务异常退出: {err}");
     }
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(shutdown_pool: sqlx::SqlitePool) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -159,7 +168,15 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    // 兜底看门狗先启动：即使后续数据库回收或 SSE 排空卡住，进程退出仍有硬上限。
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        tracing::warn!("优雅退出超时（已等待 30 秒），强制结束进程");
+        std::process::exit(0);
+    });
     let active = orchestrator::cancel_all_active_runs();
+    // 关闭沙箱后台任务闸门：等待窗口内到达的新 run / terminal / 预览请求会被拒绝。
+    sandbox::begin_background_shutdown();
     if active > 0 {
         tracing::info!("收到退出信号，正在取消 {active} 个协作运行并等待收尾…");
     } else {
@@ -168,10 +185,21 @@ async fn shutdown_signal() {
     if !orchestrator::wait_for_all_active_runs(Duration::from_secs(5)).await {
         tracing::warn!("仍有协作运行未在 5 秒内退出，继续关闭服务");
     }
-    // 兜底：收到退出信号后若仍有 SSE 长连接未关闭，再等待 10 秒强制退出，避免 graceful shutdown 无限挂起。
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        tracing::warn!("优雅退出超时（共约 15 秒），强制结束进程");
-        std::process::exit(0);
-    });
+    // 等待独立的沙箱后台执行任务（run / terminal / 预览构建）收尾；超时则回收仍为 running 的记录。
+    if !sandbox::wait_for_background_tasks(Duration::from_secs(10)).await {
+        tracing::warn!("仍有沙箱后台任务未在 10 秒内退出，继续关闭服务");
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            multiagent_backend::repo::fail_stale_running_runs(&shutdown_pool),
+        )
+        .await
+        {
+            Ok(Ok(count)) if count > 0 => {
+                tracing::warn!("退出超时，已将 {count} 条残留的 running 运行记录标记为 failed");
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!("退出超时，回收残留 running 运行记录失败：{err}"),
+            Err(_) => tracing::warn!("退出超时，回收残留 running 运行记录超时"),
+        }
+    }
 }

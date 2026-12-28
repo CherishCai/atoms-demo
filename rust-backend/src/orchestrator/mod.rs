@@ -18,9 +18,9 @@ use hub::EventHub;
 #[cfg(test)]
 use hub::{MAX_HUB_EVENTS, subscribe_hub, subscribe_hub_with_warmup};
 pub use hub::{
-    RunAlreadyActive, attach_session_events, attach_session_events_with_warmup,
-    cancel_all_active_runs, has_active_run, request_cancel, wait_for_all_active_runs,
-    wait_for_run_exit,
+    RunAlreadyActive, RunStartError, active_run_count, attach_session_events,
+    attach_session_events_with_warmup, cancel_all_active_runs, has_active_run, is_shutting_down,
+    request_cancel, wait_for_all_active_runs, wait_for_run_exit,
 };
 pub use run::{
     recover_after_failure, recover_stale_running_sessions, run_session_events, run_session_stream,

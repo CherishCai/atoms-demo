@@ -22,7 +22,7 @@ use super::hub::{
     ActiveRun, EventHub, active_runs, is_active_run, is_shutting_down, subscribe_hub,
     unregister_active_run,
 };
-use super::{RunAlreadyActive, TextBackend, execute_run, to_sse};
+use super::{RunStartError, TextBackend, execute_run, to_sse};
 
 /// 运行出现致命错误后回收会话状态：把会话从 `running` 回写为 `idle`，
 /// 并把仍在进行中的任务 / 步骤回落为 `pending`、流式消息标为 `error`、流式文件归位为 `done`，
@@ -342,10 +342,11 @@ pub async fn run_session_events(
     model: String,
     config: Config,
     runtime: Runtime,
-) -> Result<impl Stream<Item = EngineEvent> + Send + 'static, RunAlreadyActive> {
+) -> Result<impl Stream<Item = EngineEvent> + Send + 'static, RunStartError> {
     if is_shutting_down() {
-        return Err(RunAlreadyActive);
+        return Err(RunStartError::ShuttingDown);
     }
+    let max_active_runs = config.max_active_runs;
     let backend = match llm {
         Some(client) => TextBackend::Llm { client, model },
         None => TextBackend::Mock,
@@ -366,12 +367,20 @@ pub async fn run_session_events(
             let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
             match runs.get(&session_id) {
                 Some(existing) if !existing.cancelled.load(Ordering::SeqCst) => {
-                    return Err(RunAlreadyActive);
+                    return Err(RunStartError::AlreadyActive);
                 }
                 Some(existing) if !*existing.done.borrow() => {
                     Step::Wait(existing.done.clone(), existing.run_id.clone())
                 }
                 _ => {
+                    // 关闭检查与登记同锁：避免关闭取消遍历完成后又插入未取消的新运行。
+                    if is_shutting_down() {
+                        return Err(RunStartError::ShuttingDown);
+                    }
+                    // 全局活跃会话上限判定与插入在同一临界区内完成，避免并发启动超卖。
+                    if max_active_runs > 0 && runs.len() >= max_active_runs {
+                        return Err(RunStartError::TooManyActive);
+                    }
                     runs.insert(
                         session_id.clone(),
                         ActiveRun {
@@ -392,7 +401,11 @@ pub async fn run_session_events(
                 let remaining =
                     takeover_deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
-                    return Err(RunAlreadyActive);
+                    return Err(if is_shutting_down() {
+                        RunStartError::ShuttingDown
+                    } else {
+                        RunStartError::AlreadyActive
+                    });
                 }
                 let wait_result =
                     tokio::time::timeout(remaining, done.wait_for(|finished| *finished)).await;
@@ -478,7 +491,7 @@ pub async fn run_session_stream(
     model: String,
     config: Config,
     runtime: Runtime,
-) -> Result<impl Stream<Item = Result<Event, Infallible>> + Send + 'static, RunAlreadyActive> {
+) -> Result<impl Stream<Item = Result<Event, Infallible>> + Send + 'static, RunStartError> {
     let events = run_session_events(
         pool, session_id, prompt, delay_ms, llm, model, config, runtime,
     )

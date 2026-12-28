@@ -981,7 +981,7 @@ async fn rejecting_concurrent_start_until_cancelled_or_finished() {
     )
     .await;
     assert!(
-        matches!(second, Err(orchestrator::RunAlreadyActive)),
+        matches!(second, Err(orchestrator::RunStartError::AlreadyActive)),
         "活动运行未取消时重复启动必须被拒绝"
     );
 

@@ -1,5 +1,6 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use serde::Deserialize;
 
 use crate::error::AppError;
 use crate::models::{
@@ -82,12 +83,34 @@ pub(super) async fn delete_task(
 
 // ===================== Files =====================
 
+/// `GET /api/sessions/{id}/files` 查询参数：`meta=1` / `meta=true`（大小写不敏感）时启用
+/// 元数据模式（`content` 返回空串，避免首屏拉取大正文）；其他值或缺失均按默认完整模式处理。
+#[derive(Debug, Default, Deserialize)]
+pub struct FileListQuery {
+    #[serde(default)]
+    meta: Option<String>,
+}
+
+impl FileListQuery {
+    fn wants_meta(&self) -> bool {
+        self.meta
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true"))
+    }
+}
+
 pub(super) async fn list_files(
     State(st): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<FileListQuery>,
 ) -> Result<Json<Vec<FileArtifact>>, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
-    Ok(Json(repo::list_files(&st.pool, &id).await?))
+    let files = if q.wants_meta() {
+        repo::list_files_meta(&st.pool, &id).await?
+    } else {
+        repo::list_files(&st.pool, &id).await?
+    };
+    Ok(Json(files))
 }
 
 pub(super) async fn create_file(

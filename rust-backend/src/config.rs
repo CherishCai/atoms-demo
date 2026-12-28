@@ -145,6 +145,12 @@ pub struct Config {
     /// 可信反向代理列表（`TRUSTED_PROXIES`，逗号分隔 IP 或 IPv4 CIDR，默认空 = 不信任任何代理）。
     /// 仅当直接 peer IP 命中该列表时才解析 `X-Forwarded-For` 作为限流客户端键。
     pub trusted_proxies: Vec<TrustedProxy>,
+    /// 全局同时活跃协作会话上限（`MAX_ACTIVE_RUNS`，默认 0 表示不限制）。
+    /// 超过上限时新会话的启动请求返回 HTTP 429；同会话已有活动运行仍返回 409。
+    pub max_active_runs: usize,
+    /// 全局同时运行中的沙箱后台任务（运行 / 终端 / 预览构建）上限
+    /// （`MAX_CONCURRENT_SANDBOX_TASKS`，默认 0 表示不限制）。超过上限返回 HTTP 429。
+    pub max_concurrent_sandbox_tasks: usize,
 }
 
 impl Config {
@@ -267,6 +273,12 @@ impl Config {
             trusted_proxies: lookup("TRUSTED_PROXIES")
                 .map(|v| parse_trusted_proxies(&v))
                 .unwrap_or_default(),
+            max_active_runs: lookup("MAX_ACTIVE_RUNS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+            max_concurrent_sandbox_tasks: lookup("MAX_CONCURRENT_SANDBOX_TASKS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
         }
     }
 }
@@ -317,6 +329,8 @@ mod tests {
         assert!(cfg.api_token.is_none());
         assert_eq!(cfg.rate_limit_per_minute, 0);
         assert!(cfg.trusted_proxies.is_empty());
+        assert_eq!(cfg.max_active_runs, 0);
+        assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
     }
 
     #[test]
@@ -335,6 +349,8 @@ mod tests {
             ("API_TOKEN", "   "),
             ("RATE_LIMIT_PER_MINUTE", "  "),
             ("TRUSTED_PROXIES", " , "),
+            ("MAX_ACTIVE_RUNS", "  "),
+            ("MAX_CONCURRENT_SANDBOX_TASKS", "  "),
         ]);
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.cors_origin, "");
@@ -349,6 +365,8 @@ mod tests {
         assert!(cfg.api_token.is_none());
         assert_eq!(cfg.rate_limit_per_minute, 0);
         assert!(cfg.trusted_proxies.is_empty());
+        assert_eq!(cfg.max_active_runs, 0);
+        assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
     }
 
     #[test]
@@ -384,6 +402,8 @@ mod tests {
             ("API_TOKEN", "  secret-token  "),
             ("RATE_LIMIT_PER_MINUTE", "60"),
             ("TRUSTED_PROXIES", " 127.0.0.1, 10.0.0.0/8 "),
+            ("MAX_ACTIVE_RUNS", " 4 "),
+            ("MAX_CONCURRENT_SANDBOX_TASKS", "8"),
         ]);
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 9090);
@@ -417,6 +437,40 @@ mod tests {
         assert_eq!(cfg.trusted_proxies.len(), 2);
         assert!(cfg.trusted_proxies[0].matches("127.0.0.1".parse().unwrap()));
         assert!(cfg.trusted_proxies[1].matches("10.9.8.7".parse().unwrap()));
+        assert_eq!(cfg.max_active_runs, 4);
+        assert_eq!(cfg.max_concurrent_sandbox_tasks, 8);
+    }
+
+    #[test]
+    fn concurrency_limits_default_to_zero_and_invalid_values_fall_back() {
+        let cfg = config_from(&[]);
+        assert_eq!(cfg.max_active_runs, 0);
+        assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
+
+        for (key, value) in [
+            ("MAX_ACTIVE_RUNS", "lots"),
+            ("MAX_ACTIVE_RUNS", "-1"),
+            ("MAX_ACTIVE_RUNS", "1.5"),
+            ("MAX_CONCURRENT_SANDBOX_TASKS", "many"),
+            ("MAX_CONCURRENT_SANDBOX_TASKS", "-3"),
+        ] {
+            let cfg = config_from(&[(key, value)]);
+            assert_eq!(
+                cfg.max_active_runs, 0,
+                "key={key} value={value} should fall back"
+            );
+            assert_eq!(
+                cfg.max_concurrent_sandbox_tasks, 0,
+                "key={key} value={value} should fall back"
+            );
+        }
+
+        let cfg = config_from(&[
+            ("MAX_ACTIVE_RUNS", "2"),
+            ("MAX_CONCURRENT_SANDBOX_TASKS", "5"),
+        ]);
+        assert_eq!(cfg.max_active_runs, 2);
+        assert_eq!(cfg.max_concurrent_sandbox_tasks, 5);
     }
 
     #[test]
@@ -575,10 +629,14 @@ mod tests {
             ("DEMO_DELAY_MS", "fast"),
             ("SANDBOX_TIMEOUT_MS", "-1"),
             ("RATE_LIMIT_PER_MINUTE", "often"),
+            ("MAX_ACTIVE_RUNS", "many"),
+            ("MAX_CONCURRENT_SANDBOX_TASKS", "lots"),
         ]);
         assert_eq!(cfg.port, 8080);
         assert_eq!(cfg.demo_delay_ms, 30);
         assert_eq!(cfg.sandbox_timeout_ms, 20_000);
         assert_eq!(cfg.rate_limit_per_minute, 0);
+        assert_eq!(cfg.max_active_runs, 0);
+        assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
     }
 }

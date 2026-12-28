@@ -760,3 +760,33 @@ async fn edit_file_tool_replaces_unique_snippet_and_records_version() {
     assert!(!missing.ok);
     assert!(missing.output.contains("文件不存在"));
 }
+
+#[tokio::test]
+async fn run_command_tool_respects_sandbox_task_limit() {
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.max_concurrent_sandbox_tasks = 1;
+    let held = multiagent_backend::sandbox::track_background_task().expect("track guard");
+    let result = multiagent_backend::agent_tools::execute(
+        &pool,
+        &config,
+        Runtime::Simulated,
+        "ses_limit_test",
+        "coder",
+        None,
+        "run_command",
+        &json!({ "command": "echo hi" }),
+    )
+    .await;
+    drop(held);
+
+    assert!(
+        !result.ok,
+        "command must be rejected when task limit is reached"
+    );
+    assert!(
+        result.output.contains("沙箱后台任务数已达上限"),
+        "unexpected output: {}",
+        result.output
+    );
+}

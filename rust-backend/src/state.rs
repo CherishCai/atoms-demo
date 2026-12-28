@@ -29,6 +29,8 @@ pub struct AppState {
     pub previews: Arc<Mutex<HashMap<String, PreviewStatus>>>,
     /// 健康检查 `PRAGMA quick_check` 短 TTL 缓存；锁只保护缓存读写，不跨数据库查询持有。
     pub health_check: Arc<tokio::sync::Mutex<Option<QuickCheckCache>>>,
+    /// 服务实例启动时间，用于 `/api/metrics` 计算运行时长。
+    pub started_at: Instant,
 }
 
 impl AppState {
@@ -45,6 +47,7 @@ impl AppState {
             runtime,
             previews: Arc::new(Mutex::new(HashMap::new())),
             health_check: Arc::new(tokio::sync::Mutex::new(None)),
+            started_at: Instant::now(),
         }
     }
 }

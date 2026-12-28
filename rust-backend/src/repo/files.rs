@@ -23,6 +23,23 @@ pub async fn list_files(
     Ok(rows)
 }
 
+/// 元数据模式的文件列表：SQL 中以空串占位 `content`，不读取磁盘/数据库中的正文，
+/// 其余字段（`size_bytes` / `path` / `language` 等）与 `list_files` 完全一致。
+/// 前端懒加载完整正文时再调用 `GET /api/files/{id}`。
+pub async fn list_files_meta(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<Vec<FileArtifact>, AppError> {
+    let rows = sqlx::query_as::<_, FileArtifact>(
+        "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, '' AS content, status, created_at \
+         FROM file_artifacts WHERE session_id = ? ORDER BY created_at ASC",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 pub async fn get_file(pool: &SqlitePool, id: &str) -> Result<FileArtifact, AppError> {
     sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \

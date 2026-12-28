@@ -13,6 +13,7 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod http_guard;
 pub mod mock;
 pub mod models;
 pub mod orchestrator;
@@ -27,7 +28,7 @@ pub mod state;
 pub mod title;
 
 use axum::http::{HeaderValue, StatusCode};
-use axum::middleware::from_fn_with_state;
+use axum::middleware::{self, from_fn_with_state};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use serde_json::json;
@@ -99,6 +100,8 @@ pub fn build_app(state: AppState) -> Router {
     router
         .layer(from_fn_with_state(guard, api_guard))
         .layer(build_cors(&cors_origin))
+        // 安全响应头 / 统一 JSON 错误信封：位于 Trace 内层、CORS 外层，改写时保留 CORS 已写入的响应头。
+        .layer(middleware::from_fn(http_guard::guard))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

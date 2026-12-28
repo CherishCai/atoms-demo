@@ -66,6 +66,11 @@ pub(super) async fn start_preview(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PreviewStatus>, AppError> {
+    if crate::orchestrator::is_shutting_down() {
+        return Err(AppError::Unavailable(
+            "服务正在关闭，无法启动新的预览构建".into(),
+        ));
+    }
     let _ = repo::get_session(&st.pool, &id).await?;
     // 原子检查并占位 building：并发预览请求立即得到 409，不会阻塞等待锁或重复构建。
     // 锁曾被 poison 时取回内部状态继续使用，避免预览永久不可用。
@@ -85,6 +90,22 @@ pub(super) async fn start_preview(
         session_id: id.clone(),
         armed: true,
     };
+    // 预览构建纳入后台任务计数，优雅退出时等待其收尾；关闭闸门或达到并发上限时回收 building 占位。
+    let background_guard =
+        match sandbox::track_background_task_with_limit(st.config.max_concurrent_sandbox_tasks) {
+            Ok(guard) => guard,
+            Err(err) => {
+                drop(guard);
+                return Err(match err {
+                    sandbox::BackgroundTaskError::ShuttingDown => {
+                        AppError::Unavailable("服务正在关闭，无法启动新的预览构建".into())
+                    }
+                    sandbox::BackgroundTaskError::Busy => {
+                        AppError::TooManyRequests("沙箱后台任务数已达上限，请稍后重试".into())
+                    }
+                });
+            }
+        };
     let pool = st.pool.clone();
     let config = st.config.clone();
     let runtime = st.runtime;
@@ -93,6 +114,7 @@ pub(super) async fn start_preview(
     tokio::spawn(async move {
         // 整体移入 guard，保证任务结束（含 panic）时才由 Drop 回收 building 占位。
         let mut guard = guard;
+        let _background_guard = background_guard;
         // 与同会话运行 / 终端互斥，避免彼此重建容器（模拟运行时无容器，无需等待）。
         let _session_guard = if runtime == sandbox::Runtime::Simulated {
             None

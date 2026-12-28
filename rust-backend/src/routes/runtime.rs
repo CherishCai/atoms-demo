@@ -184,6 +184,11 @@ pub(super) async fn run_session_artifact(
     Path(id): Path<String>,
     Json(body): Json<RunCommandRequest>,
 ) -> Result<Response, AppError> {
+    if crate::orchestrator::is_shutting_down() {
+        return Err(AppError::Unavailable(
+            "服务正在关闭，无法启动新的运行".into(),
+        ));
+    }
     let _ = repo::get_session(&st.pool, &id).await?;
     let files = repo::list_files(&st.pool, &id).await?;
     let target = match body.file_id.as_deref() {
@@ -205,6 +210,21 @@ pub(super) async fn run_session_artifact(
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| sandbox::default_command_for(&target.path));
     let command = sandbox::validate_terminal_command(&raw_command).map_err(AppError::BadRequest)?;
+    // 关闭闸门与登记在同一临界区完成：退出等待开始后拒绝新任务，避免逃逸等待窗口。
+    let background_guard =
+        match sandbox::track_background_task_with_limit(st.config.max_concurrent_sandbox_tasks) {
+            Ok(guard) => guard,
+            Err(sandbox::BackgroundTaskError::ShuttingDown) => {
+                return Err(AppError::Unavailable(
+                    "服务正在关闭，无法启动新的运行".into(),
+                ));
+            }
+            Err(sandbox::BackgroundTaskError::Busy) => {
+                return Err(AppError::TooManyRequests(
+                    "沙箱后台任务数已达上限，请稍后重试".into(),
+                ));
+            }
+        };
 
     // 挂载该会话的全部文本产物（代码面板中的文件），让容器 /workspace 可见。
     let mounted: Vec<(String, String)> = files
@@ -253,6 +273,8 @@ pub(super) async fn run_session_artifact(
     // 执行与落库放到独立后台任务中：SSE 客户端断开只丢弃输出订阅，`run_records` 仍会正常收尾。
     let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel::<axum::response::sse::Event>(128);
     tokio::spawn(async move {
+        // 后台任务守卫覆盖整个执行与落库过程，供优雅退出等待。
+        let _background_guard = background_guard;
         let _session_guard = session_guard;
         let _ = sse_tx
             .send(agui_custom("run_started", json!({ "run": run.clone() })))
@@ -339,9 +361,29 @@ pub(super) async fn terminal_command(
     Path(id): Path<String>,
     Json(body): Json<TerminalRequest>,
 ) -> Result<Response, AppError> {
+    if crate::orchestrator::is_shutting_down() {
+        return Err(AppError::Unavailable(
+            "服务正在关闭，无法启动新的终端命令".into(),
+        ));
+    }
     let _ = repo::get_session(&st.pool, &id).await?;
     let command =
         sandbox::validate_terminal_command(&body.command).map_err(AppError::BadRequest)?;
+    // 在开始准备容器前登记后台任务，既避免退出窗口内逃逸，也让退出等待覆盖准备阶段。
+    let background_guard =
+        match sandbox::track_background_task_with_limit(st.config.max_concurrent_sandbox_tasks) {
+            Ok(guard) => guard,
+            Err(sandbox::BackgroundTaskError::ShuttingDown) => {
+                return Err(AppError::Unavailable(
+                    "服务正在关闭，无法启动新的终端命令".into(),
+                ));
+            }
+            Err(sandbox::BackgroundTaskError::Busy) => {
+                return Err(AppError::TooManyRequests(
+                    "沙箱后台任务数已达上限，请稍后重试".into(),
+                ));
+            }
+        };
     let files = repo::list_files(&st.pool, &id).await?;
     let mounted: Vec<(String, String)> = files
         .iter()
@@ -372,6 +414,7 @@ pub(super) async fn terminal_command(
     let events = async_stream::stream! {
         if let Some(err) = setup_error {
             drop(session_guard);
+            drop(background_guard);
             let msg = format!("[沙箱容器启动失败] {err}\n");
             yield Ok::<axum::response::sse::Event, Infallible>(agui_custom(
                 "terminal_output",
@@ -388,9 +431,11 @@ pub(super) async fn terminal_command(
             let cont = container.clone();
             let sid = session_id.clone();
             let command2 = cmd.clone();
+            // 守卫移入实际执行任务，覆盖命令执行全过程。
             let exec_task = tokio::spawn(async move {
-                // 锁跟随实际执行任务：即使 SSE 客户端断开也保持到命令结束，避免并发重建容器。
+                // 锁与任务守卫跟随实际执行任务：即使 SSE 客户端断开也保持到命令结束，避免并发重建容器。
                 let _session_guard = session_guard;
+                let _background_guard = background_guard;
                 sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, "terminal", &command2, "terminal", tx).await
             });
             while let Some(ev) = rx.recv().await {
@@ -574,5 +619,44 @@ mod tests {
         // 连接池关闭后即使缓存仍在 TTL 内也立即返回 false。
         pool.close().await;
         assert!(!db_quick_check_ok(&pool, &cache).await);
+    }
+
+    #[tokio::test]
+    async fn background_task_guard_blocks_shutdown_wait_until_dropped() {
+        // 无在途任务时立即完成。
+        assert!(
+            crate::sandbox::wait_for_background_tasks(Duration::from_millis(50)).await,
+            "empty wait should complete immediately"
+        );
+
+        // 持有守卫时超时返回 false，释放后才返回 true。
+        let guard = crate::sandbox::track_background_task().expect("tracking should succeed");
+        assert!(
+            !crate::sandbox::wait_for_background_tasks(Duration::from_millis(20)).await,
+            "in-flight background task must block shutdown wait"
+        );
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(guard);
+        });
+        assert!(
+            crate::sandbox::wait_for_background_tasks(Duration::from_secs(2)).await,
+            "wait should finish once the task guard is dropped"
+        );
+        release.await.expect("release task should finish");
+
+        // 多个在途任务需全部结束才视为完成。
+        let first = crate::sandbox::track_background_task().expect("tracking should succeed");
+        let second = crate::sandbox::track_background_task().expect("tracking should succeed");
+        drop(first);
+        assert!(
+            !crate::sandbox::wait_for_background_tasks(Duration::from_millis(20)).await,
+            "remaining task must still block"
+        );
+        drop(second);
+        assert!(
+            crate::sandbox::wait_for_background_tasks(Duration::from_millis(50)).await,
+            "all tasks finished after dropping the last guard"
+        );
     }
 }
