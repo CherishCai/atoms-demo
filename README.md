@@ -86,7 +86,8 @@
 - **中断与状态回收**：点击前端「中断」才会取消后台运行并立即回收会话状态（流式消息 / 文件 / 任务 / 待答提问归位）；刷新页面、离开会话或断开 SSE 连接不会中断进行中的 `agent_loop` 轮次，页面会自动重连并重放 / 续听当前轮次输出；重连按绝对事件游标续传，事件历史同时受 20,000 条与 16 MiB 近似体积预算约束，超出从队首淘汰最旧事件。
 - **不残留「会话正在运行 / 运行记录」**：后端启动时自动回收上次进程残留的 `running` 会话与 `running` 运行记录（后者标记 `failed`，保留已有退出码 / 结束时间，缺失时补 130 与当前时间）；运行令牌校验保证被中断的旧运行不会覆盖新运行。
 - **退出回收与并发保护**：优雅退出时取消活跃协作、关闭沙箱后台任务闸门并等待在途运行 / 后台任务收尾，超时后回收残留运行记录（30 秒硬超时看门狗）；`MAX_ACTIVE_RUNS`（默认 0 不限）限制全局活跃协作会话，`MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限）限制全局沙箱后台任务（运行 / 终端 / 预览构建与 Agent `run_command` 共享计数），超限返回 429，退出等待期优先返回 503；`GET /api/metrics`（受访问令牌保护）返回版本、运行时长、活跃计数与上限、模型模式与沙箱运行时。
-- **HTTP 安全边界**：静态 / 前端响应附加基础安全头与 CSP（`img-src` / `connect-src` / `frame-src` 放开 http(s) 以支持外链图片、任意后端地址与跨源预览 iframe，不放行 ws/wss）；`/api` 响应带 `Cache-Control: no-store`；`/api` 错误（含 400 / 401 / 404 / 405 / 413 / 415 / 422 / 429 / 503 等）统一为 `{"error":{"code","message"}}` JSON 信封。
+- **管理员登录认证（单管理员，可选）**：设置 `AUTH_ENABLED=true` + `ADMIN_USERNAME` / `ADMIN_PASSWORD`（至少 12 字符、3 类字符；或提供 Argon2id PHC 哈希 `ADMIN_PASSWORD_HASH`）后，前端展示管理员登录页，所有受保护 `/api/*` 请求需携带 HttpOnly + SameSite=Strict 会话 Cookie（Argon2id 64 MiB / 3 轮哈希密码；会话令牌仅以 SHA-256 落库、默认 12 小时绝对有效期、修改凭据后旧会话自动失效）；写请求与带副作用的流式 GET 还需 `X-CSRF-Token` 头，登录接口按 IP / 用户名独立限流并限制并发密码校验；显式 `CORS_ORIGIN` 支持凭据，`*` 不开启凭据。默认关闭以兼容本地演示与现有令牌模式；仍保留 `API_TOKEN` Bearer 令牌作为 API 客户端鉴权，二者可同时使用。
+- **HTTP 安全边界**：静态 / 前端响应附加安全响应头（`X-Content-Type-Options`、`Referrer-Policy`、`X-Frame-Options: SAMEORIGIN`、`Strict-Transport-Security`、`Permissions-Policy`、`COOP`、`CORP: same-origin`、`X-XSS-Protection: 0`）与 CSP（`img-src` / `connect-src` / `frame-src` 放开 http(s) 以支持外链图片、任意后端地址与跨源预览 iframe，不放行 ws/wss）；`/api` 响应带 `Cache-Control: no-store`；`/api` 错误（含 400 / 401 / 403 / 404 / 405 / 413 / 415 / 422 / 429 / 503 等）统一为 `{"error":{"code","message"}}` JSON 信封；启用登录后公开健康检查不再暴露模型与沙箱细节，SQLite 数据目录 / 文件权限收紧为 `0700` / `0600`。
 - **流式收尾与业务拒绝**：远端流提前结束且未收到 `session_done` / `error` 时，前端补发 `error` 收束运行状态；沙箱运行 / 终端流提前结束且未收到 `run_finished` / `terminal_done` 时补发失败终态并保留已输出内容；401 / 429 / 503 属于业务拒绝（鉴权失败 / 限流 / 服务关闭），提示原因并收尾而不回退本地 mock，其中 401 引导在「连接设置」保存访问令牌；永久 4xx 写失败不阻塞重试队列，401 不自动重试，手动恢复（保存地址 / 令牌或刷新工作区）解除阻塞。
 
 > 更多次要能力与细节（项目与会话管理、消息队列、代码面板、终端交互、会话导出、连接设置页、AG-UI / REST 数据层与降级回退、测试覆盖明细、已知限制等）见 [docs/FEATURES.md](docs/FEATURES.md)。
@@ -113,7 +114,9 @@ cargo run                 # 首次会拉取依赖并编译
 - 生产构建：`cargo build --release && ./target/release/multiagent-backend`。
 - 完整环境变量见 `rust-backend/.env.example` 与 `rust-backend/README.md`。
 
-**启用访问控制（可选）**：在 `.env` 设置 `API_TOKEN=<长随机令牌>` 后，除 `GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检以及预览 iframe 的只读静态资源 `GET /api/sessions/{id}/preview/...` 外，所有 `/api/*` 请求必须携带 `Authorization: Bearer <token>`（未设置时保持本地演示无需令牌）；`GET /api/metrics` 受访问令牌保护。前端可在「连接设置」中保存同一令牌，自动注入请求头（「测试连接」会额外访问受保护的 `GET /api/projects` 验证令牌）。`RATE_LIMIT_PER_MINUTE`（默认 `0` 关闭）可开启按客户端 IP 的固定窗口限流，超限返回 429。`MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS`（默认 `0` 不限，非法值按 `0`）可限制并发活跃协作会话与沙箱后台任务，超限返回 429 `too_many_requests`，服务优雅退出期间新请求返回 503 `unavailable`；`MAX_PARALLEL_SUBAGENTS`（默认 `4`，范围 `1..=8`，`1` 为串行，非法值回退默认）控制同轮首轮子 Agent 并行上限。
+**启用登录认证（推荐）**：在 `.env` 设置 `AUTH_ENABLED=true`、`ADMIN_USERNAME=admin`、`ADMIN_PASSWORD=<至少 12 位且含 3 类字符的强密码>`（或 `ADMIN_PASSWORD_HASH=<Argon2id PHC 哈希>`，可用任意 Argon2id 工具如 `argon2` CLI 生成 `$argon2id$` 开头的 PHC 字符串；建议生产环境配合 HTTPS 并设置 `AUTH_COOKIE_SECURE=true`）。开启后除 `GET /api/health`、`GET /api/health/live`、`GET /api/config`、`POST /api/auth/login`、`GET /api/auth/session`、`POST /api/auth/logout`、`OPTIONS` 预检以及预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...` 外，所有 `/api/*` 请求都必须携带有效管理员会话 Cookie；写请求与 `GET /api/sessions/{id}/stream` 需 `X-CSRF-Token` 头（前端自动注入）。前端探测到登录启用且未登录时会展示登录页，退出入口位于侧边栏与设置页。默认关闭登录以保持本地演示与现有令牌模式。
+
+**启用访问控制（可选，令牌模式）**：在 `.env` 设置 `API_TOKEN=<长随机令牌>` 后，除 `GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检以及预览 iframe 的只读静态资源 `GET /api/sessions/{id}/preview/...` 外，所有 `/api/*` 请求必须携带 `Authorization: Bearer <token>`（未设置时保持本地演示无需令牌）；`GET /api/metrics` 受访问令牌保护。前端可在「连接设置」中保存同一令牌，自动注入请求头（「测试连接」会额外访问受保护的 `GET /api/projects` 验证令牌）。`RATE_LIMIT_PER_MINUTE`（默认 `0` 关闭）可开启按客户端 IP 的固定窗口限流，超限返回 429。`MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS`（默认 `0` 不限，非法值按 `0`）可限制并发活跃协作会话与沙箱后台任务，超限返回 429 `too_many_requests`，服务优雅退出期间新请求返回 503 `unavailable`；`MAX_PARALLEL_SUBAGENTS`（默认 `4`，范围 `1..=8`，`1` 为串行，非法值回退默认）控制同轮首轮子 Agent 并行上限。
 
 **接入真实大模型**：在 `rust-backend/.env` 中设置（`rust-backend/.env` 已被 git 忽略，不要把 API Key 提交或写入仓库）：
 
@@ -213,7 +216,7 @@ sudo env PATH="$PATH" VITE_HOST=0.0.0.0 VITE_PORT=80 BACKEND_PORT=8080 pnpm dev
 
 此时后端 `.env` 需显式设置 `AGUI_ENDPOINT=http://<浏览器访问地址>/api/ag-ui`（如 `http://localhost/api/ag-ui` 或 `http://192.168.1.10/api/ag-ui`），Vite 通过 `VITE_HOST=0.0.0.0` 监听 `0.0.0.0:80` 并把 `/api` 代理到 `127.0.0.1:8080`。
 
-> 说明：要让其它机器直接访问后端 `8080`，将 `.env` 的 `HOST` 改为 `0.0.0.0` 并按需配置 `CORS_ORIGIN`（默认留空仅同源；`*` 仅限本地开发）；默认关闭鉴权，公网暴露前请设置 `API_TOKEN`（并可开启 `RATE_LIMIT_PER_MINUTE`）或在前置反向代理加访问控制。预览 iframe 静态资源在开启 `API_TOKEN` 后仍按高熵会话 id 公开读取（iframe 导航无法附带 Authorization 头；内容经 CSP sandbox 隔离），对预览内容有保密要求时请通过反代保护或关闭预览；仍建议仅在可信环境运行模型生成代码。前端若部署在独立静态托管平台，构建时设置 `VITE_AGUI_ENDPOINT=https://<后端公网地址>/api/ag-ui`，并把该静态站点来源加入 `CORS_ORIGIN`。
+> 说明：要让其它机器直接访问后端 `8080`，将 `.env` 的 `HOST` 改为 `0.0.0.0` 并按需配置 `CORS_ORIGIN`（默认留空仅同源；`*` 仅限本地开发）；默认关闭鉴权，公网暴露前请设置 `AUTH_ENABLED=true` 与强 `ADMIN_PASSWORD`（推荐置于 HTTPS 反向代理之后并设置 `AUTH_COOKIE_SECURE=true`、开启 `RATE_LIMIT_PER_MINUTE`），或至少设置 `API_TOKEN` 并加反向代理访问控制。预览 iframe 静态资源在开启登录 / `API_TOKEN` 后仍按高熵会话 id 公开读取（iframe 导航与 CSP sandbox 子资源无法可靠附加 Cookie / Authorization 头；内容经 CSP sandbox 隔离），对预览内容有保密要求时请通过反代保护或关闭预览；仍建议仅在可信环境运行模型生成代码。前端若部署在独立静态托管平台，构建时设置 `VITE_AGUI_ENDPOINT=https://<后端公网地址>/api/ag-ui`，并把该静态站点来源加入 `CORS_ORIGIN`；跨站部署下 SameSite=Strict 会话 Cookie 不会随跨站请求发送，请将前后端置于同一站点（同源或同站不同端口 / 子域）或使用 `API_TOKEN` Bearer 令牌。
 
 ## 测试与验证
 
