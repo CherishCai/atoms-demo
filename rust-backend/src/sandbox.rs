@@ -951,6 +951,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_stream_refuses_to_simulate_when_real_runtime_has_no_container() {
+        let cfg = config_from(&[
+            ("SANDBOX_ENABLED", "true"),
+            ("SANDBOX_RUNTIME", "podman"),
+            ("DEMO_DELAY_MS", "10"),
+        ]);
+        let (tx, mut rx) = mpsc::channel::<EngineEvent>(16);
+        let (out, code) = exec_stream(
+            &cfg,
+            Runtime::Podman,
+            None,
+            "ses_t",
+            "run_missing",
+            "echo hello",
+            "run",
+            tx,
+        )
+        .await;
+        assert_ne!(code, 0, "real runtime without container must fail");
+        assert!(out.contains("沙箱容器不可用"), "unexpected output: {out}");
+        assert!(
+            !out.contains("[simulated]"),
+            "unexpected simulated output: {out}"
+        );
+        match rx.try_recv().unwrap() {
+            EngineEvent::RunOutput {
+                run_id,
+                stream,
+                delta,
+            } => {
+                assert_eq!(run_id, "run_missing");
+                assert_eq!(stream, "stderr");
+                assert!(
+                    delta.contains("沙箱容器不可用"),
+                    "unexpected delta: {delta}"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn pump_pipe_caps_output_and_keeps_draining() {
         let (mut writer, reader) = tokio::io::duplex(1024);
         let producer = tokio::spawn(async move {

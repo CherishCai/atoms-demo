@@ -597,6 +597,55 @@ async fn thinking_message_and_tools_are_ordered_and_persisted_as_segments() {
 }
 
 #[tokio::test]
+async fn run_command_fails_explicitly_when_real_container_setup_fails() {
+    let t = new_app().await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+    // 用普通文件占据 SANDBOX_WORKDIR，使真实运行时的 ensure_container 确定性失败。
+    let blocker = std::env::temp_dir().join(format!(
+        "atoms-tool-blocker-{}",
+        multiagent_backend::repo::new_id("t")
+    ));
+    std::fs::write(&blocker, "not a directory").expect("create blocker file");
+    let mut config = test_config();
+    config.sandbox_enabled = true;
+    config.sandbox_runtime = "podman".to_string();
+    config.sandbox_workdir = blocker.to_string_lossy().into_owned();
+
+    let result = multiagent_backend::agent_tools::execute(
+        &t.pool,
+        &config,
+        Runtime::Podman,
+        &sid,
+        "lead",
+        None,
+        "run_command",
+        &json!({ "command": "ls -la" }),
+    )
+    .await;
+    assert!(
+        !result.ok,
+        "real sandbox failure must not report ok: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains("沙箱容器启动失败"),
+        "unexpected output: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains("exit code: 1"),
+        "unexpected output: {}",
+        result.output
+    );
+    assert!(
+        !result.output.contains("[simulated]"),
+        "real runtime failure must not fall back to simulated output: {}",
+        result.output
+    );
+    let _ = std::fs::remove_file(&blocker);
+}
+
+#[tokio::test]
 async fn edit_file_tool_replaces_unique_snippet_and_records_version() {
     let t = new_app().await;
     let sid = setup_session_with_prior_user(&t.app).await;

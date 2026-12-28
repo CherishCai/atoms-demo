@@ -127,7 +127,7 @@ pub async fn exec_stream(
     kind: &str,
     tx: mpsc::Sender<EngineEvent>,
 ) -> (String, i64) {
-    if runtime == Runtime::Simulated || container.is_none() {
+    if runtime == Runtime::Simulated {
         return simulate_exec(config, session_id, run_id, command, kind, tx).await;
     }
     // 真实容器命令执行前检查会话工作目录磁盘占用（不跟随符号链接、超过上限即提前结束遍历），
@@ -149,7 +149,14 @@ pub async fn exec_stream(
         }
     }
     let bin = runtime.as_str();
-    let name = container.unwrap_or_default();
+    let Some(name) = container else {
+        // 真实运行时下没有可用容器必须显式失败，禁止静默回退模拟执行掩盖沙箱故障。
+        let msg = format!(
+            "沙箱容器不可用：真实运行时 `{bin}` 未为该会话准备好容器，已拒绝回退模拟执行\n"
+        );
+        let _ = send_chunk(&tx, kind, session_id, run_id, "stderr", &msg).await;
+        return (msg, 1);
+    };
     let timeout_ms = config.sandbox_timeout_ms.max(1000);
     let inner_secs = timeout_ms.div_ceil(1000);
     let inner_timeout = format!("{inner_secs}s");

@@ -217,19 +217,19 @@ pub(super) async fn run_session_artifact(
     } else {
         Some(sandbox::acquire_session_lock(&id).await)
     };
+    let mut setup_error: Option<String> = None;
     let container =
         match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
             Ok(c) => c,
             Err(msg) => {
-                tracing::warn!("沙箱容器不可用，回退模拟运行：{msg}");
+                // 真实运行时下容器准备失败必须显式失败，不得回退模拟成功。
+                tracing::warn!("沙箱容器启动失败：{msg}");
+                setup_error = Some(msg);
                 None
             }
         };
-    let runtime_used = if container.is_some() {
-        st.runtime
-    } else {
-        sandbox::Runtime::Simulated
-    };
+    // 仅模拟运行时（配置关闭或启动时未检测到运行时）才走模拟执行。
+    let runtime_used = st.runtime;
     let now = repo::now_iso();
     let run = RunRecord {
         id: repo::new_id("run"),
@@ -257,32 +257,43 @@ pub(super) async fn run_session_artifact(
         let _ = sse_tx
             .send(agui_custom("run_started", json!({ "run": run.clone() })))
             .await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::models::EngineEvent>(64);
-        let cfg = config.clone();
-        let rt = runtime_used;
-        let cont = container.clone();
-        let sid = session_id.clone();
-        let rid = run_id.clone();
-        let cmd = command.clone();
-        let exec_task = tokio::spawn(async move {
-            sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, &rid, &cmd, "run", tx).await
-        });
-        while let Some(ev) = rx.recv().await {
-            if let crate::models::EngineEvent::RunOutput {
-                run_id: rid,
-                stream,
-                delta,
-            } = ev
-            {
-                let _ = sse_tx
-                    .send(agui_custom(
-                        "run_output",
-                        json!({ "runId": rid, "stream": stream, "delta": delta }),
-                    ))
-                    .await;
+        let (output, exit_code) = if let Some(err) = setup_error {
+            let msg = format!("[沙箱容器启动失败] {err}\n");
+            let _ = sse_tx
+                .send(agui_custom(
+                    "run_output",
+                    json!({ "runId": run_id.clone(), "stream": "stderr", "delta": msg }),
+                ))
+                .await;
+            (msg, 1)
+        } else {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::models::EngineEvent>(64);
+            let cfg = config.clone();
+            let rt = runtime_used;
+            let cont = container.clone();
+            let sid = session_id.clone();
+            let rid = run_id.clone();
+            let cmd = command.clone();
+            let exec_task = tokio::spawn(async move {
+                sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, &rid, &cmd, "run", tx).await
+            });
+            while let Some(ev) = rx.recv().await {
+                if let crate::models::EngineEvent::RunOutput {
+                    run_id: rid,
+                    stream,
+                    delta,
+                } = ev
+                {
+                    let _ = sse_tx
+                        .send(agui_custom(
+                            "run_output",
+                            json!({ "runId": rid, "stream": stream, "delta": delta }),
+                        ))
+                        .await;
+                }
             }
-        }
-        let (output, exit_code) = exec_task.await.unwrap_or((String::new(), 1));
+            exec_task.await.unwrap_or((String::new(), 1))
+        };
         let status = if exit_code == 0 { "success" } else { "failed" };
         let finished_at = repo::now_iso();
         let _ = repo::update_run(
@@ -342,47 +353,60 @@ pub(super) async fn terminal_command(
     } else {
         Some(sandbox::acquire_session_lock(&id).await)
     };
+    let mut setup_error: Option<String> = None;
     let container =
         match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
             Ok(c) => c,
             Err(msg) => {
-                tracing::warn!("终端容器不可用，回退模拟模式：{msg}");
+                // 真实运行时下容器准备失败必须显式失败，不得回退模拟终端。
+                tracing::warn!("终端沙箱容器启动失败：{msg}");
+                setup_error = Some(msg);
                 None
             }
         };
-    let runtime_used = if container.is_some() {
-        st.runtime
-    } else {
-        sandbox::Runtime::Simulated
-    };
+    // 仅模拟运行时（配置关闭或启动时未检测到运行时）才走模拟执行。
+    let runtime_used = st.runtime;
     let config = st.config.clone();
     let session_id = id.clone();
     let cmd = command.clone();
     let events = async_stream::stream! {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::models::EngineEvent>(64);
-        let cfg = config.clone();
-        let rt = runtime_used;
-        let cont = container.clone();
-        let sid = session_id.clone();
-        let command2 = cmd.clone();
-        let exec_task = tokio::spawn(async move {
-            // 锁跟随实际执行任务：即使 SSE 客户端断开也保持到命令结束，避免并发重建容器。
-            let _session_guard = session_guard;
-            sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, "terminal", &command2, "terminal", tx).await
-        });
-        while let Some(ev) = rx.recv().await {
-            if let crate::models::EngineEvent::TerminalOutput { session_id: sid, stream, delta } = ev {
-                yield Ok::<axum::response::sse::Event, Infallible>(agui_custom(
-                    "terminal_output",
-                    json!({ "sessionId": sid, "stream": stream, "delta": delta }),
-                ));
+        if let Some(err) = setup_error {
+            drop(session_guard);
+            let msg = format!("[沙箱容器启动失败] {err}\n");
+            yield Ok::<axum::response::sse::Event, Infallible>(agui_custom(
+                "terminal_output",
+                json!({ "sessionId": session_id, "stream": "stderr", "delta": msg }),
+            ));
+            yield Ok::<axum::response::sse::Event, Infallible>(agui_custom(
+                "terminal_done",
+                json!({ "sessionId": session_id, "command": cmd, "exitCode": 1, "runtime": runtime_used.as_str() }),
+            ));
+        } else {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::models::EngineEvent>(64);
+            let cfg = config.clone();
+            let rt = runtime_used;
+            let cont = container.clone();
+            let sid = session_id.clone();
+            let command2 = cmd.clone();
+            let exec_task = tokio::spawn(async move {
+                // 锁跟随实际执行任务：即使 SSE 客户端断开也保持到命令结束，避免并发重建容器。
+                let _session_guard = session_guard;
+                sandbox::exec_stream(&cfg, rt, cont.as_deref(), &sid, "terminal", &command2, "terminal", tx).await
+            });
+            while let Some(ev) = rx.recv().await {
+                if let crate::models::EngineEvent::TerminalOutput { session_id: sid, stream, delta } = ev {
+                    yield Ok::<axum::response::sse::Event, Infallible>(agui_custom(
+                        "terminal_output",
+                        json!({ "sessionId": sid, "stream": stream, "delta": delta }),
+                    ));
+                }
             }
+            let (_output, exit_code) = exec_task.await.unwrap_or((String::new(), 1));
+            yield Ok::<axum::response::sse::Event, Infallible>(agui_custom(
+                "terminal_done",
+                json!({ "sessionId": session_id, "command": cmd, "exitCode": exit_code, "runtime": runtime_used.as_str() }),
+            ));
         }
-        let (_output, exit_code) = exec_task.await.unwrap_or((String::new(), 1));
-        yield Ok(agui_custom(
-            "terminal_done",
-            json!({ "sessionId": session_id, "command": cmd, "exitCode": exit_code, "runtime": runtime_used.as_str() }),
-        ));
     };
     Ok(Sse::new(events)
         .keep_alive(

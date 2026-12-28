@@ -53,6 +53,24 @@ async fn setup_session_with_file(app: &axum::Router, file_body: serde_json::Valu
     sid
 }
 
+/// 构造真实运行时（Podman）但容器准备必然失败的应用：用普通文件占据 `SANDBOX_WORKDIR`，
+/// 使 `ensure_container` 在创建会话目录阶段确定性失败，不依赖宿主机是否安装 podman/docker。
+async fn failing_real_sandbox_app() -> (TestApp, std::path::PathBuf) {
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.sandbox_enabled = true;
+    config.sandbox_runtime = "podman".to_string();
+    let blocker = std::env::temp_dir().join(format!(
+        "atoms-sandbox-blocker-{}",
+        multiagent_backend::repo::new_id("t")
+    ));
+    std::fs::write(&blocker, "not a directory").expect("create blocker file");
+    config.sandbox_workdir = blocker.to_string_lossy().into_owned();
+    let state = AppState::new(pool.clone(), config, None, Runtime::Podman);
+    let app = build_app(state);
+    (TestApp { app, pool }, blocker)
+}
+
 async fn setup_session(app: &axum::Router) -> String {
     let (status, _, body) = send(
         app,
@@ -542,6 +560,122 @@ async fn terminal_rejects_invalid_commands_and_unknown_session() {
         parse_json(&body)["error"]["message"],
         "命令过长（最多 400 字符）"
     );
+}
+
+#[tokio::test]
+async fn run_artifact_fails_explicitly_instead_of_simulating_when_real_container_setup_fails() {
+    let (t, blocker) = failing_real_sandbox_app().await;
+    let sid = setup_session_with_file(
+        &t.app,
+        json!({
+            "name": "todo.py",
+            "path": "scripts/todo.py",
+            "content": "print('should not pretend success')\n"
+        }),
+    )
+    .await;
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/run"),
+            &json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
+    let names = agui_custom_names(&frames);
+    assert_eq!(names.first().unwrap(), "run_started");
+    assert!(contains(&names, "run_output"), "names: {names:?}");
+    assert_eq!(names.last().unwrap(), "run_finished");
+
+    let started = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_started")
+        .expect("run_started frame");
+    assert_eq!(started.data["value"]["run"]["runtime"], "podman");
+
+    let output: String = frames
+        .iter()
+        .filter(|f| f.data["name"] == "run_output")
+        .filter_map(|f| f.data["value"]["delta"].as_str())
+        .collect();
+    assert!(
+        output.contains("沙箱容器启动失败"),
+        "unexpected output: {output}"
+    );
+    assert!(
+        !output.contains("[simulated]"),
+        "real runtime failure must not fall back to simulated output: {output}"
+    );
+
+    let finished = frames
+        .iter()
+        .find(|f| f.data["name"] == "run_finished")
+        .expect("run_finished frame");
+    assert_eq!(finished.data["value"]["run"]["status"], "failed");
+    assert_ne!(finished.data["value"]["run"]["exit_code"], 0);
+    assert_eq!(finished.data["value"]["run"]["runtime"], "podman");
+
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/runs"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let runs = parse_json(&body);
+    let record = &runs.as_array().unwrap()[0];
+    assert_eq!(record["status"], "failed");
+    assert_ne!(record["exit_code"], 0);
+    assert_eq!(record["runtime"], "podman");
+    let stored_output = record["output"].as_str().unwrap_or("");
+    assert!(
+        stored_output.contains("沙箱容器启动失败"),
+        "unexpected stored output: {stored_output}"
+    );
+    assert!(!stored_output.contains("[simulated]"));
+
+    let _ = std::fs::remove_file(&blocker);
+}
+
+#[tokio::test]
+async fn terminal_fails_explicitly_instead_of_simulating_when_real_container_setup_fails() {
+    let (t, blocker) = failing_real_sandbox_app().await;
+    let sid = setup_session(&t.app).await;
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/terminal"),
+            &json!({ "command": "ls -la" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
+    let names = agui_custom_names(&frames);
+    assert!(contains(&names, "terminal_output"), "names: {names:?}");
+    assert_eq!(names.last().unwrap(), "terminal_done");
+
+    let output: String = frames
+        .iter()
+        .filter(|f| f.data["name"] == "terminal_output")
+        .filter_map(|f| f.data["value"]["delta"].as_str())
+        .collect();
+    assert!(
+        output.contains("沙箱容器启动失败"),
+        "unexpected output: {output}"
+    );
+    assert!(
+        !output.contains("[simulated]"),
+        "real runtime failure must not fall back to simulated output: {output}"
+    );
+
+    let done = frames.last().unwrap();
+    assert_eq!(done.data["value"]["sessionId"], sid);
+    assert_ne!(done.data["value"]["exitCode"], 0);
+    assert_eq!(done.data["value"]["runtime"], "podman");
+
+    let _ = std::fs::remove_file(&blocker);
 }
 
 #[tokio::test]

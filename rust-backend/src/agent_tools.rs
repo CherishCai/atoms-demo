@@ -629,15 +629,21 @@ async fn run_command(
         match sandbox::ensure_container(config, runtime, session_id, &mounted, &image).await {
             Ok(container) => container,
             Err(err) => {
-                tracing::warn!("工具 run_command 启动沙箱容器失败，回退模拟执行：{err}");
-                None
+                // 真实运行时下容器准备失败必须显式报错，不能回退模拟执行让模型误以为命令成功。
+                tracing::warn!("工具 run_command 启动沙箱容器失败：{err}");
+                let mut output = format!("$ {command}\n[沙箱容器启动失败] {err}\n[exit code: 1]");
+                if output.chars().count() > MAX_OUTPUT_CHARS {
+                    output = clip_chars(&output, MAX_OUTPUT_CHARS);
+                }
+                return ToolResult {
+                    ok: false,
+                    output,
+                    events: Vec::new(),
+                };
             }
         };
-    let runtime_used = if container.is_some() {
-        runtime
-    } else {
-        Runtime::Simulated
-    };
+    // 仅模拟运行时（配置关闭或启动时未检测到运行时）才允许模拟执行。
+    let runtime_used = runtime;
     // 不把工具命令输出混入前端运行面板的 SSE 事件流：丢弃接收端，exec_stream 仍返回完整输出与退出码。
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     drop(rx);
