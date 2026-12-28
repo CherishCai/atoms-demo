@@ -5,6 +5,7 @@ use std::time::Instant;
 use adk_rust::prelude::Llm;
 use sqlx::SqlitePool;
 
+use crate::auth::AuthRuntime;
 use crate::config::Config;
 use crate::preview::PreviewStatus;
 use crate::sandbox::Runtime;
@@ -31,6 +32,8 @@ pub struct AppState {
     pub health_check: Arc<tokio::sync::Mutex<Option<QuickCheckCache>>>,
     /// 服务实例启动时间，用于 `/api/metrics` 计算运行时长。
     pub started_at: Instant,
+    /// 管理员登录认证运行时：凭据校验、登录限流与会话 Cookie 校验共享同一实例。
+    pub auth: Arc<AuthRuntime>,
 }
 
 impl AppState {
@@ -40,6 +43,7 @@ impl AppState {
         llm: Option<Arc<dyn Llm>>,
         runtime: Runtime,
     ) -> Self {
+        let auth = Arc::new(AuthRuntime::from_config(&config, pool.clone()));
         Self {
             pool,
             config: Arc::new(config),
@@ -48,6 +52,7 @@ impl AppState {
             previews: Arc::new(Mutex::new(HashMap::new())),
             health_check: Arc::new(tokio::sync::Mutex::new(None)),
             started_at: Instant::now(),
+            auth,
         }
     }
 }

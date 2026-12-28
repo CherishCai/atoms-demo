@@ -163,6 +163,20 @@ pub struct Config {
     /// 能力凭证，内容为 CSP sandbox 隔离的模型生成产物）外，所有 `/api/*` 请求都必须携带
     /// `Authorization: Bearer <token>`。
     pub api_token: Option<String>,
+    /// 管理员登录认证开关（`AUTH_ENABLED`，默认 false）。开启后除公开端点外，
+    /// 所有 `/api/*` 请求需要有效的管理员会话 Cookie（或配置的 `API_TOKEN` Bearer 令牌）。
+    pub auth_enabled: bool,
+    /// 管理员用户名（`ADMIN_USERNAME`，默认 `admin`）。
+    pub admin_username: String,
+    /// 管理员明文密码（`ADMIN_PASSWORD`，`AUTH_ENABLED=true` 时需提供，或改用 `ADMIN_PASSWORD_HASH`）。
+    /// 启动时以 Argon2id 哈希后仅保存在内存中，不落盘、不写日志。
+    pub admin_password: Option<String>,
+    /// 管理员密码的 Argon2 PHC 哈希字符串（`ADMIN_PASSWORD_HASH`，优先级高于 `ADMIN_PASSWORD`）。
+    pub admin_password_hash: Option<String>,
+    /// 登录会话绝对有效期小时数（`AUTH_SESSION_TTL_HOURS`，默认 12，范围 1..=168）。
+    pub auth_session_ttl_hours: u64,
+    /// 会话 Cookie 是否强制带 `Secure`（`AUTH_COOKIE_SECURE`：true/false；留空 / auto 按请求是否 HTTPS 自动判定）。
+    pub auth_cookie_secure: Option<bool>,
     /// 每个客户端 IP 每分钟允许的 `/api/*` 请求数（`RATE_LIMIT_PER_MINUTE`，默认 0 表示不限制）。
     pub rate_limit_per_minute: u32,
     /// 可信反向代理列表（`TRUSTED_PROXIES`，逗号分隔 IP 或 IPv4 CIDR，默认空 = 不信任任何代理）。
@@ -314,6 +328,33 @@ impl Config {
             api_token: lookup("API_TOKEN")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),
+            auth_enabled: lookup("AUTH_ENABLED")
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false),
+            admin_username: env_or("ADMIN_USERNAME", "admin"),
+            admin_password: lookup("ADMIN_PASSWORD")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            admin_password_hash: lookup("ADMIN_PASSWORD_HASH")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            auth_session_ttl_hours: lookup("AUTH_SESSION_TTL_HOURS")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| *v >= 1)
+                .map(|v| v.min(168))
+                .unwrap_or(12),
+            auth_cookie_secure: lookup("AUTH_COOKIE_SECURE")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .and_then(|v| match v.as_str() {
+                    "1" | "true" | "yes" | "on" => Some(true),
+                    "0" | "false" | "no" | "off" => Some(false),
+                    _ => None,
+                }),
             rate_limit_per_minute: lookup("RATE_LIMIT_PER_MINUTE")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
@@ -622,6 +663,69 @@ mod tests {
                 "token={token}"
             );
         }
+    }
+
+    #[test]
+    fn auth_env_defaults_and_parsing_rules() {
+        let cfg = config_from(&[]);
+        assert!(!cfg.auth_enabled);
+        assert_eq!(cfg.admin_username, "admin");
+        assert!(cfg.admin_password.is_none());
+        assert!(cfg.admin_password_hash.is_none());
+        assert_eq!(cfg.auth_session_ttl_hours, 12);
+        assert!(cfg.auth_cookie_secure.is_none());
+
+        let cfg = config_from(&[
+            ("AUTH_ENABLED", "TRUE"),
+            ("ADMIN_USERNAME", "  root  "),
+            ("ADMIN_PASSWORD", "  Secret-Password-1!  "),
+            ("ADMIN_PASSWORD_HASH", "  $argon2id$v=19$m=65536,t=3,p=1$abc$def  "),
+            ("AUTH_SESSION_TTL_HOURS", "24"),
+            ("AUTH_COOKIE_SECURE", "1"),
+        ]);
+        assert!(cfg.auth_enabled);
+        assert_eq!(cfg.admin_username, "root");
+        assert_eq!(cfg.admin_password.as_deref(), Some("Secret-Password-1!"));
+        assert_eq!(
+            cfg.admin_password_hash.as_deref(),
+            Some("$argon2id$v=19$m=65536,t=3,p=1$abc$def")
+        );
+        assert_eq!(cfg.auth_session_ttl_hours, 24);
+        assert_eq!(cfg.auth_cookie_secure, Some(true));
+
+        for raw in ["0", "false", "off"] {
+            assert_eq!(
+                config_from(&[("AUTH_COOKIE_SECURE", raw)]).auth_cookie_secure,
+                Some(false)
+            );
+        }
+        assert_eq!(
+            config_from(&[("AUTH_COOKIE_SECURE", "auto")]).auth_cookie_secure,
+            None
+        );
+        // 有效值夹紧到 1..=168，非法值回退默认 12
+        assert_eq!(
+            config_from(&[("AUTH_SESSION_TTL_HOURS", "9999")]).auth_session_ttl_hours,
+            168
+        );
+        assert_eq!(
+            config_from(&[("AUTH_SESSION_TTL_HOURS", "0")]).auth_session_ttl_hours,
+            12
+        );
+        assert_eq!(
+            config_from(&[("AUTH_SESSION_TTL_HOURS", "-5")]).auth_session_ttl_hours,
+            12
+        );
+        let blank = config_from(&[
+            ("ADMIN_PASSWORD", "   "),
+            ("ADMIN_PASSWORD_HASH", "  "),
+            ("ADMIN_USERNAME", "   "),
+            ("AUTH_COOKIE_SECURE", "  "),
+        ]);
+        assert!(blank.admin_password.is_none());
+        assert!(blank.admin_password_hash.is_none());
+        assert_eq!(blank.admin_username, "admin");
+        assert!(blank.auth_cookie_secure.is_none());
     }
 
     #[test]

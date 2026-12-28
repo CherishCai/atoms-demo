@@ -80,6 +80,30 @@ fn assert_common_security_headers(headers: &axum::http::HeaderMap, label: &str) 
         "strict-origin-when-cross-origin",
         "label={label}"
     );
+    assert_eq!(
+        header_str(headers, "x-frame-options"),
+        "SAMEORIGIN",
+        "label={label}"
+    );
+    assert!(
+        header_str(headers, "strict-transport-security").contains("max-age=31536000"),
+        "label={label}"
+    );
+    assert!(
+        header_str(headers, "permissions-policy").contains("camera=()"),
+        "label={label}"
+    );
+    assert_eq!(
+        header_str(headers, "cross-origin-opener-policy"),
+        "same-origin",
+        "label={label}"
+    );
+    assert_eq!(
+        header_str(headers, "cross-origin-resource-policy"),
+        "same-origin",
+        "label={label}"
+    );
+    assert_eq!(header_str(headers, "x-xss-protection"), "0", "label={label}");
 }
 
 #[tokio::test]

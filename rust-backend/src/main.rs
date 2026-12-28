@@ -26,6 +26,10 @@ async fn main() {
         .init();
 
     let config = Config::from_env();
+    if let Err(reason) = multiagent_backend::auth::validate_config(&config) {
+        eprintln!("认证配置无效: {reason}");
+        std::process::exit(1);
+    }
 
     let pool = match db::init_pool(&config).await {
         Ok(pool) => pool,
@@ -47,6 +51,28 @@ async fn main() {
         }
         Ok(_) => {}
         Err(err) => tracing::warn!("启动时回收残留 running 运行记录失败：{err}"),
+    }
+    // 启动时清理已过期的管理员登录会话。
+    match multiagent_backend::auth::cleanup_expired_sessions(&pool).await {
+        Ok(count) if count > 0 => tracing::info!("启动时清理了 {count} 条过期登录会话"),
+        Ok(_) => {}
+        Err(err) => tracing::warn!("启动时清理过期登录会话失败：{err}"),
+    }
+    if config.auth_enabled {
+        tracing::info!(
+            "管理员登录认证已启用（用户 {}，会话有效期 {} 小时）",
+            config.admin_username,
+            config.auth_session_ttl_hours
+        );
+        if config.auth_cookie_secure.is_none() {
+            tracing::info!(
+                "会话 Cookie 的 Secure 属性按请求是否为 HTTPS 自动判定（反向代理需透传 X-Forwarded-Proto: https，或设置 AUTH_COOKIE_SECURE=true）"
+            );
+        }
+    } else {
+        tracing::warn!(
+            "管理员登录认证未启用（AUTH_ENABLED=false）；公网或共享环境部署请设置 AUTH_ENABLED=true 与 ADMIN_PASSWORD"
+        );
     }
 
     // 编排模式切换：默认内置演示编排（不调用外部服务）；LLM_ENABLED=true 且提供 LLM_API_KEY 时，

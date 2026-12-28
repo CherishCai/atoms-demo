@@ -134,7 +134,10 @@ pub(super) async fn health_live() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-pub(super) async fn health(State(st): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
+pub(super) async fn health(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> (axum::http::StatusCode, Json<Value>) {
     let db_ok = db_quick_check_ok(&st.pool, &st.health_check).await;
     let status = if db_ok { "ok" } else { "degraded" };
     let code = if db_ok {
@@ -142,6 +145,17 @@ pub(super) async fn health(State(st): State<AppState>) -> (axum::http::StatusCod
     } else {
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     };
+    // 启用管理员登录后，未认证的健康探针不暴露模型 / 沙箱等内部配置细节；已登录请求保留完整信息。
+    if st.auth.is_enabled() && !crate::auth::request_authenticated(&st, &headers).await {
+        return (
+            code,
+            Json(json!({
+                "status": status,
+                "db_ok": db_ok,
+                "service": "multiagent-backend",
+            })),
+        );
+    }
     (
         code,
         Json(json!({

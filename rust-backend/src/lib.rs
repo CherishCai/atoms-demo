@@ -31,7 +31,8 @@ pub mod session_context;
 pub mod state;
 pub mod title;
 
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, from_fn_with_state};
 use axum::routing::{any, get};
 use axum::{Json, Router};
@@ -62,21 +63,43 @@ pub async fn not_found() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 /// 按配置构建 CORS 层：留空（默认）仅允许同源访问，`*` 允许任意来源，否则按逗号分隔的来源列表放行。
+///
+/// 仅显式来源列表允许携带凭据（`Access-Control-Allow-Credentials: true`），
+/// 以便前后端分离部署时携带登录会话 Cookie；`*` 通配来源不开启凭据，保持安全默认。
 pub fn build_cors(origin: &str) -> CorsLayer {
     let trimmed = origin.trim();
     if trimmed.is_empty() {
         return CorsLayer::new();
     }
-    let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
     if trimmed == "*" {
-        base.allow_origin(Any)
-    } else {
-        let values: Vec<HeaderValue> = trimmed
-            .split(',')
-            .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
-            .collect();
-        base.allow_origin(values)
+        return CorsLayer::new()
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .allow_origin(Any);
     }
+    let values: Vec<HeaderValue> = trimmed
+        .split(',')
+        .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
+        .collect();
+    // 携带凭据时规范禁止 `*` 通配方法 / 请求头，需显式列出前端使用的头与 HTTP 方法。
+    CorsLayer::new()
+        .allow_origin(values)
+        .allow_credentials(true)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+            Method::HEAD,
+        ])
+        .allow_headers([
+            CONTENT_TYPE,
+            AUTHORIZATION,
+            ACCEPT,
+            HeaderName::from_static("x-csrf-token"),
+        ])
 }
 
 /// 组装完整的 axum 应用：`/api` 路由、前端静态托管（存在 `FRONTEND_DIST/index.html` 时）、
@@ -86,7 +109,7 @@ pub fn build_cors(origin: &str) -> CorsLayer {
 pub fn build_app(state: AppState) -> Router {
     let cors_origin = state.config.cors_origin.clone();
     let frontend_dist = state.config.frontend_dist_dir();
-    let guard = ApiGuardState::from_config(&state.config);
+    let guard = ApiGuardState::from_config(&state.config, state.auth.clone());
     let api_router = routes::api_router(&state.config).fallback(not_found);
     // `/api/` 也纳入 API 兜底，避免被 SPA 回退成 index.html。
     let router = Router::new()

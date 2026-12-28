@@ -6,7 +6,7 @@
 
 **响应安全头与统一错误信封**：
 
-- 所有响应附带 `X-Content-Type-Options: nosniff` 与 `Referrer-Policy: strict-origin-when-cross-origin`。
+- 所有响应附带 `X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`、`X-Frame-Options: SAMEORIGIN`、`Strict-Transport-Security: max-age=31536000; includeSubDomains`（仅 HTTPS 下生效）、`Permissions-Policy`、`Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Resource-Policy: same-origin` 与 `X-XSS-Protection: 0`。
 - `/api` 响应附带 `Cache-Control: no-store`，不附加静态 CSP；非 `/api` 响应（托管前端页面 / 静态资源 / 未托管时的根 JSON）在尚未设置 CSP 时附加：
   `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self' http: https:; frame-src 'self' http: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'`（`img-src` 允许 Markdown 外链图片、`connect-src` 允许连接任意用户配置的后端地址、`frame-src` 允许跨源预览 iframe，不放行 `ws` / `wss`；预览路由自带 CSP `sandbox` 保持不变）。
 - `/api` 下由 axum 提取器 / 框架产生且非 JSON 的 `400 / 404 / 405 / 413 / 415 / 422` 响应统一改写为 JSON 错误信封（保留状态码与 `Allow` / CORS 等响应头，移除过期 `Content-Length`；错误体读取上限 64 KiB，超限使用兜底说明）；既有 JSON 错误不二次包装。`401` / `429` / `503` 等由错误层直接返回同一信封。
@@ -20,7 +20,10 @@
 | HTTP | code | 含义 |
 |------|------|------|
 | 400 | `bad_request` | 参数缺失、取值非法或 JSON 格式错误 |
-| 401 | `unauthorized` | 已启用 `API_TOKEN` 但缺少或无效的访问令牌 |
+| 401 | `unauthorized` | 已启用 `API_TOKEN` / 管理员登录但缺少或无效的访问令牌 / 会话 Cookie |
+| 401 | `invalid_credentials` | 管理员登录用户名或密码错误（不区分具体原因） |
+| 403 | `csrf_invalid` | Cookie 认证的写请求或带副作用流式 GET 缺少 / 无效 `X-CSRF-Token` |
+| 429 | `too_many_attempts` | 登录尝试超过独立限流阈值（IP 每 5 分钟 10 次 / 用户名每 15 分钟 20 次） |
 | 404 | `not_found` | 资源不存在（含未知 `/api` 路由） |
 | 405 | `method_not_allowed` | 路径存在但 HTTP 方法不被允许（保留 `Allow` 头） |
 | 409 | `conflict` | 资源冲突（会话正在运行中 / id 已存在等） |
@@ -39,6 +42,16 @@
 - `GET` / `HEAD` `/api/sessions/{id}/preview/` 与 `/api/sessions/{id}/preview/{*path}`（预览 iframe 只读静态资源；iframe 导航无法附加 Authorization 头，内容经 CSP sandbox 隔离并按高熵会话 id 作为能力凭证；预览状态 `GET /api/sessions/{id}/preview` 与 `POST` / `DELETE` 仍需令牌）。
 
 `RATE_LIMIT_PER_MINUTE>0` 时按客户端 IP 做 60 秒固定窗口限流：默认使用 `ConnectInfo` 中的直接 peer IP 并忽略 `X-Forwarded-For`；仅当 peer IP 命中 `TRUSTED_PROXIES`（逗号分隔 IP / IPv4 CIDR，默认空）时，才从右向左解析 `X-Forwarded-For`，跳过可信代理取第一个非可信合法 IP，取不到则回退 peer IP。除 `OPTIONS` 预检外所有 `/api/*` 请求（含健康检查与公开预览静态资源）均计入窗口，最多跟踪 4096 个客户端键。前端可在「连接设置」保存同名 `API_TOKEN` 并自动注入请求头。
+
+**管理员登录认证（可选，默认关闭）**：设置 `AUTH_ENABLED=true` 并在服务端配置 `ADMIN_USERNAME` + `ADMIN_PASSWORD`（长度 ≥12、至少 3 类字符），或提供 Argon2id PHC 哈希 `ADMIN_PASSWORD_HASH`；配置缺失或强度不足时服务拒绝启动，运行时配置无效则失败关闭（受保护请求与登录返回 `503 auth_misconfigured`）。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/auth/login` | 请求体 `{"username","password"}`（上限 8 KiB）。成功返回 `{"username","csrf_token","expires_in"}` 并下发 `Set-Cookie: atoms_session=<高熵令牌>; Path=/; HttpOnly; SameSite=Strict; Max-Age=<秒>; [Secure]`；失败统一返回 `401 invalid_credentials`「用户名或密码错误」（不泄露用户名是否存在），超限返回 `429 too_many_attempts` |
+| GET | `/api/auth/session` | 返回 `{"auth_enabled", "authenticated", "username"?, "csrf_token"?}`；仅当会话 Cookie 有效时返回 `csrf_token` |
+| POST | `/api/auth/logout` | 删除当前会话记录并返回 `Set-Cookie` 清除 Cookie（204）；携带有效会话 Cookie 时需匹配的 `X-CSRF-Token`（否则 403 `csrf_invalid`） |
+
+开启后所有受保护 `/api/*` 请求需携带有效会话 Cookie（或仍可使用 `API_TOKEN` Bearer 令牌）；Cookie 认证的写请求（POST / PUT / PATCH / DELETE）以及带副作用的 `GET /api/sessions/{id}/stream` 还必须携带与当前会话匹配的 `X-CSRF-Token` 请求头，否则返回 `403 csrf_invalid`。会话令牌仅以 SHA-256 哈希保存于 SQLite `auth_sessions`（迁移 `0015`），会话受 `AUTH_SESSION_TTL_HOURS` 绝对有效期约束（默认 12 小时），修改管理员用户名 / 密码后旧会话自动失效；会话 Cookie 的 `Secure` 属性在 `AUTH_COOKIE_SECURE` 留空时按请求是否 HTTPS（含可信反代透传的 `X-Forwarded-Proto: https`）自动判定。启用登录后 `GET /api/health` 对未认证请求仅返回 `status / db_ok / service`，不暴露模型与沙箱配置，已认证请求保留完整诊断字段；显式 `CORS_ORIGIN` 来源列表会开启 `Access-Control-Allow-Credentials: true` 并显式列出方法与请求头，`*` 通配来源不开启凭据；预览 iframe 只读静态资源继续保持按高熵会话 id 的能力凭证公开读取（详见下方公开端点与限制说明）。
 
 **并发上限（可选）**：`MAX_ACTIVE_RUNS`（默认 0 不限，非法值按 0）限制全局活跃协作会话数，超限时新会话启动返回 `429 too_many_requests`（同会话仍 409；服务退出期间优先 503）；`MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限，非法值按 0）限制全局在途沙箱后台任务（运行 / 终端 / 预览构建与 Agent `run_command` 共享计数），超限返回 `429 too_many_requests`（服务退出期间优先 503）；两者均可在 `GET /api/metrics` 观测。
 

@@ -26,6 +26,12 @@ chrono = { version = "0.4", features = ["serde"] }
 async-stream = "0.3"
 futures-util = "0.3"
 
+# 管理员登录：Argon2id 密码哈希、随机会话令牌（getrandom）、令牌哈希（sha2 + hex）。
+argon2 = "0.5"
+sha2 = "0.10"
+hex = "0.4"
+getrandom = "0.2"
+
 # AG-UI 协议（1.0）Rust SDK：提供标准事件类型（Event）、SSE 编码（SseFormatter）与 axum 0.8 集成（SseResponse）。
 # adk-rust 3.1.0 未提供 AG-UI 能力（无 ag-ui 特性/模块），故协议层使用独立的 ag-ui crate。
 ag-ui = { version = "1.0", features = ["axum"] }
@@ -43,3 +49,13 @@ strip = true
 [dev-dependencies]
 # 集成测试使用 tower 的 `ServiceExt::oneshot` 直接驱动 axum Router（无需监听端口）。
 tower = { version = "0.5", features = ["util"] }
+
+# 密码哈希（Argon2id）在 dev / test 下保持优化编译，避免调试构建登录校验过慢。
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.test.package.argon2]
+opt-level = 3
+[profile.test.package.blake2]
+opt-level = 3

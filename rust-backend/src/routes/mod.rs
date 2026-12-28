@@ -12,6 +12,7 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, patch, post, put};
 
+use crate::auth::{auth_login, auth_logout, auth_session};
 use crate::config::Config;
 use crate::state::AppState;
 
@@ -58,6 +59,13 @@ pub fn api_router(config: &Config) -> Router<AppState> {
         .route("/agents", get(list_agents))
         // 运行时配置：前端启动时读取（AGUI_ENDPOINT 留空表示使用本地 mock 数据源）
         .route("/config", get(runtime_config))
+        // 单管理员登录：登录（限流）/ 会话状态 / 退出
+        .route(
+            "/auth/login",
+            post(auth_login).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route("/auth/session", get(auth_session))
+        .route("/auth/logout", post(auth_logout))
         // 平台系统配置：可编辑的各 Agent 角色系统提示词
         .route("/settings/agent-prompts", get(list_agent_prompts))
         .route(
