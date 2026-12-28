@@ -77,7 +77,9 @@ pub async fn insert_message_next_seq(
     pool: &SqlitePool,
     message: &mut Message,
 ) -> Result<(), AppError> {
-    let mut tx = pool.begin().await?;
+    // BEGIN IMMEDIATE 在事务开始即取得写锁，配合 SQLite busy_timeout 串行化并发分配的 MAX(seq) + INSERT，
+    // 避免并发子 Agent 创建消息时两个连接读到相同 MAX(seq) 触发唯一索引冲突。
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let (max,): (Option<i64>,) =
         sqlx::query_as("SELECT MAX(seq) FROM messages WHERE session_id = ?")
             .bind(&message.session_id)

@@ -903,8 +903,14 @@ impl RunContext {
                             }
                         } else {
                             let mut cancel = self.cancel.clone();
-                            tokio::select! {
-                                res = agent_tools::execute(
+                            let exec = async {
+                                // 写文件工具串行执行 prepare + apply，避免并行子 Agent 同时写同一路径产生重复文件。
+                                let _write_guard = if agent_tools::is_write_tool(&name) {
+                                    Some(self.write_lock.lock().await)
+                                } else {
+                                    None
+                                };
+                                agent_tools::execute(
                                     &self.pool,
                                     &self.config,
                                     self.runtime,
@@ -913,7 +919,11 @@ impl RunContext {
                                     task_id,
                                     &name,
                                     &args,
-                                ) => res,
+                                )
+                                .await
+                            };
+                            tokio::select! {
+                                res = exec => res,
                                 _ = wait_cancel(&mut cancel) => {
                                     if has_card {
                                         tool["status"] = serde_json::json!("error");
@@ -1326,8 +1336,8 @@ mod tests {
             delay_ms: 0,
             session_id: "ses_t".to_string(),
             prompt: String::new(),
-            steps: Vec::new(),
-            tasks: Vec::new(),
+            steps: Mutex::new(Vec::new()),
+            tasks: Mutex::new(Vec::new()),
             backend: TextBackend::Mock,
             config: Config::from_lookup(|_| None),
             runtime: Runtime::Simulated,
@@ -1338,6 +1348,7 @@ mod tests {
             asks: AtomicUsize::new(0),
             ask_limit: crate::agent_tools::MAX_ASK_USER.into(),
             asked_outputs: Mutex::new(Vec::new()),
+            write_lock: tokio::sync::Mutex::new(()),
         }
     }
 

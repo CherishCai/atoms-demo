@@ -221,11 +221,42 @@ impl RunContext {
         }
     }
 
-    pub(super) async fn set_step(&mut self, idx: usize, status: &str) -> Result<(), AppError> {
-        let updated = repo::update_step_status(&self.pool, &self.steps[idx].id, status).await?;
-        self.steps[idx] = updated.clone();
+    pub(super) async fn set_step(&self, idx: usize, status: &str) -> Result<(), AppError> {
+        let step_id = {
+            let steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+            steps
+                .get(idx)
+                .map(|s| s.id.clone())
+                .ok_or_else(|| AppError::internal(format!("step index {idx} out of range")))?
+        };
+        let updated = repo::update_step_status(&self.pool, &step_id, status).await?;
+        {
+            let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+            steps[idx] = updated.clone();
+        }
         self.emit(EngineEvent::StepUpdate { step: updated }).await;
         Ok(())
+    }
+
+    /// 返回步骤列表快照（用于并行阶段前的顺序写入与事件广播）。
+    pub(super) fn steps_snapshot(&self) -> Vec<crate::models::ProcessStep> {
+        self.steps.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 追加一个任务并返回其索引。
+    pub(super) fn push_task(&self, task: crate::models::Task) -> usize {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.push(task);
+        tasks.len() - 1
+    }
+
+    /// 读取指定索引任务的 id（越界返回 None）。
+    pub(super) fn task_id_at(&self, idx: usize) -> Option<String> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(idx)
+            .map(|t| t.id.clone())
     }
 
     /// 写入并广播一条消息（不携带 assignment / parent_ref 的简化入口）。
@@ -356,12 +387,18 @@ impl RunContext {
     }
 
     pub(super) async fn update_task(
-        &mut self,
+        &self,
         idx: usize,
         status: &str,
         result: Option<String>,
     ) -> Result<(), AppError> {
-        let id = self.tasks[idx].id.clone();
+        let id = {
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks
+                .get(idx)
+                .map(|t| t.id.clone())
+                .ok_or_else(|| AppError::internal(format!("task index {idx} out of range")))?
+        };
         let updated = repo::update_task(
             &self.pool,
             &id,
@@ -374,7 +411,12 @@ impl RunContext {
             },
         )
         .await?;
-        self.tasks[idx] = updated.clone();
+        {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = tasks.get_mut(idx) {
+                *slot = updated.clone();
+            }
+        }
         self.emit(EngineEvent::TaskUpdate { task: updated }).await;
         Ok(())
     }

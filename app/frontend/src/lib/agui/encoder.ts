@@ -251,8 +251,9 @@ export class MockAgUiEncoder {
   private onTool(out: AgUiEvent[], messageId: string, tool: ToolCall): void {
     if (tool.status === 'running' && !this.openTools.has(tool.id)) {
       out.push({ type: 'CUSTOM', name: AGUI_CUSTOM.toolUpdate, value: { messageId, tool } });
-      // 工具调用前先关闭打开的文本消息（AG-UI 顺序规则）。
-      for (const id of [...this.openMessages]) this.closeText(out, id);
+      // 工具调用前先关闭所属消息的文本分段（AG-UI 顺序规则）；并行子 Agent 的其他消息保持开放，
+      // 避免交错流式输出被误关闭或重复开启。
+      this.closeText(out, messageId);
       out.push({
         type: 'TOOL_CALL_START',
         toolCallId: tool.id,

@@ -373,7 +373,9 @@ impl AgUiMapper {
                 CUSTOM_TOOL_UPDATE,
                 json!({ "messageId": message_id, "tool": tool }),
             ));
-            self.close_all_messages(out);
+            // 首轮子 Agent 并行时多条流式消息可交错：仅关闭该工具所属消息的文本分段，
+            // 不打断其他消息正在进行的流式输出（同一消息后续正文会按规则重新开启文本分段）。
+            self.close_message(out, message_id);
             let start = ToolCallStartEvent::new(tool_id.clone(), name)
                 .with_parent_message_id(message_id.to_string());
             out.push(start.into());

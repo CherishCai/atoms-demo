@@ -5,6 +5,21 @@ use std::path::PathBuf;
 /// 前端构建产物默认目录（在 `rust-backend/` 下启动时相对当前目录）。
 pub const DEFAULT_FRONTEND_DIST: &str = "../app/frontend/dist";
 
+/// 首轮子 Agent 并行执行默认并发数（`MAX_PARALLEL_SUBAGENTS`）。
+pub const DEFAULT_MAX_PARALLEL_SUBAGENTS: usize = 4;
+/// 首轮子 Agent 并行并发数上限；超过上限的配置会被夹紧到该值。
+pub const MAX_PARALLEL_SUBAGENTS: usize = 8;
+
+/// 解析 `MAX_PARALLEL_SUBAGENTS`：仅接受 1..=MAX_PARALLEL_SUBAGENTS，0 / 非数字 / 负数回退默认值。
+fn parse_max_parallel_subagents(raw: Option<String>) -> usize {
+    raw.as_deref()
+        .map(str::trim)
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v >= 1)
+        .map(|v| v.min(MAX_PARALLEL_SUBAGENTS))
+        .unwrap_or(DEFAULT_MAX_PARALLEL_SUBAGENTS)
+}
+
 /// 把 IPv4-mapped IPv6 地址（如 `::ffff:127.0.0.1`）归一化为 IPv4，便于与可信代理配置匹配。
 pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -154,6 +169,9 @@ pub struct Config {
     /// Agent 写文件前审批（ask 模式）等待用户决定的最长时间（毫秒，`WRITE_APPROVAL_TIMEOUT_MS`，默认 300000）。
     /// 超时后自动将审批标记为 expired、跳过本次写入并把失败结果回传模型继续。
     pub write_approval_timeout_ms: u64,
+    /// 首轮子 Agent 并行执行的最大并发数（`MAX_PARALLEL_SUBAGENTS`，默认 4，范围 1..=8；
+    /// `1` 表示保持串行，`0` / 非法值回退默认值，超过上限按 8 处理）。
+    pub max_parallel_subagents: usize,
 }
 
 impl Config {
@@ -285,6 +303,7 @@ impl Config {
             write_approval_timeout_ms: lookup("WRITE_APPROVAL_TIMEOUT_MS")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(300_000),
+            max_parallel_subagents: parse_max_parallel_subagents(lookup("MAX_PARALLEL_SUBAGENTS")),
         }
     }
 }
@@ -337,6 +356,7 @@ mod tests {
         assert!(cfg.trusted_proxies.is_empty());
         assert_eq!(cfg.max_active_runs, 0);
         assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
+        assert_eq!(cfg.max_parallel_subagents, DEFAULT_MAX_PARALLEL_SUBAGENTS);
     }
 
     #[test]
@@ -357,6 +377,7 @@ mod tests {
             ("TRUSTED_PROXIES", " , "),
             ("MAX_ACTIVE_RUNS", "  "),
             ("MAX_CONCURRENT_SANDBOX_TASKS", "  "),
+            ("MAX_PARALLEL_SUBAGENTS", "  "),
         ]);
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.cors_origin, "");
@@ -373,6 +394,7 @@ mod tests {
         assert!(cfg.trusted_proxies.is_empty());
         assert_eq!(cfg.max_active_runs, 0);
         assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
+        assert_eq!(cfg.max_parallel_subagents, DEFAULT_MAX_PARALLEL_SUBAGENTS);
     }
 
     #[test]
@@ -410,6 +432,7 @@ mod tests {
             ("TRUSTED_PROXIES", " 127.0.0.1, 10.0.0.0/8 "),
             ("MAX_ACTIVE_RUNS", " 4 "),
             ("MAX_CONCURRENT_SANDBOX_TASKS", "8"),
+            ("MAX_PARALLEL_SUBAGENTS", " 6 "),
         ]);
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 9090);
@@ -445,6 +468,7 @@ mod tests {
         assert!(cfg.trusted_proxies[1].matches("10.9.8.7".parse().unwrap()));
         assert_eq!(cfg.max_active_runs, 4);
         assert_eq!(cfg.max_concurrent_sandbox_tasks, 8);
+        assert_eq!(cfg.max_parallel_subagents, 6);
     }
 
     #[test]
@@ -644,5 +668,31 @@ mod tests {
         assert_eq!(cfg.rate_limit_per_minute, 0);
         assert_eq!(cfg.max_active_runs, 0);
         assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
+    }
+    #[test]
+    fn max_parallel_subagents_bounds_and_fallbacks() {
+        assert_eq!(
+            config_from(&[]).max_parallel_subagents,
+            DEFAULT_MAX_PARALLEL_SUBAGENTS
+        );
+        for raw in ["0", "-1", "lots", "1.5", ""] {
+            assert_eq!(
+                config_from(&[("MAX_PARALLEL_SUBAGENTS", raw)]).max_parallel_subagents,
+                DEFAULT_MAX_PARALLEL_SUBAGENTS,
+                "raw={raw} should fall back to default"
+            );
+        }
+        assert_eq!(
+            config_from(&[("MAX_PARALLEL_SUBAGENTS", "1")]).max_parallel_subagents,
+            1
+        );
+        assert_eq!(
+            config_from(&[("MAX_PARALLEL_SUBAGENTS", "3")]).max_parallel_subagents,
+            3
+        );
+        assert_eq!(
+            config_from(&[("MAX_PARALLEL_SUBAGENTS", "99")]).max_parallel_subagents,
+            MAX_PARALLEL_SUBAGENTS
+        );
     }
 }

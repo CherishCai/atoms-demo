@@ -643,3 +643,84 @@ describe('reducer file content hydration', () => {
     });
   });
 });
+
+
+describe('reducer parallel streaming events', () => {
+  it('merges interleaved streaming deltas per message without cross-talk or dropped tail', () => {
+    const state = baseState({
+      messages: [
+        message('msg_a', 'ses_1', 3, { status: 'streaming', agent_id: 'research' }),
+        message('msg_b', 'ses_1', 4, { status: 'streaming', agent_id: 'coder' }),
+      ],
+    });
+    const apply = (event: Parameters<typeof reducer>[1]) => reducer(state, event);
+    let next = apply({
+      type: 'engine_event',
+      event: { type: 'message_delta', message_id: 'msg_a', delta: '调研A1' },
+    });
+    next = reducer(next, {
+      type: 'engine_event',
+      event: { type: 'message_delta', message_id: 'msg_b', delta: '编码B1' },
+    });
+    next = reducer(next, {
+      type: 'engine_event',
+      event: { type: 'message_delta', message_id: 'msg_a', delta: 'A2' },
+    });
+    next = reducer(next, {
+      type: 'engine_event',
+      event: { type: 'message_delta', message_id: 'msg_b', delta: 'B2' },
+    });
+    next = reducer(next, {
+      type: 'engine_event',
+      event: { type: 'message_end', message_id: 'msg_b', kind: 'normal' },
+    });
+    next = reducer(next, {
+      type: 'engine_event',
+      event: { type: 'message_end', message_id: 'msg_a', kind: 'normal' },
+    });
+    expect(next.messages.map((m) => [m.id, m.content, m.status, m.seq])).toEqual([
+      ['msg_a', '调研A1A2', 'done', 3],
+      ['msg_b', '编码B1B2', 'done', 4],
+    ]);
+
+    // 带工具分段的交错流式消息：各消息的工具与文本分段互不污染。
+    const withTools = baseState({
+      messages: [
+        message('msg_a', 'ses_1', 3, { status: 'streaming', content: '已有' }),
+        message('msg_b', 'ses_1', 4, { status: 'streaming' }),
+      ],
+    });
+    let toolState = reducer(withTools, {
+      type: 'engine_event',
+      event: {
+        type: 'tool_update',
+        message_id: 'msg_b',
+        tool: {
+          id: 'tool_b',
+          name: 'read_file',
+          action: '读取文件',
+          target: 'b.py',
+          input: '{}',
+          status: 'running',
+          started_at: ts,
+        },
+      },
+    });
+    toolState = reducer(toolState, {
+      type: 'engine_event',
+      event: { type: 'message_delta', message_id: 'msg_a', delta: '补充' },
+    });
+    toolState = reducer(toolState, {
+      type: 'engine_event',
+      event: { type: 'message_delta', message_id: 'msg_b', delta: 'B正文' },
+    });
+    const a = toolState.messages.find((m) => m.id === 'msg_a')!;
+    const b = toolState.messages.find((m) => m.id === 'msg_b')!;
+    expect(a.content).toBe('已有补充');
+    expect(a.tools ?? []).toEqual([]);
+    expect(b.content).toBe('B正文');
+    expect(b.tools?.map((t) => t.id)).toEqual(['tool_b']);
+    expect(b.segments?.map((seg) => seg.type)).toEqual(['tool', 'message']);
+  });
+
+});

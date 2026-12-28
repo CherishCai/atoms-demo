@@ -15,7 +15,7 @@ pub async fn list_files(
 ) -> Result<Vec<FileArtifact>, AppError> {
     let rows = sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
-         FROM file_artifacts WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at ASC",
+         FROM file_artifacts WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, rowid ASC",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -32,7 +32,7 @@ pub async fn list_files_meta(
 ) -> Result<Vec<FileArtifact>, AppError> {
     let rows = sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, '' AS content, status, created_at \
-         FROM file_artifacts WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at ASC",
+         FROM file_artifacts WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, rowid ASC",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -151,7 +151,7 @@ pub async fn create_file(
         status: "done".to_string(),
         created_at: now_iso(),
     };
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     insert_file_on(&mut tx, &file).await?;
     append_file_version_on(
         &mut tx,
@@ -240,7 +240,7 @@ pub async fn append_file_version(
     source: &str,
     summary: &str,
 ) -> Result<FileVersionMeta, AppError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let (session_id,): (String,) =
         sqlx::query_as("SELECT session_id FROM file_artifacts WHERE id = ?")
             .bind(file_id)
@@ -272,7 +272,9 @@ pub async fn update_file_content_versioned(
     source: &str,
     summary: &str,
 ) -> Result<Option<FileVersionMeta>, AppError> {
-    let mut tx = pool.begin().await?;
+    // BEGIN IMMEDIATE：先读后写的版本更新在并发子 Agent 同时落盘不同文件时排队获取写锁，
+    // 避免 SQLITE_BUSY_SNAPSHOT 或版本号竞态。
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let session_id = if status == "done" {
         let (session_id,): (String,) =
             sqlx::query_as("SELECT session_id FROM file_artifacts WHERE id = ?")
@@ -363,7 +365,7 @@ pub async fn update_file_content_by_user(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("手动编辑保存");
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let file = sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
          FROM file_artifacts WHERE id = ? AND deleted_at IS NULL",
@@ -426,7 +428,7 @@ pub async fn rollback_file_version(
     if version <= 0 {
         return Err(AppError::BadRequest("version must be positive".into()));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let file = sqlx::query_as::<_, FileArtifact>(
         "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
          FROM file_artifacts WHERE id = ? AND deleted_at IS NULL",

@@ -19,6 +19,7 @@
 - **消息操作**：消息复制、重新发送。
 - **消息队列**：协作进行中继续输入，输入框 placeholder 提示「按 Return 将消息加入队列 · 本轮协作结束后自动发送」，队列显示「队列 (N)」，本轮结束后自动发送。
 - **指派卡片**：主控 → 调研 / 写作 / 编码 / 评审，状态为「待接手 / 已接手 / 已完成 / 已取消」（`pending | accepted | done | cancelled`；追问分派被取消时标记为 `cancelled`，对应任务回落 `pending` 且 `result = "已取消"`）。
+- **首轮子 Agent 并行与事件合并**：首轮执行阶段（调研 / 写作 / 编码等）按计划顺序先创建任务消息（seq 稳定、最终顺序确定），再按 `MAX_PARALLEL_SUBAGENTS`（默认 `4`，范围 `1..=8`，`1` 串行，`0` / 非法值回退默认，超过上限按 8）有界并行执行真实模型工具循环或演示工具 / 文本流；互不依赖且交付路径互不重叠的任务才进入同一并行组，无交付文件或与更早任务共享交付路径的任务保留顺序执行。并行事件（`message_delta` / `tool_update` / `task_update` / `file_delta` 等）可交错，但每条消息的 `message_start → message_delta → message_end` 生命周期按 `message_id` 自洽，前端按 `message_id` 归并、不串消息不丢尾；消息 seq 分配使用 `BEGIN IMMEDIATE` 事务串行化，写文件工具与会话文件版本事务串行防竞态；缺失交付文件按计划顺序预创建（文件列表顺序稳定）后并行流式写入，同一路径由首个任务负责。评审 / 修复复检 / 汇总阶段仍按原有顺序执行；取消（`/interrupt` / watch 取消）时并行任务尽快停止并放弃完成态，不把任务 / 指派卡片标为 `done`、不写入过期结果。
 - **终端**：清空仅作用于当前会话的终端记录；无法归属到已登记运行的 `run_output` 增量会被忽略，避免串到其他会话。
 - **错误边界**：应用根部包裹路由级 ErrorBoundary，渲染异常显示可重置 / 重新加载的提示页而非白屏；页脚按实际数据源标注「后端生成」或「演示脚本生成（演示结果）」。
 - **404 与滚动监听**：未知前端路由在应用壳内渲染「页面不存在」404 页并提供返回首页入口；空会话首条消息出现后重新绑定时间线滚动监听，用户上滚可停止自动吸底。
@@ -164,6 +165,7 @@
 | `LLM_MODEL` | 模型名（如 `gpt-4o-mini`、`deepseek-chat`）；会话首条消息 > 10 个词时也用它总结标题（20 秒超时、单次尝试，失败回退本地规则） |
 | `LLM_PROVIDER_NAME` | 可选，日志与错误信息中的供应商标识 |
 | `WRITE_APPROVAL_TIMEOUT_MS` | 可选，ask 模式写文件审批等待超时毫秒数（默认 `300000`，超时置 expired 并跳过写入） |
+| `MAX_PARALLEL_SUBAGENTS` | 可选，首轮子 Agent 并行最大并发数（默认 `4`，范围 `1..=8`；`1` 为串行，`0` / 非法值回退默认，超过 8 按 8 处理）；演示与真实模型模式均生效 |
 
 ### 任务计划与产物
 
@@ -258,7 +260,7 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.95.0 / 1.100.1） | 通过 |
-| 后端 `cargo test` | **380 项全部通过**：220 单元 + 集成 160 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 13 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 + `workspace_checkpoints` 4 + `write_approval` 6 = 160 项） |
+| 后端 `cargo test` | **387 项全部通过**：223 单元 + 集成 164 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 13 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `parallel_subagents` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 + `workspace_checkpoints` 4 + `write_approval` 6 = 164 项） |
 | HTTP 加固与统一错误信封 | 集成测试通过：静态页面 / 资源 / SPA 回退带安全头与前端 CSP（`img-src` / `connect-src` / `frame-src` 放开 http(s)，不放行 ws/wss）；`/api` 带 `Cache-Control: no-store` 且无静态 CSP；未知 API 404、405（保留 `Allow`）、畸形 JSON 400、缺少字段 422、415、413 与已有 JSON 错误均保持统一 `{"error":{"code","message"}}` 信封；与 CORS 响应头共存 |
 | 文件列表元数据模式 | 集成测试通过：`?meta=1` / `?meta=true`（大小写不敏感）返回空 `content` 并保留元数据；未知 / 缺失 `meta` 回退完整模式；缺失会话 404；`GET /api/files/{id}` 仍返回完整正文 |
 | 并发上限与运行指标 | 集成测试通过：`GET /api/metrics` 字段与活跃计数、受 `API_TOKEN` 保护；`MAX_ACTIVE_RUNS=1` 时第二个会话 429 `too_many_requests`（AG-UI 与旧版 SSE 均映射），同会话 409 优先；`MAX_CONCURRENT_SANDBOX_TASKS=1` 时终端 / 运行 / 预览均 429 且预览不残留 `building` 占位；`run_command` 共享上限；后台任务闸门关闭 / 等待 / 计数与释放测试通过 |
@@ -269,7 +271,7 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 后端直接托管前端 | 历史实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`） | 本轮本地环境无可用 podman / docker（且未设置启用环境变量），`sandbox_api` 的 `run_python_artifact_in_real_container_when_enabled` 按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 6.2.0 + `rust:1-bookworm` 复跑通过：`.py` 在只读根文件系统沙箱内运行成功，历史验证覆盖 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 历史验证通过（本轮本机无 node / pnpm 未复跑） |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **49 个文件 647 项全部通过**（含 CodeMirror 编辑器 / Diff / 草稿保存与只读禁用、工作区快照列表 / 创建 / 恢复确认 / 草稿保护 / 删除与等长内容恢复刷新、写文件审批策略切换、审批卡片 Diff 与批准 / 拒绝、SessionPage 刷新恢复未决审批、事件解码与终态不回退，以及既有草稿保护 / 冲突 / 离开确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与恢复、404 路由、编辑器离开守卫、Markdown 安全、访问令牌设置与注入、Agent 系统提示词配置测试） |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **49 个文件 649 项全部通过**（含并行子 Agent 交错事件归并与双流式消息不串消息测试、CodeMirror 编辑器 / Diff / 草稿保存与只读禁用、工作区快照列表 / 创建 / 恢复确认 / 草稿保护 / 删除与等长内容恢复刷新、写文件审批策略切换、审批卡片 Diff 与批准 / 拒绝、SessionPage 刷新恢复未决审批、事件解码与终态不回退，以及既有草稿保护 / 冲突 / 离开确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与恢复、404 路由、编辑器离开守卫、Markdown 安全、访问令牌设置与注入、Agent 系统提示词配置测试） |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎，本轮使用本地 Chromium 复跑；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮复跑 **3 passed + 1 skipped**（mock LLM + Podman 6.2.0 + `node:24-slim`）：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
@@ -290,7 +292,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 ## 13. 已知限制
 
-- **真实模型模式的产物形态**：首轮每个任务可规划 1–5 个交付文件（首个为主交付文件，兼容旧单文件格式），由模型通过会话工具写入（模型未写出时回退单文件生成与占位内容）；修复复检轮与复检通过工具写回 / 验证已有产物；各阶段模型调用串行执行，整轮耗时取决于模型速度（实测约 2–3 分钟）并消耗 API 额度。
+- **真实模型模式的产物形态**：首轮每个任务可规划 1–5 个交付文件（首个为主交付文件，兼容旧单文件格式），由模型通过会话工具写入（模型未写出时回退单文件生成与占位内容）；修复复检轮与复检通过工具写回 / 验证已有产物；首轮互不依赖的子 Agent 阶段按 `MAX_PARALLEL_SUBAGENTS` 有界并行执行（评审 / 修复复检 / 汇总等其余阶段仍顺序执行），整轮耗时仍取决于模型速度与额度，并发上限建议结合供应商限流调整。
 - **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；模型输出长度与质量受模型与提示词约束，失败时按级别回退演示计划 / 占位内容 / 演示文案并发送 `warning`。
 - **自动化前端 e2e 覆盖范围**：默认套件（6 条）仍走本地 mock；真实后端 Node / React 预览链路已有 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，含真实模型 2048 提示词用例），其余真实模型链路（如 Python / Rust 产物运行）仍通过后端集成测试与接口级实测验证。
 - **工具调用范围与限制**：会话工具在修复复检轮与多轮追问（含追问分派子 Agent）启用；规划前澄清与评审后决策仅声明 `AskUserQuestion`；`dispatch_agent` 每次追问最多 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；仅模拟运行时下自动回退模拟执行，真实运行时容器准备 / 启动或执行失败返回 `ok=false` 与失败原因。
@@ -300,7 +302,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - **本地持久化与存储配额**：工作区数据默认使用 IndexedDB（`atoms-workspace` / `snapshots`），IndexedDB 不可用或非配额写入失败时回退 `localStorage`（`atoms.multiagent.v1`），IndexedDB 保存成功后清理旧 `localStorage` 快照；连接覆盖、访问令牌、终端历史仍保存在 `localStorage`（`atoms.connection.v1`、`atoms.authToken.v1` 等）。配额不足时按现有降级策略裁剪文件版本 / 终端行 / 运行记录并告警；长列表 / 大文件已窗口化渲染，但超大文件正文仍受单文件 50 万字符与浏览器存储配额约束。
 - **真实容器与真实 LLM 依赖外部环境**：真实容器集成测试需要本机 podman / docker 与镜像（未设置 `ATOMS_REAL_CONTAINER_TESTS=1`、运行时不可用或镜像缺失时按预期跳过）；真实模型与真实后端 Node / 预览 e2e 需要外部 OpenAI 兼容服务或容器运行时，当前本地环境缺失时相关分支跳过 / 回退，不代表功能在无外部环境时可端到端工作。
 - **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；预览响应带 CSP `sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'`（并追加 `CORS_ORIGIN` 中显式配置的前端来源），iframe 不再授予 `allow-same-origin`；模型生成的页面运行在 opaque origin 下，无法读取主应用存储 / 调用同源 API，localStorage 由注入脚本在内存中模拟（刷新后不保留）。仍建议仅在可信环境运行模型生成代码。
-- **访问控制为可选的单令牌模式**：设置 `API_TOKEN` 后所有 `/api/*` 需携带 `Authorization: Bearer <token>`（`GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检与预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...` 除外；`GET /api/metrics` 受令牌保护），未设置时默认无鉴权；`RATE_LIMIT_PER_MINUTE` 提供内存级按 IP 限流（默认关闭，多实例不共享），`MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 提供进程内并发上限（默认 0 不限，多实例不共享；超限 429，退出期间 503）。无多用户体系与项目级权限；预览静态资源按高熵会话 id 作为能力凭证公开读取（旧版本地缓存中 8 位随机 id 的会话或调用方自定义的短 id 熵较低，建议通过反代保护预览或重新创建会话；静态站点构建会复制会话文件，对内容保密有要求时请用反代保护或关闭预览）。
+- **访问控制为可选的单令牌模式**：设置 `API_TOKEN` 后所有 `/api/*` 需携带 `Authorization: Bearer <token>`（`GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检与预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...` 除外；`GET /api/metrics` 受令牌保护），未设置时默认无鉴权；`RATE_LIMIT_PER_MINUTE` 提供内存级按 IP 限流（默认关闭，多实例不共享），`MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 提供进程内并发上限（默认 0 不限，多实例不共享；超限 429，退出期间 503），`MAX_PARALLEL_SUBAGENTS` 控制单轮首轮子 Agent 并行度（默认 4，`1` 串行）。无多用户体系与项目级权限；预览静态资源按高熵会话 id 作为能力凭证公开读取（旧版本地缓存中 8 位随机 id 的会话或调用方自定义的短 id 熵较低，建议通过反代保护预览或重新创建会话；静态站点构建会复制会话文件，对内容保密有要求时请用反代保护或关闭预览）。
 - **演示阶段不做兼容性**：`edition = "2024"`、依赖均为最新稳定版，不承诺旧版本工具链兼容。
 
 ## 14. 后续可扩展方向

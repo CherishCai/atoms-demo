@@ -784,4 +784,60 @@ describe('MockAgUiEncoder', () => {
       { type: 'message_end', message_id: 'm1', kind: 'normal' },
     ]);
   });
+  it('keeps other streaming messages open when a parallel message starts a tool call', () => {
+    const enc = new MockAgUiEncoder('ses_1', 'run_1');
+    enc.push({ type: 'session_status', session_id: 'ses_1', status: 'running' });
+    enc.push({ type: 'message_start', message: message({ id: 'm1', status: 'streaming' }) });
+    enc.push({ type: 'message_delta', message_id: 'm1', delta: '调研先输出' });
+    enc.push({ type: 'message_start', message: message({ id: 'm2', status: 'streaming' }) });
+    enc.push({ type: 'message_delta', message_id: 'm2', delta: '编码读取文件' });
+
+    const toolEvents = enc.push({ type: 'tool_update', message_id: 'm2', tool: tool() });
+    // 仅关闭 m2 的文本分段，m1 仍保持打开且不重复 START。
+    expect(toolEvents.map((e) => e.type)).toEqual([
+      'CUSTOM',
+      'TEXT_MESSAGE_END',
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+    ]);
+    expect(toolEvents[1]).toEqual({ type: 'TEXT_MESSAGE_END', messageId: 'm2' });
+
+    const m1After = enc.push({ type: 'message_delta', message_id: 'm1', delta: '继续调研' });
+    expect(m1After).toEqual([
+      { type: 'TEXT_MESSAGE_CONTENT', messageId: 'm1', delta: '继续调研' },
+    ]);
+    const m2After = enc.push({ type: 'message_delta', message_id: 'm2', delta: '继续编码' });
+    expect(m2After).toEqual([
+      { type: 'TEXT_MESSAGE_START', messageId: 'm2', role: 'assistant', name: undefined },
+      { type: 'TEXT_MESSAGE_CONTENT', messageId: 'm2', delta: '继续编码' },
+    ]);
+
+    // 解码器按 messageId 分别归并，两个流式消息不串消息、不丢尾。
+    const dec = new AgUiDecoder({ sessionId: 'ses_1', nextSeq: 0, skipUserEcho: true });
+    const allEvents: AgUiEvent[] = [
+      { type: 'CUSTOM', name: AGUI_CUSTOM.message, value: { message: message({ id: 'm1', status: 'streaming' }) } },
+      { type: 'CUSTOM', name: AGUI_CUSTOM.message, value: { message: message({ id: 'm2', status: 'streaming' }) } },
+      { type: 'TEXT_MESSAGE_START', messageId: 'm1', role: 'assistant' },
+      { type: 'TEXT_MESSAGE_START', messageId: 'm2', role: 'assistant' },
+      { type: 'TEXT_MESSAGE_CONTENT', messageId: 'm1', delta: 'A1' },
+      { type: 'TEXT_MESSAGE_CONTENT', messageId: 'm2', delta: 'B1' },
+      { type: 'TEXT_MESSAGE_CONTENT', messageId: 'm1', delta: 'A2' },
+      { type: 'TEXT_MESSAGE_CONTENT', messageId: 'm2', delta: 'B2' },
+      { type: 'CUSTOM', name: AGUI_CUSTOM.messageEnd, value: { messageId: 'm2', kind: 'normal' } },
+      { type: 'CUSTOM', name: AGUI_CUSTOM.messageEnd, value: { messageId: 'm1', kind: 'normal' } },
+    ];
+    const out = allEvents.flatMap((event) => dec.push(event));
+    const deltasFor = (id: string) =>
+      out
+        .filter((e) => e.type === 'message_delta' && (e as { message_id: string }).message_id === id)
+        .map((e) => (e as { delta: string }).delta)
+        .join('');
+    expect(deltasFor('m1')).toBe('A1A2');
+    expect(deltasFor('m2')).toBe('B1B2');
+    expect(out.filter((e) => e.type === 'message_end')).toEqual([
+      { type: 'message_end', message_id: 'm2', kind: 'normal' },
+      { type: 'message_end', message_id: 'm1', kind: 'normal' },
+    ]);
+  });
+
 });

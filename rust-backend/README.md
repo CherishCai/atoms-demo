@@ -57,7 +57,7 @@ rust-backend/
 ├── docs/API.md                    # 接口清单与 curl 示例
 └── src/
     ├── main.rs                    # 入口：配置、CORS、路由、优雅退出（取消活跃运行、关闭沙箱任务闸门、回收残留运行记录、30 秒看门狗）、模式切换、沙箱运行时检测
-    ├── config.rs                  # 环境变量配置（含 MAX_ACTIVE_RUNS / MAX_CONCURRENT_SANDBOX_TASKS 并发上限）
+    ├── config.rs                  # 环境变量配置（含 MAX_ACTIVE_RUNS / MAX_CONCURRENT_SANDBOX_TASKS / MAX_PARALLEL_SUBAGENTS 并发配置）
     ├── state.rs                   # AppState（连接池 + 配置 + 可选 LLM 客户端 + 沙箱运行时 + 启动时间）
     ├── db.rs                      # 连接池与迁移
     ├── models.rs                  # 实体、请求体、SSE 事件（EngineEvent）
@@ -123,6 +123,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - `tests/http_hardening.rs`：验证静态响应安全头与前端 CSP、`/api` `Cache-Control: no-store` 且无静态 CSP、未知 API 404、405（保留 `Allow`）、畸形 JSON 400、缺少字段 422、415、413 与既有 JSON 错误均保持统一 `{"error":{"code","message"}}` 信封，并与 CORS 共存。
 - `tests/lazy_files.rs`：验证 `GET /api/sessions/{id}/files?meta=1` / `meta=true`（大小写不敏感）仅返回元数据且 `content` 为空、未知 / 缺失 `meta` 回退完整模式、缺失会话 404，以及 `GET /api/files/{id}` 仍返回完整正文。
 - `tests/ops_platform.rs`：验证 `GET /api/metrics` 字段与实时计数、受 `API_TOKEN` 保护、`MAX_ACTIVE_RUNS=1` 时不同会话 429 / 同会话 409 优先、`MAX_CONCURRENT_SANDBOX_TASKS=1` 时终端 / 运行 / 预览 429 且预览不残留 `building` 占位。
+- `tests/parallel_subagents.rs`：验证首轮子 Agent 有界并行（确定性在途计数）、`MAX_PARALLEL_SUBAGENTS` 上限与串行回退、并行流式事件生命周期与稳定排序、取消不写完成态，以及多连接并发事务下消息 seq 唯一。
 - `tests/runtime_recovery.rs`：验证 `fail_stale_running_runs` 只回收 `running` 记录为 `failed`，保留已有 `exit_code` / `finished_at`，缺失时补 130 / 当前时间，并保持幂等。
 
 ## 配置项（.env）
@@ -138,6 +139,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `TRUSTED_PROXIES` | 空 | 逗号分隔的可信反向代理 IP 或 IPv4 CIDR（如 `127.0.0.1,10.0.0.0/8`）；默认不信任任何代理，仅直接 peer 命中列表时才从右向左解析 `X-Forwarded-For` 作为客户端限流键 |
 | `MAX_ACTIVE_RUNS` | `0` | 全局同时活跃的协作会话数上限；`0` 不限制，非法值按 `0`；超限时新会话启动返回 429 `too_many_requests`「当前活跃协作会话数已达上限，请稍后重试」（同一会话已有运行仍返回 409，服务优雅退出期间优先返回 503 `unavailable`）；可通过 `GET /api/metrics` 观测 |
 | `MAX_CONCURRENT_SANDBOX_TASKS` | `0` | 全局同时运行中的沙箱后台任务数上限（运行 / 终端 / 预览构建与 Agent `run_command` 共享同一计数）；`0` 不限制，非法值按 `0`；超限返回 429 `too_many_requests`「沙箱后台任务数已达上限，请稍后重试」（预览拒绝不残留 `building` 占位，`run_command` 返回 `ok=false`；服务优雅退出期间优先返回 503 / 工具返回 `ok=false`）；可通过 `GET /api/metrics` 观测 |
+| `MAX_PARALLEL_SUBAGENTS` | `4` | 首轮子 Agent 并行最大并发数（`1..=8`）；`1` 串行，`0` / 非法值回退 `4`，超过 `8` 按 `8` 处理；无交付或与更早任务共享交付路径的任务保留顺序执行；评审 / 修复复检 / 汇总仍顺序执行 |
 | `DEMO_DELAY_MS` | `30` | 流式分块基准间隔（毫秒），演示与真实模型共用；`0` 为瞬时 |
 | `LLM_ENABLED` | `false` | `false`：内置演示编排；`true`：调用真实模型（OpenAI 兼容接口） |
 | `LLM_API_KEY` | 空 | 真实模型 API Key（`LLM_ENABLED=true` 时必填） |
@@ -166,6 +168,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 ## 运行指标、并发保护与 HTTP 加固
 
 - **运行指标**：`GET /api/metrics`（受 `API_TOKEN` 鉴权保护，不在公开端点白名单）返回 `service`、`version`、`uptime_seconds`、`active_runs`、`max_active_runs`、`active_sandbox_tasks`、`max_concurrent_sandbox_tasks`、`llm_mode`（`llm` / `mock`）与 `sandbox_runtime`。
+- **首轮子 Agent 并行执行**：首轮执行阶段互不依赖且交付路径不冲突的任务按 `MAX_PARALLEL_SUBAGENTS`（默认 4，范围 1..=8，1 为串行）有界并行执行（演示与真实模型模式均生效）；消息按计划顺序预创建保证 seq 与最终排序稳定，文件按计划顺序预创建后并行流式写入，并行写文件工具经会话内写锁串行且 SQLite 消息 seq / 文件版本事务使用 `BEGIN IMMEDIATE` 避免唯一冲突；事件可交错但按 `message_id` 自洽，取消时并行任务立即停止且不标记 `done`；评审 / 修复复检 / 汇总仍按阶段顺序执行。
 - **并发上限与退出拒绝**：`MAX_ACTIVE_RUNS`（默认 0 不限）在启动 active run 的临界区内原子判定，超限时 AG-UI 与旧版 SSE 启动返回 429 `too_many_requests`，同会话已有运行仍返回 409 `conflict`；`MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限）对运行 / 终端 / 预览构建与 Agent `run_command` 共享在途计数，超限返回 429（`run_command` 返回 `ok=false`）。服务进入优雅退出后关闭后台任务闸门，退出等待期间新协作运行 / 运行 / 终端 / 预览构建请求优先返回 503 `unavailable`；退出时取消活跃协作、等待在途后台任务收尾（超时后把残留 `running` 运行记录标记 `failed`），30 秒硬超时看门狗强制退出。启动时也会把残留 `running` 运行记录标记 `failed`（保留已有 `exit_code` / `finished_at`，缺失时补 130 / 当前时间）。
 - **HTTP 响应加固**：所有响应附 `X-Content-Type-Options: nosniff` 与 `Referrer-Policy: strict-origin-when-cross-origin`；非 `/api` 响应在尚未设置 CSP 时附加前端 CSP：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self' http: https:; frame-src 'self' http: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'`（`img` 允许 Markdown 外链图片、`connect` 允许连接任意配置后端、`frame` 允许跨源预览 iframe，不放行 `ws` / `wss`；预览路由自带 CSP `sandbox` 保持不变）；`/api` 响应附 `Cache-Control: no-store` 且不附加静态 CSP；`/api` 下非 JSON 的 400 / 404 / 405 / 413 / 415 / 422 响应统一改写为 `{"error":{"code","message"}}`（保留状态码与 `Allow` / CORS 等响应头，错误体读取上限 64 KiB），401 / 429 / 503 由错误层直接返回同一信封。
 
@@ -368,7 +371,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 ## 说明与边界
 
-- 可选单令牌访问控制（`API_TOKEN` + `RATE_LIMIT_PER_MINUTE` + `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS`，默认关闭 / 不限）：所有项目/会话仍属于单一工作空间，无多用户体系与项目级权限，并发计数与限流均为单进程内存态、多实例不共享；`GET /api/metrics` 受令牌保护；公网部署请开启令牌或前置反向代理鉴权，并注意预览 iframe 静态资源按高熵会话 id 公开读取的例外。
+- 可选单令牌访问控制（`API_TOKEN` + `RATE_LIMIT_PER_MINUTE` + `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` / `MAX_PARALLEL_SUBAGENTS`，默认关闭 / 不限 / 并行 4）：所有项目/会话仍属于单一工作空间，无多用户体系与项目级权限，并发计数与限流均为单进程内存态、多实例不共享；`GET /api/metrics` 受令牌保护；公网部署请开启令牌或前置反向代理鉴权，并注意预览 iframe 静态资源按高熵会话 id 公开读取的例外。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
 - 已在 Rust 1.100.1 环境通过 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **370 项（220 单元 + 150 集成；CI 固定 Rust 1.95.0）**；真实容器分支 `run_python_artifact_in_real_container_when_enabled` 本轮因本机无可用 podman / docker（且未设置 `ATOMS_REAL_CONTAINER_TESTS=1`）按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）实机联调通过，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）历史实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载、沙箱网络开关、文件元数据模式、HTTP 加固、并发上限与指标、启动 / 退出回收逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 历史以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖；平台系统配置中的 Agent 系统提示词接口、边界校验、文件库重启持久化与覆盖生效由 `tests/agent_prompts_api.rs` 与 `tests/llm_artifacts.rs::custom_agent_prompts_override_defaults_in_llm_requests` 覆盖。

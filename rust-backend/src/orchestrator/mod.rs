@@ -176,8 +176,9 @@ struct RunContext {
     delay_ms: u64,
     session_id: String,
     prompt: String,
-    steps: Vec<ProcessStep>,
-    tasks: Vec<Task>,
+    /// 过程步骤与任务列表改为内部可变，支持首轮子 Agent 并行更新（只短暂持锁，不跨 await）。
+    steps: Mutex<Vec<ProcessStep>>,
+    tasks: Mutex<Vec<Task>>,
     backend: TextBackend,
     config: Config,
     runtime: Runtime,
@@ -194,6 +195,8 @@ struct RunContext {
     ask_limit: AtomicUsize,
     /// 澄清阶段主控通过 `AskUserQuestion` 收集到的格式化答案（用于生成确认方向）。
     asked_outputs: Mutex<Vec<String>>,
+    /// 会话内写文件工具串行锁：避免并行子 Agent 同时准备 / 写入同一路径产生重复文件或版本竞态。
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 /// 提问卡片的最终结果（用于编排上下文与展示）。

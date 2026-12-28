@@ -158,6 +158,8 @@ impl RunContext {
                 self.emit(EngineEvent::WriteApprovalUpdate { approval })
                     .await;
                 if outcome.approved && record.status == "approved" {
+                    // 与自动应用路径共用写锁：审批通过后应用写操作时串行校验并落库，避免并发覆盖。
+                    let _write_guard = self.write_lock.lock().await;
                     let result = agent_tools::apply_prepared_write(
                         &self.pool,
                         &self.session_id,

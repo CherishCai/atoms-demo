@@ -468,6 +468,47 @@ fn non_streaming_message_delta_is_still_dropped() {
 }
 
 #[test]
+fn parallel_messages_stay_open_when_another_message_starts_tool() {
+    let mut mapper = opened_mapper();
+    mapper.map(&EngineEvent::MessageStart {
+        message: msg("msg_a", "agent", Some("research"), None, "", "streaming"),
+    });
+    mapper.map(&EngineEvent::MessageStart {
+        message: msg("msg_b", "agent", Some("coder"), None, "", "streaming"),
+    });
+    let a = mapper.map(&EngineEvent::MessageDelta {
+        message_id: "msg_a".into(),
+        delta: "调研输出".into(),
+    });
+    let b = mapper.map(&EngineEvent::MessageDelta {
+        message_id: "msg_b".into(),
+        delta: "编码输出".into(),
+    });
+    assert!(same_types(&a, &[text_start(), text_content()]));
+    assert!(same_types(&b, &[text_start(), text_content()]));
+
+    // 编码消息启动工具只关闭自己的文本分段，调研消息保持打开。
+    let tool = mapper.map(&EngineEvent::ToolUpdate {
+        message_id: "msg_b".into(),
+        tool: json!({ "id": "tool_b", "name": "write_file", "status": "running", "input": "{}" }),
+    });
+    assert!(same_types(
+        &tool,
+        &[custom(), text_end(), tool_start(), tool_args()]
+    ));
+    let a_more = mapper.map(&EngineEvent::MessageDelta {
+        message_id: "msg_a".into(),
+        delta: "继续调研".into(),
+    });
+    assert!(same_types(&a_more, &[text_content()]));
+    let a_end = mapper.map(&EngineEvent::MessageEnd {
+        message_id: "msg_a".into(),
+        kind: Some("normal".into()),
+    });
+    assert!(same_types(&a_end, &[text_end(), custom()]));
+}
+
+#[test]
 fn tool_running_without_open_text_skips_text_end() {
     let mut mapper = opened_mapper();
     let out = mapper.map(&EngineEvent::ToolUpdate {

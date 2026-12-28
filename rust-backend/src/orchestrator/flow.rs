@@ -1,9 +1,15 @@
 //! 编排流程：产出文件流式写出、指派卡片、追问历史与核心执行流程。
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use futures_util::StreamExt;
 
 use adk_rust::prelude::Llm;
 use sqlx::SqlitePool;
@@ -35,6 +41,18 @@ impl RunContext {
         agent: &str,
         d: &mock::Deliverable,
     ) -> Result<(), AppError> {
+        let file = self.create_streaming_file(task_id, agent, d).await?;
+        self.stream_prepared_file(file, &d.content).await
+    }
+
+    /// 创建 `streaming` 状态的文件产物并广播 `file_created` / `editor_open`；
+    /// 拆分出来供并行首轮按计划顺序预创建文件（保证最终文件列表顺序稳定）。
+    pub(super) async fn create_streaming_file(
+        &self,
+        task_id: &str,
+        agent: &str,
+        d: &mock::Deliverable,
+    ) -> Result<FileArtifact, AppError> {
         let language = repo::language_from_name(&d.path);
         let file = FileArtifact {
             id: new_id("fil"),
@@ -58,11 +76,21 @@ impl RunContext {
             file_id: file.id.clone(),
         })
         .await;
+        Ok(file)
+    }
+
+    /// 把内容分块流式写入已创建的 streaming 文件，完成后落 done 版本并广播 `file_update`；
+    /// 取消时只保留已累积的 streaming 内容，不写 done 版本 / 事件（留给恢复流程收尾）。
+    pub(super) async fn stream_prepared_file(
+        &self,
+        file: FileArtifact,
+        content: &str,
+    ) -> Result<(), AppError> {
         let mut acc = String::new();
         let mut tracker = ProgressTracker::default();
         // 模型生成的文件通常远长于演示文案：按长度放大分块，避免逐字推送拖慢整轮协作。
-        let chunk_base = (d.content.chars().count() / 160).clamp(4, 48);
-        for (i, chunk) in split_chunks(&d.content, chunk_base).into_iter().enumerate() {
+        let chunk_base = (content.chars().count() / 160).clamp(4, 48);
+        for (i, chunk) in split_chunks(content, chunk_base).into_iter().enumerate() {
             if self.is_cancelled() {
                 break;
             }
@@ -453,7 +481,7 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
 /// 后续追问轮：保存用户消息后由主控结合上下文回复；演示模式下命中关键词时按需分派子 Agent，
 /// 其余情况保持主控直接回复（不重跑提问 / 拆解流程）。
 async fn finish_follow_up_run(
-    ctx: &mut RunContext,
+    ctx: &RunContext,
     run_id: &str,
     user_msg_id: &str,
 ) -> Result<(), AppError> {
@@ -540,6 +568,407 @@ async fn finish_follow_up_run(
     Ok(())
 }
 
+/// 首轮子 Agent 阶段准备信息（消息已在并行启动前按计划顺序创建，保证最终排序稳定）。
+struct PreparedStageTask {
+    idx: usize,
+    task_id: String,
+    role_id: String,
+    stage: &'static str,
+    task_context: String,
+    msg: Message,
+    assignment: Option<Message>,
+}
+
+enum StageTaskOutcome {
+    Completed(String),
+    Cancelled,
+}
+
+/// 待补齐的交付文件（并行组内按计划顺序预创建、并行流式写入）。
+struct PendingDeliverable {
+    task_id: String,
+    role_id: String,
+    plan: mock::TaskPlan,
+    deliverable: mock::Deliverable,
+    context: String,
+}
+
+fn stage_for_role(role_id: &str) -> &'static str {
+    match role_id {
+        "research" => "research",
+        "writer" => "writer",
+        "coder" => "coder",
+        _ => "research",
+    }
+}
+
+fn stage_task_context(plan: &mock::TaskPlan) -> String {
+    format!(
+        "任务：{}\n任务说明：{}\n交付文件：{}",
+        plan.title,
+        plan.description,
+        if plan.deliverables.is_empty() {
+            "无".to_string()
+        } else {
+            plan.deliverables
+                .iter()
+                .map(|d| format!("{}（{}）", d.path, d.summary))
+                .collect::<Vec<_>>()
+                .join("、")
+        }
+    )
+}
+
+impl RunContext {
+    /// 执行单个首轮子 Agent 任务（流式消息 / 工具调用），完成后按未取消语义落任务 done 并关闭指派卡片。
+    async fn execute_stage_task(
+        &self,
+        plans: &[mock::TaskPlan],
+        task: &PreparedStageTask,
+    ) -> Result<StageTaskOutcome, AppError> {
+        if self.is_cancelled() {
+            return Ok(StageTaskOutcome::Cancelled);
+        }
+        self.pause(10).await;
+        if self.is_cancelled() {
+            return Ok(StageTaskOutcome::Cancelled);
+        }
+        let result = match self.backend.clone() {
+            TextBackend::Llm { client, model } => {
+                match self
+                    .run_first_round_llm_stage(
+                        &client,
+                        &model,
+                        &task.msg,
+                        &task.role_id,
+                        task.stage,
+                        &task.task_id,
+                        &plans[task.idx],
+                        &task.task_context,
+                    )
+                    .await
+                {
+                    Ok(text) => text,
+                    Err(err) => {
+                        if self.is_cancelled() {
+                            return Ok(StageTaskOutcome::Cancelled);
+                        }
+                        tracing::warn!("真实模型首轮阶段 {} 失败，回退演示文案：{err}", task.stage);
+                        let fallback = mock::stage_text(
+                            &task.role_id,
+                            task.stage,
+                            &self.prompt,
+                            &task.task_context,
+                        );
+                        let text = self.stream_text(&task.msg, &fallback, Some("normal")).await;
+                        let _ = self
+                            .emit(EngineEvent::Warning {
+                                message: format!("模型调用失败，已回退到演示文案：{err}"),
+                            })
+                            .await;
+                        text
+                    }
+                }
+            }
+            TextBackend::Mock => {
+                self.run_tools(&task.msg.id, task.stage, plans).await;
+                self.stream_stage(
+                    &task.msg,
+                    &task.role_id,
+                    task.stage,
+                    Some("normal"),
+                    &task.task_context,
+                )
+                .await
+            }
+        };
+        // 取消信号直接终止：不把任务标为 done、不关闭指派卡片、不写入过期结果。
+        if self.is_cancelled() {
+            return Ok(StageTaskOutcome::Cancelled);
+        }
+        self.update_task(task.idx, "done", Some(result.clone()))
+            .await?;
+        if let Some(assign) = &task.assignment {
+            self.close_assignment(assign).await;
+        }
+        Ok(StageTaskOutcome::Completed(result))
+    }
+
+    /// 并行组收尾：按计划顺序检查并补齐缺失的交付文件。文件创建顺序固定为计划顺序（保证最终列表顺序稳定），
+    /// 内容解析（真实模型单文件生成回退）与分块流式写入按 `MAX_PARALLEL_SUBAGENTS` 有界并发执行。
+    /// 返回 `true` 表示期间发生取消，调用方应立即结束本轮且不再写入完成态。
+    async fn finalize_group_deliverables(
+        &self,
+        group: &[usize],
+        plans: &[mock::TaskPlan],
+        task_ids: &[String],
+        all_results: &[String],
+    ) -> Result<bool, AppError> {
+        let mut existing: HashSet<String> = repo::list_files(&self.pool, &self.session_id)
+            .await?
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        let ask_policy = repo::get_write_policy(&self.pool, &self.session_id)
+            .await
+            .map(|policy| policy == "ask")
+            .unwrap_or(false);
+        let mut jobs: Vec<PendingDeliverable> = Vec::new();
+        for (&idx, task_id) in group.iter().zip(task_ids.iter()) {
+            let plan = &plans[idx];
+            let context = all_results
+                .get(..=idx)
+                .map(|slice| slice.join("\n\n"))
+                .unwrap_or_default();
+            for deliverable in &plan.deliverables {
+                if existing.contains(&deliverable.path) {
+                    continue;
+                }
+                if ask_policy {
+                    tracing::info!(
+                        "ask 模式跳过未审批的交付文件回退生成：{}（session={}）",
+                        deliverable.path,
+                        self.session_id
+                    );
+                    self.emit(EngineEvent::Warning {
+                        message: format!(
+                            "写前审批已开启，模型未通过 write_file 写入 {}，已跳过自动回退写入；请重新发起或切换为自动应用",
+                            deliverable.path
+                        ),
+                    })
+                    .await;
+                    continue;
+                }
+                // 计划内 / 组内同一路径只由首个任务负责，避免并行覆盖竞态。
+                existing.insert(deliverable.path.clone());
+                jobs.push(PendingDeliverable {
+                    task_id: task_id.clone(),
+                    role_id: plan.agent.clone(),
+                    plan: plan.clone(),
+                    deliverable: deliverable.clone(),
+                    context: context.clone(),
+                });
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        if self.is_cancelled() {
+            return Ok(true);
+        }
+        let limit = self.config.max_parallel_subagents.max(1);
+        let resolved: Vec<mock::Deliverable> = match &self.backend {
+            TextBackend::Mock => jobs.iter().map(|job| job.deliverable.clone()).collect(),
+            TextBackend::Llm { .. } => {
+                let mut in_flight: futures_util::stream::FuturesUnordered<
+                    BoxFuture<'_, (usize, mock::Deliverable)>,
+                > = futures_util::stream::FuturesUnordered::new();
+                let mut pending = jobs.iter().enumerate();
+                for _ in 0..limit {
+                    if let Some((slot, job)) = pending.next() {
+                        in_flight.push(Box::pin(async move {
+                            let resolved = self
+                                .resolve_deliverable(
+                                    &job.role_id,
+                                    &job.plan,
+                                    &job.deliverable,
+                                    &job.context,
+                                )
+                                .await;
+                            (slot, resolved)
+                        }));
+                    }
+                }
+                let mut resolved: Vec<Option<mock::Deliverable>> = vec![None; jobs.len()];
+                let mut aborted = false;
+                while let Some((slot, deliverable)) = in_flight.next().await {
+                    resolved[slot] = Some(deliverable);
+                    if let Some((next_slot, job)) = pending.next() {
+                        in_flight.push(Box::pin(async move {
+                            let resolved = self
+                                .resolve_deliverable(
+                                    &job.role_id,
+                                    &job.plan,
+                                    &job.deliverable,
+                                    &job.context,
+                                )
+                                .await;
+                            (next_slot, resolved)
+                        }));
+                    }
+                    if self.is_cancelled() {
+                        aborted = true;
+                    }
+                }
+                if aborted || self.is_cancelled() {
+                    return Ok(true);
+                }
+                resolved
+                    .into_iter()
+                    .map(|item| item.expect("resolved"))
+                    .collect()
+            }
+        };
+        if self.is_cancelled() {
+            return Ok(true);
+        }
+        // 按计划顺序预创建 streaming 文件，固定 file_created / editor_open 与最终文件列表顺序。
+        let mut prepared = Vec::with_capacity(jobs.len());
+        for (job, resolved) in jobs.iter().zip(resolved) {
+            if self.is_cancelled() {
+                return Ok(true);
+            }
+            let file = self
+                .create_streaming_file(&job.task_id, &job.role_id, &resolved)
+                .await?;
+            prepared.push((file, resolved.content));
+        }
+        let mut in_flight: futures_util::stream::FuturesUnordered<
+            BoxFuture<'_, Result<(), AppError>>,
+        > = futures_util::stream::FuturesUnordered::new();
+        let mut pending = prepared.into_iter();
+        for _ in 0..limit {
+            if let Some((file, content)) = pending.next() {
+                in_flight.push(Box::pin(async move {
+                    self.stream_prepared_file(file, &content).await
+                }));
+            }
+        }
+        let mut first_err: Option<AppError> = None;
+        while let Some(result) = in_flight.next().await {
+            if let Err(err) = result
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            // 取消后不再启动新的文件流，但让已在途的流式写出自然收尾并持久化已累积内容。
+            if !self.is_cancelled()
+                && let Some((file, content)) = pending.next()
+            {
+                in_flight.push(Box::pin(async move {
+                    self.stream_prepared_file(file, &content).await
+                }));
+            }
+        }
+        if self.is_cancelled() {
+            return Ok(true);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(false)
+    }
+}
+
+/// 执行一组首轮子 Agent 任务：先按计划顺序创建消息（保证 seq 稳定），再以有界并发执行；
+/// 任一任务取消/出错时不写入完成态，返回 `true` 表示整轮已取消。
+async fn run_exec_group(
+    ctx: &RunContext,
+    plans: &[mock::TaskPlan],
+    group: &[usize],
+    assigns: &[Option<Message>],
+    exec_results: &mut Vec<String>,
+) -> Result<bool, AppError> {
+    if ctx.is_cancelled() {
+        return Ok(true);
+    }
+    let run_id = ctx.run_id.clone();
+    let mut prepared: Vec<PreparedStageTask> = Vec::with_capacity(group.len());
+    let mut task_ids: Vec<String> = Vec::with_capacity(group.len());
+    for &idx in group {
+        if ctx.is_cancelled() {
+            return Ok(true);
+        }
+        let plan = &plans[idx];
+        let task_id = ctx
+            .task_id_at(idx)
+            .ok_or_else(|| AppError::internal(format!("task index {idx} out of range")))?;
+        ctx.update_task(idx, "in_progress", None).await?;
+        let role_id = plan.agent.clone();
+        let stage = stage_for_role(&role_id);
+        let task_context = stage_task_context(plan);
+        let parent_id = assigns
+            .get(idx)
+            .and_then(|assignment| assignment.as_ref())
+            .map(|message| message.id.clone());
+        let msg = ctx
+            .start_message_full(
+                "agent",
+                Some(&role_id),
+                Some("normal"),
+                Some(&task_id),
+                Some(&run_id),
+                None,
+                None,
+                parent_id.as_deref(),
+                "",
+                "streaming",
+            )
+            .await?;
+        let assignment = assigns.get(idx).and_then(|assignment| assignment.clone());
+        task_ids.push(task_id.clone());
+        prepared.push(PreparedStageTask {
+            idx,
+            task_id,
+            role_id,
+            stage,
+            task_context,
+            msg,
+            assignment,
+        });
+    }
+    let limit = ctx.config.max_parallel_subagents.max(1);
+    let mut in_flight: futures_util::stream::FuturesUnordered<
+        BoxFuture<'_, (usize, Result<StageTaskOutcome, AppError>)>,
+    > = futures_util::stream::FuturesUnordered::new();
+    let mut pending = prepared.iter().enumerate();
+    for _ in 0..limit {
+        if let Some((slot, task)) = pending.next() {
+            in_flight.push(Box::pin(async move {
+                (slot, ctx.execute_stage_task(plans, task).await)
+            }));
+        }
+    }
+    let mut outcomes: Vec<Option<StageTaskOutcome>> = (0..prepared.len()).map(|_| None).collect();
+    let mut aborted = false;
+    while let Some((slot, outcome)) = in_flight.next().await {
+        match outcome? {
+            StageTaskOutcome::Completed(text) => {
+                outcomes[slot] = Some(StageTaskOutcome::Completed(text))
+            }
+            StageTaskOutcome::Cancelled => aborted = true,
+        }
+        if ctx.is_cancelled() {
+            aborted = true;
+        }
+        if let Some((next_slot, task)) = pending.next() {
+            in_flight.push(Box::pin(async move {
+                (next_slot, ctx.execute_stage_task(plans, task).await)
+            }));
+        }
+    }
+    if aborted || ctx.is_cancelled() {
+        return Ok(true);
+    }
+    let mut group_results = Vec::with_capacity(prepared.len());
+    for outcome in outcomes {
+        match outcome {
+            Some(StageTaskOutcome::Completed(text)) => group_results.push(text),
+            _ => return Ok(true),
+        }
+    }
+    let mut all_results = exec_results.clone();
+    all_results.extend(group_results.iter().cloned());
+    let cancelled = ctx
+        .finalize_group_deliverables(group, plans, &task_ids, &all_results)
+        .await?;
+    if cancelled {
+        return Ok(true);
+    }
+    exec_results.extend(group_results);
+    Ok(false)
+}
+
 /// 安全读取第 `idx` 个任务执行结果：计划任务数变化时返回占位文本而不是 panic。
 fn exec_result_text(exec_results: &[String], idx: usize) -> &str {
     exec_results
@@ -580,14 +1009,14 @@ pub(super) async fn execute_run(
         .any(|m| m.role == "user");
 
     let run_id = new_id("run");
-    let mut ctx = RunContext {
+    let ctx = RunContext {
         pool: pool.clone(),
         hub,
         delay_ms,
         session_id: session_id.clone(),
         prompt: prompt.clone(),
-        steps: step_defs(&run_id, &session_id),
-        tasks: Vec::new(),
+        steps: Mutex::new(step_defs(&run_id, &session_id)),
+        tasks: Mutex::new(Vec::new()),
         backend,
         config,
         runtime,
@@ -598,6 +1027,7 @@ pub(super) async fn execute_run(
         asks: AtomicUsize::new(0),
         ask_limit: AtomicUsize::new(agent_tools::MAX_ASK_USER),
         asked_outputs: Mutex::new(Vec::new()),
+        write_lock: tokio::sync::Mutex::new(()),
     };
 
     // 持久化用户消息并广播
@@ -640,7 +1070,7 @@ pub(super) async fn execute_run(
 
     // 多轮追问：会话已有用户消息时，不再重跑提问 / 拆解 / 分派流程，由主控结合上下文直接回复。
     if has_prior_user {
-        finish_follow_up_run(&mut ctx, &run_id, &user_msg.id).await?;
+        finish_follow_up_run(&ctx, &run_id, &user_msg.id).await?;
         return Ok(());
     }
 
@@ -696,10 +1126,9 @@ pub(super) async fn execute_run(
     ctx.stream_text(&activity, "", Some("activity")).await;
 
     // 创建 5 个过程步骤并广播待处理状态
-    for step in &ctx.steps {
-        repo::insert_step(&pool, step).await?;
-        ctx.emit(EngineEvent::StepUpdate { step: step.clone() })
-            .await;
+    for step in ctx.steps_snapshot() {
+        repo::insert_step(&pool, &step).await?;
+        ctx.emit(EngineEvent::StepUpdate { step }).await;
     }
 
     // 任务计划：真实模型模式由主控模型生成（4 个任务 + 各自的交付文件路径），失败时回退演示计划。
@@ -825,7 +1254,7 @@ pub(super) async fn execute_run(
         repo::insert_task(&pool, &task).await?;
         ctx.emit(EngineEvent::TaskUpdate { task: task.clone() })
             .await;
-        ctx.tasks.push(task);
+        ctx.push_task(task);
     }
     ctx.set_step(0, "done").await?;
     ctx.pause(8).await;
@@ -851,7 +1280,9 @@ pub(super) async fn execute_run(
     let exec_count = plans.len().saturating_sub(1);
     let mut assigns: Vec<Option<Message>> = Vec::new();
     for (i, plan) in plans.iter().take(exec_count).enumerate() {
-        let task_id = ctx.tasks[i].id.clone();
+        let task_id = ctx
+            .task_id_at(i)
+            .ok_or_else(|| AppError::internal(format!("task index {i} out of range")))?;
         let assignment = ctx
             .open_assignment(
                 &plan.agent,
@@ -866,103 +1297,60 @@ pub(super) async fn execute_run(
     ctx.set_step(1, "done").await?;
     ctx.pause(8).await;
 
-    // ---------- 3. 子 Agent 执行（嵌套回复 + 工具调用）----------
+    // ---------- 3. 子 Agent 执行（嵌套回复 + 工具调用，首轮任务有界并行）----------
     ctx.set_step(2, "in_progress").await?;
     let mut exec_results: Vec<String> = Vec::new();
-    for (i, plan) in plans.iter().take(exec_count).enumerate() {
+    let max_parallel = ctx.config.max_parallel_subagents.max(1);
+    // 并行分组规则：无交付文件或与更早任务共享交付路径（视为有顺序依赖）的任务保留顺序执行；
+    // 其余互不依赖的首轮任务按 up to `max_parallel` 组成并行组。
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut idx = 0usize;
+    while idx < exec_count {
         if ctx.is_cancelled() {
             return Ok(());
         }
-        ctx.update_task(i, "in_progress", None).await?;
-        let task_id = ctx.tasks[i].id.clone();
-        let role_id = plan.agent.as_str();
-        let stage = match role_id {
-            "research" => "research",
-            "writer" => "writer",
-            "coder" => "coder",
-            _ => "research",
-        };
-        let task_context = format!(
-            "任务：{}\n任务说明：{}\n交付文件：{}",
-            plan.title,
-            plan.description,
-            if plan.deliverables.is_empty() {
-                "无".to_string()
-            } else {
-                plan.deliverables
-                    .iter()
-                    .map(|d| format!("{}（{}）", d.path, d.summary))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            }
-        );
-        let parent_id = assigns[i].as_ref().map(|m| m.id.clone());
-        let msg = ctx
-            .start_message_full(
-                "agent",
-                Some(role_id),
-                Some("normal"),
-                Some(&task_id),
-                Some(&run_id),
-                None,
-                None,
-                parent_id.as_deref(),
-                "",
-                "streaming",
-            )
-            .await?;
-        ctx.pause(10).await;
-        let result = match ctx.backend.clone() {
-            TextBackend::Llm { client, model } => {
-                match ctx
-                    .run_first_round_llm_stage(
-                        &client,
-                        &model,
-                        &msg,
-                        role_id,
-                        stage,
-                        &task_id,
-                        plan,
-                        &task_context,
-                    )
-                    .await
-                {
-                    Ok(text) => text,
-                    Err(err) => {
-                        if ctx.is_cancelled() {
-                            return Ok(());
-                        }
-                        tracing::warn!("真实模型首轮阶段 {stage} 失败，回退演示文案：{err}");
-                        let fallback = mock::stage_text(role_id, stage, &ctx.prompt, &task_context);
-                        let text = ctx.stream_text(&msg, &fallback, Some("normal")).await;
-                        let _ = ctx
-                            .emit(EngineEvent::Warning {
-                                message: format!("模型调用失败，已回退到演示文案：{err}"),
-                            })
-                            .await;
-                        text
-                    }
+        let plan = &plans[idx];
+        let paths: Vec<String> = plan.deliverables.iter().map(|d| d.path.clone()).collect();
+        let eligible = !paths.is_empty() && paths.iter().all(|path| !seen_paths.contains(path));
+        let mut group: Vec<usize> = vec![idx];
+        let group_end = if eligible && max_parallel > 1 {
+            seen_paths.extend(paths);
+            let mut group_paths: HashSet<String> =
+                plan.deliverables.iter().map(|d| d.path.clone()).collect();
+            let mut next = idx + 1;
+            while next < exec_count && group.len() < max_parallel {
+                let candidate = &plans[next];
+                if candidate.deliverables.is_empty() {
+                    break;
                 }
+                let candidate_paths: Vec<&str> = candidate
+                    .deliverables
+                    .iter()
+                    .map(|d| d.path.as_str())
+                    .collect();
+                if candidate_paths
+                    .iter()
+                    .any(|path| seen_paths.contains(*path) || group_paths.contains(*path))
+                {
+                    break;
+                }
+                for path in candidate_paths {
+                    group_paths.insert(path.to_string());
+                    seen_paths.insert(path.to_string());
+                }
+                group.push(next);
+                next += 1;
             }
-            TextBackend::Mock => {
-                ctx.run_tools(&msg.id, stage, &plans).await;
-                ctx.stream_stage(&msg, role_id, stage, Some("normal"), &task_context)
-                    .await
-            }
+            next
+        } else {
+            seen_paths.extend(paths);
+            idx + 1
         };
-        if ctx.is_cancelled() {
+        let cancelled = run_exec_group(&ctx, &plans, &group, &assigns, &mut exec_results).await?;
+        if cancelled || ctx.is_cancelled() {
             return Ok(());
         }
-        ctx.update_task(i, "done", Some(result.clone())).await?;
-        if let Some(assign) = &assigns[i] {
-            ctx.close_assignment(assign).await;
-        }
-        exec_results.push(result);
-
-        let file_context = exec_results.join("\n\n");
-        ctx.ensure_planned_deliverables(&task_id, role_id, plan, &file_context)
-            .await?;
-        ctx.pause(10).await;
+        idx = group_end;
     }
     if ctx.is_cancelled() {
         return Ok(());
@@ -975,7 +1363,9 @@ pub(super) async fn execute_run(
     }
     ctx.set_step(3, "in_progress").await?;
     let review_idx = plans.len() - 1;
-    let review_task_id = ctx.tasks[review_idx].id.clone();
+    let review_task_id = ctx
+        .task_id_at(review_idx)
+        .ok_or_else(|| AppError::internal(format!("task index {review_idx} out of range")))?;
     let review_assign = ctx
         .open_assignment(
             "reviewer",
@@ -1125,8 +1515,7 @@ pub(super) async fn execute_run(
             task: fix_task.clone(),
         })
         .await;
-        ctx.tasks.push(fix_task);
-        let fix_idx = ctx.tasks.len() - 1;
+        let fix_idx = ctx.push_task(fix_task);
 
         let fix_assign = ctx
             .open_assignment(
@@ -1138,12 +1527,15 @@ pub(super) async fn execute_run(
             )
             .await?;
         ctx.update_task(fix_idx, "in_progress", None).await?;
+        let fix_task_id = ctx
+            .task_id_at(fix_idx)
+            .ok_or_else(|| AppError::internal(format!("task index {fix_idx} out of range")))?;
         let fix_msg = ctx
             .start_message_full(
                 "agent",
                 Some("coder"),
                 Some("normal"),
-                Some(ctx.tasks[fix_idx].id.as_str()),
+                Some(fix_task_id.as_str()),
                 Some(&run_id),
                 None,
                 None,
@@ -1156,7 +1548,6 @@ pub(super) async fn execute_run(
         let fix_backend = ctx.backend.clone();
         match fix_backend {
             TextBackend::Llm { client, model } => {
-                let fix_task_id = ctx.tasks[fix_idx].id.clone();
                 let system = format!(
                     "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / read_file 查看工作区文件，edit_file 对已有交付文件做精确修改（优先），write_file 覆盖或新增文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修复结果必须写回会话产物文件（修改会立即持久化并记录版本），不要只在回复文字里描述改法；修改文件后请用 run_command 验证，并用简洁中文说明修改了哪些文件与验证结果。",
                     agents::resolve_instruction(&ctx.pool, "coder").await
@@ -1263,7 +1654,7 @@ pub(super) async fn execute_run(
                 "agent",
                 Some("reviewer"),
                 Some("normal"),
-                Some(ctx.tasks[fix_idx].id.as_str()),
+                Some(fix_task_id.as_str()),
                 Some(&run_id),
                 None,
                 None,
@@ -1305,7 +1696,7 @@ pub(super) async fn execute_run(
                         &user_prompt,
                         Some("normal"),
                         "reviewer",
-                        Some(&ctx.tasks[review_idx].id),
+                        Some(review_task_id.as_str()),
                         agent_tools::declarations(),
                         false,
                     )
@@ -1500,8 +1891,8 @@ mod tests {
             delay_ms,
             session_id: "ses_t".to_string(),
             prompt: String::new(),
-            steps: Vec::new(),
-            tasks: Vec::new(),
+            steps: Mutex::new(Vec::new()),
+            tasks: Mutex::new(Vec::new()),
             backend: TextBackend::Mock,
             config: Config::from_lookup(|_| None),
             runtime: Runtime::Simulated,
@@ -1512,6 +1903,7 @@ mod tests {
             asks: AtomicUsize::new(0),
             ask_limit: AtomicUsize::new(agent_tools::MAX_ASK_USER),
             asked_outputs: Mutex::new(Vec::new()),
+            write_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1593,6 +1985,109 @@ mod tests {
         assert!(
             versions.is_empty(),
             "cancelled stream must not persist a done version: {versions:?}"
+        );
+    }
+    #[tokio::test]
+    async fn mock_group_runs_first_round_tasks_concurrently_with_interleaved_deltas() {
+        let pool = streaming_test_pool().await;
+        let (_tx, rx) = watch::channel(false);
+        let mut ctx = test_context(pool.clone(), rx, 2);
+        ctx.prompt = "帮我做一个多智能体协作工作台".to_string();
+        let plans = mock::plan_from_prompt(&ctx.prompt);
+        let exec_count = plans.len() - 1;
+        let now = now_iso();
+        let mut tasks = Vec::new();
+        for (i, plan) in plans.iter().take(exec_count).enumerate() {
+            let task = Task {
+                id: format!("tsk_exec_{i}"),
+                session_id: "ses_t".to_string(),
+                seq: (i + 2) as i64,
+                title: plan.title.clone(),
+                description: plan.description.clone(),
+                assignee_agent_id: plan.agent.clone(),
+                status: "pending".to_string(),
+                result: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            repo::insert_task(&pool, &task).await.expect("insert task");
+            tasks.push(task);
+        }
+        ctx.tasks = Mutex::new(tasks);
+        let group: Vec<usize> = (0..exec_count).collect();
+        let assigns: Vec<Option<Message>> = vec![None; exec_count];
+        let mut exec_results = Vec::new();
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_exec_group(&ctx, &plans, &group, &assigns, &mut exec_results),
+        )
+        .await
+        .expect("mock parallel group should finish promptly")
+        .expect("mock parallel group result");
+        assert!(!cancelled);
+        assert_eq!(exec_results.len(), exec_count);
+
+        let sub_message_ids: Vec<String> = {
+            let tasks = ctx.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let event_tasks: Vec<String> = tasks
+                .iter()
+                .take(exec_count)
+                .map(|t| t.id.clone())
+                .collect();
+            let (events, _, _, _) = ctx.hub.snapshot();
+            events
+                .into_iter()
+                .filter_map(|event| match event {
+                    EngineEvent::MessageStart { message }
+                        if message
+                            .task_ref
+                            .as_ref()
+                            .map(|id| event_tasks.contains(id))
+                            .unwrap_or(false) =>
+                    {
+                        Some(message.id)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(sub_message_ids.len(), exec_count);
+
+        let (events, _, _, _) = ctx.hub.snapshot();
+        let first_end = events
+            .iter()
+            .position(|event| {
+                matches!(event, EngineEvent::MessageEnd { message_id, .. } if sub_message_ids.contains(message_id))
+            })
+            .expect("subagent message_end emitted");
+        let interleaved: HashSet<String> = events[..first_end]
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::MessageDelta { message_id, .. }
+                    if sub_message_ids.contains(message_id) =>
+                {
+                    Some(message_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            interleaved.len() >= 2,
+            "mock parallel tasks should interleave message deltas before any ends: {interleaved:?}"
+        );
+        {
+            let tasks = ctx.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(tasks.iter().take(exec_count).all(|t| t.status == "done"));
+        }
+        let files = repo::list_files(&pool, "ses_t").await.expect("list files");
+        assert_eq!(files.len(), exec_count);
+        assert_eq!(
+            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            plans
+                .iter()
+                .take(exec_count)
+                .flat_map(|p| p.deliverables.iter().map(|d| d.path.as_str()))
+                .collect::<Vec<_>>()
         );
     }
 }
