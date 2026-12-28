@@ -83,6 +83,47 @@ describe('CodePanel', () => {
     expect(screen.getByTestId('code-panel-body')).toHaveTextContent('# 调研报告');
   });
 
+  it('keeps a streaming markdown preview lightweight until the file settles', () => {
+    const streamingTab: CodeTab = {
+      ...tabs[0],
+      streaming: true,
+      content: '# 调研报告\n\n**正在写入**',
+    };
+    const props = {
+      activeId: 'fil_1',
+      onSelect: vi.fn(),
+      onCloseTab: vi.fn(),
+      onClose: vi.fn(),
+      onRun: vi.fn(),
+      runBusy: false,
+    };
+    const { container, rerender } = render(<CodePanel {...props} tabs={[streamingTab]} />);
+    fireEvent.click(screen.getByRole('button', { name: '预览' }));
+
+    const body = screen.getByTestId('code-panel-body');
+    expect(body.querySelector('[data-streaming="true"]')).not.toBeNull();
+    expect(screen.getByTestId('markdown-preview-streaming')).toHaveTextContent('**正在写入**');
+    expect(screen.queryByRole('heading', { name: '调研报告' })).not.toBeInTheDocument();
+
+    rerender(<CodePanel {...props} tabs={[{ ...streamingTab, streaming: false }]} />);
+    expect(container.querySelector('[data-streaming="true"]')).toBeNull();
+    expect(screen.getByRole('heading', { name: '调研报告' })).toBeInTheDocument();
+  });
+
+  it('blocks unsafe protocols in the markdown preview', () => {
+    const unsafeTab: CodeTab = {
+      ...tabs[0],
+      content: '[bad](javascript:alert(1)) [also bad](data:text/html,<script>alert(1)</script>) [ok](https://example.com)',
+    };
+    setup({ tabs: [unsafeTab], activeId: 'fil_1' });
+    fireEvent.click(screen.getByRole('button', { name: '预览' }));
+    const body = screen.getByTestId('code-panel-body');
+    expect(body.querySelectorAll('a[href^="javascript:"]')).toHaveLength(0);
+    expect(body.querySelectorAll('a[href^="data:"]')).toHaveLength(0);
+    expect(screen.getByText('bad')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'ok' })).toHaveAttribute('href', 'https://example.com');
+  });
+
   it('runs the active file and disables the run button while busy or streaming', () => {
     const props = setup();
     fireEvent.click(screen.getByRole('button', { name: '运行当前文件' }));

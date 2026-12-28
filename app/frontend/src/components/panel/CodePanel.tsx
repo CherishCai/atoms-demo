@@ -384,7 +384,7 @@ export function CodePanel({
                     onExit={history.exitCompare}
                   />
                 ) : showPreview ? (
-                  <MarkdownPreview content={active.content} />
+                  <MarkdownPreview content={active.content} streaming={active.streaming} />
                 ) : (
                   <SourceCodeView
                     active={active}

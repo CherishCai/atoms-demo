@@ -570,4 +570,64 @@ describe('SettingsPage connection settings', () => {
     });
     expect(main.getByTestId('agent-prompt-status-research')).toHaveTextContent('默认');
   });
+
+  it('warns about insecure plain-http targets and blocks saving a token', () => {
+    const main = renderSettings();
+
+    fireEvent.change(main.getByLabelText('后端地址'), {
+      target: { value: 'http://192.168.1.20:8080' },
+    });
+    expect(main.getByTestId('insecure-connection-warning')).toHaveTextContent('不安全目标');
+    expect(main.getByTestId('insecure-token-warning')).toHaveTextContent('已禁止保存访问令牌');
+
+    fireEvent.change(main.getByLabelText('API Token'), { target: { value: 'leak-token' } });
+    fireEvent.click(main.getByRole('button', { name: '保存令牌' }));
+
+    expect(window.localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+    expect(main.getByTestId('token-status')).toHaveTextContent('未配置访问令牌');
+    expect(main.getByTestId('token-error')).toHaveTextContent('已阻止保存访问令牌');
+    expect(main.getByRole('alert')).toHaveTextContent('已阻止保存访问令牌');
+  });
+
+  it('does not send a saved token when testing an insecure plain-http connection', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      jsonResponse({ status: 'ok', service: 'multiagent-backend' }),
+    );
+    const main = renderSettings();
+
+    // 先在本地默认状态下保存令牌（未配置远端时允许保存）。
+    fireEvent.change(main.getByLabelText('API Token'), { target: { value: 'test-token' } });
+    fireEvent.click(main.getByRole('button', { name: '保存令牌' }));
+    expect(window.localStorage.getItem(AUTH_TOKEN_KEY)).toBe('test-token');
+
+    fireEvent.change(main.getByLabelText('后端地址'), {
+      target: { value: 'http://192.168.1.20:8080' },
+    });
+    expect(main.getByTestId('insecure-connection-warning')).toBeInTheDocument();
+    fireEvent.click(main.getByRole('button', { name: '测试连接' }));
+
+    const result = await main.findByTestId('connection-result');
+    expect(result).toHaveAttribute('data-status', 'ok');
+    const call = fetchMock.mock.calls.find(([url]) =>
+      String(url).endsWith('/api/health'),
+    );
+    expect(String(call?.[0])).toBe('http://192.168.1.20:8080/api/health');
+    const init = call?.[1] as RequestInit | undefined;
+    expect((init?.headers as Record<string, string>).Authorization).toBeUndefined();
+  });
+
+  it('allows saving a token for https targets without warnings', () => {
+    const main = renderSettings();
+
+    fireEvent.change(main.getByLabelText('后端地址'), {
+      target: { value: 'https://demo.example.com' },
+    });
+    expect(main.queryByTestId('insecure-connection-warning')).not.toBeInTheDocument();
+    expect(main.queryByTestId('insecure-token-warning')).not.toBeInTheDocument();
+
+    fireEvent.change(main.getByLabelText('API Token'), { target: { value: 'https-token' } });
+    fireEvent.click(main.getByRole('button', { name: '保存令牌' }));
+    expect(window.localStorage.getItem(AUTH_TOKEN_KEY)).toBe('https-token');
+    expect(main.getByTestId('token-status')).toHaveTextContent('已配置访问令牌');
+  });
 });

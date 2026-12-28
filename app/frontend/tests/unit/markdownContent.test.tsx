@@ -110,4 +110,69 @@ describe('MarkdownPreview security', () => {
     expect(container.querySelector('[onerror]')).toBeNull();
     expect(screen.getByRole('heading', { name: 'Title' })).toBeInTheDocument();
   });
+
+  const unsafePreviewLinks = [
+    '[x](javascript:alert(1))',
+    '[x](JaVaScRiPt:alert(1))',
+    '[x](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)',
+    '[x](vbscript:msgbox(1))',
+    '[x](< javascript:alert(1)>)',
+    '[x](<java\tscript:alert(1)>)',
+    '[x](&#106;avascript:alert(1))',
+  ];
+
+  it.each(unsafePreviewLinks)('never emits an unsafe href for %s', (markdown) => {
+    const { container } = render(<MarkdownPreview content={markdown} />);
+    const links = Array.from(container.querySelectorAll('a'));
+
+    for (const link of links) {
+      const href = Array.from(link.getAttribute('href') ?? '')
+        .filter((ch) => {
+          const code = ch.charCodeAt(0);
+          return code > 0x20 && code !== 0x7f;
+        })
+        .join('')
+        .toLowerCase();
+      expect(href.startsWith('javascript:')).toBe(false);
+      expect(href.startsWith('data:')).toBe(false);
+      expect(href.startsWith('vbscript:')).toBe(false);
+      expect(link).not.toHaveAttribute('href');
+    }
+  });
+
+  it('renders the visible text of a javascript link as inert content', () => {
+    render(<MarkdownPreview content={'[click me](javascript:alert(1))'} />);
+    expect(screen.getByText('click me')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'click me' })).not.toBeInTheDocument();
+  });
+
+  it('keeps https, mailto and relative links in the preview', () => {
+    render(
+      <MarkdownPreview content={'[docs](https://example.com/docs) [mail](mailto:dev@example.com) [rel](/docs/readme)'} />,
+    );
+    const external = screen.getByRole('link', { name: 'docs' });
+    expect(external).toHaveAttribute('href', 'https://example.com/docs');
+    expect(external).toHaveAttribute('target', '_blank');
+    expect(external).toHaveAttribute('rel', 'noopener noreferrer');
+
+    const mail = screen.getByRole('link', { name: 'mail' });
+    expect(mail).toHaveAttribute('href', 'mailto:dev@example.com');
+    expect(mail).not.toHaveAttribute('target');
+
+    const relative = screen.getByRole('link', { name: 'rel' });
+    expect(relative).toHaveAttribute('href', '/docs/readme');
+    expect(relative).not.toHaveAttribute('target');
+  });
+
+  it('renders a lightweight plain-text fallback while streaming', () => {
+    const content = '# 标题\n\n**写入中**';
+    const { container, rerender } = render(<MarkdownPreview content={content} streaming />);
+    expect(container.querySelector('[data-streaming="true"]')).not.toBeNull();
+    expect(screen.getByTestId('markdown-preview-streaming')).toHaveTextContent('**写入中**');
+    expect(screen.queryByRole('heading', { name: '标题' })).not.toBeInTheDocument();
+
+    rerender(<MarkdownPreview content={content} />);
+    expect(container.querySelector('[data-streaming="true"]')).toBeNull();
+    expect(screen.getByRole('heading', { name: '标题' })).toBeInTheDocument();
+  });
 });

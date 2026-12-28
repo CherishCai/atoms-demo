@@ -20,6 +20,7 @@ import {
   clearConnectionOverride,
   getAgUiEndpoint,
   getConnectionOverride,
+  isInsecureBackendBase,
   normalizeBackendBase,
   saveConnectionOverride,
 } from '@/lib/config';
@@ -52,12 +53,16 @@ export default function SettingsPage() {
   const [result, setResult] = useState<ConnectionTestResult | null>(null);
   const [tokenInput, setTokenInput] = useState(() => getAuthToken());
   const [savedToken, setSavedToken] = useState(() => getAuthToken());
+  const [tokenError, setTokenError] = useState<string | null>(null);
 
   const override = getConnectionOverride();
   const endpoint = getAgUiEndpoint();
   const remoteEnabled = isRemoteDataEnabled();
   const effectiveBase = remoteApiBase() || (endpoint ? baseFromEndpoint(endpoint) : '');
   const normalizedInput = normalizeBackendBase(address);
+  const insecureInput = normalizedInput ? isInsecureBackendBase(normalizedInput) : false;
+  const insecureActive = effectiveBase ? isInsecureBackendBase(effectiveBase) : false;
+  const insecureTarget = insecureInput || insecureActive;
   const dirty = normalizedInput !== (savedBase || baseFromEndpoint(endpoint));
   const sourceLabel = override
     ? '本地连接设置（已覆盖环境变量）'
@@ -116,6 +121,14 @@ export default function SettingsPage() {
   const tokenDirty = tokenInput.trim() !== savedToken;
 
   const handleSaveToken = () => {
+    if (insecureTarget && tokenInput.trim()) {
+      const message =
+        '当前连接使用明文 HTTP 且不是本机地址，已阻止保存访问令牌；请改用 https:// 或 localhost/127.0.0.1。';
+      setTokenError(message);
+      toast('已阻止保存访问令牌', { description: message });
+      return;
+    }
+    setTokenError(null);
     const saved = saveAuthToken(tokenInput);
     setTokenInput(saved);
     setSavedToken(saved);
@@ -133,6 +146,7 @@ export default function SettingsPage() {
     clearAuthToken();
     setTokenInput('');
     setSavedToken('');
+    setTokenError(null);
     resetRemoteState();
     setResult(null);
     toast('已清除访问令牌', { description: '后续请求不再携带鉴权头' });
@@ -253,6 +267,7 @@ export default function SettingsPage() {
               onChange={(event) => {
                 setAddress(event.target.value);
                 if (error) setError(null);
+                if (tokenError) setTokenError(null);
               }}
               placeholder="http://127.0.0.1:8080"
               aria-describedby="backend-address-help"
@@ -267,6 +282,19 @@ export default function SettingsPage() {
               <p role="alert" className="mt-2 text-[12.5px] font-medium text-destructive">
                 {error}
               </p>
+            )}
+            {insecureTarget && (
+              <div
+                data-testid="insecure-connection-warning"
+                className="mt-3 flex items-start gap-2 rounded-xl border border-run/30 bg-run/[0.06] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-ink"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-run" aria-hidden />
+                <p>
+                  不安全目标：当前连接使用明文 HTTP 且不是本机回环地址（localhost / 127.0.0.1）。
+                  访问令牌不会发送到该地址，页面内容与接口数据也可能被窃听；请改用 HTTPS，或仅在本机调试时使用
+                  http://127.0.0.1。
+                </p>
+              </div>
             )}
 
             <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -439,7 +467,10 @@ export default function SettingsPage() {
               autoComplete="off"
               spellCheck={false}
               value={tokenInput}
-              onChange={(event) => setTokenInput(event.target.value)}
+              onChange={(event) => {
+                setTokenInput(event.target.value);
+                if (tokenError) setTokenError(null);
+              }}
               placeholder="后端未设置 API_TOKEN 时留空"
               aria-describedby="api-token-help"
               className="mt-2 h-10 rounded-xl border-line bg-canvas font-mono-num text-[13px]"
@@ -447,8 +478,23 @@ export default function SettingsPage() {
             <p id="api-token-help" className="mt-2 text-[12.5px] leading-relaxed text-ink-muted">
               与后端环境变量 <code className="font-mono-num text-ink">API_TOKEN</code> 保持一致即可。保存后写入浏览器本地存储，
               后续远端 API 请求会自动携带 <code className="font-mono-num text-ink">Authorization: Bearer</code> 请求头；
+              令牌仅会发送到 HTTPS、同源或本机回环地址，且以明文保存在浏览器本地存储，请仅在可信设备上使用；
               后端未启用鉴权时无需填写。
             </p>
+            {insecureTarget && (
+              <p
+                data-testid="insecure-token-warning"
+                className="mt-2 rounded-xl border border-run/30 bg-run/[0.06] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-ink"
+              >
+                当前连接地址不安全（非 HTTPS 非本机），已禁止保存访问令牌，也不会向该地址发送 Bearer 令牌。
+                请先改用 https:// 或 localhost/127.0.0.1。
+              </p>
+            )}
+            {tokenError && (
+              <p role="alert" data-testid="token-error" className="mt-2 text-[12.5px] font-medium text-destructive">
+                {tokenError}
+              </p>
+            )}
 
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <Button

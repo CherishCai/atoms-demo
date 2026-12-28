@@ -58,9 +58,10 @@ export async function testBackendConnection(
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(`${base}/api/health`, {
+    const url = `${base}/api/health`;
+    const response = await fetch(url, {
       signal: controller.signal,
-      headers: { Accept: 'application/json', ...authHeaders() },
+      headers: { Accept: 'application/json', ...authHeaders(url) },
     });
     if (!response.ok) {
       return { ok: false, base, reason: `健康检查失败（HTTP ${response.status}）` };

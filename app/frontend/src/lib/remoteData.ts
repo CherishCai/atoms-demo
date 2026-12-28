@@ -216,10 +216,11 @@ async function readError(response: Response, signal?: AbortSignal): Promise<stri
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return withRequestTimeout(async (signal) => {
+    const url = apiUrl(path);
     const response = await raceWithAbort(
-      fetch(apiUrl(path), {
+      fetch(url, {
         ...init,
-        headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(init.headers ?? {}) },
+        headers: { 'Content-Type': 'application/json', ...authHeaders(url), ...(init.headers ?? {}) },
         signal,
       }),
       signal,
@@ -259,8 +260,9 @@ export async function probeBackendDetailed(force = false): Promise<ProbeResult> 
     let result: ProbeResult = { ok: false };
     try {
       result = await withRequestTimeout(async (signal) => {
+        const url = apiUrl('/health');
         const response = await raceWithAbort(
-          fetch(apiUrl('/health'), { signal, headers: authHeaders() }),
+          fetch(url, { signal, headers: authHeaders(url) }),
           signal,
         );
         if (response.ok) {

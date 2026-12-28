@@ -5,8 +5,13 @@ import {
   getAPIBaseURL,
   getAgUiEndpoint,
   getConnectionOverride,
+  isInsecureBackendBase,
+  isLoopbackHostname,
+  isSecureAuthTarget,
+  loadRuntimeConfig,
   normalizeBackendBase,
   resetConnectionOverrideCache,
+  resetRuntimeConfigForTests,
   saveConnectionOverride,
 } from '@/lib/config';
 import { healthUrl, parseHealthPayload, testBackendConnection } from '@/lib/connection';
@@ -31,6 +36,7 @@ describe('connection override priority', () => {
     vi.restoreAllMocks();
     window.localStorage.clear();
     resetConnectionOverrideCache();
+    resetRuntimeConfigForTests();
     resetRemoteState();
   });
 
@@ -42,6 +48,80 @@ describe('connection override priority', () => {
     expect(normalizeBackendBase('')).toBe('');
     expect(normalizeBackendBase('127.0.0.1:8080')).toBe('');
     expect(normalizeBackendBase('ftp://127.0.0.1')).toBe('');
+  });
+
+  it('rejects backend addresses with userinfo, control characters, whitespace or query/hash', () => {
+    expect(normalizeBackendBase('http://user:pass@127.0.0.1:8080')).toBe('');
+    expect(normalizeBackendBase('http://user@127.0.0.1:8080')).toBe('');
+    expect(normalizeBackendBase('http://127.0.0.1:8080\nhttp://evil.example.com')).toBe('');
+    expect(normalizeBackendBase('http://127.0.0.1:8080\r\nX-Test: 1')).toBe('');
+    expect(normalizeBackendBase('http://127.0.0.1:8080/ evil')).toBe('');
+    expect(normalizeBackendBase('http://127.0.0.1:8080?redirect=http://evil.example.com')).toBe('');
+    expect(normalizeBackendBase('http://127.0.0.1:8080#fragment')).toBe('');
+    expect(normalizeBackendBase('http://127.0.0.1:8080\\@evil.example.com')).toBe('');
+    expect(normalizeBackendBase('https://demo.example.com/base')).toBe(
+      'https://demo.example.com/base',
+    );
+  });
+
+  it('classifies loopback and insecure plain-http targets', () => {
+    expect(isLoopbackHostname('localhost')).toBe(true);
+    expect(isLoopbackHostname('app.localhost')).toBe(true);
+    expect(isLoopbackHostname('127.0.0.1')).toBe(true);
+    expect(isLoopbackHostname('127.8.0.1')).toBe(true);
+    expect(isLoopbackHostname('[::1]')).toBe(true);
+    expect(isLoopbackHostname('192.168.1.20')).toBe(false);
+
+    expect(isInsecureBackendBase('http://127.0.0.1:8080')).toBe(false);
+    expect(isInsecureBackendBase('http://localhost:8080')).toBe(false);
+    expect(isInsecureBackendBase('https://demo.example.com')).toBe(false);
+    expect(isInsecureBackendBase('http://192.168.1.20:8080')).toBe(true);
+    expect(isInsecureBackendBase('http://evil.example.com')).toBe(true);
+    expect(isInsecureBackendBase('not-a-url')).toBe(false);
+  });
+
+  it('allows auth only for https, relative same-origin and loopback http targets', () => {
+    expect(isSecureAuthTarget('/api/projects')).toBe(true);
+    expect(isSecureAuthTarget('//evil.example.com/api/projects')).toBe(false);
+    expect(isSecureAuthTarget('http://127.0.0.1:8080/api/health')).toBe(true);
+    expect(isSecureAuthTarget('http://localhost:8080/api/health')).toBe(true);
+    expect(isSecureAuthTarget('https://demo.example.com/api/health')).toBe(true);
+    expect(isSecureAuthTarget('http://192.168.1.20:8080/api/health')).toBe(false);
+    expect(isSecureAuthTarget('http://evil.example.com/api/health')).toBe(false);
+    expect(isSecureAuthTarget('http://user@127.0.0.1:8080')).toBe(false);
+  });
+
+  it('rejects invalid env AG-UI endpoints and accepts same-origin relative paths', () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'https://demo.example.com/api/ag-ui');
+    expect(getAgUiEndpoint()).toBe('https://demo.example.com/api/ag-ui');
+
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://user:pass@evil.example.com/api/ag-ui');
+    expect(getAgUiEndpoint()).toBe('');
+
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'https://demo.example.com/api/ag-ui\r\nX-Test: 1');
+    expect(getAgUiEndpoint()).toBe('');
+
+    vi.stubEnv('VITE_AGUI_ENDPOINT', '//evil.example.com/api/ag-ui');
+    expect(getAgUiEndpoint()).toBe('');
+
+    vi.stubEnv('VITE_AGUI_ENDPOINT', '/api/ag-ui/');
+    expect(getAgUiEndpoint()).toBe('/api/ag-ui');
+  });
+
+  it('rejects invalid API base URLs while keeping relative same-origin paths', async () => {
+    resetRuntimeConfigForTests();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('not found', { status: 404 }));
+    await loadRuntimeConfig();
+
+    vi.stubEnv('VITE_API_BASE_URL', 'http://user:pass@evil.example.com');
+    resetConnectionOverrideCache();
+    expect(getAPIBaseURL()).toBe('');
+
+    vi.stubEnv('VITE_API_BASE_URL', 'http://127.0.0.1:8080\nhttp://evil.example.com');
+    expect(getAPIBaseURL()).toBe('');
+
+    vi.stubEnv('VITE_API_BASE_URL', '/backend/');
+    expect(getAPIBaseURL()).toBe('/backend');
   });
 
   it('keeps the default local mock behaviour when no override is saved', () => {
