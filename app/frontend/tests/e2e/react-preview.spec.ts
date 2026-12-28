@@ -165,7 +165,7 @@ async function waitForPreviewReady(page: Page, timeout = 180_000): Promise<void>
     await frame.waitFor({ state: 'visible', timeout });
   } catch (err) {
     const panelText = await page.getByTestId('preview-panel').innerText().catch(() => '');
-    throw new Error(`预览未在 ${Math.round(timeout / 1000)} 秒内就绪：\n${panelText}\n${(err as Error).message}`);
+    throw new Error(`预览未在 ${Math.round(timeout / 1000)} 秒内就绪：\n${panelText}\n${(err as Error).message}`, { cause: err });
   }
   await expect(page.getByTestId('preview-status')).toContainText('预览就绪');
 }

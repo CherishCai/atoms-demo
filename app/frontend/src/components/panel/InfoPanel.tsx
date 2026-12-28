@@ -65,7 +65,7 @@ export const InfoPanel = memo(function InfoPanel({
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, key: PanelTab) => {
     const idx = TABS.findIndex((t) => t.key === key);
     if (idx < 0) return;
-    let next = idx;
+    let next: number;
     if (event.key === 'ArrowRight') next = (idx + 1) % TABS.length;
     else if (event.key === 'ArrowLeft') next = (idx - 1 + TABS.length) % TABS.length;
     else if (event.key === 'Home') next = 0;

@@ -103,7 +103,7 @@ export function useFileVersionActions({
         } catch (err) {
           if (isRemoteNotFound(err)) {
             // 远端文件/版本不存在时直接报错，不回退到可能过期的本地版本。
-            throw new Error(`版本 v${version} 不存在`);
+            throw new Error(`版本 v${version} 不存在`, { cause: err });
           }
           if (handleRemoteFailure(err) === 'auth') throw err;
         }

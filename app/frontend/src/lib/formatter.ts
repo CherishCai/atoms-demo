@@ -123,10 +123,8 @@ function formatBraceLanguage(content: string): string {
 
     // Update depth by scanning braces outside strings / comments.
     let quote = '';
-    let lineComment = false;
     for (let i = 0; i < stripped.length; i += 1) {
       const ch = stripped[i];
-      if (lineComment) break;
       if (quote) {
         if (ch === '\\') {
           i += 1;
@@ -136,7 +134,6 @@ function formatBraceLanguage(content: string): string {
         continue;
       }
       if (stripped.startsWith('//', i)) {
-        lineComment = true;
         break;
       }
       if (stripped.startsWith('/*', i)) {

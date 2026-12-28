@@ -62,7 +62,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
 
   useEffect(() => {
     onCloseMobile();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react/exhaustive-deps
   }, [location.pathname]);
 
   const asideRef = useRef<HTMLElement>(null);

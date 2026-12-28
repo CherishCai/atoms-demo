@@ -451,7 +451,7 @@ export function CodePanel({
     if (!formatted) return;
     // Streaming appends invalidate the formatted snapshot.
     setFormatted(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react/exhaustive-deps
   }, [active?.content]);
 
   const history = useFileHistory({

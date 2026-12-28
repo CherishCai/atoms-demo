@@ -36,7 +36,7 @@ export function FileTabBar({ tabs, activeId, onSelect, onCloseTab }: FileTabBarP
   const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, currentId: string) => {
     const idx = tabs.findIndex((t) => t.id === currentId);
     if (idx < 0 || tabs.length === 0) return;
-    let next = idx;
+    let next: number;
     if (event.key === 'ArrowRight') next = (idx + 1) % tabs.length;
     else if (event.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
     else if (event.key === 'Home') next = 0;

@@ -329,7 +329,7 @@ async function fetchWithHeaderTimeout(
     return await Promise.race([request, timeout]);
   } catch (err) {
     if (timedOut) {
-      throw new Error(`AG-UI 等待首字节超时（${timeoutMs}ms 无数据）`);
+      throw new Error(`AG-UI 等待首字节超时（${timeoutMs}ms 无数据）`, { cause: err });
     }
     throw err;
   } finally {

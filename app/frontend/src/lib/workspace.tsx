@@ -345,7 +345,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setPersistenceReady(true);
     };
     const run = async () => {
-      let raw: string | null = null;
+      let raw: string | null;
       try {
         raw = await idbLoadSnapshot();
       } catch {
