@@ -164,8 +164,7 @@ impl RunContext {
     ) -> Result<String, String> {
         let system = agents::resolve_instruction(&self.pool, role_id).await;
         // 注入该角色自身的历史工作轨迹（历史为空时保持原提示词不变）。
-        let history =
-            crate::agent_history::build_agent_history(&self.pool, &self.session_id, role_id).await;
+        let history = self.agent_history(role_id).await;
         let history_block = if history.trim().is_empty() {
             String::new()
         } else {

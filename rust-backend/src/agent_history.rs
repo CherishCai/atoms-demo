@@ -3,10 +3,15 @@
 //! 从既有 `messages` / `tasks` / `file_artifacts` 中筛选目标角色（`role_id`）的任务、回复、
 //! 工具调用与产出文件，渲染为有长度预算的中文文本，供后续任务注入模型提示词。
 
+use std::sync::Arc;
+
+use adk_rust::prelude::Llm;
 use sqlx::SqlitePool;
 
+use crate::config::Config;
 use crate::models::Message;
 use crate::repo;
+use crate::session_context;
 
 /// 渲染结果的最大字符数上限（含需求、省略提示与全部任务块）。
 pub const MAX_AGENT_HISTORY_CHARS: usize = 4000;
@@ -52,23 +57,41 @@ fn clip(text: &str, max: usize) -> String {
     out.trim().to_string()
 }
 
-/// 把原始需求与任务历史渲染为提示词片段。
+/// 把原始需求与任务历史渲染为提示词片段（不带滚动摘要，保留最近 6 个任务）。
 ///
 /// - 需求与任务均为空、或没有任何任务时返回空字符串；
 /// - 仅保留最近 `MAX_AGENT_HISTORY_TASKS` 个任务，并按时间正序输出；
 /// - 从最新任务向前装入字符预算，装不下或已被裁剪时追加省略提示。
 pub fn render_agent_history(requirement: &str, tasks: &[HistoryTask]) -> String {
+    render_agent_history_with_summary(requirement, tasks, None, MAX_AGENT_HISTORY_TASKS)
+}
+
+/// 带滚动摘要与可配置最近任务窗口的历史渲染：摘要放在原始需求之后、任务块之前，
+/// 总输出仍遵守 `MAX_AGENT_HISTORY_CHARS` 字符预算。
+pub fn render_agent_history_with_summary(
+    requirement: &str,
+    tasks: &[HistoryTask],
+    summary: Option<&str>,
+    recent_task_limit: usize,
+) -> String {
     if requirement.trim().is_empty() && tasks.is_empty() {
         return String::new();
     }
     if tasks.is_empty() {
         return String::new();
     }
-    let header = format!(
+    let mut header = format!(
         "【用户原始需求】\n{}\n",
         clip(requirement, MAX_REQUIREMENT_CHARS)
     );
-    let keep = tasks.len().saturating_sub(MAX_AGENT_HISTORY_TASKS);
+    if let Some(summary) = summary.filter(|s| !s.trim().is_empty()) {
+        header.push_str(&format!(
+            "\n【早期工作摘要】\n{}\n",
+            clip(summary, MAX_AGENT_HISTORY_CHARS / 2)
+        ));
+    }
+    let limit = recent_task_limit.max(1);
+    let keep = tasks.len().saturating_sub(limit);
     let mut blocks: Vec<String> = Vec::new();
     for task in tasks.iter().skip(keep) {
         let mut block = format!("任务：{}\n说明：{}", task.title, task.description);
@@ -130,10 +153,12 @@ pub fn render_agent_history(requirement: &str, tasks: &[HistoryTask]) -> String 
     out.trim_end().to_string()
 }
 
-/// 从数据库中筛选目标角色的任务、回复、工具与文件并渲染为历史上下文。
-///
-/// 查询失败时按空结果降级（返回空字符串或部分内容），不阻塞主流程。
-pub async fn build_agent_history(pool: &SqlitePool, session_id: &str, role_id: &str) -> String {
+/// 从数据库中筛选目标角色的任务、回复、工具与文件，返回原始需求、任务历史与摘要条目。
+async fn collect_role_history(
+    pool: &SqlitePool,
+    session_id: &str,
+    role_id: &str,
+) -> (String, Vec<HistoryTask>, Vec<(i64, String)>) {
     let messages = repo::list_messages(pool, session_id)
         .await
         .unwrap_or_default();
@@ -145,6 +170,7 @@ pub async fn build_agent_history(pool: &SqlitePool, session_id: &str, role_id: &
         .map(|m| m.content.clone())
         .unwrap_or_default();
     let mut history_tasks: Vec<HistoryTask> = Vec::new();
+    let mut summary_items: Vec<(i64, String)> = Vec::new();
     for task in tasks.iter().filter(|t| t.assignee_agent_id == role_id) {
         let task_msgs: Vec<&Message> = messages
             .iter()
@@ -207,6 +233,13 @@ pub async fn build_agent_history(pool: &SqlitePool, session_id: &str, role_id: &
                 }
             })
             .collect();
+        let mut entry = format!("任务：{}；说明：{}", task.title, task.description);
+        for reply in &replies {
+            if !reply.content.trim().is_empty() {
+                entry.push_str(&format!("；回复：{}", clip(&reply.content, 300)));
+            }
+        }
+        summary_items.push((task.seq, entry));
         history_tasks.push(HistoryTask {
             title: task.title.clone(),
             description: task.description.clone(),
@@ -238,7 +271,60 @@ pub async fn build_agent_history(pool: &SqlitePool, session_id: &str, role_id: &
             files: Vec::new(),
         });
     }
-    render_agent_history(&requirement, &history_tasks)
+    (requirement, history_tasks, summary_items)
+}
+
+/// 从数据库中筛选目标角色的任务、回复、工具与文件并渲染为历史上下文（兼容签名）。
+///
+/// 内部读取已持久化的角色滚动摘要（若有），并与最近 `MAX_AGENT_HISTORY_TASKS` 个任务组合；
+/// 查询失败时按空结果降级（返回空字符串或部分内容），不阻塞主流程。
+pub async fn build_agent_history(pool: &SqlitePool, session_id: &str, role_id: &str) -> String {
+    let summary =
+        repo::get_session_summary(pool, session_id, &session_context::scope_agent(role_id))
+            .await
+            .ok()
+            .flatten()
+            .map(|row| row.summary);
+    let (requirement, history_tasks, _) = collect_role_history(pool, session_id, role_id).await;
+    render_agent_history_with_summary(
+        &requirement,
+        &history_tasks,
+        summary.as_deref(),
+        MAX_AGENT_HISTORY_TASKS,
+    )
+}
+
+/// 带配置与模型客户端的角色历史构建：超过触发阈值时滚动生成 / 更新角色摘要，
+/// 并只渲染「摘要 + 最近 `CONTEXT_RECENT_TASK_LIMIT` 个任务」。
+pub async fn build_agent_history_with_config(
+    pool: &SqlitePool,
+    session_id: &str,
+    role_id: &str,
+    config: &Config,
+    llm: Option<(&Arc<dyn Llm>, &str)>,
+) -> String {
+    let (requirement, history_tasks, summary_items) =
+        collect_role_history(pool, session_id, role_id).await;
+    let summary = session_context::apply_rolling_summary(
+        pool,
+        session_id,
+        &session_context::scope_agent(role_id),
+        &summary_items,
+        config.context_recent_task_limit,
+        config.context_summary_trigger_chars,
+        config.context_summary_max_chars,
+        llm,
+    )
+    .await;
+    let summary_text = summary
+        .map(|row| row.summary)
+        .filter(|s| !s.trim().is_empty());
+    render_agent_history_with_summary(
+        &requirement,
+        &history_tasks,
+        summary_text.as_deref(),
+        config.context_recent_task_limit,
+    )
 }
 
 #[cfg(test)]

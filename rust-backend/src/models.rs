@@ -87,6 +87,17 @@ pub struct FileArtifact {
     pub created_at: String,
 }
 
+/// 会话级滚动上下文摘要（`session_summaries` 表）：scope 为 dialog 或 agent:<role>，
+/// `covered_upto` 记录摘要已覆盖的最后一条消息 / 任务序号。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub scope: String,
+    pub summary: String,
+    pub covered_upto: String,
+    pub updated_at: String,
+}
+
 /// 文件版本元数据（列表接口不返回正文，避免响应过大）。
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct FileVersionMeta {

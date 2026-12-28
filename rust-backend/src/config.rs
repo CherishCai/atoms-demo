@@ -86,6 +86,14 @@ pub fn parse_trusted_proxies(raw: &str) -> Vec<TrustedProxy> {
     raw.split(',').filter_map(TrustedProxy::parse).collect()
 }
 
+/// 会话上下文治理默认值（均可通过环境变量覆盖，非法值回退默认）。
+pub const DEFAULT_CONTEXT_SUMMARY_MAX_CHARS: usize = 1200;
+pub const DEFAULT_CONTEXT_SUMMARY_TRIGGER_CHARS: usize = 6000;
+pub const DEFAULT_CONTEXT_RECENT_DIALOG_LIMIT: usize = 12;
+pub const DEFAULT_CONTEXT_RECENT_TASK_LIMIT: usize = 6;
+pub const DEFAULT_CONTEXT_FILE_TOP_K: usize = 4;
+pub const DEFAULT_CONTEXT_FILE_EXCERPT_CHARS: usize = 500;
+
 /// 运行时配置，全部来自环境变量（见 `.env.example`）。
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -172,6 +180,18 @@ pub struct Config {
     /// 首轮子 Agent 并行执行的最大并发数（`MAX_PARALLEL_SUBAGENTS`，默认 4，范围 1..=8；
     /// `1` 表示保持串行，`0` / 非法值回退默认值，超过上限按 8 处理）。
     pub max_parallel_subagents: usize,
+    /// 会话滚动摘要的最大字符数（`CONTEXT_SUMMARY_MAX_CHARS`，默认 1200）。
+    pub context_summary_max_chars: usize,
+    /// 历史内容超过该字符数时触发滚动摘要压缩（`CONTEXT_SUMMARY_TRIGGER_CHARS`，默认 6000）。
+    pub context_summary_trigger_chars: usize,
+    /// 追问历史保留的最近对话条数（`CONTEXT_RECENT_DIALOG_LIMIT`，默认 12）。
+    pub context_recent_dialog_limit: usize,
+    /// 角色历史保留的最近任务数（`CONTEXT_RECENT_TASK_LIMIT`，默认 6）。
+    pub context_recent_task_limit: usize,
+    /// 按需检索注入的文件数量上限（`CONTEXT_FILE_TOP_K`，默认 4）。
+    pub context_file_top_k: usize,
+    /// 单个文件正文摘录的最大字符数（`CONTEXT_FILE_EXCERPT_CHARS`，默认 500）。
+    pub context_file_excerpt_chars: usize,
 }
 
 impl Config {
@@ -304,6 +324,24 @@ impl Config {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(300_000),
             max_parallel_subagents: parse_max_parallel_subagents(lookup("MAX_PARALLEL_SUBAGENTS")),
+            context_summary_max_chars: lookup("CONTEXT_SUMMARY_MAX_CHARS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_CONTEXT_SUMMARY_MAX_CHARS),
+            context_summary_trigger_chars: lookup("CONTEXT_SUMMARY_TRIGGER_CHARS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_CONTEXT_SUMMARY_TRIGGER_CHARS),
+            context_recent_dialog_limit: lookup("CONTEXT_RECENT_DIALOG_LIMIT")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_CONTEXT_RECENT_DIALOG_LIMIT),
+            context_recent_task_limit: lookup("CONTEXT_RECENT_TASK_LIMIT")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_CONTEXT_RECENT_TASK_LIMIT),
+            context_file_top_k: lookup("CONTEXT_FILE_TOP_K")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_CONTEXT_FILE_TOP_K),
+            context_file_excerpt_chars: lookup("CONTEXT_FILE_EXCERPT_CHARS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_CONTEXT_FILE_EXCERPT_CHARS),
         }
     }
 }
@@ -694,5 +732,46 @@ mod tests {
             config_from(&[("MAX_PARALLEL_SUBAGENTS", "99")]).max_parallel_subagents,
             MAX_PARALLEL_SUBAGENTS
         );
+    }
+
+    #[test]
+    fn context_governance_env_defaults_and_safe_parse() {
+        let cfg = config_from(&[]);
+        assert_eq!(cfg.context_summary_max_chars, 1200);
+        assert_eq!(cfg.context_summary_trigger_chars, 6000);
+        assert_eq!(cfg.context_recent_dialog_limit, 12);
+        assert_eq!(cfg.context_recent_task_limit, 6);
+        assert_eq!(cfg.context_file_top_k, 4);
+        assert_eq!(cfg.context_file_excerpt_chars, 500);
+
+        let invalid = config_from(&[
+            ("CONTEXT_SUMMARY_MAX_CHARS", "bad"),
+            ("CONTEXT_SUMMARY_TRIGGER_CHARS", "-1"),
+            ("CONTEXT_RECENT_DIALOG_LIMIT", " "),
+            ("CONTEXT_RECENT_TASK_LIMIT", "x"),
+            ("CONTEXT_FILE_TOP_K", "nan"),
+            ("CONTEXT_FILE_EXCERPT_CHARS", "0.5"),
+        ]);
+        assert_eq!(invalid.context_summary_max_chars, 1200);
+        assert_eq!(invalid.context_summary_trigger_chars, 6000);
+        assert_eq!(invalid.context_recent_dialog_limit, 12);
+        assert_eq!(invalid.context_recent_task_limit, 6);
+        assert_eq!(invalid.context_file_top_k, 4);
+        assert_eq!(invalid.context_file_excerpt_chars, 500);
+
+        let custom = config_from(&[
+            ("CONTEXT_SUMMARY_MAX_CHARS", " 800 "),
+            ("CONTEXT_SUMMARY_TRIGGER_CHARS", "3000"),
+            ("CONTEXT_RECENT_DIALOG_LIMIT", "8"),
+            ("CONTEXT_RECENT_TASK_LIMIT", "3"),
+            ("CONTEXT_FILE_TOP_K", "2"),
+            ("CONTEXT_FILE_EXCERPT_CHARS", "200"),
+        ]);
+        assert_eq!(custom.context_summary_max_chars, 800);
+        assert_eq!(custom.context_summary_trigger_chars, 3000);
+        assert_eq!(custom.context_recent_dialog_limit, 8);
+        assert_eq!(custom.context_recent_task_limit, 3);
+        assert_eq!(custom.context_file_top_k, 2);
+        assert_eq!(custom.context_file_excerpt_chars, 200);
     }
 }

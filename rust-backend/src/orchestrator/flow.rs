@@ -32,6 +32,22 @@ use super::{
 };
 
 impl RunContext {
+    /// 按角色构建带滚动摘要与最近窗口的历史上下文（使用会话配置与当前模型后端）。
+    pub(super) async fn agent_history(&self, role_id: &str) -> String {
+        let llm = match &self.backend {
+            TextBackend::Llm { client, model } => Some((client, model.as_str())),
+            TextBackend::Mock => None,
+        };
+        crate::agent_history::build_agent_history_with_config(
+            &self.pool,
+            &self.session_id,
+            role_id,
+            &self.config,
+            llm,
+        )
+        .await
+    }
+
     /// 逐块写出一个产出文件：`file_created(streaming)` → `editor_open` → `file_delta` → `file_update(done)`。
     ///
     /// 与前端 `demoEngine.streamFile` 一致：代码面板随 `file_delta` 实时刷新正在生成的报告 / 代码。
@@ -162,12 +178,7 @@ impl RunContext {
             TextBackend::Mock => deliverable.clone(),
             TextBackend::Llm { client, model } => {
                 // 注入该交付物所属角色的历史工作轨迹。
-                let history = crate::agent_history::build_agent_history(
-                    &self.pool,
-                    &self.session_id,
-                    role_id,
-                )
-                .await;
+                let history = self.agent_history(role_id).await;
                 let role_prompt = agents::resolve_instruction(&self.pool, role_id).await;
                 let mut cancel = self.cancel.clone();
                 let generation = tokio::select! {
@@ -245,8 +256,7 @@ write_file 创建或覆盖文件，edit_file 修改已有文件，run_command �
             agents::resolve_instruction(&self.pool, role_id).await,
             crate::orchestrator::stage_label(stage)
         );
-        let history =
-            crate::agent_history::build_agent_history(&self.pool, &self.session_id, role_id).await;
+        let history = self.agent_history(role_id).await;
         let history_block = if history.trim().is_empty() {
             String::new()
         } else {
@@ -402,29 +412,25 @@ write_file 创建或覆盖文件，edit_file 修改已有文件，run_command �
     }
 }
 
-/// 构造多轮追问的历史上下文：历史对话 + 已产出文件摘要与内容片段 + 任务列表 + 最新用户消息。
+/// 构造多轮追问的历史上下文：早期摘要 + 最近历史对话 + 按需检索的已产出文件 + 最近任务 + 最新用户消息。
 async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) -> String {
     let mut sections: Vec<String> = Vec::new();
     let messages = repo::list_messages(&ctx.pool, &ctx.session_id)
         .await
         .unwrap_or_default();
-    let mut dialog: Vec<String> = Vec::new();
+    let mut dialog_items: Vec<(i64, String)> = Vec::new();
     for m in messages.iter().filter(|m| m.id != current_user_msg_id) {
         // 提问卡片正文可能为空（AskUserQuestion 落库形态），需按 question 载荷生成摘要，不能被空正文过滤掉。
         if m.content.trim().is_empty() && m.kind.as_deref() != Some("question") {
             continue;
         }
-        match m.role.as_str() {
-            "user" => dialog.push(format!("用户：{}", clip_text(&m.content, 300))),
-            "agent" if m.kind.as_deref() == Some("question") => {
-                if let Some(summary) = m
-                    .question
-                    .as_ref()
-                    .and_then(crate::ask_user::summarize_question_for_history)
-                {
-                    dialog.push(format!("主控提问：{}", clip_text(&summary, 300)));
-                }
-            }
+        let line = match m.role.as_str() {
+            "user" => Some(format!("用户：{}", clip_text(&m.content, 300))),
+            "agent" if m.kind.as_deref() == Some("question") => m
+                .question
+                .as_ref()
+                .and_then(crate::ask_user::summarize_question_for_history)
+                .map(|summary| format!("主控提问：{}", clip_text(&summary, 300))),
             "agent"
                 if matches!(
                     m.kind.as_deref(),
@@ -432,49 +438,94 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
                 ) =>
             {
                 let name = m.agent_id.as_deref().map(agent_label).unwrap_or("Agent");
-                dialog.push(format!("{name}：{}", clip_text(&m.content, 400)));
+                Some(format!("{name}：{}", clip_text(&m.content, 400)))
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(line) = line {
+            dialog_items.push((m.seq, line));
         }
     }
-    if dialog.len() > 12 {
-        dialog = dialog.split_off(dialog.len() - 12);
+    let llm = match &ctx.backend {
+        TextBackend::Llm { client, model } => Some((client, model.as_str())),
+        TextBackend::Mock => None,
+    };
+    let summary = crate::session_context::apply_rolling_summary(
+        &ctx.pool,
+        &ctx.session_id,
+        crate::session_context::SCOPE_DIALOG,
+        &dialog_items,
+        ctx.config.context_recent_dialog_limit,
+        ctx.config.context_summary_trigger_chars,
+        ctx.config.context_summary_max_chars,
+        llm,
+    )
+    .await;
+    let mut covered_seq = i64::MIN;
+    if let Some(row) = &summary {
+        if let Ok(seq) = row.covered_upto.trim().parse::<i64>() {
+            covered_seq = seq;
+        }
+        if !row.summary.trim().is_empty() {
+            sections.push(format!("【早期对话摘要】\n{}", row.summary.trim()));
+        }
+    }
+    let mut dialog: Vec<String> = dialog_items
+        .into_iter()
+        .filter(|(seq, _)| *seq > covered_seq)
+        .map(|(_, line)| line)
+        .collect();
+    let dialog_limit = ctx.config.context_recent_dialog_limit;
+    if dialog_limit > 0 && dialog.len() > dialog_limit {
+        dialog = dialog.split_off(dialog.len() - dialog_limit);
     }
     if !dialog.is_empty() {
         sections.push(format!("【历史对话】\n{}", dialog.join("\n")));
     }
 
+    let tasks = repo::list_tasks(&ctx.pool, &ctx.session_id)
+        .await
+        .unwrap_or_default();
+    let task_titles = tasks
+        .iter()
+        .map(|t| t.title.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     let files = repo::list_files(&ctx.pool, &ctx.session_id)
         .await
         .unwrap_or_default();
     if !files.is_empty() {
-        let mut lines = vec!["【已产出文件】".to_string()];
-        for f in files.iter().take(6) {
-            lines.push(format!(
-                "- {}（{}）：{}",
-                f.path,
-                f.summary,
-                clip_text(&f.content, 900)
-            ));
-        }
-        sections.push(lines.join("\n"));
+        // 结合当前追问与任务上下文检索相关文件，避免无关文件占满提示词预算。
+        let query = format!("{} {}", ctx.prompt, task_titles);
+        let files_block = crate::context_retrieval::render_file_context(
+            &query,
+            &files,
+            ctx.config.context_file_top_k,
+            ctx.config.context_file_excerpt_chars,
+        );
+        sections.push(format!("【已产出文件】\n{files_block}"));
     }
 
-    let tasks = repo::list_tasks(&ctx.pool, &ctx.session_id)
-        .await
-        .unwrap_or_default();
     if !tasks.is_empty() {
+        let task_limit = ctx.config.context_recent_task_limit;
+        let start = if task_limit > 0 && tasks.len() > task_limit {
+            tasks.len() - task_limit
+        } else {
+            0
+        };
         let lines: Vec<String> = tasks
             .iter()
+            .skip(start)
             .map(|t| format!("- {}（{}，{}）", t.title, t.assignee_agent_id, t.status))
             .collect();
-        sections.push(format!("【任务】\n{}", lines.join("\n")));
+        let mut block = format!("【任务】\n{}", lines.join("\n"));
+        if start > 0 {
+            block.push_str(&format!("\n（更早的 {start} 个任务已省略）"));
+        }
+        sections.push(block);
     }
 
-    let mut history = sections.join("\n\n");
-    if history.chars().count() > 6000 {
-        history = clip_text(&history, 6000);
-    }
+    let history = sections.join("\n\n");
     format!("{history}\n\n【用户最新消息】\n{}", ctx.prompt)
 }
 
@@ -1553,9 +1604,7 @@ pub(super) async fn execute_run(
                     agents::resolve_instruction(&ctx.pool, "coder").await
                 );
                 // 编码修复阶段注入 coder 自身的历史工作轨迹。
-                let history =
-                    crate::agent_history::build_agent_history(&ctx.pool, &ctx.session_id, "coder")
-                        .await;
+                let history = ctx.agent_history("coder").await;
                 let history_block = if history.trim().is_empty() {
                     String::new()
                 } else {
@@ -1564,23 +1613,12 @@ pub(super) async fn execute_run(
                 let workspace_files = repo::list_files(&ctx.pool, &ctx.session_id)
                     .await
                     .unwrap_or_default();
-                let workspace_list = if workspace_files.is_empty() {
-                    "（工作区暂无文件）".to_string()
-                } else {
-                    workspace_files
-                        .iter()
-                        .map(|f| {
-                            format!(
-                                "- {}（{}，{} 字符）：{}",
-                                f.path,
-                                f.language,
-                                f.content.chars().count(),
-                                f.summary
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
+                let workspace_query = format!("{} {}", ctx.prompt, review_result);
+                let workspace_list = crate::context_retrieval::render_file_list(
+                    &workspace_query,
+                    &workspace_files,
+                    ctx.config.context_file_top_k,
+                );
                 let user_prompt = format!(
                     "用户需求：{}\n\n评审意见：\n{}\n\n前序产出摘要：\n{}\n\n当前工作区产物：\n{}\n\n请修复上述问题（必要时修改文件并运行验证）。{}",
                     ctx.prompt,
@@ -1670,12 +1708,7 @@ pub(super) async fn execute_run(
                     "{}\n\n你现在作为评审 Agent 复检编码 Agent 的修复结果。你可以使用工具：list_files / read_file 查看最新工作区文件内容，run_command 执行验证命令（受终端白名单限制）；如复检发现仍有关键问题，可用 write_file / edit_file 更新评审报告文件。请用简洁中文给出复检结论（已修复项与遗留问题）。",
                     agents::resolve_instruction(&ctx.pool, "reviewer").await
                 );
-                let history = crate::agent_history::build_agent_history(
-                    &ctx.pool,
-                    &ctx.session_id,
-                    "reviewer",
-                )
-                .await;
+                let history = ctx.agent_history("reviewer").await;
                 let history_block = if history.trim().is_empty() {
                     String::new()
                 } else {

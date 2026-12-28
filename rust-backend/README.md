@@ -53,7 +53,8 @@ rust-backend/
 │   ├── 0008_message_seq_unique.sql # messages(session_id, seq) 唯一索引
 │   ├── 0009_file_versions.sql     # file_versions（文件版本快照与回滚）
 │   ├── 0010_indexes.sql           # file_versions / run_records / file_artifacts 补充索引
-│   └── 0011_agent_prompts.sql     # agent_prompts（平台系统配置：Agent 系统提示词覆盖）
+│   ├── 0011_agent_prompts.sql     # agent_prompts（平台系统配置：Agent 系统提示词覆盖）
+│   └── 0013_session_summaries.sql # session_summaries（长会话滚动上下文摘要与 covered 游标）
 ├── docs/API.md                    # 接口清单与 curl 示例
 └── src/
     ├── main.rs                    # 入口：配置、CORS、路由、优雅退出（取消活跃运行、关闭沙箱任务闸门、回收残留运行记录、30 秒看门狗）、模式切换、沙箱运行时检测
@@ -105,7 +106,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                                    # 220 单元 + 18 组集成测试（150 项，合计 370 项；内存 SQLite、FakeLlm、模拟沙箱）
+cargo test                                    # 233 单元 + 21 组集成测试（164 项，合计 397 项；内存 SQLite、FakeLlm、模拟沙箱）
 # 可选：真实容器分支（需要 podman/docker 与 SANDBOX_IMAGE，默认 rust:1-bookworm；
 # 未设置 ATOMS_REAL_CONTAINER_TESTS=1、运行时不可用或镜像缺失时打印 skip 并返回）
 ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
@@ -163,6 +164,12 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `SANDBOX_NPM_IGNORE_SCRIPTS` | `false` | 为预览 `npm install` 追加 `--ignore-scripts`（可能影响 esbuild 等原生二进制安装后脚本） |
 | `FRONTEND_DIST` | `../app/frontend/dist` | 前端构建产物目录（`pnpm run build` 的 `dist/`）；存在 `index.html` 时由后端直接托管页面与 SPA 路由（默认值从仓库根目录启动时也兼容 `app/frontend/dist`） |
 | `AGUI_ENDPOINT` | 空 | `GET /api/config` 下发给前端的 AG-UI 端点。留空且后端托管前端时，按请求 `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`，公网反代无需配置；未托管前端时留空表示前端使用本地 mock。显式设置（直连后端 `http://127.0.0.1:8080/api/ag-ui`，或 Vite / nginx 代理 `http://<访问地址>/api/ag-ui`）时始终优先 |
+| `CONTEXT_SUMMARY_TRIGGER_CHARS` | `6000` | 历史内容超过该字符数时触发滚动摘要压缩（非法值回退默认） |
+| `CONTEXT_SUMMARY_MAX_CHARS` | `1200` | 会话 / 角色滚动摘要的最大字符数 |
+| `CONTEXT_RECENT_DIALOG_LIMIT` | `12` | 追问上下文保留的最近对话条数（摘要覆盖其余较早内容） |
+| `CONTEXT_RECENT_TASK_LIMIT` | `6` | 角色历史保留的最近任务数 |
+| `CONTEXT_FILE_TOP_K` | `4` | 追问 / 修复提示词按相关性注入的文件数量上限 |
+| `CONTEXT_FILE_EXCERPT_CHARS` | `500` | 单文件正文摘录与总预算控制使用的字符预算 |
 | `RUST_LOG` | `multiagent_backend=info` | 日志级别 |
 
 ## 运行指标、并发保护与 HTTP 加固
@@ -374,7 +381,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 可选单令牌访问控制（`API_TOKEN` + `RATE_LIMIT_PER_MINUTE` + `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` / `MAX_PARALLEL_SUBAGENTS`，默认关闭 / 不限 / 并行 4）：所有项目/会话仍属于单一工作空间，无多用户体系与项目级权限，并发计数与限流均为单进程内存态、多实例不共享；`GET /api/metrics` 受令牌保护；公网部署请开启令牌或前置反向代理鉴权，并注意预览 iframe 静态资源按高熵会话 id 公开读取的例外。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
-- 已在 Rust 1.100.1 环境通过 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **370 项（220 单元 + 150 集成；CI 固定 Rust 1.95.0）**；真实容器分支 `run_python_artifact_in_real_container_when_enabled` 本轮因本机无可用 podman / docker（且未设置 `ATOMS_REAL_CONTAINER_TESTS=1`）按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）实机联调通过，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）历史实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载、沙箱网络开关、文件元数据模式、HTTP 加固、并发上限与指标、启动 / 退出回收逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 历史以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖；平台系统配置中的 Agent 系统提示词接口、边界校验、文件库重启持久化与覆盖生效由 `tests/agent_prompts_api.rs` 与 `tests/llm_artifacts.rs::custom_agent_prompts_override_defaults_in_llm_requests` 覆盖。
+- 已在 Rust 1.100.1 环境通过 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **397 项（233 单元 + 164 集成；CI 固定 Rust 1.95.0）**；真实容器分支 `run_python_artifact_in_real_container_when_enabled` 本轮因本机无可用 podman / docker（且未设置 `ATOMS_REAL_CONTAINER_TESTS=1`）按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）实机联调通过，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）历史实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载、沙箱网络开关、文件元数据模式、HTTP 加固、并发上限与指标、启动 / 退出回收逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 历史以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖；平台系统配置中的 Agent 系统提示词接口、边界校验、文件库重启持久化与覆盖生效由 `tests/agent_prompts_api.rs` 与 `tests/llm_artifacts.rs::custom_agent_prompts_override_defaults_in_llm_requests` 覆盖。
 - 真实模型模式首轮每个任务可规划 1–5 个交付文件（首个为主交付文件），由角色模型通过会话工具写入并可自验证（模型未写出时回退单文件生成与占位内容）；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；追问子 Agent 分派上限 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；各阶段模型调用串行执行，耗时取决于模型速度并消耗 API 额度。
 - `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；仅模拟运行时下工具命令走模拟执行，真实运行时容器准备 / 启动或执行失败返回 `ok=false` 与失败原因。
 - 前端自动化 Playwright e2e 目前仍覆盖本地演示引擎；真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。

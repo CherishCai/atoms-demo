@@ -12,6 +12,7 @@ pub mod approvals;
 pub mod ask_user;
 pub mod auth;
 pub mod config;
+pub mod context_retrieval;
 pub mod db;
 pub mod error;
 pub mod http_guard;
@@ -25,6 +26,7 @@ pub mod repo;
 pub mod routes;
 pub mod safe_fs;
 pub mod sandbox;
+pub mod session_context;
 pub mod state;
 pub mod title;
 

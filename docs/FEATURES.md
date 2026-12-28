@@ -40,11 +40,12 @@
 
 ## 4. 多轮追问细节
 
-- 同一会话再次发送消息时走「后续追问」流程：主控结合历史对话（含提问卡片问答摘要）、已产出文件摘要与任务列表（历史上下文 ≤ 6000 字符）回复。
+- 同一会话再次发送消息时走「后续追问」流程：主控结合「早期滚动摘要 + 最近对话窗口」（含提问卡片问答摘要）、按相关性 Top-K 检索的已产出文件摘录与最近任务列表回复；历史内容超过 `CONTEXT_SUMMARY_TRIGGER_CHARS`（默认 6000）时生成并持久化摘要（`session_summaries`），模型调用 20 秒超时单次尝试，失败 / 截断或演示模式回退确定性本地摘要。
 - 不重跑提问 / 拆解 / 产物生成流程，不新增过程步骤，会话标题保持不变。
 - 真实模型在追问中可调用 5 个会话工具（`list_files` / `read_file` / `write_file` / `edit_file` / `run_command`）读取或修改文件、在沙箱中运行命令验证；主控另可调用 `dispatch_agent`（每次追问最多 3 次）按需分派子 Agent（子 Agent 仅具备 5 个会话工具，不可再次分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。
 - **追问分派**：`dispatch_agent` 或演示模式关键词路由（优先级 `coder → reviewer → research → writer`）命中时，复用任务 + 指派卡片 + 子 Agent 嵌套消息流程（`task_update` / `assignment_update` / 嵌套 `parent_ref` 消息），子 Agent 结果以 `FunctionResponse` 回填主控；主控汇总消息在最后一个分派完成后新建，保证时间线顺序为「主控工作消息 → 指派卡片 → 子 Agent 消息 → 主控汇总消息」。未命中 / 未分派时为单条主控回复。取消分派时子 Agent 消息以 `error` 收尾、任务回落 `pending`（`result = "已取消"`）、指派卡片标记 `cancelled`。
-- **各 Agent 独立历史上下文**：真实模型模式下每个角色模型的请求都注入该角色自身的历史工作轨迹（原始需求、历次任务说明、该角色回复、工具调用摘要、产出文件清单；总长 ≤4000 字、最多最近 6 个任务，子 Agent 之间互不可见；见 `rust-backend/src/agent_history.rs`），主控追问使用会话级历史。
+- **各 Agent 独立历史上下文**：真实模型模式下每个角色模型的请求都注入该角色自身的历史工作轨迹（原始需求、历次任务说明、该角色回复、工具调用摘要、产出文件清单；总长 ≤4000 字、最近任务窗口受 `CONTEXT_RECENT_TASK_LIMIT` 控制（默认 6），子 Agent 之间互不可见；见 `rust-backend/src/agent_history.rs`），主控追问使用会话级历史。超阈值时按 `agent:<role>` 作用域滚动压缩旧任务为摘要，与最近窗口组合并记录 `covered_upto` 增量游标。
+- **工作区文件按需检索注入**：`CONTEXT_FILE_TOP_K`（默认 4）与 `CONTEXT_FILE_EXCERPT_CHARS`（默认 500）控制注入的 Top-K 相关文件与单文件正文摘录预算；中文按 CJK bigram、英文按单词分词，文件名 / 路径加权，摘要与正文词频打分，输出附「因预算省略 N 个文件」提示，空 / 无匹配时给出简洁说明；配置均从环境变量安全解析，非法值回退默认（见 `rust-backend/src/context_retrieval.rs`）。
 - 「已中断」提示只针对最近一轮未完成步骤：若之后已有来自其它轮次的已完成正式回复（`normal` / `summary` / `dispatch`），提示自动隐藏；同轮消息不参与覆盖判定（前端实现见 `app/frontend/src/lib/sessionSteps.ts`）。
 
 ## 5. 中断、状态回收与终止保障
@@ -260,7 +261,7 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.95.0 / 1.100.1） | 通过 |
-| 后端 `cargo test` | **387 项全部通过**：223 单元 + 集成 164 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 13 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `parallel_subagents` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 + `workspace_checkpoints` 4 + `write_approval` 6 = 164 项） |
+| 后端 `cargo test` | 集成分支全量复跑后更新（含 `parallel_subagents`、`context_governance`、`attachments_api` 新增集成测试） |
 | HTTP 加固与统一错误信封 | 集成测试通过：静态页面 / 资源 / SPA 回退带安全头与前端 CSP（`img-src` / `connect-src` / `frame-src` 放开 http(s)，不放行 ws/wss）；`/api` 带 `Cache-Control: no-store` 且无静态 CSP；未知 API 404、405（保留 `Allow`）、畸形 JSON 400、缺少字段 422、415、413 与已有 JSON 错误均保持统一 `{"error":{"code","message"}}` 信封；与 CORS 响应头共存 |
 | 文件列表元数据模式 | 集成测试通过：`?meta=1` / `?meta=true`（大小写不敏感）返回空 `content` 并保留元数据；未知 / 缺失 `meta` 回退完整模式；缺失会话 404；`GET /api/files/{id}` 仍返回完整正文 |
 | 并发上限与运行指标 | 集成测试通过：`GET /api/metrics` 字段与活跃计数、受 `API_TOKEN` 保护；`MAX_ACTIVE_RUNS=1` 时第二个会话 429 `too_many_requests`（AG-UI 与旧版 SSE 均映射），同会话 409 优先；`MAX_CONCURRENT_SANDBOX_TASKS=1` 时终端 / 运行 / 预览均 429 且预览不残留 `building` 占位；`run_command` 共享上限；后台任务闸门关闭 / 等待 / 计数与释放测试通过 |
@@ -301,6 +302,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - **旧浏览器的浏览器前进 / 后退 history 保护**：代码面板未保存草稿已覆盖关闭 / 切标签 / 外部更新 / 站内链接与命令式导航（侧栏、返回首页）及 `beforeunload` 确认，并在支持 Navigation API 的浏览器中拦截前进 / 后退（`navigate` 事件，取消后地址栏与草稿不变）；不支持 Navigation API 的旧浏览器仍无法在 `popstate` 阶段阻止离开，需要强保护时请先保存或取消编辑。
 - **本地持久化与存储配额**：工作区数据默认使用 IndexedDB（`atoms-workspace` / `snapshots`），IndexedDB 不可用或非配额写入失败时回退 `localStorage`（`atoms.multiagent.v1`），IndexedDB 保存成功后清理旧 `localStorage` 快照；连接覆盖、访问令牌、终端历史仍保存在 `localStorage`（`atoms.connection.v1`、`atoms.authToken.v1` 等）。配额不足时按现有降级策略裁剪文件版本 / 终端行 / 运行记录并告警；长列表 / 大文件已窗口化渲染，但超大文件正文仍受单文件 50 万字符与浏览器存储配额约束。
 - **真实容器与真实 LLM 依赖外部环境**：真实容器集成测试需要本机 podman / docker 与镜像（未设置 `ATOMS_REAL_CONTAINER_TESTS=1`、运行时不可用或镜像缺失时按预期跳过）；真实模型与真实后端 Node / 预览 e2e 需要外部 OpenAI 兼容服务或容器运行时，当前本地环境缺失时相关分支跳过 / 回退，不代表功能在无外部环境时可端到端工作。
+- **长会话摘要的取舍**：摘要仅在历史内容超过 `CONTEXT_SUMMARY_TRIGGER_CHARS` 时触发，模型摘要有信息损耗且依赖模型质量（失败回退本地摘要只做确定性截取）；`session_summaries` 每会话每作用域仅保留最新一条，不保存历史摘要版本；文件检索为词法匹配（无向量语义检索），专有名词或跨语言表述可能漏召回。
 - **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；预览响应带 CSP `sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'`（并追加 `CORS_ORIGIN` 中显式配置的前端来源），iframe 不再授予 `allow-same-origin`；模型生成的页面运行在 opaque origin 下，无法读取主应用存储 / 调用同源 API，localStorage 由注入脚本在内存中模拟（刷新后不保留）。仍建议仅在可信环境运行模型生成代码。
 - **访问控制为可选的单令牌模式**：设置 `API_TOKEN` 后所有 `/api/*` 需携带 `Authorization: Bearer <token>`（`GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检与预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...` 除外；`GET /api/metrics` 受令牌保护），未设置时默认无鉴权；`RATE_LIMIT_PER_MINUTE` 提供内存级按 IP 限流（默认关闭，多实例不共享），`MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 提供进程内并发上限（默认 0 不限，多实例不共享；超限 429，退出期间 503），`MAX_PARALLEL_SUBAGENTS` 控制单轮首轮子 Agent 并行度（默认 4，`1` 串行）。无多用户体系与项目级权限；预览静态资源按高熵会话 id 作为能力凭证公开读取（旧版本地缓存中 8 位随机 id 的会话或调用方自定义的短 id 熵较低，建议通过反代保护预览或重新创建会话；静态站点构建会复制会话文件，对内容保密有要求时请用反代保护或关闭预览）。
 - **演示阶段不做兼容性**：`edition = "2024"`、依赖均为最新稳定版，不承诺旧版本工具链兼容。
