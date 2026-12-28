@@ -108,6 +108,13 @@ interface BackendState {
   sessions: Session[];
   healthy: boolean;
   filePatchStatus?: number;
+  writeFailures: Array<{
+    method: string;
+    path: string | RegExp;
+    status: number;
+    message?: string;
+    remaining?: number;
+  }>;
 }
 
 /** Minimal in-memory REST backend mirroring rust-backend routes. */
@@ -117,6 +124,7 @@ function mockBackend(initial: Partial<BackendState> = {}) {
     sessions: initial.sessions ?? [],
     healthy: initial.healthy ?? true,
     filePatchStatus: initial.filePatchStatus,
+    writeFailures: initial.writeFailures?.map((item) => ({ ...item })) ?? [],
   };
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
   const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -130,6 +138,21 @@ function mockBackend(initial: Partial<BackendState> = {}) {
       return state.healthy
         ? json({ status: 'ok', service: 'multiagent-backend' })
         : json({ error: { code: 'internal_error', message: 'down' } }, 500);
+    }
+    const failure = state.writeFailures.find(
+      (item) =>
+        item.method === method &&
+        (typeof item.path === 'string' ? item.path === path : item.path.test(path)) &&
+        (item.remaining === undefined || item.remaining > 0),
+    );
+    if (failure) {
+      if (failure.remaining !== undefined) failure.remaining -= 1;
+      const code =
+        failure.status === 409 ? 'conflict' : failure.status === 404 ? 'not_found' : 'internal_error';
+      return json(
+        { error: { code, message: failure.message ?? `mock ${failure.status}` } },
+        failure.status,
+      );
     }
     if (path === '/api/projects' && method === 'GET') return json(state.projects);
     if (path === '/api/projects' && method === 'POST') {
@@ -145,13 +168,19 @@ function mockBackend(initial: Partial<BackendState> = {}) {
     }
     if (path.startsWith('/api/projects/') && method === 'PATCH') {
       const id = path.split('/').pop()!;
-      const current = state.projects.find((p) => p.id === id)!;
+      const current = state.projects.find((p) => p.id === id);
+      if (!current) {
+        return json({ error: { code: 'not_found', message: '项目不存在' } }, 404);
+      }
       const updated = { ...current, ...(body as Partial<Project>) };
       state.projects = state.projects.map((p) => (p.id === id ? updated : p));
       return json(updated);
     }
     if (path.startsWith('/api/projects/') && method === 'DELETE') {
       const id = path.split('/').pop()!;
+      if (!state.projects.some((p) => p.id === id)) {
+        return json({ error: { code: 'not_found', message: '项目不存在' } }, 404);
+      }
       state.projects = state.projects.filter((p) => p.id !== id);
       state.sessions = state.sessions.filter((s) => s.project_id !== id);
       return new Response(null, { status: 204 });
@@ -171,13 +200,19 @@ function mockBackend(initial: Partial<BackendState> = {}) {
     }
     if (path.startsWith('/api/sessions/') && method === 'PATCH') {
       const id = path.split('/').pop()!;
-      const current = state.sessions.find((s) => s.id === id)!;
+      const current = state.sessions.find((s) => s.id === id);
+      if (!current) {
+        return json({ error: { code: 'not_found', message: '会话不存在' } }, 404);
+      }
       const updated = { ...current, ...(body as Partial<Session>) };
       state.sessions = state.sessions.map((s) => (s.id === id ? updated : s));
       return json(updated);
     }
     if (path.startsWith('/api/sessions/') && method === 'DELETE') {
       const id = path.split('/').pop()!;
+      if (!state.sessions.some((s) => s.id === id)) {
+        return json({ error: { code: 'not_found', message: '会话不存在' } }, 404);
+      }
       state.sessions = state.sessions.filter((s) => s.id !== id);
       return new Response(null, { status: 204 });
     }
@@ -433,6 +468,159 @@ describe('remote workspace data layer', () => {
       await result.current.refreshSession(session.id);
     });
     expect(result.current.remoteFallback).toBe('db down');
+  });
+
+  it('replays failed creates on refresh without losing locally created project and session', async () => {
+    const backend = mockBackend();
+    backend.state.writeFailures.push({
+      method: 'POST',
+      path: '/api/projects',
+      status: 500,
+      message: '暂时不可写',
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    let projectId = '';
+    let sessionId = '';
+    act(() => {
+      const createdProject = result.current.createProject('失败后重放项目', '恢复后补发');
+      projectId = createdProject.id;
+      const createdSession = result.current.createSession(createdProject.id, '失败后重放会话', 'idle');
+      sessionId = createdSession.id;
+    });
+    await waitFor(() => expect(result.current.remoteFallback).toBe('暂时不可写'));
+    expect(result.current.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(result.current.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+
+    backend.state.writeFailures = [];
+    await act(async () => {
+      await result.current.refreshRemoteWorkspace();
+    });
+
+    expect(backend.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(backend.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+    // 恢复水合先重放再拉取远端列表：本地乐观创建的项目/会话不能丢失。
+    expect(result.current.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(result.current.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+    expect(result.current.remoteFallback).toBeNull();
+  });
+
+  it('replays failed update and delete writes before hydration so local matches remote', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [session] });
+    backend.state.writeFailures.push({
+      method: 'PATCH',
+      path: `/api/projects/${project.id}`,
+      status: 500,
+      message: '写入暂时失败',
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    act(() => result.current.updateProject(project.id, { name: '重放后的项目名' }));
+    await waitFor(() => expect(result.current.remoteFallback).toBe('写入暂时失败'));
+    act(() => result.current.deleteSession(session.id));
+    expect(result.current.state.sessions.some((s) => s.id === session.id)).toBe(false);
+
+    backend.state.writeFailures = [];
+    await act(async () => {
+      await result.current.refreshRemoteWorkspace();
+    });
+
+    expect(backend.state.projects.find((p) => p.id === project.id)?.name).toBe('重放后的项目名');
+    expect(backend.state.sessions.some((s) => s.id === session.id)).toBe(false);
+    expect(result.current.state.projects.find((p) => p.id === project.id)?.name).toBe(
+      '重放后的项目名',
+    );
+    expect(result.current.state.sessions.some((s) => s.id === session.id)).toBe(false);
+    expect(result.current.remoteFallback).toBeNull();
+  });
+
+  it('reconciles local optimistic edits with the remote value when an update conflicts (409)', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [] });
+    backend.state.writeFailures.push({
+      method: 'PATCH',
+      path: `/api/projects/${project.id}`,
+      status: 409,
+      message: '项目已被他人修改',
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    act(() => result.current.updateProject(project.id, { name: '本地冲突修改' }));
+    expect(result.current.state.projects.find((p) => p.id === project.id)?.name).toBe(
+      '本地冲突修改',
+    );
+
+    await waitFor(() =>
+      expect(result.current.state.projects.find((p) => p.id === project.id)?.name).toBe(
+        '远端项目',
+      ),
+    );
+    expect(backend.state.projects.find((p) => p.id === project.id)?.name).toBe('远端项目');
+    expect(result.current.remoteFallback).toBeNull();
+  });
+
+  it('removes a local entity when a non-delete update returns 404 and the remote no longer has it', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [session] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    backend.state.projects = [];
+    backend.state.sessions = [];
+    act(() => result.current.updateProject(project.id, { name: '已不存在' }));
+
+    await waitFor(() =>
+      expect(result.current.state.projects.some((p) => p.id === project.id)).toBe(false),
+    );
+    expect(result.current.remoteFallback).toBeNull();
+  });
+
+  it('treats delete 404 as idempotent success without degrading or refetching', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [] });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    backend.state.projects = [];
+    act(() => result.current.deleteProject(project.id));
+    await waitFor(() =>
+      expect(
+        backend.calls.some(
+          (c) => c.method === 'DELETE' && c.path === `/api/projects/${project.id}`,
+        ),
+      ).toBe(true),
+    );
+    await act(async () => {
+      await result.current.waitForRemoteWrites();
+    });
+
+    expect(result.current.state.projects.some((p) => p.id === project.id)).toBe(false);
+    expect(result.current.remoteFallback).toBeNull();
+    // 幂等成功不触发冲突对账刷新，除挂载水合外不再额外拉取项目列表。
+    expect(
+      backend.calls.filter((c) => c.method === 'GET' && c.path === '/api/projects'),
+    ).toHaveLength(1);
+  });
+
+  it('restores the remote entity when a delete conflicts (409)', async () => {
+    const backend = mockBackend({ projects: [project], sessions: [] });
+    backend.state.writeFailures.push({
+      method: 'DELETE',
+      path: `/api/projects/${project.id}`,
+      status: 409,
+      message: '项目正在运行中',
+    });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    act(() => result.current.deleteProject(project.id));
+    expect(result.current.state.projects.some((p) => p.id === project.id)).toBe(false);
+
+    await waitFor(() =>
+      expect(result.current.state.projects.some((p) => p.id === project.id)).toBe(true),
+    );
+    expect(backend.state.projects.some((p) => p.id === project.id)).toBe(true);
+    expect(result.current.remoteFallback).toBeNull();
   });
 });
 

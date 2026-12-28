@@ -52,15 +52,21 @@ export function composeRunCommand(
   return args ? `${base} ${args}` : base;
 }
 
+/** 单引号 shell 转义：把内部 `'` 写成 `'\''`（与后端 `sandbox::shell_single_quote` 保持一致）。 */
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 /** 按产物类型推导默认运行命令（与后端 `sandbox::default_command_for` 保持一致）。 */
 export function defaultRunCommand(file: FileArtifact): string {
   const rel = sandboxRelPath(file.path || file.name);
-  if (rel.endsWith('.rs')) return `rustc --crate-type bin -o /tmp/app '${rel}' && /tmp/app`;
-  if (rel.endsWith('.py')) return `python3 '${rel}'`;
-  if (rel.endsWith('.js') || rel.endsWith('.mjs') || rel.endsWith('.cjs')) return `node '${rel}'`;
-  if (rel.endsWith('.md')) return `wc -l '${rel}' && head -n 20 '${rel}'`;
-  if (rel.endsWith('.json')) return `cat '${rel}' | head -n 40`;
-  return `ls -la && head -n 30 '${rel}'`;
+  const quoted = shellSingleQuote(rel);
+  if (rel.endsWith('.rs')) return `rustc --crate-type bin -o /tmp/app ${quoted} && /tmp/app`;
+  if (rel.endsWith('.py')) return `python3 ${quoted}`;
+  if (rel.endsWith('.js') || rel.endsWith('.mjs') || rel.endsWith('.cjs')) return `node ${quoted}`;
+  if (rel.endsWith('.md')) return `wc -l ${quoted} && head -n 20 ${quoted}`;
+  if (rel.endsWith('.json')) return `cat ${quoted} | head -n 40`;
+  return `ls -la && head -n 30 ${quoted}`;
 }
 
 function mockRunResult(file: FileArtifact, command: string): { lines: OutLine[]; code: number } {
@@ -254,12 +260,13 @@ async function runArtifactRemote(opts: RunArtifactOptions, endpoint: string): Pr
   const decoder = new AgUiDecoder({ sessionId: opts.sessionId, nextSeq: 0 });
   const { controller, dispose } = linkAbort(opts);
   try {
-    const response = await fetch(`${base}/sessions/${encodeURIComponent(opts.sessionId)}/run`, {
+    const url = `${base}/sessions/${encodeURIComponent(opts.sessionId)}/run`;
+    const response = await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
-        ...authHeaders(),
+        ...authHeaders(url),
       },
       body: JSON.stringify({ file_id: opts.file.id, command: opts.command ?? null }),
       signal: controller.signal,
@@ -473,12 +480,13 @@ async function terminalRemote(opts: TerminalOptions, endpoint: string): Promise<
   const decoder = new AgUiDecoder({ sessionId: opts.sessionId, nextSeq: 0 });
   const { controller, dispose } = linkAbort(opts);
   try {
-    const response = await fetch(`${base}/sessions/${encodeURIComponent(opts.sessionId)}/terminal`, {
+    const url = `${base}/sessions/${encodeURIComponent(opts.sessionId)}/terminal`;
+    const response = await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
-        ...authHeaders(),
+        ...authHeaders(url),
       },
       body: JSON.stringify({ command: opts.command }),
       signal: controller.signal,

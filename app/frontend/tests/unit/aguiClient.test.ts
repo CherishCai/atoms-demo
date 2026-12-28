@@ -360,6 +360,122 @@ describe('attachAgUiSession (reconnect)', () => {
     expect(events.map((e) => e.type)).toEqual(['session_status', 'thinking_delta', 'session_done']);
   });
 
+  it('resumes mid-message from a cursor and appends only the remaining delta to an existing message', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const existing = {
+      id: 'msg_stream',
+      session_id: 'ses_1',
+      seq: 1,
+      role: 'agent' as const,
+      agent_id: 'lead' as const,
+      content: '你好世',
+      status: 'streaming' as const,
+      created_at: '2026-01-01T00:00:00.000Z',
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        [
+          'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"msg_stream","delta":"界"}\n\n',
+          'data: {"type":"TEXT_MESSAGE_END","messageId":"msg_stream"}\n\n',
+          'data: {"type":"CUSTOM","name":"message_end","value":{"messageId":"msg_stream","kind":"normal"}}\n\n',
+          'data: {"type":"CUSTOM","name":"session_done","value":{"sessionId":"ses_1"}}\n\n',
+          'data: {"type":"RUN_FINISHED","threadId":"ses_1","runId":"r1"}\n\n',
+        ].join(''),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    const events: EngineEvent[] = [];
+    const result = await attachAgUiSession({
+      sessionId: 'ses_1',
+      existingMessageCount: 1,
+      existingMessages: [existing],
+      after: 5,
+      afterRunId: 'r1',
+      emit: (e) => events.push(e),
+      signal: { cancelled: false },
+    });
+    expect(result).toBe('finished');
+    expect(fetchSpy.mock.calls[0][0]).toBe(`${ENDPOINT}/sessions/ses_1/stream?after=5&run=r1`);
+    expect(events.map((e) => e.type)).toEqual([
+      'message_delta',
+      'message_end',
+      'session_done',
+    ]);
+    expect(events[0]).toEqual({ type: 'message_delta', message_id: 'msg_stream', delta: '界' });
+    // 在已有内容上只追加剩余增量，不丢字也不重复。
+    const content =
+      existing.content +
+      events
+        .filter((e) => e.type === 'message_delta')
+        .map((e) => (e as { delta: string }).delta)
+        .join('');
+    expect(content).toBe('你好世界');
+  });
+
+  it('does not double-append hydrated message content when replaying a run from the start', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    const existingStreaming = {
+      id: 'msg_stream',
+      session_id: 'ses_1',
+      seq: 2,
+      role: 'agent' as const,
+      agent_id: 'lead' as const,
+      content: '你好世',
+      status: 'streaming' as const,
+      created_at: '2026-01-01T00:00:00.000Z',
+    };
+    const existingDone = {
+      id: 'msg_done',
+      session_id: 'ses_1',
+      seq: 1,
+      role: 'agent' as const,
+      agent_id: 'lead' as const,
+      content: '旧回复',
+      status: 'done' as const,
+      created_at: '2026-01-01T00:00:00.000Z',
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        [
+          'data: {"type":"CUSTOM","name":"message","value":{"message":{"id":"msg_done","session_id":"ses_1","seq":1,"role":"agent","agent_id":"lead","content":"旧回复","status":"done","created_at":"2026-01-01T00:00:00.000Z"}}}\n\n',
+          'data: {"type":"TEXT_MESSAGE_START","messageId":"msg_done","role":"assistant"}\n\n',
+          'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"msg_done","delta":"旧回复"}\n\n',
+          'data: {"type":"TEXT_MESSAGE_END","messageId":"msg_done"}\n\n',
+          'data: {"type":"CUSTOM","name":"message","value":{"message":{"id":"msg_stream","session_id":"ses_1","seq":2,"role":"agent","agent_id":"lead","content":"","status":"streaming","created_at":"2026-01-01T00:00:00.000Z"}}}\n\n',
+          'data: {"type":"TEXT_MESSAGE_START","messageId":"msg_stream","role":"assistant"}\n\n',
+          'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"msg_stream","delta":"你"}\n\n',
+          'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"msg_stream","delta":"好"}\n\n',
+          'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"msg_stream","delta":"世"}\n\n',
+          'data: {"type":"TEXT_MESSAGE_CONTENT","messageId":"msg_stream","delta":"界"}\n\n',
+          'data: {"type":"TEXT_MESSAGE_END","messageId":"msg_stream"}\n\n',
+          'data: {"type":"CUSTOM","name":"message_end","value":{"messageId":"msg_stream","kind":"normal"}}\n\n',
+          'data: {"type":"CUSTOM","name":"session_done","value":{"sessionId":"ses_1"}}\n\n',
+          'data: {"type":"RUN_FINISHED","threadId":"ses_1","runId":"r1"}\n\n',
+        ].join(''),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    const contents = new Map<string, string>([
+      [existingDone.id, existingDone.content],
+      [existingStreaming.id, existingStreaming.content],
+    ]);
+    const result = await attachAgUiSession({
+      sessionId: 'ses_1',
+      existingMessageCount: 2,
+      existingMessages: [existingDone, existingStreaming],
+      emit: (event) => {
+        if (event.type === 'message_start') contents.set(event.message.id, event.message.content);
+        if (event.type === 'message_delta') {
+          contents.set(event.message_id, (contents.get(event.message_id) ?? '') + event.delta);
+        }
+      },
+      signal: { cancelled: false },
+    });
+    expect(result).toBe('finished');
+    expect(contents.get('msg_done')).toBe('旧回复');
+    expect(contents.get('msg_stream')).toBe('你好世界');
+  });
+
   it('reports inactive on 204 and ended when the stream closes without a terminal event', async () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 204 }));

@@ -1,4 +1,4 @@
-import { Component, createRef, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Fragment, createRef, type ErrorInfo, type ReactNode } from 'react';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -6,14 +6,16 @@ interface ErrorBoundaryProps {
 
 interface ErrorBoundaryState {
   error: Error | null;
+  /** 每次重置递增并作为子树 key，确保错误组件状态被真正重建。 */
+  resetKey: number;
 }
 
 /** 路由级错误边界：渲染异常时展示可恢复的提示页，避免整页白屏。 */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { error: null };
+  state: ErrorBoundaryState = { error: null, resetKey: 0 };
   private rootRef = createRef<HTMLDivElement>();
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+  static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
     return { error };
   }
 
@@ -30,7 +32,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private reset = () => {
-    this.setState({ error: null });
+    this.setState((state) => ({ error: null, resetKey: state.resetKey + 1 }));
   };
 
   private reload = () => {
@@ -38,7 +40,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   render() {
-    if (!this.state.error) return this.props.children;
+    if (!this.state.error) {
+      return <Fragment key={this.state.resetKey}>{this.props.children}</Fragment>;
+    }
     return (
       <div
         ref={this.rootRef}

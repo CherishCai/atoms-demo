@@ -25,6 +25,46 @@ import { toast } from '@/components/ui/sonner';
 import { effectiveRunSource, persistRunSource, storedRunSource } from '@/lib/runSource';
 
 const MAX_ATTACH_ATTEMPTS = 5;
+const NEW_RUN_STARTED_STORAGE_KEY = 'atoms.newRunStarted.v1';
+const LEGACY_NEW_RUN_STARTED_KEY = 'atoms.newRunStarted.v1:';
+
+function newRunMarkerKey(sessionId: string, message: Message): string {
+  return `${sessionId}:${message.id}:${message.seq}:${message.content}`;
+}
+
+function readStartedNewRunMarkers(): Record<string, unknown> {
+  try {
+    const raw = window.localStorage.getItem(NEW_RUN_STARTED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function wasNewRunStarted(sessionId: string, marker: string): boolean {
+  try {
+    if (window.localStorage.getItem(`${LEGACY_NEW_RUN_STARTED_KEY}${sessionId}`) === marker) {
+      return true;
+    }
+    return readStartedNewRunMarkers()[sessionId] === marker;
+  } catch {
+    return false;
+  }
+}
+
+function markNewRunStarted(sessionId: string, marker: string): void {
+  try {
+    const markers = readStartedNewRunMarkers();
+    markers[sessionId] = marker;
+    window.localStorage.setItem(NEW_RUN_STARTED_STORAGE_KEY, JSON.stringify(markers));
+  } catch {
+    // 存储不可用时仅依赖本次内存 ref。
+  }
+}
 
 export interface UseSessionRunOptions {
   sessionId: string;
@@ -264,10 +304,24 @@ export function useSessionRun({
       return;
     }
     if (!session || session.status !== 'running') return;
-    const last = [...messages].reverse().find((m) => m.role === 'user');
-    if (!last) return;
+    let lastIndex = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === 'user') {
+        lastIndex = i;
+        break;
+      }
+    }
+    if (lastIndex === -1) return;
+    const last = messages[lastIndex];
     handledNewRef.current = true;
-    startRun(last.content);
+    const marker = newRunMarkerKey(sessionId, last);
+    const hasFollowingOutput = messages
+      .slice(lastIndex + 1)
+      .some((m) => m.role !== 'user' || Boolean(m.run_ref) || (m.tools?.length ?? 0) > 0);
+    if (!hasFollowingOutput && !wasNewRunStarted(sessionId, marker)) {
+      markNewRunStarted(sessionId, marker);
+      startRun(last.content);
+    }
     navigate(`/sessions/${sessionId}`, { replace: true });
   }, [locationSearch, session, messages, sessionId, navigate, startRun]);
 
@@ -348,11 +402,12 @@ export function useSessionRun({
       let cursor: { index: number; runId: string } | undefined;
       while (active()) {
         let replaying = true;
-        const existingMessages = messagesRef.current.filter((m) => m.session_id === sessionId).length;
+        const sessionMessages = messagesRef.current.filter((m) => m.session_id === sessionId);
         try {
           const result = await attachAgUiSession({
             sessionId,
-            existingMessageCount: existingMessages,
+            existingMessageCount: sessionMessages.length,
+            existingMessages: sessionMessages,
             after: cursor?.index,
             afterRunId: cursor?.runId,
             emit: (event) => {
@@ -444,14 +499,14 @@ export function useSessionRun({
   ]);
 
   const sendPrompt = useCallback(
-    (raw: string) => {
+    (raw: string): boolean => {
       const clean = raw.trim();
-      if (!clean || !session) return;
+      if (!clean || !session) return false;
       addUserMessage(sessionId, clean);
       // 首次发送尚未启动前的快速连发：入队等待首轮运行结束后按序启动，保留首条消息对应的运行。
       if (pendingSendTimerRef.current !== null) {
         deferredPromptsRef.current.push(clean);
-        return;
+        return true;
       }
       const firstUserMessage = !messages.some((m) => m.role === 'user');
       const token = (pendingSendTokenRef.current += 1);
@@ -473,6 +528,7 @@ export function useSessionRun({
           }
         }
       }, 0);
+      return true;
     },
     [sessionId, session, messages, tasks, addUserMessage, launchRun],
   );
@@ -485,12 +541,21 @@ export function useSessionRun({
     const next = queued[0];
     if (!next || waitingQuestion) return;
     drainingRef.current = true;
-    removeQueued(next.id);
-    sendPrompt(next.content);
-    drainingTimerRef.current = window.setTimeout(() => {
-      drainingTimerRef.current = null;
+    const started = sendPrompt(next.content);
+    if (started) {
+      // 确认消息已被接受并开始启动后再出队，避免会话未水合/已删除时静默丢失。
+      removeQueued(next.id);
+      drainingTimerRef.current = window.setTimeout(() => {
+        drainingTimerRef.current = null;
+        drainingRef.current = false;
+      }, 50);
+    } else {
+      // 启动失败时保留队列（不调用 removeQueued），等待会话恢复后重试并提示用户。
       drainingRef.current = false;
-    }, 50);
+      toast('队列消息发送失败', {
+        description: '会话尚未就绪或已被删除，消息已保留在队列中。',
+      });
+    }
   }, [running, queued, waitingQuestion, removeQueued, sendPrompt]);
   useEffect(
     () => () => {

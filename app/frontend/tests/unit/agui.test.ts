@@ -199,6 +199,109 @@ describe('AgUiDecoder messages', () => {
   });
 });
 
+describe('AgUiDecoder reconnect with existing messages', () => {
+  it('adopts an existing streaming message for mid-stream TEXT_MESSAGE_CONTENT deltas', () => {
+    const existing = message({ id: 'msg_stream', content: '你好世', status: 'streaming' });
+    const d = new AgUiDecoder({
+      sessionId: 'ses_1',
+      nextSeq: 1,
+      existingMessages: [existing],
+    });
+    // 游标位于消息中间：没有 START，直接把剩余增量挂到已有消息，不重复发 message_start。
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_stream', delta: '界' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_stream', delta: '界' }]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_stream' })).toEqual([]);
+    expect(
+      d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.messageEnd,
+        value: { messageId: 'msg_stream', kind: 'normal' },
+      }),
+    ).toEqual([{ type: 'message_end', message_id: 'msg_stream', kind: 'normal' }]);
+    // 预置快照本身不被解码器修改。
+    expect(existing.status).toBe('streaming');
+  });
+
+  it('restarts an existing streaming message when a full standard TEXT_MESSAGE_* replay begins', () => {
+    const d = new AgUiDecoder({
+      sessionId: 'ses_1',
+      nextSeq: 1,
+      existingMessages: [message({ id: 'msg_stream', content: '你好世', status: 'streaming' })],
+    });
+    const started = d.push({
+      type: 'TEXT_MESSAGE_START',
+      messageId: 'msg_stream',
+      role: 'assistant',
+    });
+    // 重新从空内容开始，后续重放完整重建正文，避免在已水合内容上重复追加。
+    expect(started).toHaveLength(1);
+    expect(started[0]).toMatchObject({
+      type: 'message_start',
+      message: { id: 'msg_stream', content: '', status: 'streaming', seq: 1 },
+    });
+    const deltas = ['你', '好', '世', '界'].flatMap((delta) =>
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_stream', delta }),
+    );
+    expect(deltas).toEqual([
+      { type: 'message_delta', message_id: 'msg_stream', delta: '你' },
+      { type: 'message_delta', message_id: 'msg_stream', delta: '好' },
+      { type: 'message_delta', message_id: 'msg_stream', delta: '世' },
+      { type: 'message_delta', message_id: 'msg_stream', delta: '界' },
+    ]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_stream' })).toEqual([
+      { type: 'message_end', message_id: 'msg_stream', kind: undefined },
+    ]);
+  });
+
+  it('resets an existing streaming message on CUSTOM message replay and ignores later full-text duplicates', () => {
+    const d = new AgUiDecoder({
+      sessionId: 'ses_1',
+      nextSeq: 1,
+      existingMessages: [message({ id: 'msg_custom', content: '历史内容', status: 'streaming' })],
+    });
+    const started = d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.message,
+      value: { message: message({ id: 'msg_custom', content: '', status: 'streaming' }) },
+    });
+    expect(started).toHaveLength(1);
+    expect(started[0]).toMatchObject({
+      type: 'message_start',
+      message: { id: 'msg_custom', content: '', status: 'streaming' },
+    });
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_custom', role: 'assistant' }),
+    ).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_custom', delta: '重建内容' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_custom', delta: '重建内容' }]);
+  });
+
+  it('ignores deltas for unknown ids and completed existing messages safely', () => {
+    const d = new AgUiDecoder({
+      sessionId: 'ses_1',
+      nextSeq: 2,
+      existingMessages: [message({ id: 'msg_done', content: 'final', status: 'done' })],
+    });
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_unknown', delta: 'x' }),
+    ).toEqual([]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_unknown' })).toEqual([]);
+    expect(
+      d.push({
+        type: 'CUSTOM',
+        name: AGUI_CUSTOM.messageEnd,
+        value: { messageId: 'msg_unknown' },
+      }),
+    ).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_done', delta: 'duplicate' }),
+    ).toEqual([]);
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_done' })).toEqual([]);
+  });
+});
+
 describe('AgUiDecoder tools and custom payloads', () => {
   it('synthesizes tool calls from standard TOOL_CALL_* events', () => {
     const d = decoder();

@@ -40,7 +40,19 @@ export type Action =
   | { type: 'sync_session'; session: Session }
   | { type: 'delete_session'; id: string }
   | { type: 'set_active_session'; id: string | null }
-  | { type: 'hydrate_remote'; projects: Project[]; sessions: Session[] }
+  | {
+      type: 'hydrate_remote';
+      projects: Project[];
+      sessions: Session[];
+      /** 本地仍有待重放 create/update 的项目 id：水合时保留本地乐观实体。 */
+      pendingProjectIds?: string[];
+      /** 本地仍有待重放 create/update 的会话 id：水合时保留本地乐观实体。 */
+      pendingSessionIds?: string[];
+      /** 本地待重放删除的项目 id：水合时忽略远端列表中的旧实体。 */
+      pendingDeleteProjectIds?: string[];
+      /** 本地待重放删除的会话 id：水合时忽略远端列表中的旧实体。 */
+      pendingDeleteSessionIds?: string[];
+    }
   | {
       type: 'hydrate_session';
       sessionId: string;
@@ -80,17 +92,20 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
           ),
         ),
       };
-    case 'sync_project':
-      return {
-        ...state,
-        projects: sortProjects(
-          state.projects.map((p) =>
+    case 'sync_project': {
+      const exists = state.projects.some((p) => p.id === action.project.id);
+      const projects = exists
+        ? state.projects.map((p) =>
             p.id === action.project.id
               ? { ...action.project, origin: p.origin ?? action.project.origin }
               : p,
-          ),
-        ),
+          )
+        : [{ ...action.project, origin: action.project.origin ?? 'remote' }, ...state.projects];
+      return {
+        ...state,
+        projects: sortProjects(projects),
       };
+    }
     case 'delete_project': {
       const sessionIds = state.sessions
         .filter((s) => s.project_id === action.id)
@@ -137,42 +152,76 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
           s.id === action.id ? { ...s, ...action.patch, updated_at: nowIso() } : s,
         ),
       };
-    case 'sync_session':
-      return {
-        ...state,
-        sessions: state.sessions.map((s) =>
-          s.id === action.session.id
-            ? { ...action.session, origin: s.origin ?? action.session.origin }
-            : s,
-        ),
-      };
+    case 'sync_session': {
+      const exists = state.sessions.some((s) => s.id === action.session.id);
+      const sessions = exists
+        ? state.sessions.map((s) =>
+            s.id === action.session.id
+              ? { ...action.session, origin: s.origin ?? action.session.origin }
+              : s,
+          )
+        : [{ ...action.session, origin: action.session.origin ?? 'remote' }, ...state.sessions];
+      return { ...state, sessions };
+    }
     case 'hydrate_remote': {
       // 远端数据为权威：同一远端列表里已删除的 remote 来源项目/会话被移除；
       // 本地演示数据（origin !== 'remote'）始终保留，避免连接远端后本地数据被清空。
-      const remoteProjects = action.projects.map((project) => ({
-        ...project,
-        origin: 'remote' as const,
-      }));
+      // 对仍有未完成写操作的实体做保护：待重放创建/更新的保留本地乐观版本，
+      // 待重放删除的不允许被远端旧列表复活，避免恢复水合先删后补导致本地丢失。
+      const pendingProjects = new Set(action.pendingProjectIds ?? []);
+      const pendingSessions = new Set(action.pendingSessionIds ?? []);
+      const pendingDeleteProjects = new Set(action.pendingDeleteProjectIds ?? []);
+      const pendingDeleteSessions = new Set(action.pendingDeleteSessionIds ?? []);
+      const localProjectById = new Map(state.projects.map((project) => [project.id, project]));
+      const localSessionById = new Map(state.sessions.map((session) => [session.id, session]));
+
+      const remoteProjects = action.projects
+        .filter((project) => !pendingDeleteProjects.has(project.id))
+        .map((project) => {
+          if (pendingProjects.has(project.id)) {
+            const local = localProjectById.get(project.id);
+            if (local) return { ...local, origin: local.origin ?? 'remote' };
+          }
+          return { ...project, origin: 'remote' as const };
+        });
       const remoteProjectIds = new Set(remoteProjects.map((project) => project.id));
-      const localProjects = state.projects.filter(
-        (project) => project.origin !== 'remote' && !remoteProjectIds.has(project.id),
-      );
+      const localProjects = state.projects.filter((project) => {
+        if (pendingDeleteProjects.has(project.id)) return false;
+        if (remoteProjectIds.has(project.id)) return false;
+        return pendingProjects.has(project.id) || project.origin !== 'remote';
+      });
       const projects = sortProjects([...localProjects, ...remoteProjects]);
 
-      const remoteSessions = action.sessions.map((session) => ({
-        ...session,
-        origin: 'remote' as const,
-      }));
+      const remoteSessions = action.sessions
+        .filter(
+          (session) =>
+            !pendingDeleteSessions.has(session.id) &&
+            !pendingDeleteProjects.has(session.project_id),
+        )
+        .map((session) => {
+          if (pendingSessions.has(session.id)) {
+            const local = localSessionById.get(session.id);
+            if (local) return { ...local, origin: local.origin ?? 'remote' };
+          }
+          return { ...session, origin: 'remote' as const };
+        });
       const remoteSessionIds = new Set(remoteSessions.map((session) => session.id));
-      const localSessions = state.sessions.filter(
-        (session) => session.origin !== 'remote' && !remoteSessionIds.has(session.id),
-      );
+      const localSessions = state.sessions.filter((session) => {
+        if (pendingDeleteSessions.has(session.id)) return false;
+        if (pendingDeleteProjects.has(session.project_id)) return false;
+        if (remoteSessionIds.has(session.id)) return false;
+        return pendingSessions.has(session.id) || session.origin !== 'remote';
+      });
       const sessions = [...localSessions, ...remoteSessions];
 
       // 仅移除本端已从远端删除的 remote 会话的附属实体；本地演示会话的实体保留。
       const removedIds = new Set(
         state.sessions
-          .filter((session) => session.origin === 'remote' && !remoteSessionIds.has(session.id))
+          .filter(
+            (session) =>
+              !sessions.some((kept) => kept.id === session.id) &&
+              (session.origin === 'remote' || pendingDeleteSessions.has(session.id)),
+          )
           .map((session) => session.id),
       );
       const keepBySession = <T extends { session_id: string }>(list: T[]) =>
@@ -246,7 +295,8 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         messages: [...state.messages.filter((m) => m.session_id !== sessionId), ...messages],
         tasks: [...state.tasks.filter((t) => t.session_id !== sessionId), ...tasks],
         files: [...state.files.filter((f) => f.session_id !== sessionId), ...files],
-        file_versions: (state.file_versions ?? []).filter((v) => v.session_id !== sessionId),
+        // 保留该会话本地缓存的文件版本快照：远端 hydrate_session 只返回消息/任务/文件/步骤/运行记录。
+        file_versions: state.file_versions ?? [],
         steps: [...state.steps.filter((s) => s.session_id !== sessionId), ...steps],
         runs: [...(state.runs ?? []).filter((r) => r.session_id !== sessionId), ...runs],
         editor,

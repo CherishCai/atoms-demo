@@ -36,7 +36,7 @@ describe('useRemoteSync write conflicts', () => {
     resetRemoteState();
   });
 
-  it('shows a toast on 409 writes without degrading the backend or replaying them later', async () => {
+  it('reconciles with the remote list and shows a toast on 409 writes without replaying them later', async () => {
     const calls: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = new URL(String(input));
@@ -65,7 +65,13 @@ describe('useRemoteSync write conflicts', () => {
       expect.objectContaining({ description: '项目 id 已存在' }),
     );
     expect(result.current.remoteFallback).toBeNull();
-    expect(dispatch.mock.calls.length).toBe(dispatchCount);
+    // 冲突不可静默忽略：以远端列表重新水合对账（远端为空时清掉本地乐观冲突实体）。
+    await waitFor(() =>
+      expect(dispatch).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: 'hydrate_remote', projects: [], sessions: [] }),
+      ),
+    );
+    expect(dispatch.mock.calls.length).toBeGreaterThan(dispatchCount);
 
     // 冲突写操作被跳过而不是进入重试队列。
     const postsBefore = calls.filter((c) => c === 'POST /api/projects').length;

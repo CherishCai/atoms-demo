@@ -80,47 +80,93 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
   const [frameKey, setFrameKey] = useState(0);
   const [logOpen, setLogOpen] = useState(false);
   const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
+  /** 请求代次：任何取消/切换/重建都会递增，旧响应据此被丢弃。 */
+  const generationRef = useRef(0);
+  const controllersRef = useRef<Set<AbortController>>(new Set());
+  /** 当前进行中的 startPreview 归属，用于并发守卫与旧请求收尾隔离。 */
+  const buildOwnerRef = useRef<object | null>(null);
 
-  useEffect(() => {
-    sessionRef.current = sessionId;
-  }, [sessionId]);
-
-  const runBuild = useCallback(async (targetSession: string) => {
-    setBusy(true);
-    setLogOpen(false);
-    setStatus({
-      session_id: targetSession,
-      status: 'building',
-      kind: '',
-      entry: null,
-      log: '',
-      error: null,
-      runtime: '',
-      updated_at: new Date().toISOString(),
-    });
-    try {
-      const next = await startPreview(targetSession);
-      if (sessionRef.current !== targetSession) return;
-      setStatus(next);
-      if (next.status === 'ready') setFrameKey((key) => key + 1);
-    } catch (err) {
-      if (sessionRef.current !== targetSession) return;
-      setStatus(failedStatus(targetSession, err));
-    } finally {
-      if (sessionRef.current === targetSession) setBusy(false);
-    }
+  const abortActiveRequests = useCallback(() => {
+    for (const controller of controllersRef.current) controller.abort();
+    controllersRef.current.clear();
   }, []);
+
+  const createController = useCallback(() => {
+    const controller = new AbortController();
+    controllersRef.current.add(controller);
+    return controller;
+  }, []);
+
+  const releaseController = useCallback((controller: AbortController) => {
+    controllersRef.current.delete(controller);
+  }, []);
+
+  const isCurrent = useCallback(
+    (generation: number, targetSession: string) =>
+      generationRef.current === generation && sessionRef.current === targetSession,
+    [],
+  );
+
+  const cancelPendingRequests = useCallback(() => {
+    generationRef.current += 1;
+    abortActiveRequests();
+    buildOwnerRef.current = null;
+  }, [abortActiveRequests]);
+
+  const runBuild = useCallback(
+    async (targetSession: string) => {
+      // 并发守卫：已有构建启动请求在途时不重复发起。
+      if (buildOwnerRef.current) return;
+      const owner = {};
+      buildOwnerRef.current = owner;
+      generationRef.current += 1;
+      const generation = generationRef.current;
+      abortActiveRequests();
+      const controller = createController();
+      setBusy(true);
+      setLogOpen(false);
+      setStatus({
+        session_id: targetSession,
+        status: 'building',
+        kind: '',
+        entry: null,
+        log: '',
+        error: null,
+        runtime: '',
+        updated_at: new Date().toISOString(),
+      });
+      try {
+        const next = await startPreview(targetSession, { signal: controller.signal });
+        if (!isCurrent(generation, targetSession)) return;
+        setStatus(next);
+        if (next.status === 'ready') setFrameKey((key) => key + 1);
+      } catch (err) {
+        if (!isCurrent(generation, targetSession)) return;
+        setStatus(failedStatus(targetSession, err));
+      } finally {
+        releaseController(controller);
+        if (buildOwnerRef.current === owner) buildOwnerRef.current = null;
+        if (isCurrent(generation, targetSession)) setBusy(false);
+      }
+    },
+    [abortActiveRequests, createController, isCurrent, releaseController],
+  );
 
   // POST /preview 立即返回 building，后台构建完成前轮询状态。
   useEffect(() => {
     if (status?.status !== 'building') return;
+    const generation = generationRef.current;
+    const targetSession = sessionId;
     let cancelled = false;
     let timer: number | undefined;
     let failures = 0;
     const poll = async () => {
+      if (cancelled || !isCurrent(generation, targetSession)) return;
+      const controller = createController();
       try {
-        const current = await fetchPreview(sessionId);
-        if (cancelled) return;
+        const current = await fetchPreview(targetSession, { signal: controller.signal });
+        if (cancelled || !isCurrent(generation, targetSession)) return;
         failures = 0;
         setStatus(current);
         if (current.status === 'building') {
@@ -130,14 +176,16 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
         setBusy(false);
         if (current.status === 'ready') setFrameKey((key) => key + 1);
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled || !isCurrent(generation, targetSession)) return;
         failures += 1;
         if (failures < 3) {
           timer = window.setTimeout(() => void poll(), 1500);
           return;
         }
         setBusy(false);
-        setStatus(failedStatus(sessionId, err));
+        setStatus(failedStatus(targetSession, err));
+      } finally {
+        releaseController(controller);
       }
     };
     timer = window.setTimeout(() => void poll(), 1500);
@@ -145,32 +193,52 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [status?.status, sessionId]);
+  }, [status?.status, sessionId, createController, isCurrent, releaseController]);
 
   useEffect(() => {
+    generationRef.current += 1;
+    const generation = generationRef.current;
+    abortActiveRequests();
+    buildOwnerRef.current = null;
     let cancelled = false;
     setStatus(null);
     setBusy(false);
     setLogOpen(false);
     setFrameKey((key) => key + 1);
+    const controller = createController();
     const load = async () => {
       try {
-        const current = await fetchPreview(sessionId);
-        if (cancelled) return;
+        const current = await fetchPreview(sessionId, { signal: controller.signal });
+        if (cancelled || !isCurrent(generation, sessionId)) return;
         if (current.status === 'idle') {
           void runBuild(sessionId);
           return;
         }
         setStatus(current);
       } catch (err) {
-        if (!cancelled) setStatus(failedStatus(sessionId, err));
+        if (!cancelled && isCurrent(generation, sessionId)) {
+          setStatus(failedStatus(sessionId, err));
+        }
+      } finally {
+        releaseController(controller);
       }
     };
     void load();
     return () => {
       cancelled = true;
+      // 切换会话或卸载时取消当前请求并让旧响应失效。
+      generationRef.current += 1;
+      abortActiveRequests();
+      buildOwnerRef.current = null;
     };
-  }, [sessionId, runBuild]);
+  }, [
+    sessionId,
+    runBuild,
+    abortActiveRequests,
+    createController,
+    isCurrent,
+    releaseController,
+  ]);
 
   const effectiveStatus: PreviewStatus['status'] = busy
     ? 'building'
@@ -186,14 +254,22 @@ export function PreviewPanel({ sessionId, onClose }: PreviewPanelProps) {
   const log = status?.log ?? '';
 
   const handleStop = async () => {
+    // 停止会使所有在途构建/轮询响应失效。
+    cancelPendingRequests();
+    const generation = generationRef.current;
+    const targetSession = sessionId;
+    const controller = createController();
     setBusy(true);
     try {
-      await stopPreview(sessionId);
-      setStatus(idleStatus(sessionId));
+      await stopPreview(targetSession, { signal: controller.signal });
+      if (!isCurrent(generation, targetSession)) return;
+      setStatus(idleStatus(targetSession));
     } catch (err) {
-      setStatus(failedStatus(sessionId, err));
+      if (!isCurrent(generation, targetSession)) return;
+      setStatus(failedStatus(targetSession, err));
     } finally {
-      setBusy(false);
+      releaseController(controller);
+      if (isCurrent(generation, targetSession)) setBusy(false);
     }
   };
 

@@ -12,14 +12,36 @@ import {
   remoteErrorMessage,
   remoteOperational,
 } from '../remoteData';
+import { subscribeRuntimeConfig } from '../config';
 import type { Action } from './reducer';
+
+/** 远端写操作对应的实体与动作，用于恢复水合时保护未完成写入的本地乐观状态。 */
+export interface RemoteWriteMeta {
+  entity: 'project' | 'session';
+  id: string;
+  operation: 'create' | 'update' | 'delete';
+}
+
+interface RemoteWriteEntry {
+  task: () => Promise<void>;
+  meta?: RemoteWriteMeta;
+}
+
+type WriteErrorOutcome = 'continue' | 'reconcile' | 'stop';
+
+interface HydrateProtection {
+  pendingProjectIds?: string[];
+  pendingSessionIds?: string[];
+  pendingDeleteProjectIds?: string[];
+  pendingDeleteSessionIds?: string[];
+}
 
 interface RemoteSync {
   remoteFallback: string | null;
   remoteLoading: boolean;
   notifyRemoteFallback: (reason: string) => void;
   dismissRemoteFallback: () => void;
-  runRemoteWrite: (task: () => Promise<void>) => void;
+  runRemoteWrite: (task: () => Promise<void>, meta?: RemoteWriteMeta) => void;
   refreshSession: (sessionId: string) => Promise<boolean>;
   refreshRemoteWorkspace: () => Promise<void>;
   waitForRemoteWrites: () => Promise<void>;
@@ -33,7 +55,9 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   /** 远端写操作串行队列：保证先创建项目再创建会话等依赖顺序。 */
   const remoteChainRef = useRef<Promise<void>>(Promise.resolve());
   /** 降级期间攒下的远端写操作，探测恢复后按入队顺序补发。 */
-  const pendingWritesRef = useRef<Array<() => Promise<void>>>([]);
+  const pendingWritesRef = useRef<RemoteWriteEntry[]>([]);
+  /** 所有尚未完成（排队中 / 执行中 / 等待重试）的写操作，用于水合时保护对应的乐观实体。 */
+  const unsettledWritesRef = useRef<RemoteWriteEntry[]>([]);
   /** 恢复补发进行中：新写操作先进入队列，保证排在已排队的旧写操作之后。 */
   const replayingRef = useRef(false);
 
@@ -45,47 +69,125 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
 
   const dismissRemoteFallback = useCallback(() => setRemoteFallback(null), []);
 
+  /** 计算当前尚未完成写入的实体保护集合，供 hydrate_remote 保留本地乐观状态。 */
+  const getHydrateProtection = useCallback((): HydrateProtection => {
+    const pendingProjects = new Set<string>();
+    const pendingSessions = new Set<string>();
+    const pendingDeleteProjects = new Set<string>();
+    const pendingDeleteSessions = new Set<string>();
+    for (const entry of unsettledWritesRef.current) {
+      const meta = entry.meta;
+      if (!meta) continue;
+      if (meta.operation === 'delete') {
+        if (meta.entity === 'project') pendingDeleteProjects.add(meta.id);
+        else pendingDeleteSessions.add(meta.id);
+      } else if (meta.entity === 'project') {
+        pendingProjects.add(meta.id);
+      } else {
+        pendingSessions.add(meta.id);
+      }
+    }
+    const protection: HydrateProtection = {};
+    if (pendingProjects.size > 0) protection.pendingProjectIds = [...pendingProjects];
+    if (pendingSessions.size > 0) protection.pendingSessionIds = [...pendingSessions];
+    if (pendingDeleteProjects.size > 0) {
+      protection.pendingDeleteProjectIds = [...pendingDeleteProjects];
+    }
+    if (pendingDeleteSessions.size > 0) {
+      protection.pendingDeleteSessionIds = [...pendingDeleteSessions];
+    }
+    return protection;
+  }, []);
+
   /**
-   * 处理一次远端写失败：404 视为资源已不存在（幂等跳过），409 提示冲突并跳过；
-   * 其余错误标记降级、提示并把写操作放回队首等待恢复后重试。返回是否可以继续执行后续写操作。
+   * 处理一次远端写失败：delete 404 视为资源已不存在（幂等成功），其它 404/409 视为需要以远端为准
+   * 重新对账（提示用户并由调用方刷新）；其余错误标记降级、提示并把写操作放回队首等待恢复后重试。
    */
   const handleWriteError = useCallback(
-    (err: unknown, task?: () => Promise<void>): boolean => {
-      if (isRemoteNotFound(err)) return true;
+    (err: unknown, entry: RemoteWriteEntry): WriteErrorOutcome => {
+      if (isRemoteNotFound(err)) {
+        if (entry.meta && entry.meta.operation !== 'delete') {
+          toast('远端资源不存在', { description: remoteErrorMessage(err), duration: 6000 });
+          return 'reconcile';
+        }
+        return 'continue';
+      }
       if (isRemoteConflict(err)) {
         toast('远端写入冲突', { description: remoteErrorMessage(err), duration: 6000 });
-        return true;
+        return 'reconcile';
       }
-      if (task) pendingWritesRef.current.unshift(task);
+      pendingWritesRef.current.unshift(entry);
       const reason = remoteErrorMessage(err);
       markBackendDegraded(reason);
       notifyRemoteFallback(reason);
-      return false;
+      return 'stop';
     },
     [notifyRemoteFallback],
   );
 
+  /** 拉取远端权威列表并水合本地状态（同时保护其它尚未完成的乐观写）。 */
+  const reconcileFromRemote = useCallback(async () => {
+    if (!isRemoteDataEnabled()) return;
+    try {
+      const [projects, sessions] = await Promise.all([
+        listProjectsRemote(),
+        listSessionsRemote(),
+      ]);
+      dispatch({
+        type: 'hydrate_remote',
+        projects,
+        sessions,
+        ...getHydrateProtection(),
+      });
+      setRemoteFallback(null);
+    } catch (err) {
+      const reason = remoteErrorMessage(err);
+      markBackendDegraded(reason);
+      notifyRemoteFallback(reason);
+    }
+  }, [dispatch, getHydrateProtection, notifyRemoteFallback]);
+
+  const removeUnsettled = useCallback((entry: RemoteWriteEntry) => {
+    unsettledWritesRef.current = unsettledWritesRef.current.filter((item) => item !== entry);
+  }, []);
+
+  /** 执行单个写操作并处理失败；成功或丢弃（404/409）后移出未完成集合，网络失败保留等待重试。 */
+  const executeWrite = useCallback(
+    async (entry: RemoteWriteEntry): Promise<WriteErrorOutcome | 'ok'> => {
+      try {
+        await entry.task();
+        removeUnsettled(entry);
+        return 'ok';
+      } catch (err) {
+        const outcome = handleWriteError(err, entry);
+        // 'stop' 表示已放回重试队列，仍需保护其乐观实体；其余情况写操作已结束并交由远端对账。
+        if (outcome !== 'stop') removeUnsettled(entry);
+        return outcome;
+      }
+    },
+    [handleWriteError, removeUnsettled],
+  );
+
   /** 远端写操作：仅在远端启用且可用时执行；降级或恢复补发期间入队，失败（非 404/409）标记降级并保留重试。 */
   const runRemoteWrite = useCallback(
-    (task: () => Promise<void>) => {
+    (task: () => Promise<void>, meta?: RemoteWriteMeta) => {
       if (!isRemoteDataEnabled()) return;
+      const entry: RemoteWriteEntry = { task, meta };
+      unsettledWritesRef.current.push(entry);
       if (!remoteOperational() || replayingRef.current) {
-        pendingWritesRef.current.push(task);
+        pendingWritesRef.current.push(entry);
         return;
       }
       remoteChainRef.current = remoteChainRef.current.then(async () => {
         if (!remoteOperational() || replayingRef.current) {
-          pendingWritesRef.current.push(task);
+          pendingWritesRef.current.push(entry);
           return;
         }
-        try {
-          await task();
-        } catch (err) {
-          handleWriteError(err, task);
-        }
+        const outcome = await executeWrite(entry);
+        if (outcome === 'reconcile') await reconcileFromRemote();
       });
     },
-    [handleWriteError],
+    [executeWrite, reconcileFromRemote],
   );
 
   /** 探测恢复后按序补发降级期间排队的写操作；全部成功前不打断，失败则保留未完成项等待下次恢复。 */
@@ -93,16 +195,14 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     if (!isRemoteDataEnabled() || pendingWritesRef.current.length === 0) return;
     remoteChainRef.current = remoteChainRef.current.then(async () => {
       while (pendingWritesRef.current.length > 0 && remoteOperational()) {
-        const task = pendingWritesRef.current.shift()!;
-        try {
-          await task();
-        } catch (err) {
-          if (!handleWriteError(err, task)) break;
-        }
+        const entry = pendingWritesRef.current.shift()!;
+        const outcome = await executeWrite(entry);
+        // 冲突/404 已在 handleWriteError 中提示；refreshRemoteWorkspace 随后拉取远端权威列表完成对账。
+        if (outcome === 'stop') break;
       }
     });
     await remoteChainRef.current.catch(() => undefined);
-  }, [handleWriteError]);
+  }, [executeWrite]);
 
   /** 拉取单个会话的消息 / 任务 / 文件 / 步骤 / 运行记录并写入本地状态。 */
   const loadSessionIntoStore = useCallback(async (sessionId: string) => {
@@ -140,12 +240,23 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     // 从探测成功开始阻塞新写操作直接执行：它们进入队列，排在旧待补发操作之后。
     replayingRef.current = true;
     try {
+      // 先按序重放未完成写，再拉取远端权威列表：避免恢复水合先删除本地乐观创建的实体。
+      await replayPendingWrites();
+      if (!remoteOperational()) {
+        // 补发遇到网络故障已降级：保留本地乐观状态，等待下次恢复继续重试。
+        return;
+      }
       try {
         const [projects, sessions] = await Promise.all([
           listProjectsRemote(),
           listSessionsRemote(),
         ]);
-        dispatch({ type: 'hydrate_remote', projects, sessions });
+        dispatch({
+          type: 'hydrate_remote',
+          projects,
+          sessions,
+          ...getHydrateProtection(),
+        });
         setRemoteFallback(null);
       } catch (err) {
         const reason = remoteErrorMessage(err);
@@ -153,12 +264,13 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         notifyRemoteFallback(reason);
         return;
       }
-      // 探测与列表拉取成功后，按序补发降级期间排队的写操作（含补发期间新入队的操作）。
+      // 列表拉取期间新入队的写操作继续按序补发（水合已保护其乐观实体）。
       await replayPendingWrites();
+      if (remoteOperational()) setRemoteFallback(null);
     } finally {
       replayingRef.current = false;
     }
-  }, [notifyRemoteFallback, dispatch, replayPendingWrites]);
+  }, [notifyRemoteFallback, dispatch, replayPendingWrites, getHydrateProtection]);
 
   // Remote hydration: on mount, probe the backend and pull projects + sessions into the store.
   useEffect(() => {
@@ -186,7 +298,12 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         if (cancelled) return;
         // Session detail is loaded by SessionPage (and then reattached if still running);
         // avoid a second in-flight snapshot that could overwrite replayed live events.
-        dispatch({ type: 'hydrate_remote', projects, sessions });
+        dispatch({
+          type: 'hydrate_remote',
+          projects,
+          sessions,
+          ...getHydrateProtection(),
+        });
       } catch (err) {
         if (cancelled) return;
         const reason = remoteErrorMessage(err);
@@ -202,6 +319,28 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 运行时配置可能晚于应用挂载才到达（例如启动超时后重试/恢复成功）：
+  // 订阅配置加载完成事件，重新探测后端并水合工作区，避免永久停留在本地 mock 判定。
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeRuntimeConfig((status) => {
+      if (status !== 'loaded' || !isRemoteDataEnabled()) return;
+      hydratedRef.current = true;
+      setRemoteLoading(true);
+      void (async () => {
+        try {
+          await refreshRemoteWorkspace();
+        } finally {
+          if (active) setRemoteLoading(false);
+        }
+      })();
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [refreshRemoteWorkspace]);
 
   const waitForRemoteWrites = useCallback(() => remoteChainRef.current.catch(() => undefined), []);
 

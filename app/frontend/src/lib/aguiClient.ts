@@ -1,4 +1,4 @@
-import type { Clarification, EngineEvent, QuestionAnswer } from './types';
+import type { Clarification, EngineEvent, Message, QuestionAnswer } from './types';
 import { runDemoSession, type DemoResumeState } from './demoEngine';
 import { AgUiDecoder, MockAgUiEncoder, type AgUiEvent } from './agui';
 import { getAgUiEndpoint } from './config';
@@ -162,6 +162,8 @@ async function runMockAgUi(opts: AgUiRunOptions): Promise<void> {
 export interface AgUiAttachOptions {
   sessionId: string;
   existingMessageCount: number;
+  /** 已有消息快照：游标位于流式消息中间时用于恢复消息 track，避免后续增量被丢弃。 */
+  existingMessages?: readonly Message[];
   /** 上次已收到的绝对事件游标；传入后后端只重放该游标之后的事件，避免重复增量。 */
   after?: number;
   /** 游标所属的运行 id；与当前活动运行不一致时后端会忽略 after 从头重放。 */
@@ -192,6 +194,7 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
     sessionId: opts.sessionId,
     nextSeq: opts.existingMessageCount,
     skipUserEcho: true,
+    existingMessages: opts.existingMessages,
   });
   const query = new URLSearchParams();
   if (opts.after !== undefined) query.set('after', String(opts.after));
@@ -204,7 +207,7 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
     const response = await fetchWithHeaderTimeout(
       fetch(url, {
         method: 'GET',
-        headers: { Accept: 'text/event-stream', ...authHeaders() },
+        headers: { Accept: 'text/event-stream', ...authHeaders(url) },
         signal: controller.signal,
       }),
       controller,
@@ -250,7 +253,7 @@ async function runRemoteAgUi(opts: AgUiRunOptions, endpoint: string): Promise<vo
     const response = await fetchWithHeaderTimeout(
       fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...authHeaders() },
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...authHeaders(url) },
         body: JSON.stringify({
           threadId: opts.sessionId,
           runId: uid('run'),

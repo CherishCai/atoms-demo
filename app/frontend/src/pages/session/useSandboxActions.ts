@@ -54,6 +54,9 @@ export function useSandboxActions({
         terminalSignalRef.current.cancelled = true;
         terminalSignalRef.current = null;
       }
+      // 切换会话（组件不卸载）时旧流已被取消，其 .finally 不会再匹配 ref，这里必须主动恢复运行态。
+      setRunBusy(false);
+      setTerminalBusy(false);
     };
   }, [sessionId]);
 
@@ -83,6 +86,8 @@ export function useSandboxActions({
   /** Runs a file artifact inside the session's sandbox container (mock stream when no backend). */
   const runFile = useCallback(
     (file: FileArtifact, command?: string) => {
+      // 已有运行流进行中时拒绝重复启动，避免两条流同时写入终端。
+      if (runSignalRef.current) return;
       const signal = { cancelled: false };
       const fullCommand = command ?? defaultRunCommand(file);
       runSignalRef.current = signal;
@@ -167,6 +172,8 @@ export function useSandboxActions({
 
   const handleTerminalSubmit = useCallback(
     (command: string) => {
+      // 已有终端命令执行中时拒绝重复提交，避免并发流交叉输出。
+      if (terminalSignalRef.current) return;
       const signal = { cancelled: false };
       terminalSignalRef.current = signal;
       setTerminalBusy(true);

@@ -1,4 +1,4 @@
-import type { AgentId } from '../types';
+import type { AgentId, Message } from '../types';
 
 
 /**
@@ -60,6 +60,11 @@ export interface AgUiDecodeContext {
   nextSeq: number;
   /** 为 true 时忽略远端回显的 user 消息（UI 已在发送时写入用户消息）。 */
   skipUserEcho?: boolean;
+  /**
+   * 已有消息快照（重连时传入）：用于恢复进行中消息的 track，
+   * 这样从事件游标中途重放的 `TEXT_MESSAGE_CONTENT` 能追加到已有消息而不是被丢弃。
+   */
+  existingMessages?: readonly Message[];
 }
 
 export function isAgentId(value: string): value is AgentId {

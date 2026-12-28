@@ -1,10 +1,18 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
 import { resetRemoteState } from '@/lib/remoteData';
 import { STORAGE_KEY } from '@/lib/store';
-import type { EngineEvent, FileArtifact, FileVersionMeta, ProcessStep, Task } from '@/lib/types';
+import type {
+  EngineEvent,
+  FileArtifact,
+  FileVersionMeta,
+  ProcessStep,
+  Project,
+  Session,
+  Task,
+} from '@/lib/types';
 
 const wrapper = ({ children }: { children: ReactNode }) => (
   <WorkspaceProvider>{children}</WorkspaceProvider>
@@ -1142,5 +1150,192 @@ describe('workspace persistence throttle and actual run source', () => {
       vi.unstubAllEnvs();
       resetRemoteState();
     }
+  });
+});
+
+describe('workspace remote write recovery and conflicts', () => {
+  const remoteProject: Project = {
+    id: 'prj_unit_remote',
+    name: '远端项目',
+    description: '',
+    created_at: ts,
+    updated_at: ts,
+  };
+  const remoteSession: Session = {
+    id: 'ses_unit_remote',
+    project_id: remoteProject.id,
+    title: '远端会话',
+    status: 'done',
+    created_at: ts,
+    updated_at: ts,
+  };
+
+  function json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  function mockRemoteBackend() {
+    const state = {
+      projects: [remoteProject] as Project[],
+      sessions: [remoteSession] as Session[],
+      healthy: true,
+      failProjectCreate: false,
+      patchProjectStatus: 0,
+    };
+    const calls: Array<{ method: string; path: string }> = [];
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const path = url.pathname;
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, path });
+      if (path === '/api/health') {
+        return state.healthy
+          ? json({ status: 'ok' })
+          : json({ error: { code: 'internal_error', message: 'down' } }, 500);
+      }
+      if (path === '/api/projects' && method === 'GET') return json(state.projects);
+      if (path === '/api/sessions' && method === 'GET') return json(state.sessions);
+      if (path === '/api/projects' && method === 'POST') {
+        if (state.failProjectCreate) {
+          return json({ error: { code: 'internal_error', message: '写入暂时失败' } }, 500);
+        }
+        const created: Project = {
+          id: (body?.id as string) ?? 'prj_created',
+          name: body?.name as string,
+          description: (body?.description as string) ?? '',
+          created_at: ts,
+          updated_at: ts,
+        };
+        state.projects = [created, ...state.projects];
+        return json(created, 201);
+      }
+      if (path.startsWith('/api/projects/') && method === 'PATCH') {
+        if (state.patchProjectStatus >= 400) {
+          return json(
+            {
+              error: {
+                code: state.patchProjectStatus === 409 ? 'conflict' : 'not_found',
+                message: state.patchProjectStatus === 409 ? '项目已被他人修改' : '项目不存在',
+              },
+            },
+            state.patchProjectStatus,
+          );
+        }
+        const id = path.split('/').pop()!;
+        const current = state.projects.find((p) => p.id === id);
+        if (!current) return json({ error: { code: 'not_found', message: '项目不存在' } }, 404);
+        const updated = { ...current, ...(body as Partial<Project>) };
+        state.projects = state.projects.map((p) => (p.id === id ? updated : p));
+        return json(updated);
+      }
+      if (path.startsWith('/api/projects/') && method === 'DELETE') {
+        const id = path.split('/').pop()!;
+        if (!state.projects.some((p) => p.id === id)) {
+          return json({ error: { code: 'not_found', message: '项目不存在' } }, 404);
+        }
+        state.projects = state.projects.filter((p) => p.id !== id);
+        state.sessions = state.sessions.filter((s) => s.project_id !== id);
+        return new Response(null, { status: 204 });
+      }
+      if (path === '/api/sessions' && method === 'POST') {
+        const created: Session = {
+          id: (body?.id as string) ?? 'ses_created',
+          project_id: body?.project_id as string,
+          title: (body?.title as string) ?? '新的协作会话',
+          status: 'idle',
+          created_at: ts,
+          updated_at: ts,
+        };
+        state.sessions = [created, ...state.sessions];
+        return json(created, 201);
+      }
+      return json([]);
+    });
+    return { state, calls, spy };
+  }
+
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('replays a failed remote create on refresh without losing the local project and session', async () => {
+    const backend = mockRemoteBackend();
+    backend.state.failProjectCreate = true;
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    let projectId = '';
+    let sessionId = '';
+    act(() => {
+      const created = result.current.createProject('失败重放项目', '');
+      projectId = created.id;
+      sessionId = result.current.createSession(created.id, '失败重放会话', 'idle').id;
+    });
+    await waitFor(() => expect(result.current.remoteFallback).toBe('写入暂时失败'));
+    expect(result.current.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(result.current.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+
+    backend.state.failProjectCreate = false;
+    await act(async () => {
+      await result.current.refreshRemoteWorkspace();
+    });
+    expect(backend.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(backend.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+    expect(result.current.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(result.current.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+    expect(result.current.remoteFallback).toBeNull();
+  });
+
+  it('reverts a local optimistic project edit when the remote update conflicts (409)', async () => {
+    const backend = mockRemoteBackend();
+    backend.state.patchProjectStatus = 409;
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    act(() => result.current.updateProject(remoteProject.id, { name: '本地冲突修改' }));
+    expect(result.current.state.projects.find((p) => p.id === remoteProject.id)?.name).toBe(
+      '本地冲突修改',
+    );
+    await waitFor(() =>
+      expect(result.current.state.projects.find((p) => p.id === remoteProject.id)?.name).toBe(
+        '远端项目',
+      ),
+    );
+    expect(result.current.remoteFallback).toBeNull();
+  });
+
+  it('keeps remote delete 404 idempotent without refetching or degrading', async () => {
+    const backend = mockRemoteBackend();
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    backend.state.projects = [];
+    act(() => result.current.deleteProject(remoteProject.id));
+    await waitFor(() =>
+      expect(
+        backend.calls.some(
+          (c) => c.method === 'DELETE' && c.path === `/api/projects/${remoteProject.id}`,
+        ),
+      ).toBe(true),
+    );
+    await act(async () => {
+      await result.current.waitForRemoteWrites();
+    });
+    expect(result.current.state.projects.some((p) => p.id === remoteProject.id)).toBe(false);
+    expect(result.current.remoteFallback).toBeNull();
+    expect(
+      backend.calls.filter((c) => c.method === 'GET' && c.path === '/api/projects'),
+    ).toHaveLength(1);
   });
 });

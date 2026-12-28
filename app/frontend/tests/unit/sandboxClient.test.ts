@@ -76,6 +76,21 @@ describe('defaultRunCommand', () => {
       "ls -la && head -n 30 'plain'",
     );
   });
+
+  it("single-quote escapes paths containing ' the same way as the backend", () => {
+    expect(defaultRunCommand(file({ name: "it's.py", path: "scripts/it's.py" }))).toBe(
+      "python3 'scripts/it'\\''s.py'",
+    );
+    expect(defaultRunCommand(file({ name: "it's.md", path: "docs/it's.md" }))).toBe(
+      "wc -l 'docs/it'\\''s.md' && head -n 20 'docs/it'\\''s.md'",
+    );
+    expect(defaultRunCommand(file({ name: "it's.rs", path: "src/it's.rs" }))).toBe(
+      "rustc --crate-type bin -o /tmp/app 'src/it'\\''s.rs' && /tmp/app",
+    );
+    expect(defaultRunCommand(file({ name: 'notes.txt', path: "notes/a'b'c.txt" }))).toBe(
+      "ls -la && head -n 30 'notes/a'\\''b'\\''c.txt'",
+    );
+  });
 });
 
 describe('composeRunCommand', () => {
@@ -600,6 +615,39 @@ describe('preview client', () => {
       expect.objectContaining({ method: 'DELETE' }),
     );
     expect(previewFrameUrl('ses_demo')).toBe('http://127.0.0.1:8080/api/sessions/ses_demo/preview/');
+  });
+
+
+  it('times out and aborts a hanging preview request', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(() => new Promise<Response>(() => {}));
+
+    await expect(fetchPreview('ses_demo', { timeoutMs: 20 })).rejects.toThrow('预览请求超时');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/api/sessions/ses_demo/preview',
+      expect.objectContaining({ method: 'GET', signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  it('forwards an abort signal and rejects when the caller cancels a preview request', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    const controller = new AbortController();
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        capturedSignal?.addEventListener('abort', () =>
+          reject(new DOMException('Aborted', 'AbortError')),
+        );
+      });
+    });
+
+    const pending = fetchPreview('ses_demo', { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(capturedSignal?.aborted).toBe(true);
   });
 
   it('surfaces the backend error message when preview start is rejected', async () => {

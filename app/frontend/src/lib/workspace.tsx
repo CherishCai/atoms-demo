@@ -20,7 +20,7 @@ import type {
   SessionStatus,
   WorkspaceState,
 } from './types';
-import { loadState, saveState } from './store';
+import { consumeLoadWarning, loadState, saveStateWithStatus } from './store';
 import { nowIso, uid } from './format';
 import { provisionalTitle } from './sessionTitle';
 import { toast } from '@/components/ui/sonner';
@@ -40,6 +40,8 @@ import type { AgUiSource } from './aguiClient';
 
 /** 高频流式更新下的持久化节流间隔：首次变更后最多等待该时间必写一次。 */
 export const PERSIST_THROTTLE_MS = 500;
+/** 存储失败 / 降级告警的重复提示间隔，避免连续流式失败刷屏，同时不会永久静默。 */
+export const STORAGE_WARN_INTERVAL_MS = 15000;
 
 interface WorkspaceContextValue {
   state: WorkspaceState;
@@ -102,9 +104,9 @@ const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, undefined, loadState);
   const stateRef = useRef(state);
-  stateRef.current = state;
 
   const storageWarnedRef = useRef(false);
+  const lastStorageWarnAtRef = useRef(0);
   const {
     remoteFallback,
     remoteLoading,
@@ -122,21 +124,50 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       notifyRemoteFallback,
     });
 
+  // 在提交后的 effect 中同步 stateRef，避免在 render 期间产生副作用。
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  // 损坏快照恢复提示只在加载时消费一次。
+  useEffect(() => {
+    const issue = consumeLoadWarning();
+    if (!issue) return;
+    toast('本地快照已损坏', {
+      description: issue.message,
+      duration: 10000,
+    });
+  }, []);
+
   const saveTimerRef = useRef<number | null>(null);
   const persist = useCallback(() => {
-    const saved = saveState(stateRef.current);
-    if (saved) {
+    const result = saveStateWithStatus(stateRef.current);
+    if (result.status === 'saved') {
       // 存储恢复后允许下次失败再次提示。
       storageWarnedRef.current = false;
+      lastStorageWarnAtRef.current = 0;
       return;
     }
-    if (!storageWarnedRef.current) {
-      storageWarnedRef.current = true;
+    const now = Date.now();
+    if (
+      storageWarnedRef.current &&
+      now - lastStorageWarnAtRef.current < STORAGE_WARN_INTERVAL_MS
+    ) {
+      return;
+    }
+    storageWarnedRef.current = true;
+    lastStorageWarnAtRef.current = now;
+    if (result.status === 'degraded') {
       toast('本地存储空间不足', {
-        description: '最新会话数据未写入浏览器缓存，请导出或删除旧会话；刷新页面可能丢失未保存改动。',
+        description: '已自动裁剪历史版本与旧终端输出以继续保存；如需保留完整历史请导出或删除旧会话。',
         duration: 8000,
       });
+      return;
     }
+    toast('本地存储空间不足', {
+      description: '最新会话数据未写入浏览器缓存，请导出或删除旧会话；刷新页面可能丢失未保存改动。',
+      duration: 8000,
+    });
   }, []);
 
   // Throttled persistence: streaming deltas arrive every ~30ms, so never reset the timer on each delta.
@@ -157,11 +188,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       persist();
     };
+    const flushWhenHidden = () => {
+      // 仅在页面真正隐藏时立即落盘；切回前台不额外触发整包序列化。
+      if (document.visibilityState === 'hidden') flush();
+    };
     window.addEventListener('pagehide', flush);
-    document.addEventListener('visibilitychange', flush);
+    document.addEventListener('visibilitychange', flushWhenHidden);
     return () => {
       window.removeEventListener('pagehide', flush);
-      document.removeEventListener('visibilitychange', flush);
+      document.removeEventListener('visibilitychange', flushWhenHidden);
       flush();
     };
   }, [persist]);
@@ -177,14 +212,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       origin: isRemoteDataEnabled() ? 'remote' : 'local',
     };
     dispatch({ type: 'create_project', project });
-    runRemoteWrite(async () => {
-      const saved = await createProjectRemote({
-        id: project.id,
-        name: project.name,
-        description: project.description,
-      });
-      dispatch({ type: 'sync_project', project: saved });
-    });
+    runRemoteWrite(
+      async () => {
+        const saved = await createProjectRemote({
+          id: project.id,
+          name: project.name,
+          description: project.description,
+        });
+        dispatch({ type: 'sync_project', project: saved });
+      },
+      { entity: 'project', id: project.id, operation: 'create' },
+    );
     return project;
   }, [runRemoteWrite]);
 
@@ -194,18 +232,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     if (patch.name !== undefined) remotePatch.name = patch.name;
     if (patch.description !== undefined) remotePatch.description = patch.description;
     if (Object.keys(remotePatch).length > 0) {
-      runRemoteWrite(async () => {
-        const saved = await updateProjectRemote(id, remotePatch);
-        dispatch({ type: 'sync_project', project: saved });
-      });
+      runRemoteWrite(
+        async () => {
+          const saved = await updateProjectRemote(id, remotePatch);
+          dispatch({ type: 'sync_project', project: saved });
+        },
+        { entity: 'project', id, operation: 'update' },
+      );
     }
   }, [runRemoteWrite]);
 
   const deleteProject = useCallback((id: string) => {
     dispatch({ type: 'delete_project', id });
-    runRemoteWrite(async () => {
-      await deleteProjectRemote(id);
-    });
+    runRemoteWrite(
+      async () => {
+        await deleteProjectRemote(id);
+      },
+      { entity: 'project', id, operation: 'delete' },
+    );
   }, [runRemoteWrite]);
 
   const setActiveProject = useCallback((id: string | null) => {
@@ -230,16 +274,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         id: projectId,
         patch: { updated_at: ts },
       });
-      runRemoteWrite(async () => {
-        const saved = await createSessionRemote({
-          id: session.id,
-          project_id: session.project_id,
-          title: session.title,
-        });
-        // 后端 `create_session` 固定以 idle 落库，运行态由流式端点接管；本地保留调用方期望的状态，
-        // 避免 sync 后把 `?new=1` 待启动的会话重置为 idle。
-        dispatch({ type: 'sync_session', session: { ...saved, status } });
-      });
+      runRemoteWrite(
+        async () => {
+          const saved = await createSessionRemote({
+            id: session.id,
+            project_id: session.project_id,
+            title: session.title,
+          });
+          // 后端 `create_session` 固定以 idle 落库，运行态由流式端点接管；本地保留调用方期望的状态，
+          // 避免 sync 后把 `?new=1` 待启动的会话重置为 idle。
+          dispatch({ type: 'sync_session', session: { ...saved, status } });
+        },
+        { entity: 'session', id: session.id, operation: 'create' },
+      );
       return session;
     },
     [runRemoteWrite],
@@ -248,10 +295,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const updateSession = useCallback(
     (id: string, patch: Partial<Pick<Session, 'title' | 'status'>>) => {
       dispatch({ type: 'update_session', id, patch });
-      runRemoteWrite(async () => {
-        const saved = await updateSessionRemote(id, patch);
-        dispatch({ type: 'sync_session', session: saved });
-      });
+      runRemoteWrite(
+        async () => {
+          const saved = await updateSessionRemote(id, patch);
+          dispatch({ type: 'sync_session', session: saved });
+        },
+        { entity: 'session', id, operation: 'update' },
+      );
     },
     [runRemoteWrite],
   );
@@ -298,9 +348,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const deleteSession = useCallback((id: string) => {
     dispatch({ type: 'delete_session', id });
-    runRemoteWrite(async () => {
-      await deleteSessionRemote(id);
-    });
+    runRemoteWrite(
+      async () => {
+        await deleteSessionRemote(id);
+      },
+      { entity: 'session', id, operation: 'delete' },
+    );
   }, [runRemoteWrite]);
 
   const setActiveSession = useCallback((id: string | null) => {

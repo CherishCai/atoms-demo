@@ -1,12 +1,14 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import SessionPage from '@/pages/SessionPage';
 import HomePage from '@/pages/HomePage';
+import { useSandboxActions } from '@/pages/session/useSandboxActions';
 import { WorkspaceProvider } from '@/lib/workspace';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import { createSeedState } from '@/lib/seed';
 import { saveState } from '@/lib/store';
+import type { EngineEvent, FileArtifact } from '@/lib/types';
 
 function renderSession(path = '/sessions/ses_demo') {
   return render(
@@ -345,5 +347,159 @@ describe('SessionPage integration', () => {
     expect(await screen.findByRole('heading', { name: '另一个已完成会话' })).toBeInTheDocument();
     expect(screen.queryByText('协作中')).not.toBeInTheDocument();
     expect(screen.getAllByText('已完成').length).toBeGreaterThan(0);
+  });
+
+  it('recovers run busy state after switching sessions while a run is in flight', async () => {
+    const state = createSeedState();
+    const otherSession = {
+      ...state.sessions[0],
+      id: 'ses_other',
+      title: '另一个已完成会话',
+      status: 'done' as const,
+      updated_at: '2026-01-01T00:00:00.000Z',
+    };
+    const otherFiles = state.files.map((f) => ({ ...f, session_id: 'ses_other' }));
+    saveState({
+      ...state,
+      sessions: [...state.sessions, otherSession],
+      files: [...state.files, ...otherFiles],
+    });
+
+    function SessionSwitcher() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/sessions/ses_other')}>
+          切换会话
+        </button>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/sessions/ses_demo']}>
+        <WorkspaceProvider>
+          <ComingSoonProvider>
+            <SessionSwitcher />
+            <Routes>
+              <Route path="/sessions/:sessionId" element={<SessionPage />} />
+            </Routes>
+          </ComingSoonProvider>
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /文件/ }));
+    fireEvent.click(screen.getByRole('button', { name: '在代码面板打开 调研报告.md' }));
+    const codePanel = await screen.findByTestId('code-panel');
+    fireEvent.click(within(codePanel).getByRole('button', { name: '运行当前文件' }));
+    expect(screen.getByTestId('run-status')).toHaveTextContent('运行中…');
+
+    fireEvent.click(screen.getByRole('button', { name: '切换会话' }));
+    expect(await screen.findByRole('heading', { name: '另一个已完成会话' })).toBeInTheDocument();
+    // 旧运行流被取消后不能把新会话的运行态卡在 busy。
+    expect(screen.queryByTestId('run-status')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('终端命令输入')).toBeEnabled();
+  });
+});
+
+describe('useSandboxActions run state guards', () => {
+  const ts = '2026-01-01T00:00:00.000Z';
+  const artifact: FileArtifact = {
+    id: 'fil_1',
+    session_id: 'ses_a',
+    name: '调研报告.md',
+    path: 'docs/调研报告.md',
+    language: 'markdown',
+    size_bytes: 10,
+    summary: '',
+    content: '# 报告\nline a\nline b',
+    status: 'done',
+    created_at: ts,
+  };
+  const tab = {
+    id: artifact.id,
+    name: artifact.name,
+    path: artifact.path,
+    language: artifact.language,
+    content: artifact.content,
+    kind: 'file' as const,
+  };
+
+  function setup() {
+    const events: EngineEvent[] = [];
+    const base = {
+      files: [artifact],
+      runsSource: [],
+      terminalSource: [],
+      applyEngineEvent: (event: EngineEvent) => events.push(event),
+      handleBackendFallback: vi.fn(),
+      setMobilePanel: vi.fn(),
+      setDockTab: vi.fn(),
+    };
+    const utils = renderHook(
+      ({ sessionId }: { sessionId: string }) => useSandboxActions({ ...base, sessionId }),
+      { initialProps: { sessionId: 'ses_a' } },
+    );
+    return { events, ...utils };
+  }
+
+  it('resets run/terminal busy state and cancels in-flight streams on session switch', async () => {
+    const { events, result, rerender } = setup();
+
+    act(() => {
+      result.current.handleRunTab(tab);
+      result.current.handleTerminalSubmit('ls');
+    });
+    expect(result.current.runBusy).toBe(true);
+    expect(result.current.terminalBusy).toBe(true);
+
+    act(() => rerender({ sessionId: 'ses_b' }));
+    expect(result.current.runBusy).toBe(false);
+    expect(result.current.terminalBusy).toBe(false);
+
+    // 旧流收到取消标记后以取消态收尾，且不会再改动新会话的 busy 状态。
+    await waitFor(
+      () => {
+        expect(events).toContainEqual(
+          expect.objectContaining({ type: 'run_finished', run: expect.objectContaining({ exit_code: 130 }) }),
+        );
+        expect(events).toContainEqual(
+          expect.objectContaining({ type: 'terminal_done', exit_code: 130 }),
+        );
+      },
+      { timeout: 3000 },
+    );
+    expect(result.current.runBusy).toBe(false);
+    expect(result.current.terminalBusy).toBe(false);
+  });
+
+  it('rejects repeated run and terminal submissions while a stream is active', async () => {
+    const { events, result } = setup();
+
+    act(() => {
+      result.current.handleRunTab(tab);
+      result.current.handleRunTab(tab);
+    });
+    expect(result.current.runBusy).toBe(true);
+    expect(
+      events.filter((e) => e.type === 'terminal_output' && e.stream === 'input'),
+    ).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'run_started')).toHaveLength(1);
+    await waitFor(() => expect(result.current.runBusy).toBe(false), { timeout: 3000 });
+    expect(events.filter((e) => e.type === 'run_finished')).toHaveLength(1);
+
+    const terminalInputsBefore = events.filter(
+      (e) => e.type === 'terminal_output' && e.stream === 'input',
+    ).length;
+    act(() => {
+      result.current.handleTerminalSubmit('ls');
+      result.current.handleTerminalSubmit('ls');
+    });
+    expect(result.current.terminalBusy).toBe(true);
+    expect(
+      events.filter((e) => e.type === 'terminal_output' && e.stream === 'input').length -
+        terminalInputsBefore,
+    ).toBe(1);
+    await waitFor(() => expect(result.current.terminalBusy).toBe(false), { timeout: 3000 });
+    expect(events.filter((e) => e.type === 'terminal_done')).toHaveLength(1);
   });
 });

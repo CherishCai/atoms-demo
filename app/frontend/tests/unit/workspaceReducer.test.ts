@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { reducer } from '@/lib/workspace/reducer';
+import { MAX_LOCAL_FILE_VERSIONS } from '@/lib/workspace/events';
 import type {
   FileArtifact,
   FileVersion,
@@ -215,6 +216,89 @@ describe('reducer hydrate_remote', () => {
   });
 });
 
+describe('reducer remote write sync and pending protection', () => {
+  it('upserts a late synced project when it is missing locally', () => {
+    const state = baseState({
+      projects: [project('prj_local', { updated_at: '2026-01-01T00:00:00.000Z' })],
+    });
+    const late = project('prj_late', {
+      name: '迟到项目',
+      updated_at: '2026-01-02T00:00:00.000Z',
+    });
+    const next = reducer(state, { type: 'sync_project', project: late });
+    expect(next.projects.map((p) => p.id)).toEqual(['prj_late', 'prj_local']);
+    expect(next.projects.find((p) => p.id === 'prj_late')).toEqual({
+      ...late,
+      origin: 'remote',
+    });
+  });
+
+  it('upserts a late synced session when it is missing locally and updates existing ones in place', () => {
+    const state = baseState({
+      sessions: [session('ses_existing', 'prj_1', { origin: 'remote', title: '旧标题' })],
+    });
+    const late = session('ses_late', 'prj_1', { title: '迟到会话' });
+    const withLate = reducer(state, { type: 'sync_session', session: late });
+    expect(withLate.sessions.find((s) => s.id === 'ses_late')).toEqual({
+      ...late,
+      origin: 'remote',
+    });
+
+    const existing = session('ses_existing', 'prj_1', { title: '远端新标题' });
+    const updated = reducer(withLate, { type: 'sync_session', session: existing });
+    expect(updated.sessions.find((s) => s.id === 'ses_existing')).toEqual({
+      ...existing,
+      origin: 'remote',
+    });
+    expect(updated.sessions).toHaveLength(2);
+  });
+
+  it('preserves pending optimistic entities and hides pending deletes during hydrate_remote', () => {
+    const localPendingProject = project('prj_pending', {
+      name: '待创建项目',
+      origin: 'remote',
+      updated_at: '2026-01-02T00:00:00.000Z',
+    });
+    const localPendingSession = session('ses_pending', 'prj_pending', {
+      title: '待创建会话',
+      origin: 'remote',
+    });
+    const remoteProject = project('prj_remote', { name: '远端旧值', origin: 'remote' });
+    const remoteDeletedProject = project('prj_deleting', { name: '待删项目', origin: 'remote' });
+    const remoteDeletedSession = session('ses_deleting', 'prj_remote', {
+      title: '待删会话',
+      origin: 'remote',
+    });
+    const remoteUpdatedProject = project('prj_updating', { name: '远端旧值', origin: 'remote' });
+    const localUpdatedProject = { ...remoteUpdatedProject, name: '本地乐观修改' };
+    const state = baseState({
+      projects: [localPendingProject, localUpdatedProject, remoteDeletedProject],
+      sessions: [localPendingSession, remoteDeletedSession],
+      active_project_id: 'prj_pending',
+      active_session_id: 'ses_pending',
+    });
+
+    const next = reducer(state, {
+      type: 'hydrate_remote',
+      projects: [remoteProject, remoteDeletedProject, remoteUpdatedProject],
+      sessions: [remoteDeletedSession],
+      pendingProjectIds: ['prj_pending', 'prj_updating'],
+      pendingSessionIds: ['ses_pending'],
+      pendingDeleteProjectIds: ['prj_deleting'],
+      pendingDeleteSessionIds: ['ses_deleting'],
+    });
+
+    expect(next.projects.find((p) => p.id === 'prj_pending')?.name).toBe('待创建项目');
+    expect(next.projects.find((p) => p.id === 'prj_updating')?.name).toBe('本地乐观修改');
+    expect(next.projects.some((p) => p.id === 'prj_deleting')).toBe(false);
+    expect(next.projects.some((p) => p.id === 'prj_remote')).toBe(true);
+    expect(next.sessions.find((s) => s.id === 'ses_pending')?.title).toBe('待创建会话');
+    expect(next.sessions.some((s) => s.id === 'ses_deleting')).toBe(false);
+    expect(next.active_project_id).toBe('prj_pending');
+    expect(next.active_session_id).toBe('ses_pending');
+  });
+});
+
 describe('reducer hydrate_session', () => {
   it('merges snapshot with local optimistic/streaming entities instead of replacing them', () => {
     const localFile = file('fil_stream', 'ses_1', {
@@ -324,8 +408,8 @@ describe('reducer hydrate_session', () => {
     expect(next.files.find((f) => f.id === 'fil_same')?.content).toBe('远端新文件');
     expect(next.files.find((f) => f.id === 'fil_remote_new')?.content).toBe('远端新增文件');
 
-    // 远端会话文件版本以远端接口为准：刷新时清理本地缓存的该会话版本。
-    expect(next.file_versions?.find((v) => v.id === 'filv_fil_stream_1')).toBeUndefined();
+    // 本地文件版本快照保留：hydrate_session 不返回版本历史，不能清空该会话的本地缓存。
+    expect(next.file_versions?.find((v) => v.id === 'filv_fil_stream_1')).toEqual(localVersion);
 
     // 运行记录：本地完成的运行优先于快照中的运行中状态，本地独有运行保留。
     expect(next.runs?.find((r) => r.id === 'run_local')?.output).toBe('partial local');
@@ -381,5 +465,86 @@ describe('reducer hydrate_session', () => {
       status: 'done',
       content: 'final from remote',
     });
+  });
+});
+
+describe('reducer engine_event snapshot size guards', () => {
+  it('keeps pure text message_delta on content without duplicating segments', () => {
+    const state = baseState({
+      messages: [message('msg_text', 'ses_1', 1, { status: 'streaming' })],
+    });
+    const next = reducer(state, {
+      type: 'engine_event',
+      event: { type: 'message_delta', message_id: 'msg_text', delta: 'hello' },
+    });
+    expect(next.messages[0].content).toBe('hello');
+    expect(next.messages[0].segments).toBeUndefined();
+  });
+
+  it('skips version snapshots for streaming file_update and caps finished history', () => {
+    const state = baseState({ files: [file('fil_1', 'ses_1', { content: 'a' })] });
+    const streaming = reducer(state, {
+      type: 'engine_event',
+      recordVersions: true,
+      event: {
+        type: 'file_update',
+        file: file('fil_1', 'ses_1', { content: 'ab', status: 'streaming' }),
+      },
+    });
+    expect(streaming.file_versions).toEqual([]);
+
+    let next = state;
+    for (let i = 1; i <= MAX_LOCAL_FILE_VERSIONS + 5; i += 1) {
+      next = reducer(next, {
+        type: 'engine_event',
+        recordVersions: true,
+        event: {
+          type: 'file_update',
+          file: file('fil_1', 'ses_1', { content: `content-${i}`, status: 'done' }),
+        },
+      });
+    }
+    const versions = next.file_versions?.filter((v) => v.file_id === 'fil_1') ?? [];
+    expect(versions).toHaveLength(MAX_LOCAL_FILE_VERSIONS);
+    const latest = versions.slice().sort((a, b) => b.version - a.version)[0];
+    expect(latest.content).toBe(`content-${MAX_LOCAL_FILE_VERSIONS + 5}`);
+  });
+});
+
+describe('reducer hydrate_session file versions', () => {
+  it('retains local file version snapshots for the hydrated session and other sessions', () => {
+    const versionForHydrated: FileVersion = {
+      id: 'filv_fil_1_2',
+      file_id: 'fil_1',
+      session_id: 'ses_1',
+      version: 2,
+      content: 'saved content',
+      size_bytes: 13,
+      source: 'user',
+      summary: '手动编辑保存',
+      created_at: ts,
+    };
+    const versionForOther: FileVersion = {
+      ...versionForHydrated,
+      id: 'filv_fil_other_1',
+      file_id: 'fil_other',
+      session_id: 'ses_2',
+    };
+    const state = baseState({
+      sessions: [session('ses_1', 'prj_1'), session('ses_2', 'prj_1')],
+      file_versions: [versionForHydrated, versionForOther],
+    });
+
+    const next = reducer(state, {
+      type: 'hydrate_session',
+      sessionId: 'ses_1',
+      messages: [],
+      tasks: [],
+      files: [],
+      steps: [],
+      runs: [],
+    });
+
+    expect(next.file_versions).toEqual([versionForHydrated, versionForOther]);
   });
 });

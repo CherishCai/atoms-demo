@@ -21,6 +21,8 @@ interface MessageTrack {
   complete: boolean;
   /** 流式消息由后端 CUSTOM `message_end` 显式收尾；TEXT_MESSAGE_END 只代表文本分段关闭（如工具调用前）。 */
   awaitCustomEnd: boolean;
+  /** 由已有消息快照预置的 track：本次连接尚未看到该消息的 START，收到 START 时需要从空内容重新开始。 */
+  seeded: boolean;
 }
 
 /**
@@ -42,6 +44,20 @@ export class AgUiDecoder {
   constructor(ctx: AgUiDecodeContext) {
     this.ctx = ctx;
     this.seq = ctx.nextSeq;
+    // 重连时用已有消息预置 track：从游标中途重放时不会看到 TEXT_MESSAGE_START / CUSTOM message，
+    // 但后续增量需要关联到这条已有消息上。
+    for (const existing of ctx.existingMessages ?? []) {
+      if (!existing?.id) continue;
+      const streaming = existing.status === 'streaming';
+      this.messages.set(existing.id, {
+        message: { ...existing },
+        opened: false,
+        closed: !streaming,
+        complete: !streaming,
+        awaitCustomEnd: streaming,
+        seeded: true,
+      });
+    }
   }
 
   push(event: AgUiEvent): EngineEvent[] {
@@ -146,11 +162,36 @@ export class AgUiDecoder {
 
   private ensureMessage(e: Record<string, unknown>, out: EngineEvent[]): void {
     const id = String(e.messageId ?? '');
-    if (!id || this.messages.has(id)) return;
+    if (!id) return;
     // 远端后端会回显用户消息；UI 在发送时已写入用户消息，这里跳过避免重复。
     if (e.role === 'user' && this.ctx.skipUserEcho) return;
     const role = e.role === 'user' ? 'user' : e.role === 'system' ? 'system' : 'agent';
     const agentId = typeof e.name === 'string' && isAgentId(e.name) ? e.name : undefined;
+    const existing = this.messages.get(id);
+    if (existing && !existing.seeded) return;
+    if (existing) {
+      // 从 run 起点完整重放时（刷新页面 / 首次 attach），已有消息会先收到 START：
+      // 将内容重置为空后由后续 TEXT_MESSAGE_CONTENT 重建，避免在已水合内容上重复追加。
+      const message: Message = {
+        ...existing.message,
+        role,
+        agent_id: agentId ?? existing.message.agent_id,
+        content: '',
+        status: 'streaming',
+        tools: undefined,
+        segments: undefined,
+      };
+      this.messages.set(id, {
+        message,
+        opened: true,
+        closed: false,
+        complete: false,
+        awaitCustomEnd: false,
+        seeded: false,
+      });
+      out.push({ type: 'message_start', message });
+      return;
+    }
     const message: Message = {
       id,
       session_id: this.ctx.sessionId,
@@ -167,6 +208,7 @@ export class AgUiDecoder {
       closed: false,
       complete: false,
       awaitCustomEnd: false,
+      seeded: false,
     });
     out.push({ type: 'message_start', message });
   }
@@ -185,6 +227,7 @@ export class AgUiDecoder {
             closed: true,
             complete: true,
             awaitCustomEnd: false,
+            seeded: false,
           });
           break;
         }
@@ -195,6 +238,7 @@ export class AgUiDecoder {
           closed: !streaming,
           complete: !streaming,
           awaitCustomEnd: streaming,
+          seeded: false,
         });
         out.push({ type: 'message_start', message });
         break;

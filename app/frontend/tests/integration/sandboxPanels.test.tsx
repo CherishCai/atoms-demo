@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TerminalPanel } from '@/components/panel/TerminalPanel';
 import { SandboxDock } from '@/components/panel/SandboxDock';
@@ -510,6 +510,68 @@ describe('PreviewPanel', () => {
     const iframe = await screen.findByTestId('preview-frame', undefined, { timeout: 10_000 });
     expect(iframe).toHaveAttribute('src', 'http://127.0.0.1:8080/api/sessions/ses_1/preview/');
     expect(screen.getByTestId('preview-status')).toHaveTextContent('预览就绪');
+  });
+
+
+  it('discards a stale preview response after switching sessions', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    const pending = new Map<string, (response: Response) => void>();
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      const key = url.includes('/sessions/ses_1/') ? 'ses_1' : 'ses_2';
+      return new Promise<Response>((resolve) => {
+        pending.set(key, resolve);
+      });
+    });
+
+    const { rerender } = render(<PreviewPanel sessionId="ses_1" onClose={vi.fn()} />);
+    await waitFor(() => expect(pending.has('ses_1')).toBe(true));
+
+    rerender(<PreviewPanel sessionId="ses_2" onClose={vi.fn()} />);
+    await waitFor(() => expect(pending.has('ses_2')).toBe(true));
+
+    await act(async () => {
+      pending.get('ses_2')?.(
+        new Response(
+          JSON.stringify({
+            session_id: 'ses_2',
+            status: 'ready',
+            kind: 'react',
+            entry: 'index.html',
+            log: 'ok',
+            error: null,
+            runtime: 'podman',
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+    const iframe = await screen.findByTestId('preview-frame');
+    expect(iframe).toHaveAttribute('src', 'http://127.0.0.1:8080/api/sessions/ses_2/preview/');
+
+    await act(async () => {
+      pending.get('ses_1')?.(
+        new Response(
+          JSON.stringify({
+            session_id: 'ses_1',
+            status: 'failed',
+            kind: '',
+            entry: null,
+            log: '',
+            error: '旧会话响应失败',
+            runtime: 'podman',
+          }),
+          { status: 200 },
+        ),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('preview-status')).toHaveTextContent('预览就绪');
+    expect(screen.queryByText('旧会话响应失败')).not.toBeInTheDocument();
+    expect(screen.getByTestId('preview-frame')).toHaveAttribute(
+      'src',
+      'http://127.0.0.1:8080/api/sessions/ses_2/preview/',
+    );
   });
 
   it('shows a build failure with retry and can stop a ready preview', async () => {

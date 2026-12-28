@@ -72,46 +72,88 @@ export function mockPreviewHtml(): string {
 </html>`;
 }
 
+/** 预览请求超时时间（毫秒），避免网络挂起时永远处于构建中。 */
+export const PREVIEW_REQUEST_TIMEOUT_MS = 12_000;
+
+export interface PreviewRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 async function previewRemote(
   sessionId: string,
   method: 'GET' | 'POST' | 'DELETE',
+  options: PreviewRequestOptions = {},
 ): Promise<PreviewStatus> {
   const endpoint = getAgUiEndpoint();
   const base = apiBaseFromEndpoint(endpoint);
-  const response = await fetch(`${base}/sessions/${encodeURIComponent(sessionId)}/preview`, {
-    method,
-    headers: { Accept: 'application/json', ...authHeaders() },
+  const controller = new AbortController();
+  const external = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timeoutMs = options.timeoutMs ?? PREVIEW_REQUEST_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error('预览请求超时'));
+    }, timeoutMs);
   });
-  if (response.status === 204) {
-    return mockPreviewStatus(sessionId, 'idle');
+  try {
+    const url = `${base}/sessions/${encodeURIComponent(sessionId)}/preview`;
+    const request = fetch(url, {
+      method,
+      headers: { Accept: 'application/json', ...authHeaders(url) },
+      signal: controller.signal,
+    });
+    // 即使底层 fetch 未及时响应 abort，超时也会结束请求，避免调用方永久挂起。
+    const response = await Promise.race([request, timeout]);
+    if (response.status === 204) {
+      return mockPreviewStatus(sessionId, 'idle');
+    }
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
+      throw new RemoteHttpError(
+        response.status,
+        body?.error?.message ?? `预览接口返回 HTTP ${response.status}`,
+      );
+    }
+    return (await response.json()) as PreviewStatus;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    external?.removeEventListener('abort', onExternalAbort);
   }
-  if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
-    throw new RemoteHttpError(
-      response.status,
-      body?.error?.message ?? `预览接口返回 HTTP ${response.status}`,
-    );
-  }
-  return (await response.json()) as PreviewStatus;
 }
 
 /** 读取会话当前预览状态；未配置后端时返回本地 mock 就绪状态。 */
-export async function fetchPreview(sessionId: string): Promise<PreviewStatus> {
+export async function fetchPreview(
+  sessionId: string,
+  options: PreviewRequestOptions = {},
+): Promise<PreviewStatus> {
   if (!getAgUiEndpoint()) return mockPreviewStatus(sessionId);
-  return previewRemote(sessionId, 'GET');
+  return previewRemote(sessionId, 'GET', options);
 }
 
 /** 构建预览（React 场景会在启网的沙箱内执行 npm install && vite build，耗时较长）。 */
-export async function startPreview(sessionId: string): Promise<PreviewStatus> {
+export async function startPreview(
+  sessionId: string,
+  options: PreviewRequestOptions = {},
+): Promise<PreviewStatus> {
   if (!getAgUiEndpoint()) {
     await sleep(450);
     return mockPreviewStatus(sessionId);
   }
-  return previewRemote(sessionId, 'POST');
+  return previewRemote(sessionId, 'POST', options);
 }
 
 /** 停止预览并清理构建产物。 */
-export async function stopPreview(sessionId: string): Promise<void> {
+export async function stopPreview(
+  sessionId: string,
+  options: PreviewRequestOptions = {},
+): Promise<void> {
   if (!getAgUiEndpoint()) return;
-  await previewRemote(sessionId, 'DELETE');
+  await previewRemote(sessionId, 'DELETE', options);
 }

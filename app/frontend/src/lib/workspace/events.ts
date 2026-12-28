@@ -22,6 +22,22 @@ import {
   upsertRun,
 } from './helpers';
 
+/** 每个文件最多保留的本地历史版本数，避免持续追加完整文件快照撑大持久化体积。 */
+export const MAX_LOCAL_FILE_VERSIONS = 20;
+
+function capFileVersions(versions: FileVersion[], fileId: string): FileVersion[] {
+  const related = versions.filter((v) => v.file_id === fileId);
+  if (related.length <= MAX_LOCAL_FILE_VERSIONS) return versions;
+  const keep = new Set(
+    related
+      .slice()
+      .sort((a, b) => b.version - a.version)
+      .slice(0, MAX_LOCAL_FILE_VERSIONS)
+      .map((v) => v.id),
+  );
+  return versions.filter((v) => v.file_id !== fileId || keep.has(v.id));
+}
+
 export function applyEngineEvent(
   state: WorkspaceState,
   event: EngineEvent,
@@ -52,20 +68,25 @@ export function applyEngineEvent(
     case 'message_delta':
       return {
         ...state,
-        messages: state.messages.map((m) =>
-          m.id === event.message_id
-            ? {
-                ...m,
-                content: m.content + event.delta,
-                segments: appendTextSegment(
-                  resolveMessageSegments(m),
-                  'message',
-                  event.delta,
-                  m.id,
-                ),
-              }
-            : m,
-        ),
+        messages: state.messages.map((m) => {
+          if (m.id !== event.message_id) return m;
+          const content = m.content + event.delta;
+          // 纯文本消息直接由 content 渲染，无需同时维护一份重复的 segments 正文副本；
+          // 出现 thinking / tool 分段后再按需物化，保持时间顺序不变。
+          if ((!m.segments || m.segments.length === 0) && (m.tools?.length ?? 0) === 0) {
+            return { ...m, content };
+          }
+          return {
+            ...m,
+            content,
+            segments: appendTextSegment(
+              resolveMessageSegments(m),
+              'message',
+              event.delta,
+              m.id,
+            ),
+          };
+        }),
       };
     case 'thinking_delta':
       return {
@@ -134,17 +155,20 @@ export function applyEngineEvent(
         event.file.status !== 'streaming' &&
         !versions.some((v) => v.file_id === event.file.id);
       const nextVersions = shouldRecord
-        ? [
-            ...versions,
-            makeLocalFileVersion(
-              event.file,
-              1,
-              event.file.content,
-              event.file.size_bytes,
-              'model',
-              event.file.summary || '生成文件',
-            ),
-          ]
+        ? capFileVersions(
+            [
+              ...versions,
+              makeLocalFileVersion(
+                event.file,
+                1,
+                event.file.content,
+                event.file.size_bytes,
+                'model',
+                event.file.summary || '生成文件',
+              ),
+            ],
+            event.file.id,
+          )
         : versions;
       return {
         ...state,
@@ -167,7 +191,8 @@ export function applyEngineEvent(
     case 'file_update': {
       const previous = state.files.find((f) => f.id === event.file.id);
       let versions = state.file_versions ?? [];
-      if (recordVersions) {
+      // 流式中的文件更新只是中间态，完成后才值得落一份完整版本快照。
+      if (recordVersions && event.file.status !== 'streaming') {
         const existing = versions.filter((v) => v.file_id === event.file.id);
         // 已有文件首次被覆盖时，先保存原内容作为初始版本，保证可以对比与回滚。
         if (
@@ -207,6 +232,7 @@ export function applyEngineEvent(
             ),
           ];
         }
+        versions = capFileVersions(versions, event.file.id);
       }
       return {
         ...state,

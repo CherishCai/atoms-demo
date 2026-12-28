@@ -1,5 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearState, loadState, saveState, STORAGE_KEY } from '@/lib/store';
+import {
+  clearState,
+  consumeLoadWarning,
+  getLastSaveStatus,
+  loadState,
+  saveState,
+  saveStateWithStatus,
+  STORAGE_BACKUP_KEY,
+  STORAGE_KEY,
+} from '@/lib/store';
 import type { WorkspaceState } from '@/lib/types';
 
 function rawState(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
@@ -202,6 +211,189 @@ describe('store', () => {
     });
     try {
       expect(saveState(rawState())).toBe(false);
+      expect(getLastSaveStatus()).toEqual({ ok: false, status: 'failed' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('backs up corrupted JSON and exposes a load warning', () => {
+    const corrupted = '{not json';
+    window.localStorage.setItem(STORAGE_KEY, corrupted);
+
+    const state = loadState();
+    expect(state.sessions[0].id).toBe('ses_demo');
+    expect(window.localStorage.getItem(STORAGE_BACKUP_KEY)).toBe(corrupted);
+    const issue = consumeLoadWarning();
+    expect(issue).toMatchObject({ kind: 'parse', backupSaved: true });
+    expect(issue?.message).toContain('备份');
+    // 告警只消费一次。
+    expect(consumeLoadWarning()).toBeNull();
+  });
+
+  it('backs up structurally invalid data with missing fields and warns', () => {
+    const corrupted = JSON.stringify({ ...rawState(), messages: undefined });
+    window.localStorage.setItem(STORAGE_KEY, corrupted);
+
+    const state = loadState();
+    expect(state.sessions[0].id).toBe('ses_demo');
+    expect(window.localStorage.getItem(STORAGE_BACKUP_KEY)).toBe(corrupted);
+    expect(consumeLoadWarning()).toMatchObject({ kind: 'invalid', backupSaved: true });
+  });
+
+  it('still returns a warning when backing up corrupted data itself fails', () => {
+    window.localStorage.setItem(STORAGE_KEY, '{not json');
+    const originalSetItem = Storage.prototype.setItem;
+    const spy = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(function (this: Storage, key: string, value: string) {
+        if (key === STORAGE_BACKUP_KEY) {
+          throw new DOMException('quota exceeded', 'QuotaExceededError');
+        }
+        return originalSetItem.call(this, key, value);
+      });
+    try {
+      const state = loadState();
+      expect(state.sessions[0].id).toBe('ses_demo');
+      expect(window.localStorage.getItem(STORAGE_BACKUP_KEY)).toBeNull();
+      const issue = consumeLoadWarning();
+      expect(issue).toMatchObject({ kind: 'parse', backupSaved: false });
+      expect(issue?.message).toContain('备份失败');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('does not warn or create a backup for normal data', () => {
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(rawState({ active_session_id: 'ses_ok' })),
+    );
+
+    expect(loadState().active_session_id).toBe('ses_ok');
+    expect(consumeLoadWarning()).toBeNull();
+    expect(window.localStorage.getItem(STORAGE_BACKUP_KEY)).toBeNull();
+  });
+
+  it('persists message text once when segments already carry it and restores content on load', () => {
+    const state = rawState({
+      messages: [
+        {
+          id: 'm_seg',
+          session_id: 'ses_1',
+          seq: 1,
+          role: 'agent',
+          content: '完整正文',
+          status: 'done',
+          created_at: '2026-01-01T00:00:00.000Z',
+          segments: [{ id: 'm_seg:message:0', type: 'message', content: '完整正文' }],
+        },
+      ],
+    });
+
+    expect(saveState(state)).toBe(true);
+    const raw = window.localStorage.getItem(STORAGE_KEY)!;
+    expect(raw.match(/"完整正文"/g) ?? []).toHaveLength(1);
+    const loaded = loadState();
+    expect(loaded.messages[0].content).toBe('完整正文');
+    expect(loaded.messages[0].segments?.[0].content).toBe('完整正文');
+  });
+
+  it('degrades by dropping file versions on quota errors and retries persistence', () => {
+    const state = rawState({
+      active_session_id: 'ses_keep',
+      file_versions: [
+        {
+          id: 'filv_1',
+          file_id: 'fil_1',
+          session_id: 'ses_1',
+          version: 1,
+          content: 'x'.repeat(600),
+          size_bytes: 600,
+          source: 'model',
+          summary: '大版本',
+          created_at: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    });
+    const fullLength = JSON.stringify(state).length;
+    const limit = fullLength - 100;
+    const originalSetItem = Storage.prototype.setItem;
+    const spy = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(function (this: Storage, key: string, value: string) {
+        if (value.length > limit) {
+          throw new DOMException('quota exceeded', 'QuotaExceededError');
+        }
+        return originalSetItem.call(this, key, value);
+      });
+    try {
+      const result = saveStateWithStatus(state);
+      expect(result).toEqual({ ok: true, status: 'degraded' });
+      expect(getLastSaveStatus()).toEqual({ ok: true, status: 'degraded' });
+      const saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY)!);
+      expect(saved.active_session_id).toBe('ses_keep');
+      expect(saved.file_versions).toEqual([]);
+      // 降级数据仍可正常恢复。
+      expect(loadState().active_session_id).toBe('ses_keep');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('falls back to trimming old terminal and run output when dropping versions is not enough', () => {
+    const state = rawState({
+      active_session_id: 'ses_trim',
+      file_versions: [
+        {
+          id: 'filv_1',
+          file_id: 'fil_1',
+          session_id: 'ses_1',
+          version: 1,
+          content: 'v'.repeat(400),
+          size_bytes: 400,
+          source: 'model',
+          summary: '版本',
+          created_at: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      terminal: Array.from({ length: 200 }, (_, index) => ({
+        id: `term_${index}`,
+        stream: 'stdout' as const,
+        text: `line-${index}-${'t'.repeat(20)}`,
+        open: false,
+      })),
+      runs: [
+        {
+          id: 'run_long',
+          session_id: 'ses_1',
+          command: 'echo',
+          status: 'success' as const,
+          output: 'o'.repeat(6000),
+          runtime: 'podman',
+          created_at: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    });
+    const noVersionsLength = JSON.stringify({ ...state, file_versions: [] }).length;
+    const limit = noVersionsLength - 100;
+    const originalSetItem = Storage.prototype.setItem;
+    const spy = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(function (this: Storage, key: string, value: string) {
+        if (value.length > limit) {
+          throw new DOMException('quota exceeded', 'QuotaExceededError');
+        }
+        return originalSetItem.call(this, key, value);
+      });
+    try {
+      const result = saveStateWithStatus(state);
+      expect(result).toEqual({ ok: true, status: 'degraded' });
+      const saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY)!);
+      expect(saved.file_versions).toEqual([]);
+      expect(saved.terminal).toHaveLength(80);
+      expect(saved.terminal[0].id).toBe('term_120');
+      expect(saved.runs[0].output.length).toBe(4000);
     } finally {
       spy.mockRestore();
     }
