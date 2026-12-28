@@ -24,7 +24,7 @@
 - `OPTIONS` 跨域预检；
 - `GET` / `HEAD` `/api/sessions/{id}/preview/` 与 `/api/sessions/{id}/preview/{*path}`（预览 iframe 只读静态资源；iframe 导航无法附加 Authorization 头，内容经 CSP sandbox 隔离并按高熵会话 id 作为能力凭证；预览状态 `GET /api/sessions/{id}/preview` 与 `POST` / `DELETE` 仍需令牌）。
 
-`RATE_LIMIT_PER_MINUTE>0` 时按客户端 IP 做 60 秒固定窗口限流（优先 `ConnectInfo`，否则合法 `X-Forwarded-For` 首个 IP），除 `OPTIONS` 预检外所有 `/api/*` 请求（含健康检查与公开预览静态资源）均计入窗口，最多跟踪 4096 个客户端键。前端可在「连接设置」保存同名 `API_TOKEN` 并自动注入请求头。
+`RATE_LIMIT_PER_MINUTE>0` 时按客户端 IP 做 60 秒固定窗口限流：默认使用 `ConnectInfo` 中的直接 peer IP 并忽略 `X-Forwarded-For`；仅当 peer IP 命中 `TRUSTED_PROXIES`（逗号分隔 IP / IPv4 CIDR，默认空）时，才从右向左解析 `X-Forwarded-For`，跳过可信代理取第一个非可信合法 IP，取不到则回退 peer IP。除 `OPTIONS` 预检外所有 `/api/*` 请求（含健康检查与公开预览静态资源）均计入窗口，最多跟踪 4096 个客户端键。前端可在「连接设置」保存同名 `API_TOKEN` 并自动注入请求头。
 
 > 路径参数说明：服务基于 **axum 0.8**，路由路径参数使用 `{id}` 语法（axum 0.8 起不再支持 `:id`）。下文表格统一写作 `/api/projects/{id}` 等形式。
 
@@ -124,7 +124,7 @@
 | GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true,"sandbox_network_enabled":false}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`）；`PRAGMA quick_check` 结果缓存 30 秒，连接池关闭时立即返回 503 `degraded` |
 | GET | `/api/health/live` | 轻量存活探针：不访问数据库，返回 `{"status":"ok"}` |
 | GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
-| GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`。`AGUI_ENDPOINT` 优先取环境变量显式配置；留空且后端托管前端时按请求 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 自动推导同源 `<origin>/api/ag-ui`；留空且未托管前端时为 `""`（前端使用本地 mock 数据源） |
+| GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`。`API_BASE_URL` 优先按请求 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 推导浏览器可达来源，无法推导时回退配置的 `host:port`；`AGUI_ENDPOINT` 优先取环境变量显式配置；留空且后端托管前端时按同一来源规则推导 `<origin>/api/ag-ui`；留空且未托管前端时为 `""`（前端使用本地 mock 数据源） |
 
 ### 平台系统配置 Agent 系统提示词
 

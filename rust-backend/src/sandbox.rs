@@ -792,11 +792,28 @@ mod tests {
             std::fs::create_dir_all(cache.join(sid)).unwrap();
             std::fs::write(cache.join(sid).join("cache.bin"), "x").unwrap();
         }
-        remove_session_workdir(&cfg, "ses_a");
+        remove_session_workdir(&cfg, "ses_a").expect("cleanup should succeed");
         assert!(!workdir.join("ses_a").exists());
         assert!(!cache.join("ses_a").exists());
         assert!(workdir.join("ses_b/app.py").exists());
         assert!(cache.join("ses_b/cache.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_session_workdir_is_idempotent_and_skips_invalid_ids() {
+        let base = std::env::temp_dir().join(format!("atoms-rm-idem-{}", crate::repo::new_id("t")));
+        let workdir = base.join("sandboxes");
+        let cache = base.join("npm-cache");
+        let cfg = config_from(&[
+            ("SANDBOX_WORKDIR", workdir.to_str().unwrap()),
+            ("SANDBOX_NPM_CACHE_DIR", cache.to_str().unwrap()),
+        ]);
+        // 不存在的目录与非法会话 id 均保持幂等成功，不产生清理失败告警。
+        assert!(remove_session_workdir(&cfg, "ses_missing").is_ok());
+        assert!(remove_session_workdir(&cfg, "").is_ok());
+        assert!(remove_session_workdir(&cfg, "../escape").is_ok());
+        assert!(remove_session_workdir(&cfg, "a/b").is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1051,6 +1068,8 @@ mod tests {
 
     #[tokio::test]
     async fn remove_container_is_noop_when_simulated() {
-        remove_container(Runtime::Simulated, "ses_any").await;
+        remove_container(Runtime::Simulated, "ses_any")
+            .await
+            .expect("simulated cleanup should succeed");
     }
 }

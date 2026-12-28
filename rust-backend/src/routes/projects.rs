@@ -93,8 +93,15 @@ pub(super) async fn delete_project(
     }
     repo::delete_project(&st.pool, &id).await?;
     for session in sessions {
-        sandbox::remove_container(st.runtime, &session.id).await;
-        sandbox::remove_session_workdir(&st.config, &session.id);
+        if let Err(err) = sandbox::remove_container(st.runtime, &session.id).await {
+            tracing::warn!("删除项目 {id} 时清理会话 {} 容器失败：{err}", session.id);
+        }
+        if let Err(err) = sandbox::remove_session_workdir(&st.config, &session.id) {
+            tracing::warn!(
+                "删除项目 {id} 时清理会话 {} 工作目录失败：{err}",
+                session.id
+            );
+        }
         st.previews
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -179,8 +186,13 @@ pub(super) async fn delete_session(
     };
     repo::delete_session(&st.pool, &id).await?;
     // run_records 随会话 ON DELETE CASCADE 清理，这里回收对应的会话容器、宿主机沙箱 / 预览目录与内存态。
-    sandbox::remove_container(st.runtime, &id).await;
-    sandbox::remove_session_workdir(&st.config, &id);
+    // 清理失败只记录告警，不改变已完成的数据库删除结果。
+    if let Err(err) = sandbox::remove_container(st.runtime, &id).await {
+        tracing::warn!("删除会话 {id} 后清理容器失败：{err}");
+    }
+    if let Err(err) = sandbox::remove_session_workdir(&st.config, &id) {
+        tracing::warn!("删除会话 {id} 后清理工作目录失败：{err}");
+    }
     st.previews
         .lock()
         .unwrap_or_else(|e| e.into_inner())

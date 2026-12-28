@@ -37,22 +37,39 @@ pub async fn try_acquire_session_lock(
 }
 
 /// 清理会话在宿主机上的沙箱与预览目录（含 `.preview` 与 node_modules）；非法会话 id 直接跳过。
-pub fn remove_session_workdir(config: &Config, session_id: &str) {
+///
+/// 目标不存在视为清理完成；任一目录删除失败时返回汇总错误信息供调用方记录日志。
+pub fn remove_session_workdir(config: &Config, session_id: &str) -> Result<(), String> {
     if session_id.is_empty()
         || session_id == "."
         || session_id == ".."
         || session_id.contains('/')
         || session_id.contains('\\')
     {
-        return;
+        return Ok(());
     }
+    let mut failures = Vec::new();
     let target = std::path::PathBuf::from(host_workdir(config, session_id));
-    let _ = crate::safe_fs::remove_entry_no_follow(&target);
+    if let Err(err) = crate::safe_fs::remove_entry_no_follow(&target) {
+        failures.push(format!("工作目录 {}：{err}", target.display()));
+    }
     // 同步清理会话级 npm 缓存目录，避免长期运行后缓存目录累积。
-    if let Some(cache_dir) = host_npm_cache_dir(config, session_id) {
-        let _ = crate::safe_fs::remove_entry_no_follow(std::path::Path::new(&cache_dir));
+    if let Some(cache_dir) = host_npm_cache_dir(config, session_id)
+        && let Err(err) = crate::safe_fs::remove_entry_no_follow(std::path::Path::new(&cache_dir))
+    {
+        failures.push(format!("npm 缓存目录 {cache_dir}：{err}"));
     }
     // 清理会话产物清单，避免删除会话后残留元数据。
-    let _ =
-        crate::safe_fs::remove_entry_no_follow(&crate::sandbox::manifest_path(config, session_id));
+    let manifest = crate::sandbox::manifest_path(config, session_id);
+    if let Err(err) = crate::safe_fs::remove_entry_no_follow(&manifest) {
+        failures.push(format!("产物清单 {}：{err}", manifest.display()));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "清理会话 {session_id} 目录失败：{}",
+            failures.join("；")
+        ))
+    }
 }

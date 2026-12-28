@@ -113,7 +113,8 @@ fn entry_within(root: &Path, rel: &str) -> bool {
 }
 
 /// 预览响应 CSP：用 opaque origin 沙箱运行模型生成的页面，禁止其读取主应用存储 / 父页面 DOM。
-/// `frame-ancestors` 允许同源与 `CORS_ORIGIN` 中显式配置的前端来源（前后端分离开发场景）。
+/// `frame-ancestors` 仅允许同源与 `CORS_ORIGIN` 中显式配置的 http/https 前端来源（前后端分离开发场景）；
+/// `CORS_ORIGIN=*` 不会扩展为通配嵌入，始终保持 `frame-ancestors 'self'`，避免任意站点可嵌入预览。
 ///
 /// 资源限制（保守）：
 /// - `default-src 'self' data: blob:` 作为兜底，只允许预览自身来源与内联 data/blob 资源；
@@ -138,14 +139,10 @@ pub fn preview_csp(cors_origin: &str) -> String {
          frame-ancestors 'self'",
     );
     let trimmed = cors_origin.trim();
-    if trimmed == "*" {
-        csp.push_str(" *");
-    } else {
-        for origin in trimmed.split(',').map(str::trim).filter(|o| !o.is_empty()) {
-            if origin.starts_with("http://") || origin.starts_with("https://") {
-                csp.push(' ');
-                csp.push_str(origin.trim_end_matches('/'));
-            }
+    for origin in trimmed.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+        if origin.starts_with("http://") || origin.starts_with("https://") {
+            csp.push(' ');
+            csp.push_str(origin.trim_end_matches('/'));
         }
     }
     csp

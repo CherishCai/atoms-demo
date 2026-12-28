@@ -227,7 +227,9 @@ async fn build_in_preview_container(
         };
     let result = run_in_container(runtime, &container, command, BUILD_TIMEOUT).await;
     // 预览构建需要临时开放网络；构建结束后立即销毁容器，避免常驻联网容器被后续命令复用。
-    sandbox::remove_container(runtime, session_id).await;
+    if let Err(err) = sandbox::remove_container(runtime, session_id).await {
+        tracing::warn!("清理会话 {session_id} 预览构建容器失败：{err}");
+    }
     result
 }
 

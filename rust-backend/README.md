@@ -128,6 +128,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `CORS_ORIGIN` | 空 | 允许的前端来源，多个用逗号分隔；留空仅同源访问，`*` 仅建议本地开发 |
 | `API_TOKEN` | 空 | 可选访问令牌；留空关闭鉴权，设置后除公开端点（`GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检及预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...`）外所有 `/api/*` 需 `Authorization: Bearer <token>` |
 | `RATE_LIMIT_PER_MINUTE` | `0` | 每个客户端 IP 每分钟允许的 `/api/*` 请求数；`0` 不限制，超限返回 429；内存固定窗口，最多跟踪 4096 个客户端键 |
+| `TRUSTED_PROXIES` | 空 | 逗号分隔的可信反向代理 IP 或 IPv4 CIDR（如 `127.0.0.1,10.0.0.0/8`）；默认不信任任何代理，仅直接 peer 命中列表时才从右向左解析 `X-Forwarded-For` 作为客户端限流键 |
 | `DEMO_DELAY_MS` | `30` | 流式分块基准间隔（毫秒），演示与真实模型共用；`0` 为瞬时 |
 | `LLM_ENABLED` | `false` | `false`：内置演示编排；`true`：调用真实模型（OpenAI 兼容接口） |
 | `LLM_API_KEY` | 空 | 真实模型 API Key（`LLM_ENABLED=true` 时必填） |

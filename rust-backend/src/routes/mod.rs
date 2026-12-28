@@ -91,7 +91,13 @@ pub fn api_router() -> Router<AppState> {
         .route("/sessions/{id}/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", patch(update_task).delete(delete_task))
         // Files
-        .route("/sessions/{id}/files", get(list_files).post(create_file))
+        .route(
+            "/sessions/{id}/files",
+            get(list_files)
+                .post(create_file)
+                // 创建文件正文上限 50 万字符（多字节 UTF-8 + JSON 转义可能超过默认 2MB 限制）。
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route(
             "/files/{id}",
             get(get_file)

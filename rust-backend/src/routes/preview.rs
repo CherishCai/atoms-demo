@@ -128,7 +128,9 @@ pub(super) async fn start_preview(
         let status = preview::build_preview(&config, runtime, &session_id, &mounted, &image).await;
         // 构建期间会话被删除时清理产物并丢弃结果，不再写入已删会话的预览状态。
         if repo::get_session(&pool, &session_id).await.is_err() {
-            sandbox::remove_session_workdir(&config, &session_id);
+            if let Err(err) = sandbox::remove_session_workdir(&config, &session_id) {
+                tracing::warn!("清理已删除会话 {session_id} 的工作目录失败：{err}");
+            }
             let mut map = previews.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&session_id);
             drop(map);

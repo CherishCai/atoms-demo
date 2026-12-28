@@ -138,6 +138,64 @@ async fn file_versions_are_recorded_listed_diffed_and_rolled_back() {
 }
 
 #[tokio::test]
+async fn rollback_is_rejected_while_file_is_streaming() {
+    let t = new_app().await;
+    let (_sid, fid) = setup_file(&t).await;
+
+    // 文件正在流式生成：回滚返回 409，正文、状态与版本历史均保持不变。
+    multiagent_backend::repo::update_file_content(&t.pool, &fid, "partial", 7, "streaming")
+        .await
+        .expect("mark streaming");
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/files/{fid}/rollback"),
+            &json!({ "version": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let payload = parse_json(&body);
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("生成"),
+        "unexpected error message: {payload}"
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}"))).await;
+    let file = parse_json(&body);
+    assert_eq!(file["status"], "streaming");
+    assert_eq!(file["content"], "partial");
+    assert_eq!(file["size_bytes"], 7);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+
+    // 生成结束后回滚成功，并追加一条 rollback 版本（不丢历史）。
+    multiagent_backend::repo::update_file_content(&t.pool, &fid, "partial", 7, "done")
+        .await
+        .expect("restore done");
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/files/{fid}/rollback"),
+            &json!({ "version": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rolled = parse_json(&body);
+    assert_eq!(rolled["file"]["content"], "print('v1')\n");
+    assert_eq!(rolled["file"]["status"], "done");
+    assert_eq!(rolled["version"]["version"], 2);
+    assert_eq!(rolled["version"]["source"], "rollback");
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/files/{fid}/versions"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn rollback_and_version_lookup_validate_inputs() {
     let t = new_app().await;
     let (_sid, fid) = setup_file(&t).await;

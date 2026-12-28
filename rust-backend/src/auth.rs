@@ -9,9 +9,11 @@
 //!   反向代理访问控制之后或关闭预览功能。
 //! - 速率限制默认关闭（`RATE_LIMIT_PER_MINUTE=0`）；开启后按客户端 IP 做固定窗口计数，
 //!   超限返回 HTTP 429。失败响应与 `AppError` 保持一致的 `{"error":{"code","message"}}` 结构。
+//! - 位于反向代理之后时，仅在直接 peer IP 命中 `TRUSTED_PROXIES` 时才信任并解析
+//!   `X-Forwarded-For`（从右向左跳过可信代理），防止客户端伪造请求头绕过限流。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +25,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::config::Config;
+use crate::config::{Config, TrustedProxy, canonical_ip};
 
 /// 速率限制的固定窗口长度（1 分钟）。
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -35,6 +37,7 @@ pub const MAX_TRACKED_CLIENTS: usize = 4096;
 pub struct ApiGuardState {
     token: Option<String>,
     limiter: Option<Arc<Mutex<RateLimiter>>>,
+    trusted_proxies: Vec<TrustedProxy>,
 }
 
 impl ApiGuardState {
@@ -52,7 +55,11 @@ impl ApiGuardState {
                 RATE_LIMIT_WINDOW,
             )))
         });
-        Self { token, limiter }
+        Self {
+            token,
+            limiter,
+            trusted_proxies: config.trusted_proxies.clone(),
+        }
     }
 }
 
@@ -135,7 +142,7 @@ pub async fn api_guard(State(guard): State<ApiGuardState>, req: Request, next: N
     }
 
     if let Some(limiter) = guard.limiter.as_ref() {
-        let key = client_key(&req);
+        let key = client_key(&req, &guard.trusted_proxies);
         let allowed = {
             let mut limiter = limiter.lock().unwrap_or_else(|err| err.into_inner());
             limiter.check(&key)
@@ -209,10 +216,26 @@ fn request_path(req: &Request) -> &str {
         .unwrap_or_else(|| req.uri().path())
 }
 
-/// 提取客户端标识：优先 `ConnectInfo<SocketAddr>`，其次 `X-Forwarded-For` 首个 IP，最后 `"unknown"`。
-pub fn client_key(req: &Request) -> String {
+/// 提取客户端标识（限流桶键）。
+///
+/// - 存在 `ConnectInfo<SocketAddr>`（生产入口 `main.rs` 始终注入）时：
+///   - 直接 peer IP 不是可信代理（`TRUSTED_PROXIES` 为空时全部不可信）：直接使用 peer IP，
+///     完全忽略 `X-Forwarded-For`，防止客户端伪造该头绕过限流；
+///   - peer IP 属于可信代理：从右向左解析 `X-Forwarded-For`，跳过可信代理与非法条目，
+///     取第一个非可信合法 IP；缺失 / 全非法 / 全可信时回退 peer IP。
+/// - 无 `ConnectInfo`（tower oneshot 单元/集成测试或嵌入式调用）时无法获知真实 peer，
+///   保留尽力而为的回退：取 `X-Forwarded-For` 首个合法 IP，否则 `"unknown"`。
+///   该分支不校验可信代理，生产请求不应走到这里，也不能作为安全边界依赖。
+pub fn client_key(req: &Request, trusted_proxies: &[TrustedProxy]) -> String {
     if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        return addr.ip().to_string();
+        let peer = canonical_ip(addr.ip());
+        if !is_trusted_proxy(peer, trusted_proxies) {
+            return peer.to_string();
+        }
+        if let Some(client) = forwarded_client_ip(req.headers(), trusted_proxies) {
+            return client.to_string();
+        }
+        return peer.to_string();
     }
     if let Some(forwarded) = req
         .headers()
@@ -225,12 +248,38 @@ pub fn client_key(req: &Request) -> String {
     "unknown".to_string()
 }
 
-/// 从 `X-Forwarded-For` 首个合法 IP 提取客户端键；非法值忽略，避免伪造任意键撑大桶表。
+/// peer IP 是否命中可信代理列表。
+fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[TrustedProxy]) -> bool {
+    trusted_proxies.iter().any(|proxy| proxy.matches(ip))
+}
+
+/// 仅当 peer 是可信代理时调用：从右向左解析（多个）`X-Forwarded-For` 头，
+/// 跳过可信代理与非法条目，返回第一个非可信合法客户端 IP。
+fn forwarded_client_ip(headers: &HeaderMap, trusted_proxies: &[TrustedProxy]) -> Option<IpAddr> {
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(forwarded) = value.to_str() else {
+            continue;
+        };
+        for part in forwarded.rsplit(',').map(str::trim) {
+            let Ok(ip) = part.parse::<IpAddr>() else {
+                continue;
+            };
+            let ip = canonical_ip(ip);
+            if !is_trusted_proxy(ip, trusted_proxies) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// 无 `ConnectInfo` 回退：从 `X-Forwarded-For` 首个合法 IP 提取客户端键；
+/// 非法值忽略，避免伪造任意键撑大桶表。
 fn forwarded_ip(forwarded: &str) -> Option<String> {
     forwarded.split(',').map(str::trim).find_map(|part| {
-        part.parse::<std::net::IpAddr>()
+        part.parse::<IpAddr>()
             .ok()
-            .map(|ip| ip.to_string())
+            .map(|ip| canonical_ip(ip).to_string())
     })
 }
 
@@ -388,5 +437,89 @@ mod tests {
         assert_eq!(forwarded_ip("not-an-ip"), None);
         assert_eq!(forwarded_ip("attacker-key"), None);
         assert_eq!(forwarded_ip(""), None);
+    }
+
+    fn proxies(raw: &str) -> Vec<TrustedProxy> {
+        crate::config::parse_trusted_proxies(raw)
+    }
+
+    fn request_with_peer(peer: &str, xff: Option<&str>) -> Request {
+        let mut builder = Request::builder().uri("/api/health");
+        if let Some(xff) = xff {
+            builder = builder.header("x-forwarded-for", xff);
+        }
+        let mut req = builder
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        req.extensions_mut().insert(ConnectInfo(
+            peer.parse::<SocketAddr>().expect("valid peer socket addr"),
+        ));
+        req
+    }
+
+    #[test]
+    fn client_key_ignores_forwarded_header_from_untrusted_peer() {
+        let trusted = proxies("127.0.0.1, 10.0.0.0/8");
+        // 默认不信任任何代理：即使来自 127.0.0.1 也忽略伪造的 XFF
+        let req = request_with_peer("127.0.0.1:4000", Some("203.0.113.1"));
+        assert_eq!(client_key(&req, &[]), "127.0.0.1");
+        // peer 不在可信列表内时忽略 XFF
+        let req = request_with_peer("198.51.100.7:4000", Some("203.0.113.1, 10.0.0.1"));
+        assert_eq!(client_key(&req, &trusted), "198.51.100.7");
+        // 即使 XFF 最左是合法 IP 也不采用
+        let req = request_with_peer("203.0.113.9:4000", Some("1.2.3.4"));
+        assert_eq!(client_key(&req, &trusted), "203.0.113.9");
+    }
+
+    #[test]
+    fn client_key_uses_rightmost_untrusted_ip_behind_trusted_proxy() {
+        let trusted = proxies("127.0.0.1, 10.0.0.0/8");
+        // 从右向左跳过可信代理（10.0.0.1、10.0.0.2），取第一个非可信合法 IP
+        let req = request_with_peer(
+            "127.0.0.1:5000",
+            Some("203.0.113.5, 198.51.100.6, 10.0.0.2, 10.0.0.1"),
+        );
+        assert_eq!(client_key(&req, &trusted), "198.51.100.6");
+
+        // IPv4-mapped IPv6 地址按 IPv4 归一化
+        let req = request_with_peer("[::ffff:127.0.0.1]:5000", Some("::ffff:203.0.113.8"));
+        assert_eq!(client_key(&req, &trusted), "203.0.113.8");
+    }
+
+    #[test]
+    fn client_key_skips_invalid_forwarded_entries_and_falls_back_to_peer() {
+        let trusted = proxies("10.0.0.0/8");
+        // 非法值忽略，继续向左找到合法非可信 IP
+        let req = request_with_peer("10.0.0.1:5000", Some("203.0.113.5, not-an-ip, 10.0.0.2"));
+        assert_eq!(client_key(&req, &trusted), "203.0.113.5");
+        // 缺失 XFF 回退 peer IP
+        let req = request_with_peer("10.0.0.1:5000", None);
+        assert_eq!(client_key(&req, &trusted), "10.0.0.1");
+        // 全部非法或全部为可信代理时回退 peer IP
+        let req = request_with_peer("10.0.0.1:5000", Some("garbage, 10.0.0.2, 10.0.0.3"));
+        assert_eq!(client_key(&req, &trusted), "10.0.0.1");
+    }
+
+    #[test]
+    fn client_key_without_connect_info_falls_back_to_forwarded_then_unknown() {
+        let req = Request::builder()
+            .uri("/api/health")
+            .header("x-forwarded-for", "203.0.113.9, 10.0.0.1")
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        assert_eq!(client_key(&req, &[]), "203.0.113.9");
+
+        let req = Request::builder()
+            .uri("/api/health")
+            .header("x-forwarded-for", "attacker-key")
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        assert_eq!(client_key(&req, &[]), "unknown");
+
+        let req = Request::builder()
+            .uri("/api/health")
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        assert_eq!(client_key(&req, &[]), "unknown");
     }
 }

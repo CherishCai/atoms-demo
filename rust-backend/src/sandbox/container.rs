@@ -682,15 +682,37 @@ pub(super) fn build_run_args(
 }
 
 /// 销毁会话容器（删除项目 / 会话或显式清理时调用）；模拟模式无操作。
-pub async fn remove_container(runtime: Runtime, session_id: &str) {
+///
+/// 返回 `Ok(())` 表示容器已清理或本就不存在；执行失败 / 非零退出返回可记录的错误描述。
+pub async fn remove_container(runtime: Runtime, session_id: &str) -> Result<(), String> {
     if runtime == Runtime::Simulated {
-        return;
+        return Ok(());
     }
     let name = container_name(session_id);
-    let _ = Command::new(runtime.as_str())
+    let output = Command::new(runtime.as_str())
         .args(["rm", "-f", name.as_str()])
         .output()
-        .await;
+        .await
+        .map_err(|err| {
+            format!(
+                "清理会话 {session_id} 容器失败（执行 {}）：{err}",
+                runtime.as_str()
+            )
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    // 容器不存在视为已清理（例如会话从未启动过容器），避免删除会话时产生误导性告警。
+    if stderr.to_ascii_lowercase().contains("no such container") {
+        return Ok(());
+    }
+    Err(format!(
+        "清理会话 {session_id} 容器失败（{}，状态 {}）：{stderr}",
+        runtime.as_str(),
+        output.status
+    ))
 }
 
 /// 启动时清理会话已不存在的孤儿沙箱容器（进程崩溃 / 删除会话时未回收），返回清理数量。

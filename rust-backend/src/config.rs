@@ -1,8 +1,75 @@
 use std::env;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 /// 前端构建产物默认目录（在 `rust-backend/` 下启动时相对当前目录）。
 pub const DEFAULT_FRONTEND_DIST: &str = "../app/frontend/dist";
+
+/// 把 IPv4-mapped IPv6 地址（如 `::ffff:127.0.0.1`）归一化为 IPv4，便于与可信代理配置匹配。
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    }
+}
+
+/// 可信反向代理条目：单个 IP 或 IPv4 CIDR 网段（如 `10.0.0.0/8`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustedProxy {
+    Ip(IpAddr),
+    V4Cidr { network: u32, prefix: u8 },
+}
+
+impl TrustedProxy {
+    /// 解析单个条目；非法值（含 IPv6 CIDR、越界前缀等）返回 `None`。
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some((addr, prefix)) = raw.split_once('/') {
+            let addr: Ipv4Addr = addr.trim().parse().ok()?;
+            let prefix: u8 = prefix.trim().parse().ok()?;
+            if prefix > 32 {
+                return None;
+            }
+            return Some(Self::V4Cidr {
+                network: u32::from(addr) & ipv4_mask(prefix),
+                prefix,
+            });
+        }
+        raw.parse::<IpAddr>()
+            .ok()
+            .map(|ip| Self::Ip(canonical_ip(ip)))
+    }
+
+    /// 判断给定 IP 是否命中该可信代理条目。
+    pub fn matches(&self, ip: IpAddr) -> bool {
+        match (self, canonical_ip(ip)) {
+            (Self::Ip(expected), actual) => *expected == actual,
+            (Self::V4Cidr { network, prefix }, IpAddr::V4(actual)) => {
+                (u32::from(actual) & ipv4_mask(*prefix)) == *network
+            }
+            (Self::V4Cidr { .. }, IpAddr::V6(_)) => false,
+        }
+    }
+}
+
+/// 解析逗号分隔的 `TRUSTED_PROXIES`：支持单个 IPv4/IPv6 与 IPv4 CIDR，忽略空白和非法条目。
+pub fn parse_trusted_proxies(raw: &str) -> Vec<TrustedProxy> {
+    raw.split(',').filter_map(TrustedProxy::parse).collect()
+}
 
 /// 运行时配置，全部来自环境变量（见 `.env.example`）。
 #[derive(Debug, Clone)]
@@ -75,6 +142,9 @@ pub struct Config {
     pub api_token: Option<String>,
     /// 每个客户端 IP 每分钟允许的 `/api/*` 请求数（`RATE_LIMIT_PER_MINUTE`，默认 0 表示不限制）。
     pub rate_limit_per_minute: u32,
+    /// 可信反向代理列表（`TRUSTED_PROXIES`，逗号分隔 IP 或 IPv4 CIDR，默认空 = 不信任任何代理）。
+    /// 仅当直接 peer IP 命中该列表时才解析 `X-Forwarded-For` 作为限流客户端键。
+    pub trusted_proxies: Vec<TrustedProxy>,
 }
 
 impl Config {
@@ -194,6 +264,9 @@ impl Config {
             rate_limit_per_minute: lookup("RATE_LIMIT_PER_MINUTE")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
+            trusted_proxies: lookup("TRUSTED_PROXIES")
+                .map(|v| parse_trusted_proxies(&v))
+                .unwrap_or_default(),
         }
     }
 }
@@ -243,6 +316,7 @@ mod tests {
         assert_eq!(cfg.frontend_dist, "../app/frontend/dist");
         assert!(cfg.api_token.is_none());
         assert_eq!(cfg.rate_limit_per_minute, 0);
+        assert!(cfg.trusted_proxies.is_empty());
     }
 
     #[test]
@@ -260,6 +334,7 @@ mod tests {
             ("SANDBOX_NPM_IGNORE_SCRIPTS", " "),
             ("API_TOKEN", "   "),
             ("RATE_LIMIT_PER_MINUTE", "  "),
+            ("TRUSTED_PROXIES", " , "),
         ]);
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.cors_origin, "");
@@ -273,6 +348,7 @@ mod tests {
         assert!(!cfg.sandbox_npm_ignore_scripts);
         assert!(cfg.api_token.is_none());
         assert_eq!(cfg.rate_limit_per_minute, 0);
+        assert!(cfg.trusted_proxies.is_empty());
     }
 
     #[test]
@@ -307,6 +383,7 @@ mod tests {
             ("FRONTEND_DIST", "/srv/atoms/dist"),
             ("API_TOKEN", "  secret-token  "),
             ("RATE_LIMIT_PER_MINUTE", "60"),
+            ("TRUSTED_PROXIES", " 127.0.0.1, 10.0.0.0/8 "),
         ]);
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 9090);
@@ -337,6 +414,58 @@ mod tests {
         assert_eq!(cfg.frontend_dist, "/srv/atoms/dist");
         assert_eq!(cfg.api_token.as_deref(), Some("secret-token"));
         assert_eq!(cfg.rate_limit_per_minute, 60);
+        assert_eq!(cfg.trusted_proxies.len(), 2);
+        assert!(cfg.trusted_proxies[0].matches("127.0.0.1".parse().unwrap()));
+        assert!(cfg.trusted_proxies[1].matches("10.9.8.7".parse().unwrap()));
+    }
+
+    #[test]
+    fn trusted_proxies_parse_ips_and_ipv4_cidrs_and_ignore_invalid_entries() {
+        assert!(config_from(&[]).trusted_proxies.is_empty());
+        assert!(
+            config_from(&[("TRUSTED_PROXIES", "  , , ")])
+                .trusted_proxies
+                .is_empty()
+        );
+
+        let cfg = config_from(&[(
+            "TRUSTED_PROXIES",
+            " 127.0.0.1, 10.0.0.0/8, not-an-ip, 192.168.1.0/33, 2001:db8::1, 172.16.0.0/12, ",
+        )]);
+        let proxies = &cfg.trusted_proxies;
+        assert_eq!(proxies.len(), 4);
+        let matches = |ip: &str| {
+            let ip: IpAddr = ip.parse().expect("valid ip");
+            proxies.iter().any(|proxy| proxy.matches(ip))
+        };
+        assert!(matches("127.0.0.1"));
+        assert!(!matches("127.0.0.2"));
+        assert!(matches("10.1.2.3"));
+        assert!(matches("10.255.255.255"));
+        assert!(!matches("11.0.0.1"));
+        assert!(matches("172.16.5.4"));
+        assert!(!matches("172.32.0.1"));
+        assert!(matches("2001:db8::1"));
+        assert!(!matches("2001:db8::2"));
+        assert!(matches("::ffff:127.0.0.1"));
+    }
+
+    #[test]
+    fn trusted_proxy_cidr_boundaries_and_invalid_forms() {
+        let any_v4 = TrustedProxy::parse("0.0.0.0/0").expect("parse /0");
+        assert!(any_v4.matches("203.0.113.9".parse().unwrap()));
+        assert!(!any_v4.matches("2001:db8::1".parse().unwrap()));
+
+        let single = TrustedProxy::parse("192.0.2.7/32").expect("parse /32");
+        assert!(single.matches("192.0.2.7".parse().unwrap()));
+        assert!(!single.matches("192.0.2.8".parse().unwrap()));
+
+        // IPv6 CIDR 不支持，作为非法条目忽略
+        assert!(TrustedProxy::parse("2001:db8::/32").is_none());
+        assert!(TrustedProxy::parse("10.0.0.0/-1").is_none());
+        assert!(TrustedProxy::parse("10.0.0.0/").is_none());
+        assert!(TrustedProxy::parse("not-an-ip").is_none());
+        assert!(TrustedProxy::parse("   ").is_none());
     }
 
     #[test]

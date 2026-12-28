@@ -589,6 +589,74 @@ async fn files_crud_language_inference_and_size() {
 }
 
 #[tokio::test]
+async fn create_file_validates_content_and_computes_size_server_side() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "项目").await;
+    let sid = create_session(&t.app, &pid, "文件校验").await;
+
+    // 客户端传入的 size_bytes 被忽略，由服务端按实际正文计算。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({
+                "name": "note.txt",
+                "path": "note.txt",
+                "content": "你好world",
+                "size_bytes": 999_999
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let file = parse_json(&body);
+    assert_eq!(file["size_bytes"], "你好world".len() as i64);
+    let (_, _, body) = send(
+        &t.app,
+        req_get(&format!("/api/files/{}", str_field(&file, "id"))),
+    )
+    .await;
+    assert_eq!(parse_json(&body)["size_bytes"], "你好world".len() as i64);
+
+    // 超长正文返回 400，且不落库。
+    let huge = "x".repeat(500_001);
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({ "name": "huge.txt", "path": "huge.txt", "content": huge }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let payload = parse_json(&body);
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("500000"),
+        "unexpected error message: {payload}"
+    );
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+
+    // 请求体超过 4MB 时由路由 body limit 拒绝（413）。
+    let oversized = "y".repeat(4 * 1024 * 1024 + 1024);
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({ "name": "big.txt", "path": "big.txt", "content": oversized }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn steps_list_and_delete_returns_not_found_for_missing_step() {
     let t = new_app().await;
     let pid = create_project(&t.app, "项目").await;
@@ -833,6 +901,23 @@ async fn cors_defaults_to_same_origin_only() {
 #[tokio::test]
 async fn health_reports_degraded_when_database_unavailable() {
     let t = new_app().await;
+    t.pool.close().await;
+    let (status, _, body) = send(&t.app, req_get("/api/health")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let health = parse_json(&body);
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["db_ok"], false);
+}
+
+#[tokio::test]
+async fn health_bypasses_fresh_cache_and_returns_degraded_after_pool_closed() {
+    let t = new_app().await;
+    // 先成功探测一次，写入 30s TTL 的新鲜缓存。
+    let (status, _, body) = send(&t.app, req_get("/api/health")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body)["db_ok"], true);
+
+    // 连接池关闭后必须立即返回 degraded，不能命中仍新鲜的成功缓存。
     t.pool.close().await;
     let (status, _, body) = send(&t.app, req_get("/api/health")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);

@@ -121,8 +121,10 @@ async fn runtime_config_derives_same_origin_agui_endpoint_when_serving_frontend(
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let config = parse_json(&body);
+    assert_eq!(config["API_BASE_URL"], "https://atoms.example.com");
     assert_eq!(
-        parse_json(&body)["AGUI_ENDPOINT"],
+        config["AGUI_ENDPOINT"],
         "https://atoms.example.com/api/ag-ui"
     );
 
@@ -132,8 +134,10 @@ async fn runtime_config_derives_same_origin_agui_endpoint_when_serving_frontend(
         req_get_with_headers("/api/config", &[("host", "192.168.1.10:8080")]),
     )
     .await;
+    let config = parse_json(&body);
+    assert_eq!(config["API_BASE_URL"], "http://192.168.1.10:8080");
     assert_eq!(
-        parse_json(&body)["AGUI_ENDPOINT"],
+        config["AGUI_ENDPOINT"],
         "http://192.168.1.10:8080/api/ag-ui"
     );
 
@@ -150,8 +154,10 @@ async fn runtime_config_derives_same_origin_agui_endpoint_when_serving_frontend(
         ),
     )
     .await;
+    let config = parse_json(&body);
+    assert_eq!(config["API_BASE_URL"], "https://proxy.example.com");
     assert_eq!(
-        parse_json(&body)["AGUI_ENDPOINT"],
+        config["AGUI_ENDPOINT"],
         "https://proxy.example.com/api/ag-ui"
     );
     let (_, _, body) = send(
@@ -162,8 +168,10 @@ async fn runtime_config_derives_same_origin_agui_endpoint_when_serving_frontend(
         ),
     )
     .await;
+    let config = parse_json(&body);
+    assert_eq!(config["API_BASE_URL"], "http://atoms.example.com");
     assert_eq!(
-        parse_json(&body)["AGUI_ENDPOINT"],
+        config["AGUI_ENDPOINT"],
         "http://atoms.example.com/api/ag-ui"
     );
 
@@ -191,10 +199,15 @@ async fn runtime_config_rejects_malformed_host_headers() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        let config = parse_json(&body);
         assert_eq!(
-            parse_json(&body)["AGUI_ENDPOINT"],
-            "",
+            config["AGUI_ENDPOINT"], "",
             "malformed {name}={value} should not derive endpoint"
+        );
+        // 无法从请求头推导来源时回退到配置的 host:port。
+        assert_eq!(
+            config["API_BASE_URL"], "http://127.0.0.1:8080",
+            "malformed {name}={value} should fall back to configured host:port"
         );
     }
 
@@ -204,10 +217,9 @@ async fn runtime_config_rejects_malformed_host_headers() {
         req_get_with_headers("/api/config", &[("host", "[::1]:8080")]),
     )
     .await;
-    assert_eq!(
-        parse_json(&body)["AGUI_ENDPOINT"],
-        "http://[::1]:8080/api/ag-ui"
-    );
+    let config = parse_json(&body);
+    assert_eq!(config["API_BASE_URL"], "http://[::1]:8080");
+    assert_eq!(config["AGUI_ENDPOINT"], "http://[::1]:8080/api/ag-ui");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -227,12 +239,11 @@ async fn explicit_agui_endpoint_overrides_derived_and_absent_dist_keeps_mock_def
         ),
     )
     .await;
-    assert_eq!(
-        parse_json(&body)["AGUI_ENDPOINT"],
-        "http://127.0.0.1:8080/api/ag-ui"
-    );
+    let config = parse_json(&body);
+    assert_eq!(config["API_BASE_URL"], "https://atoms.example.com");
+    assert_eq!(config["AGUI_ENDPOINT"], "http://127.0.0.1:8080/api/ag-ui");
 
-    // 未配置/找不到前端产物：不推导端点，根路径仍返回服务信息 JSON，未知路径 JSON 404。
+    // 未配置/找不到前端产物：不推导端点，但 API_BASE_URL 仍按请求来源推导；根路径仍返回服务信息 JSON，未知路径 JSON 404。
     let t2 = app_with_frontend_dist(None, "").await;
     let (_, _, body) = send(
         &t2.app,
@@ -245,7 +256,9 @@ async fn explicit_agui_endpoint_overrides_derived_and_absent_dist_keeps_mock_def
         ),
     )
     .await;
-    assert_eq!(parse_json(&body)["AGUI_ENDPOINT"], "");
+    let config = parse_json(&body);
+    assert_eq!(config["API_BASE_URL"], "https://atoms.example.com");
+    assert_eq!(config["AGUI_ENDPOINT"], "");
 
     let (status, _, body) = send(&t2.app, req_get("/")).await;
     assert_eq!(status, StatusCode::OK);

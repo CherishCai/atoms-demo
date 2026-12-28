@@ -102,9 +102,11 @@ pub async fn create_file(
     if let Some(task_id) = &input.task_id {
         let _ = get_task(pool, task_id).await?;
     }
+    validate_file_content_len(&input.content)?;
     let language = input
         .language
         .unwrap_or_else(|| language_from_name(&input.name));
+    let size_bytes = byte_len(&input.content);
     let file = FileArtifact {
         id: new_id("fil"),
         session_id: session_id.to_string(),
@@ -113,7 +115,8 @@ pub async fn create_file(
         name: input.name,
         path: input.path,
         language,
-        size_bytes: input.size_bytes.unwrap_or_else(|| byte_len(&input.content)),
+        // 文件大小始终由服务端按实际正文计算，忽略客户端传入的 size_bytes。
+        size_bytes,
         summary: input.summary.unwrap_or_default(),
         content: input.content,
         status: "done".to_string(),
@@ -306,6 +309,16 @@ pub async fn get_file_version(
 /// 代码面板手动编辑允许的最大字符数（与模型工具写文件上限保持一致）。
 pub const MAX_EDITABLE_FILE_CHARS: usize = 500_000;
 
+/// 校验创建 / 编辑的文件正文长度不超过上限（按 Unicode 字符计数）。
+fn validate_file_content_len(content: &str) -> Result<(), AppError> {
+    if content.chars().count() > MAX_EDITABLE_FILE_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "文件内容过大（最多 {MAX_EDITABLE_FILE_CHARS} 字符）"
+        )));
+    }
+    Ok(())
+}
+
 /// 手动编辑保存：在单个写事务内校验状态与内容、替换正文并追加一条 `user` 版本快照。
 /// 文件正在生成中（`streaming`）或内容未变化时分别返回 409 / 400；查询与更新在同一事务内完成，
 /// 并用带状态 / 内容条件的 UPDATE 防止覆盖并发流式写入。
@@ -315,11 +328,7 @@ pub async fn update_file_content_by_user(
     content: &str,
     summary: Option<&str>,
 ) -> Result<(FileArtifact, FileVersionMeta), AppError> {
-    if content.chars().count() > MAX_EDITABLE_FILE_CHARS {
-        return Err(AppError::BadRequest(format!(
-            "文件内容过大（最多 {MAX_EDITABLE_FILE_CHARS} 字符）"
-        )));
-    }
+    validate_file_content_len(content)?;
     let size_bytes = byte_len(content);
     let summary = summary
         .map(str::trim)
@@ -378,6 +387,8 @@ pub async fn update_file_content_by_user(
 }
 
 /// 回滚文件到历史版本：恢复该版本正文，并追加一条 `rollback` 版本记录（非破坏性）。
+/// 与手动编辑一致，在单个写事务内校验状态并用带条件的 UPDATE 防止覆盖并发流式写入：
+/// 文件正在生成中（`streaming`）返回 409，版本不存在返回 404。
 pub async fn rollback_file_version(
     pool: &SqlitePool,
     file_id: &str,
@@ -386,11 +397,44 @@ pub async fn rollback_file_version(
     if version <= 0 {
         return Err(AppError::BadRequest("version must be positive".into()));
     }
-    let file = get_file(pool, file_id).await?;
-    let target = get_file_version(pool, file_id, version).await?;
-    let size_bytes = byte_len(&target.content);
     let mut tx = pool.begin().await?;
-    update_file_content_on(&mut tx, file_id, &target.content, size_bytes, "done").await?;
+    let file = sqlx::query_as::<_, FileArtifact>(
+        "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
+         FROM file_artifacts WHERE id = ?",
+    )
+    .bind(file_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("file {file_id} not found")))?;
+    let target = sqlx::query_as::<_, FileVersion>(
+        "SELECT id, file_id, session_id, version, content, size_bytes, source, summary, created_at \
+         FROM file_versions WHERE file_id = ? AND version = ?",
+    )
+    .bind(file_id)
+    .bind(version)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("file {file_id} version {version} not found")))?;
+    if file.status == "streaming" {
+        return Err(AppError::Conflict(
+            "文件正在生成中，请等待生成结束后再回滚".into(),
+        ));
+    }
+    let size_bytes = byte_len(&target.content);
+    let updated = sqlx::query(
+        "UPDATE file_artifacts SET content = ?, size_bytes = ?, status = 'done' \
+         WHERE id = ? AND status != 'streaming'",
+    )
+    .bind(&target.content)
+    .bind(size_bytes)
+    .bind(file_id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "文件正在生成中或已被其他操作修改，请刷新后重试".into(),
+        ));
+    }
     let meta = append_file_version_on(
         &mut tx,
         file_id,
@@ -402,7 +446,12 @@ pub async fn rollback_file_version(
     )
     .await?;
     tx.commit().await?;
-    let file = get_file(pool, file_id).await?;
+    let file = FileArtifact {
+        content: target.content,
+        size_bytes,
+        status: "done".into(),
+        ..file
+    };
     Ok((file, meta))
 }
 

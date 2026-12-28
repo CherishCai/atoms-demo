@@ -499,9 +499,25 @@ mod tests {
             with_origins
                 .ends_with("frame-ancestors 'self' http://localhost:3000 http://127.0.0.1:3000")
         );
-        assert!(preview_csp("*").ends_with("frame-ancestors 'self' *"));
         let invalid = preview_csp("javascript:alert(1)");
         assert!(!invalid.contains("javascript"));
         assert!(invalid.ends_with("frame-ancestors 'self'"));
+    }
+
+    #[test]
+    fn preview_csp_never_allows_wildcard_frame_ancestors() {
+        // CORS_ORIGIN=* 仅放开通用 CORS，不得让任意站点嵌入预览。
+        assert_eq!(preview_csp("*"), preview_csp(""));
+        assert!(preview_csp("*").ends_with("frame-ancestors 'self'"));
+        assert!(!preview_csp("*").contains(" *"));
+
+        // 通配符与显式来源混用时仅保留显式 http/https 来源。
+        let mixed = preview_csp("*, http://localhost:3000, javascript:alert(1)");
+        assert!(
+            mixed.ends_with("frame-ancestors 'self' http://localhost:3000"),
+            "csp={mixed}"
+        );
+        assert!(!mixed.contains("*"));
+        assert!(!mixed.contains("javascript"));
     }
 }

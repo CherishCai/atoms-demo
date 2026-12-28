@@ -4,14 +4,13 @@ use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use std::convert::Infallible;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::error::AppError;
 use crate::models::{RunCommandRequest, RunRecord, TerminalRequest};
 use crate::repo;
 use crate::sandbox;
-use crate::state::AppState;
+use crate::state::{AppState, QuickCheckCache};
 
 /// 校验 Host 主值：仅允许 ASCII 字母数字、`.`、`_`、`-`、`:`、`[`、`]`，
 /// 拒绝空白 / 控制字符 / 斜杠 / `@` / 逗号等可用于注入或改写端点的字符。
@@ -56,6 +55,9 @@ fn request_origin(headers: &axum::http::HeaderMap) -> Option<String> {
 
 /// `GET /api/config`：前端运行时配置（与 `app/frontend/src/lib/config.ts` 对齐）。
 ///
+/// `API_BASE_URL` 优先按请求 Host / X-Forwarded-Host 与 X-Forwarded-Proto 推导同源来源
+/// （反代 / 公网部署下返回浏览器可达地址），无法推导时回退到配置的 `host:port`。
+///
 /// `AGUI_ENDPOINT` 优先级：
 /// 1. 环境变量 `AGUI_ENDPOINT` 显式配置（如 `http://127.0.0.1:8080/api/ag-ui`）；
 /// 2. 后端托管前端产物且未显式配置时，按请求 Host / X-Forwarded-Proto 自动推导同源端点
@@ -70,7 +72,8 @@ pub(super) async fn runtime_config(
     } else {
         st.config.host.as_str()
     };
-    let api_base = format!("http://{}:{}", host, st.config.port);
+    let api_base =
+        request_origin(&headers).unwrap_or_else(|| format!("http://{}:{}", host, st.config.port));
     let explicit = st.config.agui_endpoint.trim().trim_end_matches('/');
     let agui_endpoint = if !explicit.is_empty() {
         explicit.to_string()
@@ -90,25 +93,24 @@ pub(super) async fn runtime_config(
 /// `PRAGMA quick_check` 结果缓存时长：避免前端 / 监控轮询 `GET /api/health` 时每次请求都全量扫描 SQLite 文件。
 const QUICK_CHECK_TTL: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
-struct QuickCheckCache {
-    checked_at: Instant,
-    db_ok: bool,
-}
-
-static QUICK_CHECK_CACHE: OnceLock<tokio::sync::Mutex<Option<QuickCheckCache>>> = OnceLock::new();
-
 /// 带短 TTL 缓存的数据库完整性快速检查；连接池已关闭时直接判定不可用，避免命中旧缓存。
-async fn db_quick_check_ok(pool: &sqlx::SqlitePool) -> bool {
+///
+/// 缓存由 `AppState` 持有以绑定对应连接池；互斥锁仅保护缓存读写，不跨数据库查询持有，
+/// 避免并发健康检查请求被串行化。
+async fn db_quick_check_ok(
+    pool: &sqlx::SqlitePool,
+    cache: &tokio::sync::Mutex<Option<QuickCheckCache>>,
+) -> bool {
     if pool.is_closed() {
         return false;
     }
-    let cache = QUICK_CHECK_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
-    let mut guard = cache.lock().await;
-    if let Some(entry) = *guard
-        && entry.checked_at.elapsed() < QUICK_CHECK_TTL
     {
-        return entry.db_ok;
+        let guard = cache.lock().await;
+        if let Some(entry) = *guard
+            && entry.checked_at.elapsed() < QUICK_CHECK_TTL
+        {
+            return entry.db_ok;
+        }
     }
     // 深健康检查：带超时执行 SQLite 文件完整性快速检查（PRAGMA quick_check），避免仅验证连接可用。
     let db_ok = matches!(
@@ -119,6 +121,7 @@ async fn db_quick_check_ok(pool: &sqlx::SqlitePool) -> bool {
         .await,
         Ok(Ok(check)) if check == "ok"
     );
+    let mut guard = cache.lock().await;
     *guard = Some(QuickCheckCache {
         checked_at: Instant::now(),
         db_ok,
@@ -132,7 +135,7 @@ pub(super) async fn health_live() -> Json<Value> {
 }
 
 pub(super) async fn health(State(st): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
-    let db_ok = db_quick_check_ok(&st.pool).await;
+    let db_ok = db_quick_check_ok(&st.pool, &st.health_check).await;
     let status = if db_ok { "ok" } else { "degraded" };
     let code = if db_ok {
         axum::http::StatusCode::OK
@@ -468,5 +471,84 @@ mod tests {
         );
         assert_eq!(request_origin(&headers(&[("host", "evil.com/path")])), None);
         assert_eq!(request_origin(&headers(&[("host", "evil .com")])), None);
+    }
+
+    async fn memory_pool() -> sqlx::SqlitePool {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::from_str("sqlite::memory:")
+                    .expect("valid sqlite url")
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("connect in-memory sqlite")
+    }
+
+    #[tokio::test]
+    async fn quick_check_cache_does_not_hold_lock_across_database_query() {
+        let pool = memory_pool().await;
+        // 占满唯一连接，让 PRAGMA quick_check 停在等待连接阶段（旧实现此时仍持有缓存锁）。
+        let conn = pool.acquire().await.expect("acquire sole connection");
+        let cache = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let pool_for_task = pool.clone();
+        let cache_for_task = cache.clone();
+        let handle =
+            tokio::spawn(async move { db_quick_check_ok(&pool_for_task, &cache_for_task).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let lock = tokio::time::timeout(Duration::from_millis(100), cache.lock())
+            .await
+            .expect("cache lock must not be held across the database query");
+        drop(lock);
+        drop(conn);
+        assert!(handle.await.expect("health check task panicked"));
+        let cached = cache.lock().await.expect("cache should be populated");
+        assert!(cached.db_ok);
+    }
+
+    #[tokio::test]
+    async fn quick_check_cache_serves_fresh_entry_without_database_access() {
+        let pool = memory_pool().await;
+        let cache = tokio::sync::Mutex::new(None);
+        assert!(db_quick_check_ok(&pool, &cache).await);
+
+        // 占满唯一连接后仍能立即命中新鲜缓存，说明未访问数据库。
+        let conn = pool.acquire().await.expect("acquire sole connection");
+        let cached =
+            tokio::time::timeout(Duration::from_millis(100), db_quick_check_ok(&pool, &cache))
+                .await
+                .expect("fresh cache hit must not wait for a database connection");
+        assert!(cached);
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn quick_check_cache_expires_after_ttl_and_skips_cache_when_pool_closed() {
+        let pool = memory_pool().await;
+        let cache = tokio::sync::Mutex::new(Some(QuickCheckCache {
+            checked_at: Instant::now(),
+            db_ok: false,
+        }));
+        // 未过期时直接返回缓存值，不访问数据库。
+        assert!(!db_quick_check_ok(&pool, &cache).await);
+
+        // 超过 TTL 后重新执行 PRAGMA quick_check 并刷新缓存。
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(31))
+            .expect("system uptime should exceed 31 seconds");
+        *cache.lock().await = Some(QuickCheckCache {
+            checked_at: expired,
+            db_ok: false,
+        });
+        assert!(db_quick_check_ok(&pool, &cache).await);
+        assert!(cache.lock().await.expect("cache populated").db_ok);
+
+        // 连接池关闭后即使缓存仍在 TTL 内也立即返回 false。
+        pool.close().await;
+        assert!(!db_quick_check_ok(&pool, &cache).await);
     }
 }
