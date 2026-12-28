@@ -46,6 +46,17 @@ export default defineConfig(({ mode }) => {
             if (pkg === 'lucide-react') return 'vendor-icons';
             if (pkg.startsWith('@radix-ui/')) return 'vendor-radix';
             if (pkg === 'sonner') return 'vendor-sonner';
+            // Keep all CodeMirror/Lezer packages in one chunk: splitting language packages
+            // from core creates circular chunk initialization in production builds.
+            if (
+              pkg.startsWith('@codemirror/') ||
+              pkg.startsWith('@lezer/') ||
+              pkg === 'style-mod' ||
+              pkg === 'w3c-keyname' ||
+              pkg === 'crelt'
+            ) {
+              return 'vendor-editor';
+            }
             return 'vendor';
           },
         },

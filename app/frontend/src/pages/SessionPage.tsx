@@ -13,7 +13,7 @@ import {
   useWorkspaceState,
 } from '@/lib/workspace';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
-import type { FileArtifact, QuestionAnswer, RunRecord } from '@/lib/types';
+import type { FileArtifact, QuestionAnswer, RunRecord, WriteApprovalPolicy } from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { hasUnfinishedSteps } from '@/lib/sessionSteps';
 import { defaultRunCommand } from '@/lib/sandboxClient';
@@ -33,6 +33,9 @@ import { useSessionRun } from './session/useSessionRun';
 import { readStoredDraft, sessionDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
 import { useSandboxActions } from './session/useSandboxActions';
 import { useCodePanelTabs } from './session/useCodePanelTabs';
+import { CheckpointDrawer } from '@/components/panel/CheckpointDrawer';
+import { WriteApprovalDialog } from '@/components/chat/WriteApprovalDialog';
+import { isRemoteDataEnabled } from '@/lib/remoteData';
 
 export default function SessionPage() {
   const { sessionId = '' } = useParams();
@@ -61,6 +64,15 @@ export default function SessionPage() {
     rollbackFileVersion,
     saveFileContent,
     loadFileContent,
+    listCheckpoints,
+    createCheckpoint,
+    getCheckpoint,
+    restoreCheckpoint,
+    deleteCheckpoint,
+    getWritePolicy,
+    setWritePolicy,
+    respondWriteApproval,
+    refreshApprovals,
   } = useWorkspaceActions();
   const { remoteFallback, remoteFallbackTitle, remoteLoading } = useWorkspaceRemoteStatus();
   const { openComingSoon } = useComingSoon();
@@ -80,6 +92,12 @@ export default function SessionPage() {
   const [dockFullscreen, setDockFullscreen] = useState(false);
   const previewButtonRef = useRef<HTMLButtonElement>(null);
   const terminalButtonRef = useRef<HTMLButtonElement>(null);
+  const [checkpointOpen, setCheckpointOpen] = useState(false);
+  const [writePolicy, setWritePolicyState] = useState<WriteApprovalPolicy>('auto');
+  const [writePolicySaving, setWritePolicySaving] = useState(false);
+  const policySeqRef = useRef(0);
+  const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(null);
+  const workspaceToolsEnabled = isRemoteDataEnabled();
 
   const session = useMemo(
     () => state.sessions.find((s) => s.id === sessionId),
@@ -115,6 +133,25 @@ export default function SessionPage() {
   const queued = useMemo(
     () => state.queued.filter((q) => q.session_id === sessionId),
     [state.queued, sessionId],
+  );
+  const approvals = useMemo(
+    () =>
+      (state.write_approvals ?? [])
+        .filter((a) => a.session_id === sessionId)
+        .slice()
+        .sort((a, b) => (a.requested_at < b.requested_at ? 1 : a.requested_at > b.requested_at ? -1 : 0)),
+    [state.write_approvals, sessionId],
+  );
+  const pendingApproval = useMemo(
+    () => approvals.find((a) => a.status === 'pending'),
+    [approvals],
+  );
+  const focusedApproval = useMemo(
+    () =>
+      selectedApprovalId
+        ? approvals.find((a) => a.id === selectedApprovalId) ?? pendingApproval ?? null
+        : pendingApproval ?? null,
+    [approvals, pendingApproval, selectedApprovalId],
   );
   const { steps, sessionSteps } = useMemo(() => {
     const list = state.steps.filter((s) => s.session_id === sessionId);
@@ -158,6 +195,47 @@ export default function SessionPage() {
     if (session) setActiveProject(session.project_id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  // 远端模式：读取会话写文件审批策略并恢复审批记录（刷新 / 重连后未决审批可继续处理）。
+  useEffect(() => {
+    setCheckpointOpen(false);
+    setSelectedApprovalId(null);
+    if (!workspaceToolsEnabled) {
+      setWritePolicyState('auto');
+      return;
+    }
+    let cancelled = false;
+    const seq = ++policySeqRef.current;
+    setWritePolicySaving(false);
+    void (async () => {
+      // 新会话从首页创建时会排队「创建会话 + 初始写策略」，等待队列落库后再读取避免读到默认 auto。
+      await waitForRemoteWrites();
+      if (cancelled || policySeqRef.current !== seq) return;
+      try {
+        const policy = await getWritePolicy(sessionId);
+        if (!cancelled && policySeqRef.current === seq) setWritePolicyState(policy);
+      } catch {
+        if (!cancelled && policySeqRef.current === seq) setWritePolicyState('auto');
+      }
+    })();
+    void refreshApprovals(sessionId);
+    return () => {
+      cancelled = true;
+      policySeqRef.current += 1;
+    };
+  }, [sessionId, workspaceToolsEnabled, getWritePolicy, refreshApprovals, waitForRemoteWrites]);
+
+  // 有新待审批时自动聚焦该审批；保留用户正在查看的非 pending 审批记录。
+  useEffect(() => {
+    if (!pendingApproval) return;
+    if (selectedApprovalId === pendingApproval.id) return;
+    const current = selectedApprovalId
+      ? approvals.find((a) => a.id === selectedApprovalId)
+      : undefined;
+    if (!current || current.status === 'pending') {
+      setSelectedApprovalId(pendingApproval.id);
+    }
+  }, [approvals, pendingApproval, selectedApprovalId]);
 
   // Persist each session's composer draft locally; clearing after submit removes the entry.
   useEffect(() => {
@@ -458,6 +536,38 @@ export default function SessionPage() {
   const onAttach = useCallback(() => openComingSoon('attach'), [openComingSoon]);
   const onVoice = useCallback(() => openComingSoon('tools'), [openComingSoon]);
   const onSingleAgent = useCallback(() => openComingSoon('single-agent'), [openComingSoon]);
+  const openCheckpoints = useCallback(() => setCheckpointOpen(true), []);
+  const openApproval = useCallback((approvalId: string) => setSelectedApprovalId(approvalId), []);
+  const handleChangePolicy = useCallback(
+    (next: WriteApprovalPolicy) => {
+      if (next === writePolicy || writePolicySaving) return;
+      const seq = ++policySeqRef.current;
+      const previous = writePolicy;
+      setWritePolicySaving(true);
+      setWritePolicyState(next);
+      void setWritePolicy(sessionId, next)
+        .then((saved) => {
+          if (policySeqRef.current !== seq) return;
+          setWritePolicySaving(false);
+          setWritePolicyState(saved);
+          toast(`写文件审批策略已切换为${saved === 'ask' ? '写前审批' : '自动应用'}`, {
+            description:
+              saved === 'ask'
+                ? 'Agent 通过 write_file / edit_file 写文件前会请求你的批准。'
+                : 'Agent 写入工作区文件将自动应用。',
+          });
+        })
+        .catch((err) => {
+          if (policySeqRef.current !== seq) return;
+          setWritePolicySaving(false);
+          setWritePolicyState(previous);
+          toast('切换写文件审批策略失败', {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        });
+    },
+    [sessionId, writePolicy, writePolicySaving, setWritePolicy],
+  );
 
   const codePanelFiles = useMemo(
     () =>
@@ -534,6 +644,8 @@ export default function SessionPage() {
               stepCount={steps.length}
               taskCount={tasks.length}
               fileCount={files.length}
+              workspaceToolsEnabled={workspaceToolsEnabled}
+              onOpenCheckpoints={openCheckpoints}
             />
 
             <div className={cn('min-h-0 flex-1', dockTab && 'hidden', mobilePanel && 'max-xl:hidden')}>
@@ -546,6 +658,7 @@ export default function SessionPage() {
                 onOpenTask={openTask}
                 onResend={handleResend}
                 onOpenTool={openToolDetail}
+                onOpenApproval={openApproval}
                 onAnswerQuestion={stableAnswerQuestion}
               />
             </div>
@@ -606,6 +719,10 @@ export default function SessionPage() {
               remoteFallback={remoteFallback}
               remoteFallbackTitle={remoteFallbackTitle}
               activeRunMode={activeRunMode}
+              workspaceToolsEnabled={workspaceToolsEnabled}
+              writePolicy={writePolicy}
+              writePolicySaving={writePolicySaving}
+              onChangeWritePolicy={handleChangePolicy}
             />
           </section>
 
@@ -659,6 +776,34 @@ export default function SessionPage() {
           )}
         </div>
       </div>
+      {checkpointOpen && (
+        <CheckpointDrawer
+          sessionId={sessionId}
+          onClose={() => setCheckpointOpen(false)}
+          onList={listCheckpoints}
+          onCreate={createCheckpoint}
+          onGet={getCheckpoint}
+          onRestore={restoreCheckpoint}
+          onDelete={deleteCheckpoint}
+        />
+      )}
+      {focusedApproval && (
+        <WriteApprovalDialog
+          key={focusedApproval.id}
+          approval={focusedApproval}
+          onApprove={async () => {
+            await respondWriteApproval(focusedApproval.id, 'approve');
+          }}
+          onReject={async (reason) => {
+            await respondWriteApproval(focusedApproval.id, 'reject', reason);
+          }}
+          onClose={
+            focusedApproval.status === 'pending'
+              ? undefined
+              : () => setSelectedApprovalId(null)
+          }
+        />
+      )}
     </AppShell>
   );
 }

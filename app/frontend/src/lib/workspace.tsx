@@ -19,7 +19,12 @@ import type {
   QueuedMessage,
   Session,
   SessionStatus,
+  WorkspaceCheckpoint,
+  CheckpointDetail,
+  RestoreCheckpointResponse,
   WorkspaceState,
+  WriteApproval,
+  WriteApprovalPolicy,
 } from './types';
 import {
   buildDegradedStateCandidates,
@@ -55,11 +60,13 @@ import {
   remoteAuthFailureMessage,
   remoteErrorMessage,
   remoteRejectedTitle,
+  setWritePolicy as setWritePolicyRemote,
   updateProject as updateProjectRemote,
   updateSession as updateSessionRemote,
 } from './remoteData';
 import { reducer, type Action } from './workspace/reducer';
 import { useFileVersionActions } from './workspace/fileVersions';
+import { useWorkspaceExtras } from './workspace/checkpoints';
 import { useRemoteSync, type NotifyRemoteFallbackOptions } from './workspace/remoteSync';
 import type { AgUiSource } from './aguiClient';
 
@@ -75,7 +82,12 @@ export interface WorkspaceActions {
   deleteProject: (id: string) => void;
   setActiveProject: (id: string | null) => void;
   /** Creates a session in the given project; `titleSource` is truncated into the title. */
-  createSession: (projectId: string, titleSource: string, status?: SessionStatus) => Session;
+  createSession: (
+    projectId: string,
+    titleSource: string,
+    status?: SessionStatus,
+    options?: { writePolicy?: WriteApprovalPolicy },
+  ) => Session;
   /** Updates a session's title or status (remote mode also PATCHes `/api/sessions/{id}`). */
   updateSession: (id: string, patch: Partial<Pick<Session, 'title' | 'status'>>) => void;
   deleteSession: (id: string) => void;
@@ -120,6 +132,27 @@ export interface WorkspaceActions {
   saveFileContent: (fileId: string, content: string) => Promise<FileVersionMeta>;
   /** 按需加载文件正文（远端模式读取 GET /api/files/{id} 并写入本地状态）；本地模式或已加载时直接返回。 */
   loadFileContent: (fileId: string) => Promise<FileArtifact | void>;
+  /** 会话工作区快照：列表 / 手动创建 / 详情 / 恢复（恢复后刷新会话文件）/ 删除。 */
+  listCheckpoints: (sessionId: string) => Promise<WorkspaceCheckpoint[]>;
+  createCheckpoint: (sessionId: string, reason?: string) => Promise<WorkspaceCheckpoint>;
+  getCheckpoint: (sessionId: string, checkpointId: string) => Promise<CheckpointDetail>;
+  restoreCheckpoint: (
+    sessionId: string,
+    checkpointId: string,
+    options?: { prune_extra?: boolean },
+  ) => Promise<RestoreCheckpointResponse>;
+  deleteCheckpoint: (sessionId: string, checkpointId: string) => Promise<void>;
+  /** 读取 / 更新会话写文件审批策略。 */
+  getWritePolicy: (sessionId: string) => Promise<WriteApprovalPolicy>;
+  setWritePolicy: (sessionId: string, policy: WriteApprovalPolicy) => Promise<WriteApprovalPolicy>;
+  /** 提交写文件审批决定（approve / reject，可带拒绝原因）并更新本地审批记录。 */
+  respondWriteApproval: (
+    approvalId: string,
+    decision: 'approve' | 'reject',
+    reason?: string,
+  ) => Promise<WriteApproval>;
+  /** 从后端刷新会话审批记录（恢复未决审批 / 审计记录）。 */
+  refreshApprovals: (sessionId: string) => Promise<void>;
 }
 
 /** 远端回退 / 水合状态：仅在回退提示或加载状态变化时更新。 */
@@ -217,6 +250,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       dispatch,
       notifyRemoteFallback,
     });
+  const {
+    listCheckpoints,
+    createCheckpoint,
+    getCheckpoint,
+    restoreCheckpoint,
+    deleteCheckpoint,
+    getWritePolicy,
+    setWritePolicy,
+    respondWriteApproval,
+    refreshApprovals,
+  } = useWorkspaceExtras({
+    dispatch,
+    notifyRemoteFallback,
+    refreshSession,
+  });
 
   /** 同一文件的正文加载去重：进行中的请求复用同一个 Promise。 */
   const fileLoadInFlightRef = useRef<Map<string, Promise<FileArtifact | void>>>(new Map());
@@ -596,7 +644,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [dispatch]);
 
   const createSession = useCallback(
-    (projectId: string, titleSource: string, status: SessionStatus = 'idle') => {
+    (
+      projectId: string,
+      titleSource: string,
+      status: SessionStatus = 'idle',
+      options?: { writePolicy?: WriteApprovalPolicy },
+    ) => {
       const ts = nowIso();
       const session: Session = {
         id: uid('ses'),
@@ -626,6 +679,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         },
         { entity: 'session', id: session.id, operation: 'create' },
       );
+      if (options?.writePolicy && options.writePolicy !== 'auto') {
+        // 策略写入独立排队：即使 PUT 失败重试也不会重复 POST 会话或阻塞 sync_session。
+        const writePolicy = options.writePolicy;
+        runRemoteWrite(async () => {
+          await setWritePolicyRemote(session.id, writePolicy);
+        });
+      }
       return session;
     },
     [dispatch, runRemoteWrite],
@@ -778,6 +838,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       rollbackFileVersion,
       saveFileContent,
       loadFileContent,
+      listCheckpoints,
+      createCheckpoint,
+      getCheckpoint,
+      restoreCheckpoint,
+      deleteCheckpoint,
+      getWritePolicy,
+      setWritePolicy,
+      respondWriteApproval,
+      refreshApprovals,
     }),
     [
       createProject,
@@ -808,6 +877,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       rollbackFileVersion,
       saveFileContent,
       loadFileContent,
+      listCheckpoints,
+      createCheckpoint,
+      getCheckpoint,
+      restoreCheckpoint,
+      deleteCheckpoint,
+      getWritePolicy,
+      setWritePolicy,
+      respondWriteApproval,
+      refreshApprovals,
     ],
   );
 

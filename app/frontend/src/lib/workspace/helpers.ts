@@ -247,7 +247,7 @@ export function makeLocalFileVersion(
 }
 
 function settleTool(tool: ToolCall, at: string): ToolCall {
-  return tool.status === 'running'
+  return tool.status === 'running' || tool.status === 'awaiting_approval'
     ? { ...tool, status: 'error' as const, finished_at: tool.finished_at ?? at }
     : tool;
 }

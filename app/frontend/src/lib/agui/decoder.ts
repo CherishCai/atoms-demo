@@ -8,6 +8,7 @@ import type {
   SessionStatus,
   Task,
   ToolCall,
+  WriteApproval,
 } from '../types';
 import { nowIso } from '../format';
 import { AGUI_CUSTOM, isAgentId } from './types';
@@ -341,6 +342,15 @@ export class AgUiDecoder {
           const tool = v.tool as ToolCall;
           this.tools.set(tool.id, { tool, messageId: v.messageId, synthetic: false });
           out.push({ type: 'tool_update', message_id: v.messageId, tool });
+        }
+        break;
+      }
+      case AGUI_CUSTOM.writeApprovalUpdate: {
+        if (v.approval && typeof (v.approval as WriteApproval).id === 'string') {
+          out.push({
+            type: 'write_approval_update',
+            approval: v.approval as WriteApproval,
+          });
         }
         break;
       }

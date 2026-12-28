@@ -72,7 +72,10 @@ test.describe('多智能体协作工作台主流程', () => {
 
     // Manual edit & save updates the file content and records a new version.
     await codePanel.getByRole('button', { name: '编辑文件' }).click();
-    await codePanel.getByLabel('编辑文件内容').fill('# 调研报告\n\n已手动编辑');
+    const codeEditor = codePanel.getByLabel('编辑文件内容');
+    await codeEditor.click();
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.insertText('# 调研报告\n\n已手动编辑');
     await codePanel.getByRole('button', { name: '保存文件内容' }).click();
     await expect(codePanel.getByTestId('code-panel-body')).toContainText('已手动编辑');
 
@@ -374,7 +377,7 @@ test.describe('多智能体协作工作台主流程', () => {
       );
 
       // 恢复默认后回到本地演示，不再访问后端。
-      await page.getByRole('button', { name: '恢复默认' }).click();
+      await page.getByRole('button', { name: '恢复默认', exact: true }).click();
       await expect(page.getByTestId('connection-mode')).toContainText('本地演示（mock）');
 
       // 后端不可达时的失败提示。

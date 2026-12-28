@@ -10,6 +10,7 @@
  * 远端不可用、超时或探测失败时，调用方回退本地 mock / localStorage 并在界面提示。
  */
 import type {
+  CheckpointDetail,
   FileArtifact,
   FileVersion,
   FileVersionMeta,
@@ -17,9 +18,13 @@ import type {
   ProcessStep,
   Project,
   QuestionAnswer,
+  RestoreCheckpointResponse,
   RunRecord,
   Session,
   Task,
+  WorkspaceCheckpoint,
+  WriteApproval,
+  WriteApprovalPolicy,
 } from './types';
 import { getAPIBaseURL, getAgUiEndpoint } from './config';
 import { authHeaders } from './authToken';
@@ -606,6 +611,98 @@ export function updateFileContent(fileId: string, content: string): Promise<Upda
   return request<UpdateFileResult>(`/files/${encodeURIComponent(fileId)}`, {
     method: 'PATCH',
     body: JSON.stringify({ content }),
+  });
+}
+
+// ===================== 会话级工作区快照（checkpoint） =====================
+
+export function listCheckpoints(sessionId: string): Promise<WorkspaceCheckpoint[]> {
+  return request<WorkspaceCheckpoint[]>(`/sessions/${encodeURIComponent(sessionId)}/checkpoints`);
+}
+
+export function createCheckpoint(
+  sessionId: string,
+  reason?: string,
+): Promise<WorkspaceCheckpoint> {
+  return request<WorkspaceCheckpoint>(`/sessions/${encodeURIComponent(sessionId)}/checkpoints`, {
+    method: 'POST',
+    body: JSON.stringify({ reason: reason ?? '' }),
+  });
+}
+
+export function getCheckpoint(
+  sessionId: string,
+  checkpointId: string,
+): Promise<CheckpointDetail> {
+  return request<CheckpointDetail>(
+    `/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}`,
+  );
+}
+
+export function restoreCheckpoint(
+  sessionId: string,
+  checkpointId: string,
+  options?: { prune_extra?: boolean },
+): Promise<RestoreCheckpointResponse> {
+  return request<RestoreCheckpointResponse>(
+    `/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ prune_extra: options?.prune_extra ?? true }),
+    },
+  );
+}
+
+export function deleteCheckpoint(sessionId: string, checkpointId: string): Promise<void> {
+  return request<void>(
+    `/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+// ===================== Agent 写文件前审批 =====================
+
+export interface WritePolicyResponse {
+  session_id: string;
+  policy: WriteApprovalPolicy;
+}
+
+export function getWritePolicy(sessionId: string): Promise<WritePolicyResponse> {
+  return request<WritePolicyResponse>(`/sessions/${encodeURIComponent(sessionId)}/write-policy`);
+}
+
+export function setWritePolicy(
+  sessionId: string,
+  policy: WriteApprovalPolicy,
+): Promise<WritePolicyResponse> {
+  return request<WritePolicyResponse>(`/sessions/${encodeURIComponent(sessionId)}/write-policy`, {
+    method: 'PUT',
+    body: JSON.stringify({ policy }),
+  });
+}
+
+export function listWriteApprovals(
+  sessionId: string,
+  status?: string,
+): Promise<WriteApproval[]> {
+  const query = status ? `?status=${encodeURIComponent(status)}` : '';
+  return request<WriteApproval[]>(
+    `/sessions/${encodeURIComponent(sessionId)}/approvals${query}`,
+  );
+}
+
+export function getWriteApproval(approvalId: string): Promise<WriteApproval> {
+  return request<WriteApproval>(`/approvals/${encodeURIComponent(approvalId)}`);
+}
+
+export function decideWriteApproval(
+  approvalId: string,
+  decision: 'approve' | 'reject',
+  reason?: string,
+): Promise<WriteApproval> {
+  return request<WriteApproval>(`/approvals/${encodeURIComponent(approvalId)}`, {
+    method: 'POST',
+    body: JSON.stringify({ decision, ...(reason ? { reason } : {}) }),
   });
 }
 

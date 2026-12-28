@@ -35,6 +35,8 @@ interface MessageBubbleProps {
   onResend?: (content: string) => void;
   /** Opens a tool-call detail tab in the code panel. */
   onOpenTool?: (messageId: string, tool: ToolCall) => void;
+  /** 打开写文件审批详情（ask 模式）。 */
+  onOpenApproval?: (approvalId: string) => void;
   /** Answer handler for `kind=question` cards. */
   onAnswerQuestion?: (messageId: string, answer: QuestionAnswer) => void;
 }
@@ -51,6 +53,7 @@ function MessageBubbleComponent({
   onOpenTask,
   onResend,
   onOpenTool,
+  onOpenApproval,
   onAnswerQuestion,
 }: MessageBubbleProps) {
   const isUser = message.role === 'user';
@@ -191,9 +194,11 @@ function MessageBubbleComponent({
               <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
               {segments[segments.length - 1]?.type === 'thinking'
                 ? '思考中'
-                : tools.some((t) => t.status === 'running')
-                  ? '调用工具中'
-                  : '输出中'}
+                : tools.some((t) => t.status === 'awaiting_approval')
+                  ? '等待审批'
+                  : tools.some((t) => t.status === 'running')
+                    ? '调用工具中'
+                    : '输出中'}
             </span>
           )}
           {message.status === 'error' && (
@@ -228,6 +233,7 @@ function MessageBubbleComponent({
                         tools={toolListOf(segment.tool)}
                         messageId={message.id}
                         onOpenTool={onOpenTool}
+                        onOpenApproval={onOpenApproval}
                       />
                     ) : null,
                   )
@@ -244,6 +250,7 @@ function MessageBubbleComponent({
                   tools={tools}
                   hideWaiting={isQuestion}
                   onOpenTool={onOpenTool}
+                  onOpenApproval={onOpenApproval}
                 />
               )}
 

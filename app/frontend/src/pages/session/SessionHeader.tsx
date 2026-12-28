@@ -1,6 +1,7 @@
 import { memo, type Ref } from 'react';
 import {
   ArrowLeft,
+  Camera,
   ChevronDown,
   Download,
   Eye,
@@ -46,6 +47,9 @@ interface SessionHeaderProps {
   stepCount: number;
   taskCount: number;
   fileCount: number;
+  /** 远端模式：显示工作区快照入口。 */
+  workspaceToolsEnabled?: boolean;
+  onOpenCheckpoints: () => void;
 }
 
 /** Session header: title / status, sandbox / export / panel controls and the narrow-view switcher. */
@@ -70,6 +74,8 @@ export const SessionHeader = memo(function SessionHeader({
   stepCount,
   taskCount,
   fileCount,
+  workspaceToolsEnabled = false,
+  onOpenCheckpoints,
 }: SessionHeaderProps) {
   return (
     <header className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-4 py-3 sm:px-6">
@@ -106,6 +112,19 @@ export const SessionHeader = memo(function SessionHeader({
       </div>
 
       <div className="flex items-center gap-1.5">
+        {workspaceToolsEnabled && (
+          <>
+            <button
+              type="button"
+              onClick={onOpenCheckpoints}
+              aria-label="工作区快照"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12.5px] font-medium text-ink-muted transition-colors hover:text-ink"
+            >
+              <Camera className="h-3.5 w-3.5" aria-hidden />
+              <span className="hidden sm:inline">快照</span>
+            </button>
+          </>
+        )}
         <button
           ref={previewButtonRef}
           type="button"
