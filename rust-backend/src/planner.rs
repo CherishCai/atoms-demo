@@ -280,7 +280,10 @@ pub fn parse_plans(raw: &str, fallback: Vec<TaskPlan>) -> Result<Vec<TaskPlan>, 
     Ok(plans)
 }
 
-async fn collect_text(client: &Arc<dyn Llm>, request: LlmRequest) -> Result<String, String> {
+async fn collect_text(
+    client: &Arc<dyn Llm>,
+    request: LlmRequest,
+) -> Result<crate::agents::CollectedText, String> {
     crate::agents::collect_text_with_retry(client, request).await
 }
 
@@ -410,7 +413,11 @@ writer（写作）、coder（编码）、reviewer（评审）各负责一个，�
             Content::new("user").with_text(user),
         ],
     );
-    let raw = collect_text(client, request).await?;
+    let collected = collect_text(client, request).await?;
+    if let Some(reason) = collected.truncation_reason() {
+        return Err(reason);
+    }
+    let raw = collected.text;
     if raw.trim().is_empty() {
         return Err("模型返回了空计划".to_string());
     }
@@ -488,7 +495,11 @@ pub async fn generate_deliverable_content(
             Content::new("user").with_text(user),
         ],
     );
-    let raw = collect_text(client, request).await?;
+    let collected = collect_text(client, request).await?;
+    if let Some(reason) = collected.truncation_reason() {
+        return Err(reason);
+    }
+    let raw = collected.text;
     if raw.trim().is_empty() {
         return Err("模型返回了空文件内容".to_string());
     }

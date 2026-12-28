@@ -36,11 +36,36 @@ pub fn map_stream(
     thread_id: String,
     run_id: String,
 ) -> impl Stream<Item = Event> + Send + 'static {
+    map_stream_with_warmup(events, Vec::new(), thread_id, run_id)
+}
+
+/// 带历史预热事件的映射入口：先把游标之前被跳过的历史事件按顺序喂给 mapper 并丢弃其输出，
+/// 仅让其内部状态生效（如已开启的流式消息、工具调用与步骤），再从 `events` 正常输出。
+///
+/// 这样重连游标位于某条流式消息中间时，mapper 已知道该消息 `opened=true`，只补发后续
+/// `TEXT_MESSAGE_CONTENT` 与 `TEXT_MESSAGE_END`，不会重复 `TEXT_MESSAGE_START`；同时预热阶段
+/// 记录的 `saw_started` / `saw_terminal` 可避免收尾时误补 `RUN_STARTED`。
+/// 无预热历史时与 [`map_stream`] 行为完全一致。
+pub fn map_stream_with_warmup(
+    events: impl Stream<Item = EngineEvent> + Send + 'static,
+    warmup: Vec<EngineEvent>,
+    thread_id: String,
+    run_id: String,
+) -> impl Stream<Item = Event> + Send + 'static {
     stream! {
         let mut mapper = AgUiMapper::new(thread_id.clone(), run_id.clone());
-        futures_util::pin_mut!(events);
         let mut saw_started = false;
         let mut saw_terminal = false;
+        for event in &warmup {
+            for ev in mapper.map(event) {
+                match ev.event_type() {
+                    ag_ui::EventType::RunStarted => saw_started = true,
+                    ag_ui::EventType::RunFinished | ag_ui::EventType::RunError => saw_terminal = true,
+                    _ => {}
+                }
+            }
+        }
+        futures_util::pin_mut!(events);
         while let Some(event) = events.next().await {
             for ev in mapper.map(&event) {
                 match ev.event_type() {

@@ -117,6 +117,34 @@ pub fn attach_session_events(
     after: Option<u64>,
     client_run_id: Option<&str>,
 ) -> Option<(impl Stream<Item = EngineEvent> + Send + 'static, String)> {
+    let (hub, after, run_id) = attach_target(session_id, after, client_run_id)?;
+    Some((
+        subscribe_hub(hub, true, after, Some(run_id.clone())),
+        run_id,
+    ))
+}
+
+/// 同 [`attach_session_events`]，但额外返回游标之前被跳过的历史事件，用于预热上层映射器状态
+/// （例如 AG-UI 重连时从流式消息中间恢复，需让 mapper 知道该消息已开启）。
+pub fn attach_session_events_with_warmup(
+    session_id: &str,
+    after: Option<u64>,
+    client_run_id: Option<&str>,
+) -> Option<(
+    Vec<EngineEvent>,
+    impl Stream<Item = EngineEvent> + Send + 'static,
+    String,
+)> {
+    let (hub, after, run_id) = attach_target(session_id, after, client_run_id)?;
+    let (warmup, events) = subscribe_hub_with_warmup(hub, true, after, Some(run_id.clone()));
+    Some((warmup, events, run_id))
+}
+
+fn attach_target(
+    session_id: &str,
+    after: Option<u64>,
+    client_run_id: Option<&str>,
+) -> Option<(Arc<EventHub>, Option<u64>, String)> {
     let (hub, run_id) = {
         let runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
         let run = runs.get(session_id)?;
@@ -128,10 +156,7 @@ pub fn attach_session_events(
     } else {
         None
     };
-    Some((
-        subscribe_hub(hub, true, after, Some(run_id.clone())),
-        run_id,
-    ))
+    Some((hub, after, run_id))
 }
 
 pub(super) fn subscribe_hub(
@@ -140,12 +165,29 @@ pub(super) fn subscribe_hub(
     after: Option<u64>,
     run_id: Option<String>,
 ) -> impl Stream<Item = EngineEvent> + Send + 'static {
-    stream! {
-        let (replay, next_index, finished, mut version) = hub.snapshot();
-        let base = next_index.saturating_sub(replay.len() as u64);
-        // 游标是「下一条要接收的绝对序号」；窗口溢出时从当前窗口起点开始，避免向已丢弃区间请求。
-        let mut cursor = after.unwrap_or(base).clamp(base, next_index);
-        let skip = (cursor - base) as usize;
+    let (_, events) = subscribe_hub_with_warmup(hub, replay_marker, after, run_id);
+    events
+}
+
+/// 订阅事件中心：返回（游标之前被跳过的历史事件, 从游标开始的重放与后续事件流）。
+/// 预热事件只用于还原上层状态，不会随事件流再次下发。
+pub(super) fn subscribe_hub_with_warmup(
+    hub: Arc<EventHub>,
+    replay_marker: bool,
+    after: Option<u64>,
+    run_id: Option<String>,
+) -> (
+    Vec<EngineEvent>,
+    impl Stream<Item = EngineEvent> + Send + 'static,
+) {
+    let (replay, next_index, finished, mut version) = hub.snapshot();
+    let base = next_index.saturating_sub(replay.len() as u64);
+    // 游标是「下一条要接收的绝对序号」；窗口溢出时从当前窗口起点开始，避免向已丢弃区间请求。
+    let start_cursor = after.unwrap_or(base).clamp(base, next_index);
+    let skip = (start_cursor - base) as usize;
+    let warmup: Vec<EngineEvent> = replay.iter().take(skip).cloned().collect();
+    let events = stream! {
+        let mut cursor = start_cursor;
         let mut emitted_cursor = false;
         for event in replay.into_iter().skip(skip) {
             yield event;
@@ -214,7 +256,8 @@ pub(super) fn subscribe_hub(
                 break;
             }
         }
-    }
+    };
+    (warmup, events)
 }
 
 /// 请求取消指定会话当前正在进行的运行（若存在）；返回是否找到活动运行。

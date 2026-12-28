@@ -174,8 +174,8 @@ pub(super) async fn agui_attach_session(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
-    let Some((events, run_id)) =
-        orchestrator::attach_session_events(&id, q.after, q.run.as_deref())
+    let Some((warmup, events, run_id)) =
+        orchestrator::attach_session_events_with_warmup(&id, q.after, q.run.as_deref())
     else {
         return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
     };
@@ -184,7 +184,7 @@ pub(super) async fn agui_attach_session(
         .map(|v| String::from_utf8_lossy(v.as_bytes()).to_string());
     let response = SseResponse::negotiate(accept.as_deref())
         .map_err(|err| AppError::BadRequest(err.to_string()))?;
-    let agui_stream = agui::map_stream(events, id, run_id);
+    let agui_stream = agui::map_stream_with_warmup(events, warmup, id, run_id);
     Ok(response
         .keep_alive(Duration::from_secs(15))
         .stream(agui_stream))

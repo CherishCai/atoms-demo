@@ -16,10 +16,11 @@ mod tools;
 use flow::execute_run;
 use hub::EventHub;
 #[cfg(test)]
-use hub::{MAX_HUB_EVENTS, subscribe_hub};
+use hub::{MAX_HUB_EVENTS, subscribe_hub, subscribe_hub_with_warmup};
 pub use hub::{
-    RunAlreadyActive, attach_session_events, cancel_all_active_runs, has_active_run,
-    request_cancel, wait_for_all_active_runs, wait_for_run_exit,
+    RunAlreadyActive, attach_session_events, attach_session_events_with_warmup,
+    cancel_all_active_runs, has_active_run, request_cancel, wait_for_all_active_runs,
+    wait_for_run_exit,
 };
 pub use run::{
     recover_after_failure, recover_stale_running_sessions, run_session_events, run_session_stream,
@@ -433,5 +434,65 @@ mod tests {
         }
         assert_eq!(texts, vec!["w3", "w4"]);
         assert_eq!(cursors, vec![4, 5]);
+    }
+
+    #[tokio::test]
+    async fn event_hub_warmup_returns_events_before_cursor() {
+        let hub = EventHub::new();
+        for i in 0..5u64 {
+            hub.publish(EngineEvent::Warning {
+                message: format!("w{i}"),
+            });
+        }
+        let (warmup, stream) =
+            subscribe_hub_with_warmup(hub.clone(), true, Some(3), Some("run_test".into()));
+        let warmup_messages: Vec<String> = warmup
+            .into_iter()
+            .map(|event| match event {
+                EngineEvent::Warning { message } => message,
+                other => panic!("unexpected warmup event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(warmup_messages, vec!["w0", "w1", "w2"]);
+
+        let mut sub = Box::pin(stream);
+        let mut texts = Vec::new();
+        loop {
+            match sub.next().await.expect("resume event") {
+                EngineEvent::StreamCursor { index, run_id } => {
+                    assert_eq!(run_id, "run_test");
+                    assert!(index >= 4);
+                }
+                EngineEvent::ReplayComplete => break,
+                EngineEvent::Warning { message } => texts.push(message),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(texts, vec!["w3", "w4"]);
+    }
+
+    #[tokio::test]
+    async fn event_hub_warmup_is_empty_without_after_cursor() {
+        let hub = EventHub::new();
+        for i in 0..3u64 {
+            hub.publish(EngineEvent::Warning {
+                message: format!("w{i}"),
+            });
+        }
+        let (warmup, stream) =
+            subscribe_hub_with_warmup(hub.clone(), true, None, Some("run_test".into()));
+        assert!(warmup.is_empty());
+
+        let mut sub = Box::pin(stream);
+        let mut texts = Vec::new();
+        loop {
+            match sub.next().await.expect("replay event") {
+                EngineEvent::StreamCursor { .. } => {}
+                EngineEvent::ReplayComplete => break,
+                EngineEvent::Warning { message } => texts.push(message),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(texts, vec!["w0", "w1", "w2"]);
     }
 }

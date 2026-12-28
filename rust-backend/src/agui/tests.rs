@@ -152,6 +152,14 @@ fn same_types(actual: &[Event], expected: &[Event]) -> bool {
             .all(|(a, b)| same_type(a, b))
 }
 
+fn custom_name(ev: &Event) -> Option<String> {
+    let value = serde_json::to_value(ev).ok()?;
+    if value.get("type")?.as_str()? != "CUSTOM" {
+        return None;
+    }
+    value.get("name")?.as_str().map(str::to_string)
+}
+
 fn opened_mapper() -> AgUiMapper {
     let mut mapper = AgUiMapper::new("ses_t", "run_1");
     mapper.map(&EngineEvent::SessionStatus {
@@ -690,4 +698,193 @@ fn events_after_run_finished_are_dropped() {
         session_id: None,
     });
     assert!(late.is_empty());
+}
+
+#[tokio::test]
+async fn map_stream_with_warmup_resumes_mid_message_without_duplicate_start() {
+    let warmup = vec![
+        EngineEvent::SessionStatus {
+            session_id: "ses_t".into(),
+            status: "running".into(),
+        },
+        EngineEvent::MessageStart {
+            message: msg("msg_s", "agent", Some("coder"), None, "", "streaming"),
+        },
+        EngineEvent::MessageDelta {
+            message_id: "msg_s".into(),
+            delta: "前半".into(),
+        },
+    ];
+    let live = vec![
+        EngineEvent::MessageDelta {
+            message_id: "msg_s".into(),
+            delta: "后半".into(),
+        },
+        EngineEvent::MessageEnd {
+            message_id: "msg_s".into(),
+            kind: Some("normal".into()),
+        },
+        EngineEvent::SessionDone {
+            session_id: "ses_t".into(),
+        },
+    ];
+    let out: Vec<Event> = map_stream_with_warmup(
+        futures_stream::iter(live),
+        warmup,
+        "ses_t".into(),
+        "run_1".into(),
+    )
+    .collect()
+    .await;
+    assert!(same_types(
+        &out,
+        &[
+            text_content(),
+            text_end(),
+            custom(),
+            custom(),
+            run_finished()
+        ]
+    ));
+    assert_eq!(custom_name(&out[2]).as_deref(), Some(CUSTOM_MESSAGE_END));
+    assert!(
+        out.iter()
+            .all(|ev| ev.event_type() != ag_ui::EventType::TextMessageStart),
+        "warmup 已开启消息，不应重复 TEXT_MESSAGE_START: {out:?}"
+    );
+}
+
+#[tokio::test]
+async fn map_stream_with_warmup_preserves_open_tool_and_step_state() {
+    let warmup = vec![
+        EngineEvent::SessionStatus {
+            session_id: "ses_t".into(),
+            status: "running".into(),
+        },
+        EngineEvent::StepUpdate {
+            step: step("decompose", "in_progress"),
+        },
+        EngineEvent::ToolUpdate {
+            message_id: "msg_s".into(),
+            tool: json!({ "id": "tool_1", "name": "read_file", "status": "running", "input": "{}" }),
+        },
+    ];
+    let live = vec![
+        EngineEvent::StepUpdate {
+            step: step("decompose", "done"),
+        },
+        EngineEvent::ToolUpdate {
+            message_id: "msg_s".into(),
+            tool: json!({ "id": "tool_1", "name": "read_file", "status": "done", "output": "ok" }),
+        },
+        EngineEvent::SessionDone {
+            session_id: "ses_t".into(),
+        },
+    ];
+    let out: Vec<Event> = map_stream_with_warmup(
+        futures_stream::iter(live),
+        warmup,
+        "ses_t".into(),
+        "run_1".into(),
+    )
+    .collect()
+    .await;
+    assert!(same_types(
+        &out,
+        &[
+            step_finished(),
+            custom(),
+            custom(),
+            tool_end(),
+            tool_result(),
+            custom(),
+            run_finished(),
+        ]
+    ));
+    assert!(
+        out.iter().all(|ev| !matches!(
+            ev.event_type(),
+            ag_ui::EventType::StepStarted
+                | ag_ui::EventType::ToolCallStart
+                | ag_ui::EventType::ToolCallArgs
+        )),
+        "warmup 已打开步骤与工具调用，不应重复开启: {out:?}"
+    );
+}
+
+#[tokio::test]
+async fn map_stream_with_warmup_records_saw_started_without_backfilling_run_started() {
+    let warmup = vec![EngineEvent::SessionStatus {
+        session_id: "ses_t".into(),
+        status: "running".into(),
+    }];
+    let live = vec![EngineEvent::Warning {
+        message: "warn".into(),
+    }];
+    let out: Vec<Event> = map_stream_with_warmup(
+        futures_stream::iter(live),
+        warmup,
+        "ses_t".into(),
+        "run_1".into(),
+    )
+    .collect()
+    .await;
+    // 预热已记录 saw_started：实时流无终止事件时只补 RUN_ERROR，不再误补 RUN_STARTED。
+    assert!(same_types(&out, &[custom(), run_error()]));
+}
+
+#[tokio::test]
+async fn map_stream_with_warmup_without_history_matches_full_replay() {
+    let events = || {
+        vec![
+            EngineEvent::SessionStatus {
+                session_id: "ses_t".into(),
+                status: "running".into(),
+            },
+            EngineEvent::MessageStart {
+                message: msg("msg_s", "agent", Some("lead"), None, "", "streaming"),
+            },
+            EngineEvent::MessageDelta {
+                message_id: "msg_s".into(),
+                delta: "正文".into(),
+            },
+            EngineEvent::MessageEnd {
+                message_id: "msg_s".into(),
+                kind: Some("normal".into()),
+            },
+            EngineEvent::SessionDone {
+                session_id: "ses_t".into(),
+            },
+        ]
+    };
+    let expected: Vec<Event> = map_stream(
+        futures_stream::iter(events()),
+        "ses_t".into(),
+        "run_1".into(),
+    )
+    .collect()
+    .await;
+    let actual: Vec<Event> = map_stream_with_warmup(
+        futures_stream::iter(events()),
+        Vec::new(),
+        "ses_t".into(),
+        "run_1".into(),
+    )
+    .collect()
+    .await;
+    assert!(same_types(&actual, &expected));
+    assert!(same_types(
+        &actual,
+        &[
+            run_started(),
+            custom(),
+            custom(),
+            text_start(),
+            text_content(),
+            text_end(),
+            custom(),
+            custom(),
+            run_finished(),
+        ]
+    ));
 }

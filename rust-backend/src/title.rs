@@ -371,11 +371,15 @@ pub async fn summarize_with_llm(
             Content::new("user").with_text(user),
         ],
     );
-    let acc = crate::agents::collect_text_with_retry(client, request).await?;
-    if acc.trim().is_empty() {
+    let collected = crate::agents::collect_text_with_retry(client, request).await?;
+    if let Some(reason) = collected.truncation_reason() {
+        // 标题总结被截断时回退本地规则，避免把半截标题展示给用户。
+        return Err(reason);
+    }
+    if collected.text.trim().is_empty() {
         Err("模型返回了空标题".to_string())
     } else {
-        Ok(acc)
+        Ok(collected.text)
     }
 }
 

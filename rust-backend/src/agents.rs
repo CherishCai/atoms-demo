@@ -13,11 +13,34 @@ pub fn llm_timeout_message() -> String {
     format!("模型调用超时（超过 {} 秒）", LLM_REQUEST_TIMEOUT.as_secs())
 }
 
+/// 非流式模型调用的结果：区分完整输出与中途失败后保留下来的部分内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectedText {
+    pub text: String,
+    /// 模型调用在输出完成前超时 / 中断，`text` 只是已生成的部分内容。
+    pub truncated: bool,
+    /// 截断原因（仅 `truncated` 为 `true` 时有值）。
+    pub error: Option<String>,
+}
+
+impl CollectedText {
+    /// 输出被截断时返回统一告警文案；完整输出返回 `None`。
+    pub fn truncation_reason(&self) -> Option<String> {
+        self.truncated.then(|| {
+            let reason = self.error.as_deref().unwrap_or("未知原因");
+            format!("模型输出中断/超时，已保留部分内容，结果可能不完整：{reason}")
+        })
+    }
+}
+
 /// 非流式模型调用：单次超时 + 失败时最多重试一次（仅在尚未取得内容时）。
+///
+/// 中途超时 / 出错但已取得部分内容时返回 `Ok(CollectedText { truncated: true, .. })`，
+/// 由调用方决定告警后回退还是保留部分内容，避免把半截结果当作完整输出。
 pub async fn collect_text_with_retry(
     client: &Arc<dyn Llm>,
     request: LlmRequest,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<CollectedText, String> {
     let mut last_err = String::new();
     for attempt in 0..2 {
         // 单次尝试的总截止时间覆盖「发起请求 + 读完整个流」；流中途超时也会保留已生成内容，与流式路径一致。
@@ -60,8 +83,20 @@ pub async fn collect_text_with_retry(
                 failed = true;
             }
         }
-        if !failed || !acc.trim().is_empty() {
-            return Ok(acc);
+        if !failed {
+            return Ok(CollectedText {
+                text: acc,
+                truncated: false,
+                error: None,
+            });
+        }
+        if !acc.trim().is_empty() {
+            tracing::warn!("非流式模型调用中断，已保留部分内容：{last_err}");
+            return Ok(CollectedText {
+                text: acc,
+                truncated: true,
+                error: Some(last_err),
+            });
         }
         if attempt == 0 {
             tracing::warn!("模型调用失败，重试一次：{last_err}");
@@ -191,4 +226,170 @@ pub fn build_llm_client(
         .with_base_url(base_url);
     let client = OpenAICompatible::new(config).map_err(|e| e.to_string())?;
     Ok(Arc::new(client))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adk_rust::prelude::{Content, LlmResponse};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    enum FakeItem {
+        Text(&'static str),
+        Error(&'static str),
+    }
+
+    enum FakeCall {
+        Stream(Vec<FakeItem>),
+        Fail(&'static str),
+    }
+
+    struct FakeNonStreamLlm {
+        calls: Mutex<VecDeque<FakeCall>>,
+        count: AtomicUsize,
+    }
+
+    impl FakeNonStreamLlm {
+        fn new(calls: Vec<FakeCall>) -> Self {
+            Self {
+                calls: Mutex::new(calls.into()),
+                count: AtomicUsize::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+    }
+
+    #[adk_rust::async_trait]
+    impl Llm for FakeNonStreamLlm {
+        fn name(&self) -> &str {
+            "fake-non-stream-llm"
+        }
+
+        async fn generate_content(
+            &self,
+            _req: LlmRequest,
+            _stream: bool,
+        ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            let call = self
+                .calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .unwrap_or(FakeCall::Fail("fake call queue exhausted"));
+            match call {
+                FakeCall::Fail(message) => Err(adk_rust::AdkError::model(message)),
+                FakeCall::Stream(items) => {
+                    let stream =
+                        futures_util::stream::iter(items.into_iter().map(|item| match item {
+                            FakeItem::Text(text) => Ok(LlmResponse {
+                                content: Some(Content::new("model").with_text(text)),
+                                partial: false,
+                                turn_complete: true,
+                                ..Default::default()
+                            }),
+                            FakeItem::Error(message) => Err(adk_rust::AdkError::model(message)),
+                        }));
+                    Ok(Box::pin(stream))
+                }
+            }
+        }
+    }
+
+    fn test_request() -> LlmRequest {
+        LlmRequest::new(
+            "fake-model".to_string(),
+            vec![Content::new("user").with_text("测试")],
+        )
+    }
+
+    #[tokio::test]
+    async fn collect_text_marks_partial_output_truncated_and_preserves_content() {
+        let fake = FakeNonStreamLlm::new(vec![FakeCall::Stream(vec![
+            FakeItem::Text("已生成部分内容"),
+            FakeItem::Error("fake mid-stream failure"),
+        ])]);
+        let client: Arc<dyn Llm> = Arc::new(fake);
+
+        let collected = collect_text_with_retry(&client, test_request())
+            .await
+            .expect("partial content should be returned");
+
+        assert_eq!(collected.text, "已生成部分内容");
+        assert!(
+            collected.truncated,
+            "mid-stream failure must mark truncated"
+        );
+        assert!(
+            collected
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("fake mid-stream failure"),
+            "truncation reason should preserve stream error: {:?}",
+            collected.error
+        );
+        let reason = collected
+            .truncation_reason()
+            .expect("truncated output must have warning reason");
+        assert!(reason.contains("结果可能不完整"), "reason: {reason}");
+    }
+
+    #[tokio::test]
+    async fn collect_text_keeps_complete_output_without_truncation_flag() {
+        let fake = FakeNonStreamLlm::new(vec![FakeCall::Stream(vec![
+            FakeItem::Text("完整"),
+            FakeItem::Text("输出"),
+        ])]);
+        let client: Arc<dyn Llm> = Arc::new(fake);
+
+        let collected = collect_text_with_retry(&client, test_request())
+            .await
+            .expect("complete output should succeed");
+
+        assert_eq!(collected.text, "完整输出");
+        assert!(!collected.truncated);
+        assert!(collected.error.is_none());
+        assert!(collected.truncation_reason().is_none());
+    }
+
+    #[tokio::test]
+    async fn collect_text_retries_only_when_no_content_was_generated() {
+        let fake = FakeNonStreamLlm::new(vec![
+            FakeCall::Fail("fake first failure"),
+            FakeCall::Stream(vec![FakeItem::Text("重试成功")]),
+        ]);
+        let llm = Arc::new(fake);
+        let client: Arc<dyn Llm> = llm.clone();
+
+        let collected = collect_text_with_retry(&client, test_request())
+            .await
+            .expect("retry should succeed");
+
+        assert_eq!(collected.text, "重试成功");
+        assert!(!collected.truncated);
+        assert_eq!(llm.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn collect_text_errors_when_failed_without_content_after_retry() {
+        let fake = FakeNonStreamLlm::new(vec![
+            FakeCall::Fail("fake first failure"),
+            FakeCall::Stream(vec![FakeItem::Error("fake second failure")]),
+        ]);
+        let llm = Arc::new(fake);
+        let client: Arc<dyn Llm> = llm.clone();
+
+        let err = collect_text_with_retry(&client, test_request())
+            .await
+            .expect_err("empty output must fail");
+
+        assert!(err.contains("fake second failure"), "err: {err}");
+        assert_eq!(llm.call_count(), 2);
+    }
 }

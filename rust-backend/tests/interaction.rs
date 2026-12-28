@@ -528,12 +528,57 @@ fn agui_request(session_id: &str, prompt: &str) -> axum::http::Request<axum::bod
 }
 
 fn agui_attach_request(session_id: &str) -> axum::http::Request<axum::body::Body> {
+    agui_attach_request_with(session_id, None)
+}
+
+fn agui_attach_request_with(
+    session_id: &str,
+    after: Option<(u64, &str)>,
+) -> axum::http::Request<axum::body::Body> {
+    let uri = match after {
+        Some((index, run)) => {
+            format!("/api/ag-ui/sessions/{session_id}/stream?after={index}&run={run}")
+        }
+        None => format!("/api/ag-ui/sessions/{session_id}/stream"),
+    };
     axum::http::Request::builder()
         .method(Method::GET)
-        .uri(format!("/api/ag-ui/sessions/{session_id}/stream"))
+        .uri(uri)
         .header("accept", "text/event-stream")
         .body(axum::body::Body::empty())
         .expect("build ag-ui attach request")
+}
+
+async fn open_agui_sse_stream(
+    app: &axum::Router,
+    req: axum::http::Request<axum::body::Body>,
+) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin {
+    use tower::ServiceExt;
+    let resp = app.clone().oneshot(req).await.expect("router oneshot");
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.into_body().into_data_stream()
+}
+
+async fn next_sse_frame<S>(stream: &mut S, buf: &mut String) -> SseFrame
+where
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
+{
+    use futures_util::StreamExt;
+    loop {
+        if let Some(idx) = buf.find("\n\n") {
+            let block: String = buf.drain(..idx + 2).collect();
+            if let Some(frame) = parse_sse(&block).into_iter().next() {
+                return frame;
+            }
+            continue;
+        }
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("timed out waiting for AG-UI SSE frame")
+            .expect("AG-UI SSE stream ended unexpectedly")
+            .expect("read AG-UI SSE chunk");
+        buf.push_str(std::str::from_utf8(&chunk).expect("AG-UI SSE chunk is utf8"));
+    }
 }
 
 #[tokio::test]
@@ -625,5 +670,134 @@ async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
 
     // 运行结束后没有活动运行可重连：返回 204。
     let (status, _, _) = send(&t.app, agui_attach_request(&sid)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn agui_attach_with_after_cursor_mid_stream_keeps_remaining_deltas() {
+    // 放慢分块节奏，保证首次 attach 能稳定捕到流式消息的开头并构造中间游标。
+    let t = new_delay_app(20).await;
+    let sid = setup_session(&t.app).await;
+
+    let app_for_stream = t.app.clone();
+    let sid_for_stream = sid.clone();
+    let handle = tokio::spawn(async move {
+        send(
+            &app_for_stream,
+            agui_request(&sid_for_stream, "帮我做一个数据分析看板"),
+        )
+        .await
+    });
+    let q1 = wait_waiting_question(&t.pool, &sid, None).await;
+    // 与现有刷新测试一致：断开首条流不影响后台运行。
+    handle.abort();
+    let _ = handle.await;
+
+    // 首次 attach（after=None）全量重放直到 replay_complete，并保持连接读取后续实时事件。
+    let mut replay_stream = open_agui_sse_stream(&t.app, agui_attach_request(&sid)).await;
+    let mut replay_buf = String::new();
+    let first = next_sse_frame(&mut replay_stream, &mut replay_buf).await;
+    assert_eq!(
+        first.data["type"], "RUN_STARTED",
+        "after=None 全量重放仍以 RUN_STARTED 开场"
+    );
+    loop {
+        let frame = next_sse_frame(&mut replay_stream, &mut replay_buf).await;
+        if frame.data["type"] == "CUSTOM" && frame.data["name"] == "replay_complete" {
+            break;
+        }
+    }
+
+    // 回答第一张提问卡片，让运行进入主控流式消息阶段。
+    assert_eq!(
+        answer(&t.app, &q1, json!({ "option_id": "opt_prototype" })).await,
+        StatusCode::OK
+    );
+
+    let msg_id = loop {
+        let frame = next_sse_frame(&mut replay_stream, &mut replay_buf).await;
+        if frame.data["type"] == "TEXT_MESSAGE_START" {
+            break frame.data["messageId"]
+                .as_str()
+                .expect("TEXT_MESSAGE_START messageId")
+                .to_string();
+        }
+    };
+    let mut saw_content = false;
+    let (cursor, run_token) = loop {
+        let frame = next_sse_frame(&mut replay_stream, &mut replay_buf).await;
+        if frame.data["type"] == "TEXT_MESSAGE_CONTENT"
+            && frame.data["messageId"] == msg_id.as_str()
+        {
+            saw_content = true;
+        }
+        if frame.data["type"] == "CUSTOM" && frame.data["name"] == "stream_cursor" {
+            let index = frame.data["value"]["index"]
+                .as_u64()
+                .expect("stream_cursor index");
+            let run_id = frame.data["value"]["runId"]
+                .as_str()
+                .expect("stream_cursor runId")
+                .to_string();
+            break (index, run_id);
+        }
+    };
+    assert!(saw_content, "cursor must follow the first streamed delta");
+    // 模拟浏览器在流式消息中间断开后带游标重连。
+    drop(replay_stream);
+
+    let mut resumed = open_agui_sse_stream(
+        &t.app,
+        agui_attach_request_with(&sid, Some((cursor, &run_token))),
+    )
+    .await;
+    let mut resumed_buf = String::new();
+    let mut content = String::new();
+    let mut saw_message_end = false;
+    let mut saw_duplicate_start = false;
+    let mut saw_run_started = false;
+    while !saw_message_end {
+        let frame = next_sse_frame(&mut resumed, &mut resumed_buf).await;
+        match frame.data["type"].as_str().unwrap_or("") {
+            "RUN_STARTED" => saw_run_started = true,
+            "TEXT_MESSAGE_START" if frame.data["messageId"] == msg_id.as_str() => {
+                saw_duplicate_start = true;
+            }
+            "TEXT_MESSAGE_CONTENT" if frame.data["messageId"] == msg_id.as_str() => {
+                content.push_str(frame.data["delta"].as_str().unwrap_or(""));
+            }
+            "CUSTOM"
+                if frame.data["name"] == "message_end"
+                    && frame.data["value"]["messageId"] == msg_id.as_str() =>
+            {
+                saw_message_end = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !content.is_empty(),
+        "reconnect from mid-message cursor must keep remaining TEXT_MESSAGE_CONTENT"
+    );
+    assert!(
+        !saw_duplicate_start,
+        "warmed-up mapper must not emit a duplicate TEXT_MESSAGE_START for {msg_id}"
+    );
+    assert!(
+        !saw_run_started,
+        "warmed-up reconnect must not emit RUN_STARTED again"
+    );
+
+    // 收尾：中断仍在进行的运行，避免后台任务泄漏到其他测试。
+    drop(resumed);
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/interrupt"),
+            &json!({}),
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }

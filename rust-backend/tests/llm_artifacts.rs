@@ -30,6 +30,10 @@ enum FakeMode {
     ReviewInvalidJson,
     /// 评审后修复决策模型调用失败（触发告警、收尾消息并按默认修复）。
     ReviewError,
+    /// 任务计划输出中途断流（非流式收集到半截内容，应告警并回退演示计划）。
+    TruncatedPlan,
+    /// 标题总结输出中途断流（应回退本地标题规则）。
+    TruncatedTitle,
 }
 
 struct FakeLlm {
@@ -112,6 +116,13 @@ fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmRespon
 
 fn stream_of(responses: Vec<LlmResponse>) -> adk_rust::LlmResponseStream {
     Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)))
+}
+
+/// 先产出一段部分内容，再以流错误中断。
+fn partial_then_error_stream(partial: &str, err: &str) -> adk_rust::LlmResponseStream {
+    let partial = text_response(partial);
+    let err = adk_rust::AdkError::model(err);
+    Box::pin(futures_util::stream::iter(vec![Ok(partial), Err(err)]))
 }
 
 fn request_text(req: &LlmRequest, role: &str) -> String {
@@ -198,6 +209,20 @@ impl Llm for FakeLlm {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(system.clone());
+
+        // 截断场景：标题总结 / 任务计划在流中途出错，但已产出部分内容。
+        if self.mode == FakeMode::TruncatedTitle && system.contains("会话标题生成器") {
+            return Ok(partial_then_error_stream(
+                "Python 待办管理器",
+                "fake title mid-stream failure",
+            ));
+        }
+        if self.mode == FakeMode::TruncatedPlan && system.contains("只输出一个 JSON 对象") {
+            return Ok(partial_then_error_stream(
+                r#"{"tasks":[{"agent":"research","title":"调研"#,
+                "fake plan mid-stream failure",
+            ));
+        }
 
         // 首轮澄清阶段 / 评审决策阶段按约定标记直接返回固定文本。
         if system.contains("【需求澄清阶段】") {
@@ -687,6 +712,66 @@ async fn invalid_plan_json_falls_back_to_mock_plan_with_warning() {
 }
 
 #[tokio::test]
+async fn truncated_plan_output_falls_back_to_mock_plan_with_warning() {
+    let t = new_llm_app(FakeMode::TruncatedPlan).await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    let warning = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("warning"))
+        .expect("truncated plan must emit warning");
+    let message = warning.data["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("模型输出中断/超时")
+            && message.contains("结果可能不完整")
+            && message.contains("回退演示计划"),
+        "warning should explain truncated plan fallback: {message}"
+    );
+
+    // 回退到演示计划（Rust 契约文件）。
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    let files = parse_json(&body);
+    let paths: Vec<&str> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "docs/调研报告.md",
+            "docs/协作方案说明.md",
+            "rust-backend/src/models.rs",
+            "docs/评审报告.md"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn truncated_title_summary_falls_back_to_local_title() {
+    let t = new_llm_app(FakeMode::TruncatedTitle).await;
+    let sid = setup_session(&t.app).await;
+    let prompt = "请用 Python 写一个待办事项管理器";
+    let frames = run_prompt(&t.app, &sid, prompt).await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+
+    let title_frame = frames
+        .iter()
+        .find(|f| f.event.as_deref() == Some("session_title"))
+        .expect("session_title frame");
+    assert_eq!(title_frame.data["source"], "fallback");
+    assert_eq!(
+        title_frame.data["title"].as_str().unwrap_or(""),
+        multiagent_backend::title::local_title(prompt)
+    );
+}
+
+#[tokio::test]
 async fn file_generation_failure_falls_back_to_placeholder_with_warning() {
     let t = new_llm_app(FakeMode::FileError).await;
     let sid = setup_session(&t.app).await;
@@ -980,6 +1065,16 @@ async fn interruption_suffix_is_emitted_and_persisted_for_replay() {
     assert!(
         suffix.contains("（模型输出中断，已保留已生成内容）"),
         "interruption suffix must be emitted as a delta: {suffix}"
+    );
+    assert!(
+        frames.iter().any(|f| {
+            f.event.as_deref() == Some("warning")
+                && f.data["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("模型输出中断/超时，已保留部分内容，结果可能不完整")
+        }),
+        "interrupted model stream must emit a truncation warning"
     );
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
     let messages = parse_json(&body);

@@ -193,6 +193,15 @@ impl RunContext {
             .await
     }
 
+    /// 模型输出中途超时 / 中断但保留了已生成内容时，向事件流发送一次明确告警。
+    async fn emit_truncation_warning(&self, detail: &str) {
+        tracing::warn!("模型输出中断/超时，已保留部分内容，结果可能不完整：{detail}");
+        self.emit(EngineEvent::Warning {
+            message: format!("模型输出中断/超时，已保留部分内容，结果可能不完整：{detail}"),
+        })
+        .await;
+    }
+
     /// 把一条系统提示词 + 用户提示词发给模型，流式推送增量并落库。
     pub(super) async fn stream_llm_request(
         &self,
@@ -271,6 +280,7 @@ impl RunContext {
                         &mut tracker,
                     )
                     .await;
+                    self.emit_truncation_warning(&timeout_msg).await;
                     break;
                 }
             };
@@ -281,9 +291,10 @@ impl RunContext {
             let response = match item {
                 Ok(r) => r,
                 Err(err) => {
+                    let err_msg = err.to_string();
                     if acc.is_empty() {
                         self.persist_message_progress(&msg.id, &acc).await;
-                        return Err(err.to_string());
+                        return Err(err_msg);
                     }
                     self.append_message_note(
                         &msg.id,
@@ -292,6 +303,7 @@ impl RunContext {
                         &mut tracker,
                     )
                     .await;
+                    self.emit_truncation_warning(&err_msg).await;
                     break;
                 }
             };
@@ -395,6 +407,8 @@ impl RunContext {
             let mut finished = false;
             let mut need_separator = false;
             let mut hit_tool_limit = false;
+            // 本轮发起生成请求就中断并已发送截断告警时，避免收尾的「工具调用已终止」再重复告警一次。
+            let mut truncation_warned_before_finish = false;
             // 工具执行受本次请求声明的工具集约束：只有声明过的工具才允许真正执行。
             // - 分派只有一层：仅当本次请求的工具集包含 `dispatch_agent`（主控追问）时才允许执行分派。
             //   子 Agent 的请求只声明 4 个会话工具，即使模型幻觉 / 被文件内容注入出同名 FunctionCall，
@@ -450,6 +464,8 @@ impl RunContext {
                             tracker,
                         )
                         .await;
+                        self.emit_truncation_warning(&err).await;
+                        truncation_warned_before_finish = true;
                         break;
                     }
                 };
@@ -538,6 +554,7 @@ impl RunContext {
                                 tracker,
                             )
                             .await;
+                            self.emit_truncation_warning(&timeout_msg).await;
                             break;
                         }
                     };
@@ -579,6 +596,7 @@ impl RunContext {
                                 .ensure_active_message(&mut active_msg, msg, kind)
                                 .await?;
                             let tracker = trackers.entry(active.id.clone()).or_default();
+                            let err_msg = err.to_string();
                             self.append_message_note(
                                 &active.id,
                                 &mut acc,
@@ -586,6 +604,7 @@ impl RunContext {
                                 tracker,
                             )
                             .await;
+                            self.emit_truncation_warning(&err_msg).await;
                             break;
                         }
                     };
@@ -977,11 +996,13 @@ impl RunContext {
                     )
                 };
                 tracing::warn!("{reason}");
-                let _ = self
-                    .emit(EngineEvent::Warning {
-                        message: format!("工具调用已终止：{reason}，已输出当前结果"),
-                    })
-                    .await;
+                if !truncation_warned_before_finish {
+                    let _ = self
+                        .emit(EngineEvent::Warning {
+                            message: format!("工具调用已终止：{reason}，已输出当前结果"),
+                        })
+                        .await;
+                }
                 if !acc.trim().is_empty() && !acc.ends_with('\n') {
                     acc.push('\n');
                 }
@@ -1126,5 +1147,429 @@ impl RunContext {
         }
         let text = mock::stage_text(role_id, stage, &self.prompt, extra_context);
         self.stream_text(msg, &text, kind).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::str::FromStr;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use adk_rust::LlmResponseStream;
+    use adk_rust::ToolDeclarations;
+    use adk_rust::prelude::{Content, LlmResponse};
+    use sqlx::SqlitePool;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use tokio::sync::{Notify, watch};
+
+    use super::*;
+    use crate::config::Config;
+    use crate::models::EngineEvent;
+    use crate::orchestrator::hub::EventHub;
+    use crate::sandbox::Runtime;
+
+    enum FakeItem {
+        Text(&'static str),
+        ToolCall(&'static str),
+        Error(&'static str),
+        Hang(Arc<Notify>),
+    }
+
+    enum FakeTurn {
+        Stream(Vec<FakeItem>),
+        GenerateError(&'static str),
+    }
+
+    struct FakeStreamLlm {
+        turns: Mutex<VecDeque<FakeTurn>>,
+    }
+
+    impl FakeStreamLlm {
+        fn new(turns: Vec<FakeTurn>) -> Self {
+            Self {
+                turns: Mutex::new(turns.into()),
+            }
+        }
+    }
+
+    #[adk_rust::async_trait]
+    impl Llm for FakeStreamLlm {
+        fn name(&self) -> &str {
+            "fake-stream-llm"
+        }
+
+        async fn generate_content(
+            &self,
+            _req: LlmRequest,
+            _stream: bool,
+        ) -> adk_rust::Result<LlmResponseStream> {
+            let turn = self
+                .turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .unwrap_or(FakeTurn::GenerateError("fake turn queue exhausted"));
+            match turn {
+                FakeTurn::GenerateError(message) => Err(adk_rust::AdkError::model(message)),
+                FakeTurn::Stream(items) => {
+                    let stream: LlmResponseStream = Box::pin(async_stream::stream! {
+                        for item in items {
+                            match item {
+                                FakeItem::Text(text) => yield Ok(LlmResponse {
+                                    content: Some(Content::new("model").with_text(text)),
+                                    partial: false,
+                                    turn_complete: true,
+                                    ..Default::default()
+                                }),
+                                FakeItem::ToolCall(name) => yield Ok(LlmResponse {
+                                    content: Some(Content {
+                                        role: "model".to_string(),
+                                        parts: vec![Part::FunctionCall {
+                                            name: name.to_string(),
+                                            args: serde_json::json!({}),
+                                            id: Some("call_1".to_string()),
+                                            thought_signature: None,
+                                        }],
+                                    }),
+                                    partial: false,
+                                    turn_complete: false,
+                                    ..Default::default()
+                                }),
+                                FakeItem::Error(message) => {
+                                    yield Err(adk_rust::AdkError::model(message));
+                                }
+                                FakeItem::Hang(notify) => {
+                                    notify.notify_one();
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                    });
+                    Ok(stream)
+                }
+            }
+        }
+    }
+
+    async fn stream_test_pool() -> SqlitePool {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .expect("valid sqlite url")
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("connect in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+        sqlx::query(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES ('prj_t', 't', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert project");
+        sqlx::query(
+            "INSERT INTO sessions (id, project_id, title, status, created_at, updated_at) VALUES ('ses_t', 'prj_t', 't', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert session");
+        pool
+    }
+
+    fn test_context(pool: SqlitePool, cancel: watch::Receiver<bool>) -> RunContext {
+        RunContext {
+            pool,
+            hub: EventHub::new(),
+            delay_ms: 0,
+            session_id: "ses_t".to_string(),
+            prompt: String::new(),
+            steps: Vec::new(),
+            tasks: Vec::new(),
+            backend: TextBackend::Mock,
+            config: Config::from_lookup(|_| None),
+            runtime: Runtime::Simulated,
+            cancel,
+            segments: Mutex::new(HashMap::new()),
+            run_id: "run_t".to_string(),
+            dispatches: AtomicUsize::new(0),
+            asks: AtomicUsize::new(0),
+            ask_limit: crate::agent_tools::MAX_ASK_USER.into(),
+            asked_outputs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn warning_messages(ctx: &RunContext) -> Vec<String> {
+        let (events, _, _, _) = ctx.hub.snapshot();
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                EngineEvent::Warning { message } => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn emitted_message_text(ctx: &RunContext) -> String {
+        let (events, _, _, _) = ctx.hub.snapshot();
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                EngineEvent::MessageDelta { delta, .. } => Some(delta),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn start_test_message(ctx: &RunContext) -> Message {
+        ctx.start_message(
+            "agent",
+            Some("lead"),
+            Some("normal"),
+            None,
+            Some("run_t"),
+            None,
+            "",
+            "streaming",
+        )
+        .await
+        .expect("start test message")
+    }
+
+    #[tokio::test]
+    async fn stream_llm_request_warns_and_keeps_partial_content_on_stream_error() {
+        let pool = stream_test_pool().await;
+        let (_tx, rx) = watch::channel(false);
+        let ctx = test_context(pool, rx);
+        let msg = start_test_message(&ctx).await;
+        let client: Arc<dyn Llm> = Arc::new(FakeStreamLlm::new(vec![FakeTurn::Stream(vec![
+            FakeItem::Text("已生成部分内容"),
+            FakeItem::Error("fake stream failure"),
+        ])]));
+
+        let result = ctx
+            .stream_llm_request(
+                &client,
+                "fake-model",
+                &msg,
+                "system",
+                "user",
+                Some("normal"),
+            )
+            .await
+            .expect("partial content should still be returned");
+
+        assert!(result.contains("已生成部分内容"), "result: {result}");
+        assert!(
+            result.contains("（模型输出中断，已保留已生成内容）"),
+            "interruption note must be kept: {result}"
+        );
+        let warnings = warning_messages(&ctx);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("结果可能不完整") && warnings[0].contains("fake stream failure"),
+            "warning should explain truncation: {}",
+            warnings[0]
+        );
+        assert!(
+            emitted_message_text(&ctx).contains("已生成部分内容"),
+            "partial content must be emitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_llm_request_complete_output_emits_no_warning() {
+        let pool = stream_test_pool().await;
+        let (_tx, rx) = watch::channel(false);
+        let ctx = test_context(pool, rx);
+        let msg = start_test_message(&ctx).await;
+        let client: Arc<dyn Llm> = Arc::new(FakeStreamLlm::new(vec![FakeTurn::Stream(vec![
+            FakeItem::Text("完整输出内容"),
+        ])]));
+
+        let result = ctx
+            .stream_llm_request(
+                &client,
+                "fake-model",
+                &msg,
+                "system",
+                "user",
+                Some("normal"),
+            )
+            .await
+            .expect("complete output should succeed");
+
+        assert_eq!(result, "完整输出内容");
+        assert!(
+            warning_messages(&ctx).is_empty(),
+            "complete output must not warn"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_llm_request_cancellation_emits_no_truncation_warning() {
+        let pool = stream_test_pool().await;
+        let (cancel_tx, rx) = watch::channel(false);
+        let ctx = test_context(pool, rx);
+        let msg = start_test_message(&ctx).await;
+        let notify = Arc::new(Notify::new());
+        let client: Arc<dyn Llm> = Arc::new(FakeStreamLlm::new(vec![FakeTurn::Stream(vec![
+            FakeItem::Text("部分正文"),
+            FakeItem::Hang(notify.clone()),
+        ])]));
+        let cancel_after_partial = tokio::spawn(async move {
+            notify.notified().await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            ctx.stream_llm_request(
+                &client,
+                "fake-model",
+                &msg,
+                "system",
+                "user",
+                Some("normal"),
+            ),
+        )
+        .await
+        .expect("cancelled request must return promptly");
+
+        assert_eq!(result, Err("cancelled".to_string()));
+        cancel_after_partial.await.expect("cancel watcher");
+        assert!(
+            warning_messages(&ctx).is_empty(),
+            "cancellation must not be reported as model truncation: {:?}",
+            warning_messages(&ctx)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_llm_with_tools_warns_and_keeps_partial_content_on_stream_error() {
+        let pool = stream_test_pool().await;
+        let (_tx, rx) = watch::channel(false);
+        let ctx = test_context(pool, rx);
+        let msg = start_test_message(&ctx).await;
+        let client: Arc<dyn Llm> = Arc::new(FakeStreamLlm::new(vec![FakeTurn::Stream(vec![
+            FakeItem::Text("工具循环已生成部分内容"),
+            FakeItem::Error("fake tool stream failure"),
+        ])]));
+
+        let result = ctx
+            .stream_llm_with_tools(
+                &client,
+                "fake-model",
+                &msg,
+                "system",
+                "user",
+                Some("normal"),
+                "lead",
+                None,
+                ToolDeclarations::new(),
+                false,
+            )
+            .await
+            .expect("partial content should still be returned");
+
+        assert!(
+            result.contains("工具循环已生成部分内容"),
+            "result: {result}"
+        );
+        assert!(
+            result.contains("（模型输出中断，已保留已生成内容）"),
+            "interruption note must be kept: {result}"
+        );
+        let warnings = warning_messages(&ctx);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("结果可能不完整")
+                && warnings[0].contains("fake tool stream failure"),
+            "warning should explain truncation: {}",
+            warnings[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_llm_with_tools_complete_output_emits_no_warning() {
+        let pool = stream_test_pool().await;
+        let (_tx, rx) = watch::channel(false);
+        let ctx = test_context(pool, rx);
+        let msg = start_test_message(&ctx).await;
+        let client: Arc<dyn Llm> = Arc::new(FakeStreamLlm::new(vec![FakeTurn::Stream(vec![
+            FakeItem::Text("工具循环完整输出"),
+        ])]));
+
+        let result = ctx
+            .stream_llm_with_tools(
+                &client,
+                "fake-model",
+                &msg,
+                "system",
+                "user",
+                Some("normal"),
+                "lead",
+                None,
+                ToolDeclarations::new(),
+                false,
+            )
+            .await
+            .expect("complete output should succeed");
+
+        assert_eq!(result, "工具循环完整输出");
+        assert!(
+            warning_messages(&ctx).is_empty(),
+            "complete output must not warn"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_llm_with_tools_generated_error_after_content_warns_once() {
+        let pool = stream_test_pool().await;
+        let (_tx, rx) = watch::channel(false);
+        let ctx = test_context(pool, rx);
+        let msg = start_test_message(&ctx).await;
+        let client: Arc<dyn Llm> = Arc::new(FakeStreamLlm::new(vec![
+            FakeTurn::Stream(vec![
+                FakeItem::Text("第一轮已生成内容"),
+                FakeItem::ToolCall("read_file"),
+            ]),
+            FakeTurn::GenerateError("fake generate failure"),
+        ]));
+
+        let result = ctx
+            .stream_llm_with_tools(
+                &client,
+                "fake-model",
+                &msg,
+                "system",
+                "user",
+                Some("normal"),
+                "lead",
+                None,
+                ToolDeclarations::new(),
+                false,
+            )
+            .await
+            .expect("accumulated content should still be returned");
+
+        assert!(result.contains("第一轮已生成内容"), "result: {result}");
+        let warnings = warning_messages(&ctx);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "same truncation should emit only one warning: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("结果可能不完整") && warnings[0].contains("fake generate failure"),
+            "warning should explain truncation: {}",
+            warnings[0]
+        );
     }
 }
