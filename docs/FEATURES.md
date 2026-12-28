@@ -211,7 +211,7 @@
 
 ```
 atoms-demo/
-├── app/frontend/              # 前端（React 19 + Vite 7 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui）
+├── app/frontend/              # 前端（React 19 + Vite 8 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui）
 │   ├── src/
 │   │   ├── pages/             # HomePage / SessionPage / ProjectsPage / SettingsPage / ComingSoonPage / NotFoundPage
 │   │   ├── components/        # chat（时间线、消息气泡、卡片、输入栏）、panel（信息面板、代码面板、终端（含运行输出）/ 预览停靠区）、layout、common、ui

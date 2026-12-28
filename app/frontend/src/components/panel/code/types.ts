@@ -1,5 +1,5 @@
 import type { FileTreeItem } from '@/lib/fileTree';
-import type { FileVersion, FileVersionMeta } from '@/lib/types';
+import type { FileArtifact, FileVersion, FileVersionMeta } from '@/lib/types';
 
 /** One open tab in the code panel (a deliverable file or a tool-call detail). */
 export interface CodeTab {
@@ -40,5 +40,5 @@ export interface CodePanelProps {
   /** Saves manual edits for a file artifact (appends a version snapshot). */
   onSaveContent?: (fileId: string, content: string) => Promise<FileVersionMeta | void>;
   /** Loads a file artifact's full content on demand when meta hydration returned an empty body. */
-  onLoadContent?: (fileId: string) => Promise<void>;
+  onLoadContent?: (fileId: string) => Promise<FileArtifact | void>;
 }

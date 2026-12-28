@@ -119,7 +119,7 @@ export interface WorkspaceActions {
   /** 代码面板手动编辑保存：更新文件正文并追加一条 `user` 版本快照。 */
   saveFileContent: (fileId: string, content: string) => Promise<FileVersionMeta>;
   /** 按需加载文件正文（远端模式读取 GET /api/files/{id} 并写入本地状态）；本地模式或已加载时直接返回。 */
-  loadFileContent: (fileId: string) => Promise<void>;
+  loadFileContent: (fileId: string) => Promise<FileArtifact | void>;
 }
 
 /** 远端回退 / 水合状态：仅在回退提示或加载状态变化时更新。 */
@@ -219,9 +219,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     });
 
   /** 同一文件的正文加载去重：进行中的请求复用同一个 Promise。 */
-  const fileLoadInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const fileLoadInFlightRef = useRef<Map<string, Promise<FileArtifact | void>>>(new Map());
   const loadFileContent = useCallback(
-    (fileId: string): Promise<void> => {
+    (fileId: string): Promise<FileArtifact | void> => {
       if (!isRemoteDataEnabled()) return Promise.resolve();
       const existing = stateRef.current.files.find((f) => f.id === fileId);
       if (!existing || !isFileContentPending(existing)) return Promise.resolve();
@@ -231,6 +231,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         try {
           const loaded = await getFileRemote(fileId);
           dispatch({ type: 'hydrate_file_content', file: loaded });
+          return loaded;
         } catch (err) {
           if (isRemoteUnauthorized(err)) {
             notifyRemoteFallback(remoteAuthFailureMessage(err), {

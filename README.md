@@ -8,7 +8,7 @@
 
 | 模块 | 技术栈 | 位置 |
 |------|--------|------|
-| 前端 | React 19 + Vite 7 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui | `app/frontend/` |
+| 前端 | React 19 + Vite 8 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui | `app/frontend/` |
 | 后端 | Rust edition 2024，adk-rust 3.1 + axum 0.8 + sqlx 0.9 / SQLite + AG-UI 1.0 | `rust-backend/` |
 | 文档 | 功能详解、验收指南、评审记录、截图 | `docs/` |
 

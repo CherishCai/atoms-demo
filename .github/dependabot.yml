@@ -4,29 +4,32 @@ updates:
     directory: /rust-backend
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
     groups:
-      cargo-minor-patch:
+      cargo-all:
         patterns: ['*']
-        update-types: ['minor', 'patch']
+        update-types: ['major', 'minor', 'patch']
 
   # package-ecosystem: npm 同时处理 pnpm（依据 pnpm-lock.yaml）。
   - package-ecosystem: npm
     directory: /app/frontend
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
     groups:
-      frontend-minor-patch:
+      frontend-all:
         patterns: ['*']
-        update-types: ['minor', 'patch']
+        update-types: ['major', 'minor', 'patch']
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
+    ignore:
+      # 版本与 rust-backend/rust-toolchain.toml 保持一致，由人工同步升级。
+      - dependency-name: dtolnay/rust-toolchain
     groups:
-      actions-minor-patch:
+      actions-all:
         patterns: ['*']
-        update-types: ['minor', 'patch']
+        update-types: ['major', 'minor', 'patch']

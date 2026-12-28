@@ -13,7 +13,7 @@ import {
   useWorkspaceState,
 } from '@/lib/workspace';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
-import type { QuestionAnswer, RunRecord } from '@/lib/types';
+import type { FileArtifact, QuestionAnswer, RunRecord } from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { hasUnfinishedSteps } from '@/lib/sessionSteps';
 import { defaultRunCommand } from '@/lib/sandboxClient';
@@ -342,6 +342,7 @@ export default function SessionPage() {
     async (format: SessionExportFormat) => {
       const initialSnap = exportSnapshotRef.current;
       if (!initialSnap.session) return;
+      let loadedFiles: FileArtifact[] = [];
       const pendingFiles = initialSnap.files.filter(isFileContentPending);
       if (pendingFiles.length > 0) {
         // 先按需加载当前会话所有待加载的文件正文，避免导出空正文；失败仍继续导出。
@@ -349,8 +350,9 @@ export default function SessionPage() {
           pendingFiles.map((file) => loadFileContent(file.id)),
         );
         const failures = results.filter((result) => result.status === 'rejected');
-        // 等待 React 提交 hydrate 后的工作区状态，确保导出使用最新正文。
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        loadedFiles = results
+          .filter((result): result is PromiseFulfilledResult<FileArtifact | void> => result.status === 'fulfilled')
+          .flatMap((result) => (result.value ? [result.value] : []));
         if (failures.length > 0) {
           toast.error('部分文件正文加载失败', {
             description: '已继续导出，未加载正文的文件内容可能为空',
@@ -359,13 +361,16 @@ export default function SessionPage() {
       }
       const snap = exportSnapshotRef.current;
       if (!snap.session) return;
+      const loadedFilesById = new Map(loadedFiles.map((file) => [file.id, file]));
       const content = buildSessionExport(
         {
           session: snap.session,
           project: snap.project,
           messages: snap.messages,
           tasks: snap.tasks,
-          files: snap.files,
+          files: snap.files.map((file) =>
+            isFileContentPending(file) ? (loadedFilesById.get(file.id) ?? file) : file,
+          ),
           steps: snap.steps,
           runs: snap.runs,
           exportedAt: new Date().toISOString(),

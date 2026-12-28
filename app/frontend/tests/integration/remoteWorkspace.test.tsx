@@ -1027,7 +1027,8 @@ describe('remote file content on-demand loading', () => {
     });
 
     await act(async () => {
-      await result.current.loadFileContent(file.id);
+      const loadedResult = await result.current.loadFileContent(file.id);
+      expect(loadedResult).toMatchObject({ content: file.content, size_bytes: file.size_bytes });
     });
 
     const loaded = result.current.state.files.find((f) => f.id === file.id);
@@ -1037,7 +1038,7 @@ describe('remote file content on-demand loading', () => {
 
     // 已加载正文后再次调用直接返回，不重复请求远端。
     await act(async () => {
-      await result.current.loadFileContent(file.id);
+      await expect(result.current.loadFileContent(file.id)).resolves.toBeUndefined();
     });
     expect(fileGetCalls(backend)).toHaveLength(1);
   });
