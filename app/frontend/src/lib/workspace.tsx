@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import type {
+  AttachmentMeta,
   EngineEvent,
   FileArtifact,
   FileVersion,
@@ -97,9 +98,9 @@ export interface WorkspaceActions {
    * message of a session may set its title: ≤ 10 words directly, longer messages
    * get a provisional title until the run emits `session_title` (summary).
    */
-  addUserMessage: (sessionId: string, content: string) => Message;
+  addUserMessage: (sessionId: string, content: string, attachments?: AttachmentMeta[]) => Message;
   /** Adds a message to the session queue while a run is active. */
-  enqueueMessage: (sessionId: string, content: string) => QueuedMessage;
+  enqueueMessage: (sessionId: string, content: string, attachments?: AttachmentMeta[]) => QueuedMessage;
   removeQueued: (id: string) => void;
   applyEngineEvent: (
     event: EngineEvent,
@@ -705,41 +706,49 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [dispatch, runRemoteWrite],
   );
 
-  const addUserMessage = useCallback((sessionId: string, content: string): Message => {
-    const current = stateRef.current;
-    const existing = current.messages.filter((m) => m.session_id === sessionId);
-    const isFirstUserMessage = !existing.some((m) => m.role === 'user');
-    const seq = existing.reduce((max, m) => Math.max(max, m.seq), 0) + 1;
-    const message: Message = {
-      id: uid('msg'),
-      session_id: sessionId,
-      seq,
-      role: 'user',
-      content,
-      status: 'done',
-      created_at: nowIso(),
-    };
-    dispatch({
-      type: 'add_user_message',
-      message,
-      session_status: 'running',
-      session_title: isFirstUserMessage ? provisionalTitle(content) : undefined,
-    });
-    // 远端模式下 user 消息与 running 状态由流式端点（AG-UI / stream）统一落库，
-    // 这里不再 POST 消息或提前 PATCH status（否则会与流式端点的 409 校验冲突）。
-    return message;
-  }, [dispatch]);
+  const addUserMessage = useCallback(
+    (sessionId: string, content: string, attachments?: AttachmentMeta[]): Message => {
+      const current = stateRef.current;
+      const existing = current.messages.filter((m) => m.session_id === sessionId);
+      const isFirstUserMessage = !existing.some((m) => m.role === 'user');
+      const seq = existing.reduce((max, m) => Math.max(max, m.seq), 0) + 1;
+      const message: Message = {
+        id: uid('msg'),
+        session_id: sessionId,
+        seq,
+        role: 'user',
+        content,
+        status: 'done',
+        created_at: nowIso(),
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      };
+      dispatch({
+        type: 'add_user_message',
+        message,
+        session_status: 'running',
+        session_title: isFirstUserMessage ? provisionalTitle(content) : undefined,
+      });
+      // 远端模式下 user 消息与 running 状态由流式端点（AG-UI / stream）统一落库，
+      // 这里不再 POST 消息或提前 PATCH status（否则会与流式端点的 409 校验冲突）。
+      return message;
+    },
+    [dispatch],
+  );
 
-  const enqueueMessage = useCallback((sessionId: string, content: string): QueuedMessage => {
-    const item: QueuedMessage = {
-      id: uid('que'),
-      session_id: sessionId,
-      content,
-      created_at: nowIso(),
-    };
-    dispatch({ type: 'enqueue_message', item });
-    return item;
-  }, [dispatch]);
+  const enqueueMessage = useCallback(
+    (sessionId: string, content: string, attachments?: AttachmentMeta[]): QueuedMessage => {
+      const item: QueuedMessage = {
+        id: uid('que'),
+        session_id: sessionId,
+        content,
+        created_at: nowIso(),
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      };
+      dispatch({ type: 'enqueue_message', item });
+      return item;
+    },
+    [dispatch],
+  );
 
   const removeQueued = useCallback((id: string) => {
     dispatch({ type: 'remove_queued', id });

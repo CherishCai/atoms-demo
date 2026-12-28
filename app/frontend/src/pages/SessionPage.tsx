@@ -13,7 +13,14 @@ import {
   useWorkspaceState,
 } from '@/lib/workspace';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
-import type { FileArtifact, QuestionAnswer, RunRecord, WriteApprovalPolicy } from '@/lib/types';
+import type {
+  AttachmentMeta,
+  FileArtifact,
+  PendingAttachment,
+  QuestionAnswer,
+  RunRecord,
+  WriteApprovalPolicy,
+} from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { hasUnfinishedSteps } from '@/lib/sessionSteps';
 import { defaultRunCommand } from '@/lib/sandboxClient';
@@ -36,6 +43,16 @@ import { useCodePanelTabs } from './session/useCodePanelTabs';
 import { CheckpointDrawer } from '@/components/panel/CheckpointDrawer';
 import { WriteApprovalDialog } from '@/components/chat/WriteApprovalDialog';
 import { isRemoteDataEnabled } from '@/lib/remoteData';
+import { formatBytes } from '@/lib/format';
+import {
+  MAX_ATTACHMENT_BYTES,
+  attachmentErrorMessage,
+  deleteAttachmentRemote,
+  localAttachmentMeta,
+  pendingFromFile,
+  shouldUploadAttachmentsRemote,
+  uploadAttachmentRemote,
+} from '@/lib/attachments';
 
 export default function SessionPage() {
   const { sessionId = '' } = useParams();
@@ -97,7 +114,145 @@ export default function SessionPage() {
   const [writePolicySaving, setWritePolicySaving] = useState(false);
   const policySeqRef = useRef(0);
   const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const pendingControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const pendingSeqRef = useRef(0);
   const workspaceToolsEnabled = isRemoteDataEnabled();
+
+  // 切换会话 / 卸载时中止在途上传并清空待发送附件，避免旧会话结果写入新会话。
+  useEffect(() => {
+    pendingSeqRef.current += 1;
+    const controllers = pendingControllersRef.current;
+    for (const controller of controllers.values()) controller.abort();
+    controllers.clear();
+    setPendingAttachments([]);
+    return () => {
+      pendingSeqRef.current += 1;
+      for (const controller of controllers.values()) controller.abort();
+      controllers.clear();
+    };
+  }, [sessionId]);
+
+  const startRemoteAttachmentUpload = useCallback(
+    (targetSessionId: string, key: string, file: File) => {
+      const seq = pendingSeqRef.current;
+      const controller = new AbortController();
+      pendingControllersRef.current.set(key, controller);
+      void (async () => {
+        try {
+          const meta = await uploadAttachmentRemote(targetSessionId, file, controller.signal);
+          if (seq !== pendingSeqRef.current || controller.signal.aborted) return;
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.key === key
+                ? { ...item, status: 'ready' as const, attachment: meta, error: undefined }
+                : item,
+            ),
+          );
+        } catch (err) {
+          if (seq !== pendingSeqRef.current || controller.signal.aborted) return;
+          const message = attachmentErrorMessage(err);
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.key === key ? { ...item, status: 'error' as const, error: message } : item,
+            ),
+          );
+          toast('附件上传失败', { description: `${file.name}：${message}` });
+        } finally {
+          if (pendingControllersRef.current.get(key) === controller) {
+            pendingControllersRef.current.delete(key);
+          }
+        }
+      })();
+    },
+    [],
+  );
+
+  const handleFilesSelected = useCallback(
+    (files: File[]) => {
+      const additions: PendingAttachment[] = [];
+      const uploads: Array<{ key: string; file: File }> = [];
+      const remote = shouldUploadAttachmentsRemote();
+      for (const file of files) {
+        const pending = pendingFromFile(file);
+        if (file.size === 0) {
+          additions.push({ ...pending, status: 'error', error: '空文件无法上传' });
+          continue;
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          additions.push({
+            ...pending,
+            status: 'error',
+            error: `单个附件不能超过 ${formatBytes(MAX_ATTACHMENT_BYTES)}`,
+          });
+          continue;
+        }
+        if (remote) {
+          additions.push({ ...pending, status: 'uploading' });
+          uploads.push({ key: pending.key, file });
+        } else {
+          additions.push({
+            ...pending,
+            status: 'ready',
+            attachment: localAttachmentMeta(sessionId, file),
+          });
+        }
+      }
+      if (additions.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...additions]);
+      }
+      for (const item of uploads) {
+        startRemoteAttachmentUpload(sessionId, item.key, item.file);
+      }
+    },
+    [sessionId, startRemoteAttachmentUpload],
+  );
+
+  const handleRemoveAttachment = useCallback(
+    (key: string) => {
+      const item = pendingAttachments.find((entry) => entry.key === key);
+      const controller = pendingControllersRef.current.get(key);
+      if (controller) {
+        controller.abort();
+        pendingControllersRef.current.delete(key);
+      }
+      setPendingAttachments((prev) => prev.filter((entry) => entry.key !== key));
+      const attachment = item?.attachment;
+      if (attachment && attachment.origin !== 'local') {
+        void deleteAttachmentRemote(sessionId, attachment.id).catch(() => undefined);
+      }
+    },
+    [pendingAttachments, sessionId],
+  );
+
+  const handleRetryAttachment = useCallback(
+    (key: string) => {
+      const item = pendingAttachments.find((entry) => entry.key === key);
+      if (!item?.file) return;
+      if (!shouldUploadAttachmentsRemote()) {
+        setPendingAttachments((prev) =>
+          prev.map((entry) =>
+            entry.key === key
+              ? {
+                  ...entry,
+                  status: 'ready' as const,
+                  error: undefined,
+                  attachment: localAttachmentMeta(sessionId, item.file!),
+                }
+              : entry,
+          ),
+        );
+        return;
+      }
+      setPendingAttachments((prev) =>
+        prev.map((entry) =>
+          entry.key === key ? { ...entry, status: 'uploading' as const, error: undefined } : entry,
+        ),
+      );
+      startRemoteAttachmentUpload(sessionId, key, item.file);
+    },
+    [pendingAttachments, sessionId, startRemoteAttachmentUpload],
+  );
 
   const session = useMemo(
     () => state.sessions.find((s) => s.id === sessionId),
@@ -379,25 +534,53 @@ export default function SessionPage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [dockFullscreen]);
 
+  const readyAttachmentMetas = useCallback(
+    (items: PendingAttachment[]): AttachmentMeta[] =>
+      items
+        .filter((item) => item.status === 'ready' && item.attachment)
+        .map((item) => item.attachment as AttachmentMeta),
+    [],
+  );
+
   const handleSubmit = useCallback(() => {
     const clean = draft.trim();
     if (!clean) return;
+    if (pendingAttachments.some((item) => item.status !== 'ready')) return;
+    const attachments = readyAttachmentMetas(pendingAttachments);
     setDraft('');
     if (draftStorageKey) writeStoredDraft(draftStorageKey, '');
     if (runningRef.current) {
-      enqueueMessage(sessionId, clean);
+      enqueueMessage(sessionId, clean, attachments);
+      setPendingAttachments([]);
       return;
     }
-    sendPromptRef.current(clean);
-  }, [draft, draftStorageKey, enqueueMessage, sessionId]);
+    const accepted = sendPromptRef.current(clean, attachments);
+    if (accepted) setPendingAttachments([]);
+  }, [draft, draftStorageKey, enqueueMessage, sessionId, pendingAttachments, readyAttachmentMetas]);
 
   const handleQueue = useCallback(() => {
     const clean = draft.trim();
     if (!clean) return;
+    if (pendingAttachments.some((item) => item.status !== 'ready')) return;
+    const attachments = readyAttachmentMetas(pendingAttachments);
     setDraft('');
     if (draftStorageKey) writeStoredDraft(draftStorageKey, '');
-    enqueueMessage(sessionId, clean);
-  }, [draft, draftStorageKey, enqueueMessage, sessionId]);
+    enqueueMessage(sessionId, clean, attachments);
+    setPendingAttachments([]);
+  }, [draft, draftStorageKey, enqueueMessage, sessionId, pendingAttachments, readyAttachmentMetas]);
+
+  const handleRemoveQueued = useCallback(
+    (id: string) => {
+      const item = queued.find((entry) => entry.id === id);
+      removeQueued(id);
+      for (const attachment of item?.attachments ?? []) {
+        if (attachment.origin !== 'local') {
+          void deleteAttachmentRemote(sessionId, attachment.id).catch(() => undefined);
+        }
+      }
+    },
+    [queued, removeQueued, sessionId],
+  );
 
   const handleResend = useCallback(
     (content: string) => {
@@ -533,7 +716,6 @@ export default function SessionPage() {
     (run: RunRecord | null) => files.find((f) => f.id === run?.file_id)?.name,
     [files],
   );
-  const onAttach = useCallback(() => openComingSoon('attach'), [openComingSoon]);
   const onVoice = useCallback(() => openComingSoon('tools'), [openComingSoon]);
   const onSingleAgent = useCallback(() => openComingSoon('single-agent'), [openComingSoon]);
   const openCheckpoints = useCallback(() => setCheckpointOpen(true), []);
@@ -701,7 +883,7 @@ export default function SessionPage() {
 
             <SessionComposer
               queued={queued}
-              onRemoveQueued={removeQueued}
+              onRemoveQueued={handleRemoveQueued}
               unfinishedSteps={unfinishedSteps}
               hasWaitingQuestion={Boolean(waitingQuestion)}
               stepCount={steps.length}
@@ -713,7 +895,10 @@ export default function SessionPage() {
               onStop={stableStop}
               running={running}
               onQueue={handleQueue}
-              onAttach={onAttach}
+              attachments={pendingAttachments}
+              onFilesSelected={handleFilesSelected}
+              onRemoveAttachment={handleRemoveAttachment}
+              onRetryAttachment={handleRetryAttachment}
               onVoice={onVoice}
               onSingleAgent={onSingleAgent}
               remoteFallback={remoteFallback}

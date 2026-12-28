@@ -52,6 +52,39 @@ pub struct Message {
     pub segments: Option<serde_json::Value>,
     pub parent_ref: Option<String>,
     pub created_at: String,
+    /// 发送该用户消息时携带的附件元数据（非表列，由 `repo::list_messages` / `get_message` 填充）。
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentMeta>,
+}
+
+/// 附件元数据（列表 / 上传 / 消息内嵌共用；不含原始字节）。
+/// `message_id` 在发送前为 null，运行启动时绑定到对应的用户消息；`materialized_path` 为文本附件物化到
+/// 会话工作区的相对路径（如 `uploads/report.md`），二进制 / 无法按文本处理的附件为 null。
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+pub struct AttachmentMeta {
+    pub id: String,
+    pub session_id: String,
+    pub message_id: Option<String>,
+    pub filename: String,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub materialized_path: Option<String>,
+    pub created_at: String,
+}
+
+/// 下载接口使用的完整附件记录（含字节内容）。
+#[derive(Debug, Clone, FromRow)]
+pub struct AttachmentContent {
+    pub id: String,
+    pub session_id: String,
+    pub message_id: Option<String>,
+    pub filename: String,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub materialized_path: Option<String>,
+    pub created_at: String,
+    pub content: Vec<u8>,
 }
 
 /// 与前端 `Task` 对齐。status: pending | in_progress | done；
@@ -454,6 +487,9 @@ pub struct CreateFile {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct RunSessionRequest {
     pub prompt: String,
+    /// 本次消息携带的附件 id（可选，须属于同一会话且尚未绑定到其它消息）。
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
 }
 
 /// 会话标题生成请求：优先使用 `prompt`，缺省时取会话的第一条用户消息。

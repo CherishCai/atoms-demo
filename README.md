@@ -22,6 +22,7 @@
 - **提问卡片**：主控在关键节点发出单选 / 多选 / 自定义输入 / 全部跳过的追问卡片（60 秒倒计时）；远端模式下编排会真实等待用户作答（`POST /api/messages/{id}/answer`），用户选择直接影响初版方向与是否执行修复复检轮。真实模型模式首轮两处固定提问改由主控按需调用 `AskUserQuestion` 发出多问题卡片（1–4 题），演示模式保留固定模板。
 - **协作可视化**：每个 Agent 输出框按时间顺序交错渲染「思考过程（可折叠）→ 消息 → 工具调用卡片」，嵌套子任务回复、活动步骤折叠、指派卡片（待接手 / 已接手 / 已完成 / 已取消）与右侧任务 / 文件 / 步骤面板。
 - **项目与会话**：项目切换、会话历史、标题自动生成（首条消息 > 10 个词时模型总结为 20 秒超时、单次尝试，超时 / 失败回退本地规则）、消息复制 / 重新发送与消息队列；未知前端路由显示应用壳内 404 页面并可返回首页，中文输入法组合期间 Enter 不会误提交项目创建 / 重命名；完整能力见 [docs/FEATURES.md](docs/FEATURES.md)。
+- **附件上传**：首页与会话页输入框支持 `<input type="file" multiple>` 多选附件，展示名称 / 大小 / 上传中 / 失败状态 chips（可重试或移除；上传中 / 失败时禁用发送）。远端模式选择后立即上传（首页首条消息在创建会话后、启动运行前上传；失败回滚会话并保留待发送文件供重试），发送时把附件 id 与消息一起提交（AG-UI `forwardedProps.attachmentIds` / 旧版 stream `attachment_ids`），后端绑定到该用户消息并内嵌到消息响应；文本类附件物化到会话工作区 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，可由 Agent 工具读写、代码面板查看、沙箱 `/workspace` 使用、工作区快照回退），二进制 / 图片仅保存字节并保留下载（前端通过 `Authorization` 头 fetch blob 下载，令牌不出现在 URL），HTML / SVG / XML 等危险 MIME 下载强制 `application/octet-stream` + `Content-Disposition: attachment` + CSP `sandbox`，不内联渲染；附件清单（文件名、大小、类型、工作区路径）会注入真实模型首轮与多轮追问上下文。本地 mock / 离线模式保留附件元数据并随消息持久化在时间线展示。默认限制：单文件 10 MiB、单会话 20 个 / 总计 50 MiB（`ATTACHMENT_*` 环境变量可调），空文件与非法文件名会被清洗 / 拒绝。接口见 [rust-backend/docs/API.md](rust-backend/docs/API.md)。
 
 ### 2. 真实大模型：任务计划与动态产物
 
@@ -108,7 +109,7 @@ cargo run                 # 首次会拉取依赖并编译
 
 - 默认监听 `http://127.0.0.1:8080`；健康检查：`curl http://127.0.0.1:8080/api/health`（返回 `llm_mode: "mock" | "llm"`、`sandbox_runtime` 等）。
 - **直接托管前端**：前端执行 `pnpm run build` 后，若 `../app/frontend/dist/index.html` 存在，后端会自动托管前端构建产物：`GET /` 返回页面、前端路由回退 `index.html`、`/api/*` 保持 REST / SSE，未知 `/api/*` 仍返回 JSON 404。`FRONTEND_DIST` 可指定其他目录（默认 `../app/frontend/dist`，从仓库根目录启动时也兼容 `app/frontend/dist`）；找不到 `index.html` 时 `GET /` 退回服务信息 JSON。
-- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0011`）。
+- 数据库文件默认 `rust-backend/data/multiagent.db`，启动时自动创建并执行迁移（`migrations/0001`–`0013`）。
 - 生产构建：`cargo build --release && ./target/release/multiagent-backend`。
 - 完整环境变量见 `rust-backend/.env.example` 与 `rust-backend/README.md`。
 
@@ -240,8 +241,8 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 
 **当前验证状态（2026-12-28）**
 
-- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **集成分支全量复跑待更新**（含首轮子 Agent 并行 / 取消 / 消息事件一致 / 并发 seq 测试、长会话滚动摘要与文件检索治理测试与 HTTP 安全头 / CSP / 统一错误信封、文件元数据模式、指标与并发上限、启动 / 退出回收、Agent 系统提示词配置、文件版本、工作区快照与写文件审批测试），CI 固定 Rust 1.95.0；真实容器分支 `run_python_artifact_in_real_container_when_enabled` 本轮因本机无可用 podman/docker（且未设置 `ATOMS_REAL_CONTAINER_TESTS=1`）按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 6.2.0 + `rust:1-bookworm` 复跑通过（验证只读根文件系统下 `.py` 运行），真实后端预览 e2e 复跑 **3 passed + 1 skipped**（mock LLM + Podman 6.2.0 + `node:24-slim`：两个 Vite 构建 fixture 与静态隔离 fixture 通过，真实模型用例因未启用真实模型跳过）。
-- 前端：历史验证 `lint`、`typecheck`、`build` 通过；Vitest 单元 + 集成 **集成分支全量复跑待更新**（含并行子 Agent 交错事件归并 / 双流式消息不串消息、附件选择上传与消息展示等测试，以及既有 CodeMirror 编辑器 / Diff 与草稿保存、会话工作区快照 / 草稿保护交互与恢复刷新、写文件审批策略切换 / 审批卡片 Diff 与批准拒绝 / 刷新恢复、代码面板草稿保护 / 冲突 / 站内导航确认、文件正文懒加载与 401、大文件 / 长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移回退、Workspace context 拆分、401 / 429 / 503 业务拒绝不回退 mock、写队列分类与手动恢复、404 路由、IME、跨会话状态隔离、Agent 系统提示词恢复默认确认等测试）；Playwright 默认 mock 用例 **6/6**（`tests/e2e/app.spec.ts`，本地演示引擎，本轮已复跑通过；`react-preview.spec.ts` 在未设置 `E2E_REAL_BACKEND=1` 时跳过）；真实后端 Node / 预览 e2e 复跑 **3 passed + 1 skipped**（Podman 6.2.0 + `node:24-slim` + mock LLM，真实模型用例按预期跳过）。
+- 后端：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **集成分支全量复跑待更新**（含首轮子 Agent 并行 / 取消 / 消息事件一致 / 并发 seq 测试、长会话滚动摘要与文件检索治理测试、附件上传 / 列表 / 下载 / 删除与限制鉴权测试，以及 HTTP 安全头 / CSP / 统一错误信封、文件元数据模式、指标与并发上限、启动 / 退出回收、Agent 系统提示词配置、文件版本、工作区快照与写文件审批测试），CI 固定 Rust 1.95.0；真实容器分支 `run_python_artifact_in_real_container_when_enabled` 本轮因本机无可用 podman/docker（且未设置 `ATOMS_REAL_CONTAINER_TESTS=1`）按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 6.2.0 + `rust:1-bookworm` 复跑通过（验证只读根文件系统下 `.py` 运行），真实后端预览 e2e 复跑 **3 passed + 1 skipped**（mock LLM + Podman 6.2.0 + `node:24-slim`：两个 Vite 构建 fixture 与静态隔离 fixture 通过，真实模型用例因未启用真实模型跳过）。
+- 前端：历史验证 `lint`、`typecheck`、`build` 通过；Vitest 单元 + 集成 **集成分支全量复跑待更新**（含并行子 Agent 交错事件归并 / 双流式消息不串消息、附件上传 / 选择 / chips / 失败重试 / 下载鉴权 / 本地 mock 元数据持久化 / 卸载中止、CodeMirror 编辑器 / Diff 与草稿保存、会话工作区快照 / 草稿保护交互与恢复刷新、写文件审批策略切换 / 审批卡片 Diff 与批准拒绝 / 刷新恢复、代码面板草稿保护 / 冲突 / 站内导航确认、文件正文懒加载与 401、大文件 / 长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移回退、Workspace context 拆分、401 / 429 / 503 业务拒绝不回退 mock、写队列分类与手动恢复、404 路由、IME、跨会话状态隔离、Agent 系统提示词恢复默认确认等测试）；Playwright 默认 mock 用例 **6/6**（`tests/e2e/app.spec.ts`，本地演示引擎，本轮已复跑通过；`react-preview.spec.ts` 在未设置 `E2E_REAL_BACKEND=1` 时跳过）；真实后端 Node / 预览 e2e 复跑 **3 passed + 1 skipped**（Podman 6.2.0 + `node:24-slim` + mock LLM，真实模型用例按预期跳过）。
 - 真实模型联调：OpenAI 兼容接口 `deepseek-v4.1-flash` 历史实测生成任务计划与 4 个交付文件（含 Python 脚本），脚本在 Podman 容器内运行成功；真实工具调用（`list_files` / `read_file` / `run_command` / `write_file`）为流程改造前实测；交互式 `AskUserQuestion` 与追问 `dispatch_agent` 分派在本轮由 FakeLlm 集成测试覆盖，真实模型端到端复跑待启用 `LLM_API_KEY` 后补测。
 
 更详细的测试覆盖与验收步骤见 [docs/FEATURES.md](docs/FEATURES.md) 与 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。

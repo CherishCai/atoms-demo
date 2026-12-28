@@ -130,6 +130,8 @@
 - `parent_ref` 指向父消息 id：子 Agent 的执行消息嵌套在对应的指派卡片下，前端据此缩进显示并标注「子任务回复」。
 - 队列（`QueuedMessage`）是前端的会话内状态（`localStorage` 持久化），后端不单独建表。
 
+**附件（`AttachmentMeta`）**：`{id, session_id, message_id?, filename, mime, size_bytes, materialized_path?, created_at}`；`message_id` 在发送前为 `null`，运行启动时绑定到对应用户消息；`GET /api/sessions/{id}/messages` 的每条消息内嵌 `attachments`（无附件时省略）。完整字节仅存于 `attachments.content`，不通过列表接口返回。详见「会话附件 Attachments」小节。
+
 ## 2. 接口清单
 
 ### 基础
@@ -233,6 +235,20 @@
 - **版本记录**：文件创建（`source=api`）、模型生成完成（`model`）、`write_file` / `edit_file` 工具更新或创建（`tool`）、代码面板手动编辑保存（`user`）、中断回收（`recovery`）与回滚（`rollback`）时自动追加版本快照；流式增量（`streaming`）不逐块记录。回滚为非破坏性：恢复目标版本正文并追加新版本，历史版本保留。Diff 由前端基于两个版本正文计算（不提供独立 diff 接口）。删除文件/会话/项目时版本记录级联清理；旧库升级迁移 `0009_file_versions.sql` 会为既有非空文件补一条 `initial` 快照。
 - **快照恢复版本**：恢复 checkpoint 也会追加 `source=restore` 的文件版本（记录 restore 来源与快照 id）；快照之后新增的文件被软删除时追加一条 `restore` 版本后写入 `deleted_at`，不物理删除文件行与历史版本（`GET /api/files/{id}/versions` 仍可查询）。
 
+### 会话附件 Attachments（会话级）
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/sessions/{id}/attachments` | 上传单个附件（`multipart/form-data`，文件字段名 `file`）→ 201 `AttachmentMeta`（`id/session_id/message_id/filename/mime/size_bytes/materialized_path/created_at`，不含字节） |
+| GET | `/api/sessions/{id}/attachments` | 会话附件元数据列表（按上传时间升序，不含字节；会话不存在 404） |
+| GET | `/api/sessions/{id}/attachments/{aid}/download` | 下载附件原始字节：`Content-Type` 为存储 MIME（危险 MIME 降级 `application/octet-stream`），`Content-Disposition: attachment; filename="<ASCII 回退>"; filename*=UTF-8''<编码>`，附 `Content-Security-Policy: sandbox; default-src 'none'`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store` |
+| DELETE | `/api/sessions/{id}/attachments/{aid}` | 删除附件记录并移除其工作区物化副本（同路径 `file_artifacts` 行）→ 204 |
+
+- **存储与物化**：字节存 SQLite `attachments.content`（BLOB，迁移 `0013_attachments.sql`），不按用户文件名落宿主机路径；文件名经清洗（剥离 `/`、`\`、`..` 与目录段、控制字符 / 危险字符替换 `_`、裁剪到 80 字符并保留扩展名）。文本类附件（文本 MIME 或常见文本扩展名、合法 UTF-8、无 NUL、≤500000 字符）在同一数据库事务内物化为工作区文件 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，写入 `file_artifacts` 与 `source=upload` 版本快照，可由 `list_files` / `read_file` / `run_command`、代码面板与沙箱 `/workspace` 使用）；二进制 / 图片仅保存附件与下载能力，`materialized_path` 为 `null`。
+- **限制与错误码**：空文件 400 `bad_request`；单文件超过 `ATTACHMENT_MAX_BYTES`（默认 10 MiB）或会话总大小超过 `ATTACHMENT_MAX_TOTAL_BYTES`（默认 50 MiB）返回 413 `payload_too_large`；会话附件数量达到 `ATTACHMENT_MAX_PER_SESSION`（默认 20）返回 400 `attachment_limit_exceeded`；缺少文件字段 400；会话 / 附件不存在或跨会话访问返回 404；校验失败不残留附件记录 / 工作区文件；所有接口受 `API_TOKEN` 鉴权保护（下载不在公开白名单）。上传与删除按数据库写锁串行化，避免并发超卖。
+- **消息关联与运行上下文**：发送消息时把附件 id 随运行提交——AG-UI `RunAgentInput.forwardedProps.attachmentIds`（兼容 `attachment_ids` / `attachments: [{id}]`）或旧版 `POST /api/sessions/{id}/stream` 的 `{"prompt":"...","attachment_ids":["att_..."]}`。运行启动时校验附件属于该会话且尚未绑定（否则以 `error` 事件收尾，不创建用户消息），随后绑定到本轮新建的 `user` 消息并内嵌到 `GET /api/sessions/{id}/messages` 的 `message.attachments` 数组；同一附件不可重复绑定到其它消息。真实模型首轮（任务规划 / 澄清 / 规划前与阶段生成 / 交付文件）与多轮追问的提示词都会注入 `【用户上传的附件】` 清单（文件名、MIME、字节数、工作区路径；二进制标记“仅作为附件存储”），追问历史中的用户消息也会附上各轮附件文件名。
+- **危险 MIME**：HTML / SVG / XML / JS 等仍可上传保存为数据，但下载强制 `application/octet-stream` + `attachment` + CSP `sandbox`，浏览器不会内联渲染或执行。
+
 ### 工作区快照 Checkpoints（会话级）
 
 | 方法 | 路径 | 说明 |
@@ -312,9 +328,9 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/api/sessions/{id}/stream` | 请求体 `{"prompt":"..."}`，响应 `text/event-stream`（旧版内部事件协议，兼容保留） |
+| POST | `/api/sessions/{id}/stream` | 请求体 `{"prompt":"...", "attachment_ids"?: ["att_..."]}`，响应 `text/event-stream`（旧版内部事件协议，兼容保留） |
 | GET | `/api/sessions/{id}/stream?prompt=...` | 同上，便于 `EventSource` / `curl -N` 直接订阅 |
-| POST | `/api/ag-ui/sessions/{id}/stream` | **AG-UI 1.0 协议端点**：请求体为 `RunAgentInput`，响应为标准 AG-UI SSE 事件流 |
+| POST | `/api/ag-ui/sessions/{id}/stream` | **AG-UI 1.0 协议端点**：请求体为 `RunAgentInput`（可用 `forwardedProps.attachmentIds` 携带本轮附件 id），响应为标准 AG-UI SSE 事件流 |
 
 - 会话 `status=running` 时再次调用返回 `409 conflict`；达到 `MAX_ACTIVE_RUNS`（默认 0 不限）全局活跃会话上限时，新会话启动返回 `429 too_many_requests`「当前活跃协作会话数已达上限，请稍后重试」（同会话 409 优先）；服务优雅退出期间返回 `503 unavailable`「服务正在关闭，无法启动新的协作运行」（优先于并发上限）。AG-UI 与旧版 SSE 启动端点共用同一映射。
 - 响应帧格式：`event: <事件名>\ndata: <JSON>\n\n`，每 15 秒发送一次 keep-alive 注释帧。
@@ -470,6 +486,22 @@ curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/messages
 curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/tasks
 curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/files
 curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/steps
+```
+
+### 附件上传与发送
+
+```bash
+# 上传（multipart 字段名 file）→ 201 AttachmentMeta
+curl -s -X POST http://127.0.0.1:8080/api/sessions/ses_xxx/attachments \
+  -F 'file=@./notes.md;type=text/markdown'
+# 列表 / 下载 / 删除
+curl -s http://127.0.0.1:8080/api/sessions/ses_xxx/attachments
+curl -s -OJ http://127.0.0.1:8080/api/sessions/ses_xxx/attachments/att_xxx/download
+curl -s -X DELETE http://127.0.0.1:8080/api/sessions/ses_xxx/attachments/att_xxx -i   # 204
+# 发送消息携带附件 id（旧版 stream；AG-UI 使用 forwardedProps.attachmentIds）
+curl -N -X POST http://127.0.0.1:8080/api/sessions/ses_xxx/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"请阅读附件并开始","attachment_ids":["att_xxx"]}'
 ```
 
 ### 手动维护任务 / 文件

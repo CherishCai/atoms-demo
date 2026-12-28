@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 import type {
+  AttachmentMeta,
   Clarification,
   EngineEvent,
   FileArtifact,
@@ -83,7 +84,7 @@ export interface UseSessionRunOptions {
   steps: ProcessStep[];
   lastUserMessage: Message | undefined;
   latestRunKey: string | null;
-  addUserMessage: (sessionId: string, content: string) => Message;
+  addUserMessage: (sessionId: string, content: string, attachments?: AttachmentMeta[]) => Message;
   removeQueued: (id: string) => void;
   applyEngineEvent: (
     event: EngineEvent,
@@ -94,6 +95,14 @@ export interface UseSessionRunOptions {
   dismissRemoteFallback: () => void;
   refreshSession: (sessionId: string) => Promise<boolean>;
   waitForRemoteWrites: () => Promise<void>;
+}
+
+/** 远端上传的附件（非本地元数据）id 列表，作为 AG-UI `forwardedProps.attachmentIds` 提交。 */
+function attachmentIdsFor(attachments?: AttachmentMeta[]): string[] {
+  if (!attachments || attachments.length === 0) return [];
+  return attachments
+    .filter((attachment) => attachment.origin !== 'local' && Boolean(attachment.id))
+    .map((attachment) => attachment.id);
 }
 
 /**
@@ -138,7 +147,7 @@ export function useSessionRun({
   const pendingSendTimerRef = useRef<number | null>(null);
   const pendingSendTokenRef = useRef(0);
   /** 首次发送尚未启动前快速连发的后续提示：等首轮运行结束后依次启动，避免首条消息没有对应运行。 */
-  const deferredPromptsRef = useRef<string[]>([]);
+  const deferredPromptsRef = useRef<Array<{ prompt: string; attachments: AttachmentMeta[] }>>([]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const tasksRef = useRef(tasks);
@@ -204,6 +213,7 @@ export function useSessionRun({
       existingTasks: number,
       resume?: DemoResumeState,
       firstUserMessage = false,
+      attachmentIds: string[] = [],
     ) => {
       runIdRef.current += 1;
       const signal = { cancelled: false, id: runIdRef.current };
@@ -230,6 +240,7 @@ export function useSessionRun({
             existingTaskCount: existingTasks,
             firstUserMessage,
             resume,
+            attachmentIds,
             waitForAnswer: (question) =>
               new Promise<QuestionAnswer>((resolve) => {
                 answerRef.current = { question, resolve, owner: signal };
@@ -263,7 +274,14 @@ export function useSessionRun({
               const existingTasks = tasksRef.current.filter(
                 (t) => t.session_id === sessionId,
               ).length;
-              launchRunRef.current(nextPrompt, existingMessages, existingTasks, undefined, false);
+              launchRunRef.current(
+                nextPrompt.prompt,
+                existingMessages,
+                existingTasks,
+                undefined,
+                false,
+                attachmentIdsFor(nextPrompt.attachments),
+              );
             }
           }
           // 只清理本轮自己挂起的提问；旧轮结束不得清空新轮仍在等待的 answerRef。
@@ -290,11 +308,18 @@ export function useSessionRun({
   }, [launchRun]);
 
   const startRun = useCallback(
-    (prompt: string) => {
+    (prompt: string, attachments?: AttachmentMeta[]) => {
       const existingMessages = messages.length;
       const existingTasks = tasks.length;
       const firstUserMessage = messages.filter((m) => m.role === 'user').length <= 1;
-      launchRun(prompt, existingMessages, existingTasks, undefined, firstUserMessage);
+      launchRun(
+        prompt,
+        existingMessages,
+        existingTasks,
+        undefined,
+        firstUserMessage,
+        attachmentIdsFor(attachments),
+      );
     },
     [messages, tasks, launchRun],
   );
@@ -326,7 +351,7 @@ export function useSessionRun({
       .some((m) => m.role !== 'user' || Boolean(m.run_ref) || (m.tools?.length ?? 0) > 0);
     if (!hasFollowingOutput && !wasNewRunStarted(sessionId, marker)) {
       markNewRunStarted(sessionId, marker);
-      startRun(last.content);
+      startRun(last.content, last.attachments);
     }
     navigate(`/sessions/${sessionId}`, { replace: true });
   }, [locationSearch, session, messages, sessionId, navigate, startRun]);
@@ -521,13 +546,13 @@ export function useSessionRun({
   ]);
 
   const sendPrompt = useCallback(
-    (raw: string): boolean => {
+    (raw: string, attachments?: AttachmentMeta[]): boolean => {
       const clean = raw.trim();
       if (!clean || !session) return false;
-      addUserMessage(sessionId, clean);
+      addUserMessage(sessionId, clean, attachments);
       // 首次发送尚未启动前的快速连发：入队等待首轮运行结束后按序启动，保留首条消息对应的运行。
       if (pendingSendTimerRef.current !== null) {
-        deferredPromptsRef.current.push(clean);
+        deferredPromptsRef.current.push({ prompt: clean, attachments: attachments ?? [] });
         return true;
       }
       const firstUserMessage = !messages.some((m) => m.role === 'user');
@@ -542,7 +567,14 @@ export function useSessionRun({
         const existingMessages = Math.max(refCount, messages.length + 1);
         const existingTasks = tasks.length;
         try {
-          launchRun(clean, existingMessages, existingTasks, undefined, firstUserMessage);
+          launchRun(
+            clean,
+            existingMessages,
+            existingTasks,
+            undefined,
+            firstUserMessage,
+            attachmentIdsFor(attachments),
+          );
         } finally {
           // 只有仍属于本次发送时才重置 pending 标记，避免旧 timer 清理掉新一次发送的状态。
           if (pendingSendTokenRef.current === token) {
@@ -563,7 +595,7 @@ export function useSessionRun({
     const next = queued[0];
     if (!next || waitingQuestion) return;
     drainingRef.current = true;
-    const started = sendPrompt(next.content);
+    const started = sendPrompt(next.content, next.attachments);
     if (started) {
       // 确认消息已被接受并开始启动后再出队，避免会话未水合/已删除时静默丢失。
       removeQueued(next.id);

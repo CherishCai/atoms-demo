@@ -1,5 +1,5 @@
 import { Play } from 'lucide-react';
-import type { QueuedMessage, WriteApprovalPolicy } from '@/lib/types';
+import type { PendingAttachment, QueuedMessage, WriteApprovalPolicy } from '@/lib/types';
 import { Composer } from '@/components/chat/Composer';
 import { QueueBar } from '@/components/chat/QueueBar';
 import { aguiSource } from '@/lib/aguiClient';
@@ -19,7 +19,10 @@ interface SessionComposerProps {
   onStop: () => void;
   running: boolean;
   onQueue: () => void;
-  onAttach: () => void;
+  attachments: PendingAttachment[];
+  onFilesSelected: (files: File[]) => void;
+  onRemoveAttachment: (key: string) => void;
+  onRetryAttachment: (key: string) => void;
   onVoice: () => void;
   onSingleAgent: () => void;
   remoteFallback: string | null;
@@ -47,7 +50,10 @@ export function SessionComposer({
   onStop,
   running,
   onQueue,
-  onAttach,
+  attachments,
+  onFilesSelected,
+  onRemoveAttachment,
+  onRetryAttachment,
   onVoice,
   onSingleAgent,
   remoteFallback,
@@ -90,7 +96,10 @@ export function SessionComposer({
           running={running}
           queueMode={running}
           onQueue={onQueue}
-          onAttach={onAttach}
+          attachments={attachments}
+          onFilesSelected={onFilesSelected}
+          onRemoveAttachment={onRemoveAttachment}
+          onRetryAttachment={onRetryAttachment}
           onVoice={onVoice}
           onSingleAgent={onSingleAgent}
           workspaceToolsEnabled={workspaceToolsEnabled}

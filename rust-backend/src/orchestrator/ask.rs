@@ -311,7 +311,7 @@ impl RunContext {
             "{}\n\n【需求澄清阶段】在拆解任务前，如果需求存在确实影响方案的关键歧义，可调用 AskUserQuestion（每次 1-4 个问题，最多 2 次提问）；如果信息足够明确，不要提问，直接回复“可以开始拆解”。不要为了确认而确认。",
             agents::resolve_instruction(&self.pool, "lead").await
         );
-        let user = format!("用户需求：{}", self.prompt);
+        let user = format!("用户需求：{}", self.prompt_with_attachments());
         let msg = match self
             .start_message(
                 "agent",
@@ -388,7 +388,7 @@ impl RunContext {
         );
         let user = format!(
             "用户需求：{}\n\n评审结论：\n{}\n\n前序产出摘要：\n{}",
-            self.prompt,
+            self.prompt_with_attachments(),
             clip_text(review_result, 1200),
             clip_text(review_context, 800)
         );

@@ -24,7 +24,8 @@ pub use hub::{
     request_cancel, wait_for_all_active_runs, wait_for_run_exit,
 };
 pub use run::{
-    recover_after_failure, recover_stale_running_sessions, run_session_events, run_session_stream,
+    recover_after_failure, recover_stale_running_sessions, run_session_events,
+    run_session_events_with_attachments, run_session_stream, run_session_stream_with_attachments,
 };
 
 use std::collections::HashMap;
@@ -39,7 +40,7 @@ use sqlx::SqlitePool;
 use tokio::sync::watch;
 
 use crate::config::Config;
-use crate::models::{EngineEvent, ProcessStep, Task};
+use crate::models::{AttachmentMeta, EngineEvent, ProcessStep, Task};
 use crate::repo::now_iso;
 use crate::sandbox::Runtime;
 
@@ -197,6 +198,8 @@ struct RunContext {
     asked_outputs: Mutex<Vec<String>>,
     /// 会话内写文件工具串行锁：避免并行子 Agent 同时准备 / 写入同一路径产生重复文件或版本竞态。
     write_lock: tokio::sync::Mutex<()>,
+    /// 本轮用户消息绑定的附件元数据（首轮 / 追问上下文注入清单）。
+    attachments: Vec<AttachmentMeta>,
 }
 
 /// 提问卡片的最终结果（用于编排上下文与展示）。

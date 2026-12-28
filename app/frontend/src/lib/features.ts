@@ -41,11 +41,6 @@ export const COMING_SOON: Record<string, ComingSoonFeature> = {
     title: '连接你的工具',
     description: '把 GitHub、Notion、Slack 等工具接入多智能体工作台。',
   },
-  attach: {
-    key: 'attach',
-    title: '附件上传',
-    description: '上传文档、图片或数据文件，作为协作任务的输入材料。',
-  },
   'single-agent': {
     key: 'single-agent',
     title: '单 Agent 模式',

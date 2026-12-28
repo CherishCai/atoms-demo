@@ -11,6 +11,12 @@
   - 首条消息 ≤ 10 个词：规范化空白后直接作为标题（`source=message`）。
   - 首条消息 > 10 个词：调用大模型总结（`source=llm`，单次尝试、20 秒超时；超时 / 失败 / 输出被截断时回退本地规则，不重试），未启用模型或失败时回退本地规则（`source=fallback`）；生成标题限制为 ≤ 9 个词且 ≤ 24 个字符，去掉引号与多余标点。
 - **本地持久化**：本地演示模式数据默认存放在浏览器 IndexedDB（数据库 `atoms-workspace` / store `snapshots` / key `main` 的 JSON 快照，异步节流写入并支持配额降级裁剪与告警）；IndexedDB 不可用（如 jsdom / 旧浏览器）时回退 `localStorage`（键 `atoms.multiagent.v1`），首次启用 IndexedDB 时会自动迁移旧 `localStorage` 合法快照并在 IndexedDB 写入成功后清理旧键；IndexedDB 打开/写入发生非配额错误时回退 `localStorage`，两者均失败时提示「本地存储不可用」；启动异步水合完成前不落盘，且若用户已产生新变更则丢弃迟到旧快照。
+- **附件上传（会话附件）**：首页与会话页输入框剪贴按钮为真实 `<input type="file" multiple>` 选择器（不再是 ComingSoon 占位）；选中文件后显示待发送 chips（文件名、大小、上传中 / 失败状态、移除与失败重试），上传中或失败未处理时禁用发送。
+  - **远端模式**：会话页选中即上传 `POST /api/sessions/{id}/attachments`（multipart 字段 `file`）；首页首条消息在创建会话并等待远端落库后、启动运行前上传，失败时回滚本次创建的空会话并保留文件 chips 供重试 / 移除。发送时把已上传附件 id 随消息提交（AG-UI `forwardedProps.attachmentIds`，旧版 `POST /api/sessions/{id}/stream` 使用 `attachment_ids`），后端在同一轮运行中把附件绑定到新建的用户消息并内嵌到 `GET /api/sessions/{id}/messages` 响应；消息气泡展示附件 chips，远端附件可点击下载（`fetch` 携带 `Authorization: Bearer` 头取 blob 后保存，令牌不放入 URL）。
+  - **工作区物化与 Agent 上下文**：文本类附件（文本 MIME 或常见文本扩展名、合法 UTF-8、无 NUL、≤500000 字符）在同一事务内物化为会话工作区文件 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，写入 `file_artifacts` 与 `upload` 版本快照，可被 `list_files` / `read_file` / `run_command` 与沙箱 `/workspace` 使用，也受工作区快照 / 恢复管理）；二进制 / 图片仅保存字节并保留下载能力，不污染工作区。附件清单（文件名、类型、大小、物化路径或“仅附件存储”说明）注入真实模型首轮各阶段与多轮追问上下文；删除附件同时移除其物化副本。
+  - **安全与限制**：字节存 SQLite BLOB（不按用户文件名落宿主机路径），文件名剥离目录 / 穿越 / 控制字符并限制长度（仅显示与工作区相对路径使用）；下载始终 `Content-Disposition: attachment`（ASCII 回退 + RFC 5987 `filename*=UTF-8''`），HTML / SVG / XML / JS 等危险 MIME 强制 `application/octet-stream` 并附加 CSP `sandbox; default-src 'none'`，不做内联渲染；空文件返回 400，单文件超限 / 会话总量超限返回 413 `payload_too_large`，会话数量超限返回 400 `attachment_limit_exceeded`（默认上限 10 MiB / 20 个 / 50 MiB，可用 `ATTACHMENT_MAX_BYTES` / `ATTACHMENT_MAX_PER_SESSION` / `ATTACHMENT_MAX_TOTAL_BYTES` 调整）；失败上传不残留附件记录或工作区文件；所有附件接口受 `API_TOKEN` 鉴权与 `no-store` 保护。
+  - **本地 mock / 离线模式**：不发起上传，仅构造附件元数据（`origin: local`）随用户消息保存到本地持久化快照并在时间线展示；消息附件不可下载。离线降级（远端探测失败）时同样退回本地元数据，不阻塞发送。
+  - **状态收束**：切换会话 / 刷新 / 卸载会中止在途上传请求并清空待发送 chips；移除已上传但未发送的附件会尽力调用 `DELETE /api/sessions/{id}/attachments/{aid}`，队列消息保留并展示其附件并在发送时一并提交。
 - **表单与跨会话隔离**：项目创建对话框名称输入与项目页会话行内重命名在中文输入法组合（`isComposing`）期间按 Enter 不提交 / 不取消；会话切换时重置终端未提交输入 / 历史游标 / 草稿、运行参数与完整命令设置，并清空上一个会话的时间线滚动状态。
 
 ## 2. 对话与消息体验
@@ -167,6 +173,9 @@
 | `LLM_PROVIDER_NAME` | 可选，日志与错误信息中的供应商标识 |
 | `WRITE_APPROVAL_TIMEOUT_MS` | 可选，ask 模式写文件审批等待超时毫秒数（默认 `300000`，超时置 expired 并跳过写入） |
 | `MAX_PARALLEL_SUBAGENTS` | 可选，首轮子 Agent 并行最大并发数（默认 `4`，范围 `1..=8`；`1` 为串行，`0` / 非法值回退默认，超过 8 按 8 处理）；演示与真实模型模式均生效 |
+| `ATTACHMENT_MAX_BYTES` | 可选，单附件大小上限字节数（默认 `10485760` = 10 MiB；超限 413 `payload_too_large`） |
+| `ATTACHMENT_MAX_PER_SESSION` | 可选，单会话附件数量上限（默认 `20`；超限 400 `attachment_limit_exceeded`） |
+| `ATTACHMENT_MAX_TOTAL_BYTES` | 可选，单会话附件总大小上限字节数（默认 `52428800` = 50 MiB；超限 413 `payload_too_large`） |
 
 ### 任务计划与产物
 
@@ -230,7 +239,7 @@ atoms-demo/
 │   └── README.md              # 前端目录与命令说明
 ├── rust-backend/              # 后端（Rust edition 2024，adk-rust + axum + sqlx/SQLite）
 │   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、agent_history、ask_user、questions、agui、title、sandbox（含 workspace 后台任务闸门）、preview、agents、auth、http_guard、routes（含 metrics）、error
-│   ├── migrations/            # 0001–0011 SQL 迁移
+│   ├── migrations/            # 0001–0013 SQL 迁移
 │   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 角色历史 / 追问分派 / 多问题卡片 / 静态托管 / HTTP 加固 / 懒加载文件 / 运维指标与并发上限 / 启动退出回收集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
 │   ├── docs/API.md            # 接口文档（REST、SSE、AG-UI 映射表、前端对接说明）
 │   ├── .env.example           # 环境变量示例
@@ -271,8 +280,8 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 应用预览（路线 A） | 单元 + 集成 + 历史实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；历史真机 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`，单组件会话首次 86 秒、二次 13 秒就绪，含 `.tmp` 文件/目录冲突的项目会话首次 96 秒就绪；会话级 npm 缓存 + 保留 `node_modules` 复用缓存；预览构建结束后自动销毁临时联网容器 |
 | 后端直接托管前端 | 历史实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`） | 本轮本地环境无可用 podman / docker（且未设置启用环境变量），`sandbox_api` 的 `run_python_artifact_in_real_container_when_enabled` 按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 6.2.0 + `rust:1-bookworm` 复跑通过：`.py` 在只读根文件系统沙箱内运行成功，历史验证覆盖 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器 |
-| 前端 `lint` / `typecheck` / `build` | 历史验证通过（本轮本机无 node / pnpm 未复跑） |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **49 个文件 649 项全部通过**（含并行子 Agent 交错事件归并与双流式消息不串消息测试、CodeMirror 编辑器 / Diff / 草稿保存与只读禁用、工作区快照列表 / 创建 / 恢复确认 / 草稿保护 / 删除与等长内容恢复刷新、写文件审批策略切换、审批卡片 Diff 与批准 / 拒绝、SessionPage 刷新恢复未决审批、事件解码与终态不回退，以及既有草稿保护 / 冲突 / 离开确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与恢复、404 路由、编辑器离开守卫、Markdown 安全、访问令牌设置与注入、Agent 系统提示词配置测试） |
+| 前端 `lint` / `typecheck` / `build` | 集成分支全量复跑后更新 |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | 集成分支全量复跑后更新（含并行子 Agent 交错事件归并、附件上传 / 选择 / chips / 失败重试 / 下载鉴权 / 本地 mock 元数据持久化 / 卸载中止等新增测试） |
 | 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎，本轮使用本地 Chromium 复跑；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮复跑 **3 passed + 1 skipped**（mock LLM + Podman 6.2.0 + `node:24-slim`）：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
@@ -306,6 +315,9 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；预览响应带 CSP `sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'`（并追加 `CORS_ORIGIN` 中显式配置的前端来源），iframe 不再授予 `allow-same-origin`；模型生成的页面运行在 opaque origin 下，无法读取主应用存储 / 调用同源 API，localStorage 由注入脚本在内存中模拟（刷新后不保留）。仍建议仅在可信环境运行模型生成代码。
 - **访问控制为可选的单令牌模式**：设置 `API_TOKEN` 后所有 `/api/*` 需携带 `Authorization: Bearer <token>`（`GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检与预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...` 除外；`GET /api/metrics` 受令牌保护），未设置时默认无鉴权；`RATE_LIMIT_PER_MINUTE` 提供内存级按 IP 限流（默认关闭，多实例不共享），`MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 提供进程内并发上限（默认 0 不限，多实例不共享；超限 429，退出期间 503），`MAX_PARALLEL_SUBAGENTS` 控制单轮首轮子 Agent 并行度（默认 4，`1` 串行）。无多用户体系与项目级权限；预览静态资源按高熵会话 id 作为能力凭证公开读取（旧版本地缓存中 8 位随机 id 的会话或调用方自定义的短 id 熵较低，建议通过反代保护预览或重新创建会话；静态站点构建会复制会话文件，对内容保密有要求时请用反代保护或关闭预览）。
 - **演示阶段不做兼容性**：`edition = "2024"`、依赖均为最新稳定版，不承诺旧版本工具链兼容。
+
+- **附件上传已知限制**：附件按会话存储（单文件默认 10 MiB、单会话 20 个 / 总计 50 MiB），不是资源库 / 跨会话复用；仅文本类附件物化到工作区，二进制 / 图片不做视觉解析（模型只能看到清单与类型 / 大小，不能直接“看图片”）；当前支持 Agent 工具 / 沙箱读取工作区中的文本附件，未对 PDF / docx 等做文本抽取；本地 mock / 离线模式只保留元数据、不保存文件字节；已上传但未发送的附件若刷新页面或切换会话不会恢复到输入框（服务端记录保留到会话删除或手动清理）；危险 MIME 下载强制为 octet-stream 附件，浏览器不内联预览；单会话上传通过数据库写锁串行化，超大文件上传会占用请求体内存（上限受 `ATTACHMENT_MAX_BYTES` 约束）。
+- **附件测试覆盖**：后端 `tests/attachments_api.rs`（8 项）覆盖上传 / 列表 / 下载 / 删除、文本物化与 Agent 工具可见、重名唯一路径、二进制与危险 MIME、文件名穿越清洗与空文件、单文件 / 数量 / 总量限制、鉴权与 404、并发上传上限、消息绑定与复用拒绝、首轮与追问模型上下文清单注入；前端 `tests/unit/attachments.test.ts`（11 项）与 `tests/integration/attachments.test.tsx`（6 项）覆盖 Composer 文件选择与 chips 状态、上传失败重试、发送携带附件 id、本地 mock 元数据持久化、远端消息下载带认证头、卸载中止上传等。
 
 ## 14. 后续可扩展方向
 

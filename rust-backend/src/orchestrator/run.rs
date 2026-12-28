@@ -381,6 +381,34 @@ pub async fn run_session_events(
     config: Config,
     runtime: Runtime,
 ) -> Result<impl Stream<Item = EngineEvent> + Send + 'static, RunStartError> {
+    run_session_events_with_attachments(
+        pool,
+        session_id,
+        prompt,
+        Vec::new(),
+        delay_ms,
+        llm,
+        model,
+        config,
+        runtime,
+    )
+    .await
+}
+
+/// 与 [`run_session_events`] 相同，但允许本次用户消息携带待绑定的附件 id
+/// （运行启动时绑定到新建的用户消息并注入模型上下文清单）。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_events_with_attachments(
+    pool: SqlitePool,
+    session_id: String,
+    prompt: String,
+    attachment_ids: Vec<String>,
+    delay_ms: u64,
+    llm: Option<Arc<dyn Llm>>,
+    model: String,
+    config: Config,
+    runtime: Runtime,
+) -> Result<impl Stream<Item = EngineEvent> + Send + 'static, RunStartError> {
     if is_shutting_down() {
         return Err(RunStartError::ShuttingDown);
     }
@@ -479,6 +507,7 @@ pub async fn run_session_events(
             pool,
             session_id,
             prompt,
+            attachment_ids,
             delay_ms,
             backend,
             worker_hub.clone(),
@@ -530,8 +559,43 @@ pub async fn run_session_stream(
     config: Config,
     runtime: Runtime,
 ) -> Result<impl Stream<Item = Result<Event, Infallible>> + Send + 'static, RunStartError> {
-    let events = run_session_events(
-        pool, session_id, prompt, delay_ms, llm, model, config, runtime,
+    run_session_stream_with_attachments(
+        pool,
+        session_id,
+        prompt,
+        Vec::new(),
+        delay_ms,
+        llm,
+        model,
+        config,
+        runtime,
+    )
+    .await
+}
+
+/// 与 [`run_session_stream`] 相同，但支持为本次用户消息携带附件 id。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_stream_with_attachments(
+    pool: SqlitePool,
+    session_id: String,
+    prompt: String,
+    attachment_ids: Vec<String>,
+    delay_ms: u64,
+    llm: Option<Arc<dyn Llm>>,
+    model: String,
+    config: Config,
+    runtime: Runtime,
+) -> Result<impl Stream<Item = Result<Event, Infallible>> + Send + 'static, RunStartError> {
+    let events = run_session_events_with_attachments(
+        pool,
+        session_id,
+        prompt,
+        attachment_ids,
+        delay_ms,
+        llm,
+        model,
+        config,
+        runtime,
     )
     .await?;
     Ok(stream! {

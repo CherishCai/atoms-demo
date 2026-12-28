@@ -180,13 +180,14 @@ impl RunContext {
                 // 注入该交付物所属角色的历史工作轨迹。
                 let history = self.agent_history(role_id).await;
                 let role_prompt = agents::resolve_instruction(&self.pool, role_id).await;
+                let prompt_with_attachments = self.prompt_with_attachments();
                 let mut cancel = self.cancel.clone();
                 let generation = tokio::select! {
                     res = planner::generate_deliverable_content(
                         client,
                         model,
                         &role_prompt,
-                        &self.prompt,
+                        &prompt_with_attachments,
                         plan,
                         deliverable,
                         context,
@@ -276,7 +277,7 @@ write_file 创建或覆盖文件，edit_file 修改已有文件，run_command �
         let user = format!(
             "用户需求：{}\n\n请以「{}」角色完成「{}」阶段。\n任务标题：{}\n任务说明：{}\n\
 需要产出的交付文件（全部写入工作区，路径必须一致）：\n{}\n前序产出摘要：\n{}{}",
-            self.prompt,
+            self.prompt_with_attachments(),
             agent_label(role_id),
             crate::orchestrator::stage_label(stage),
             plan.title,
@@ -425,7 +426,15 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
             continue;
         }
         let line = match m.role.as_str() {
-            "user" => Some(format!("用户：{}", clip_text(&m.content, 300))),
+            "user" => {
+                let mut line = format!("用户：{}", clip_text(&m.content, 300));
+                if !m.attachments.is_empty() {
+                    let names: Vec<&str> =
+                        m.attachments.iter().map(|a| a.filename.as_str()).collect();
+                    line.push_str(&format!("（附件：{}）", names.join("、")));
+                }
+                Some(line)
+            }
             "agent" if m.kind.as_deref() == Some("question") => m
                 .question
                 .as_ref()
@@ -491,6 +500,16 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
         .map(|t| t.title.as_str())
         .collect::<Vec<_>>()
         .join(" ");
+
+    // 会话内全部附件清单（含当前消息新增附件），让多轮追问中的真实模型知晓文件名、类型、大小与工作区路径。
+    let attachments = repo::list_attachments(&ctx.pool, &ctx.session_id)
+        .await
+        .unwrap_or_default();
+    let manifest = crate::attachments::format_manifest(&attachments);
+    if !manifest.is_empty() {
+        sections.push(manifest);
+    }
+
     let files = repo::list_files(&ctx.pool, &ctx.session_id)
         .await
         .unwrap_or_default();
@@ -1034,6 +1053,7 @@ pub(super) async fn execute_run(
     pool: SqlitePool,
     session_id: String,
     prompt: String,
+    attachment_ids: Vec<String>,
     delay_ms: u64,
     backend: TextBackend,
     hub: Arc<EventHub>,
@@ -1041,6 +1061,8 @@ pub(super) async fn execute_run(
     runtime: Runtime,
     cancel: watch::Receiver<bool>,
 ) -> Result<(), AppError> {
+    // 先校验附件归属 / 可绑定（不合法时不创建用户消息，直接失败并回收会话状态）。
+    let claimable = repo::validate_claimable(&pool, &session_id, &attachment_ids).await?;
     repo::set_session_status(&pool, &session_id, "running").await?;
     hub.publish(EngineEvent::SessionStatus {
         session_id: session_id.clone(),
@@ -1079,12 +1101,18 @@ pub(super) async fn execute_run(
         ask_limit: AtomicUsize::new(agent_tools::MAX_ASK_USER),
         asked_outputs: Mutex::new(Vec::new()),
         write_lock: tokio::sync::Mutex::new(()),
+        attachments: Vec::new(),
     };
 
     // 持久化用户消息并广播
     let user_msg = ctx
         .start_message("user", None, None, None, None, None, &prompt, "done")
         .await?;
+    // 把本轮附件绑定到该用户消息，并放入运行上下文用于模型附件清单注入。
+    if !claimable.is_empty() {
+        ctx.attachments =
+            repo::claim_attachments(&pool, &session_id, &attachment_ids, &user_msg.id).await?;
+    }
 
     // 首条用户消息生成会话标题：≤10 词直接取消息，>10 词调用模型总结（失败回退本地规则），
     // 结果持久化并通过 CUSTOM `session_title` 事件同步给前端。
@@ -1188,8 +1216,9 @@ pub(super) async fn execute_run(
             let fallback = mock::plan_from_prompt(&prompt);
             let lead_prompt = agents::resolve_instruction(&ctx.pool, "lead").await;
             let mut cancel = ctx.cancel.clone();
+            let prompt_for_model = ctx.prompt_with_attachments();
             let plan_result = tokio::select! {
-                res = planner::plan_with_llm(client, model, &lead_prompt, &prompt, &confirmed, fallback) => res,
+                res = planner::plan_with_llm(client, model, &lead_prompt, &prompt_for_model, &confirmed, fallback) => res,
                 _ = wait_cancel(&mut cancel) => return Ok(()),
             };
             match plan_result {
@@ -1937,6 +1966,7 @@ mod tests {
             ask_limit: AtomicUsize::new(agent_tools::MAX_ASK_USER),
             asked_outputs: Mutex::new(Vec::new()),
             write_lock: tokio::sync::Mutex::new(()),
+            attachments: Vec::new(),
         }
     }
 

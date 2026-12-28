@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronUp, ListTodo, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, ListTodo, Paperclip, X } from 'lucide-react';
 import type { QueuedMessage } from '@/lib/types';
 
 interface QueueBarProps {
@@ -41,9 +41,25 @@ export function QueueBar({ items, onRemove }: QueueBarProps) {
         <ul className="space-y-1 border-t border-line px-3 py-2" aria-label="待发送队列">
           {items.map((item) => (
             <li key={item.id} className="flex items-start gap-2">
-              <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-ink">
-                {item.content}
-              </p>
+              <div className="min-w-0 flex-1">
+                <p className="whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-ink">
+                  {item.content}
+                </p>
+                {item.attachments && item.attachments.length > 0 && (
+                  <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-ink-muted">
+                    <Paperclip className="h-3 w-3" aria-hidden />
+                    {item.attachments.map((attachment) => (
+                      <span
+                        key={attachment.id}
+                        className="max-w-[140px] truncate rounded bg-secondary px-1.5 py-0.5"
+                        title={attachment.filename}
+                      >
+                        {attachment.filename}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => onRemove(item.id)}

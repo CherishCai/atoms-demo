@@ -689,6 +689,7 @@ async fn recover_after_failure_resets_running_session_and_children() {
         tools: None,
         segments: None,
         parent_ref: None,
+        attachments: Vec::new(),
         created_at: now.clone(),
     };
     repo::insert_message(&t.pool, &message)
@@ -787,6 +788,7 @@ async fn recover_after_failure_resets_running_session_and_children() {
             tools: None,
             segments: None,
             parent_ref: None,
+            attachments: Vec::new(),
             created_at: now.clone(),
         };
     let accepted_assign =
@@ -836,6 +838,7 @@ async fn recover_after_failure_resets_running_session_and_children() {
         tools: None,
         segments: None,
         parent_ref: None,
+        attachments: Vec::new(),
         created_at: now.clone(),
     };
     repo::insert_message(&t.pool, &multi_question)
@@ -866,6 +869,7 @@ async fn recover_after_failure_resets_running_session_and_children() {
         tools: None,
         segments: None,
         parent_ref: None,
+        attachments: Vec::new(),
         created_at: now.clone(),
     };
     repo::insert_message(&t.pool, &legacy_question)

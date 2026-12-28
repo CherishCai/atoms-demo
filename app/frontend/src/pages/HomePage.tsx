@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Clapperboard, Gamepad2, Link2, Presentation, Video } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
@@ -7,10 +7,20 @@ import { Composer } from '@/components/chat/Composer';
 import { useComingSoon } from '@/components/common/ComingSoon';
 import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
 import { isRemoteDataEnabled } from '@/lib/remoteData';
-import type { WriteApprovalPolicy } from '@/lib/types';
+import type { AttachmentMeta, PendingAttachment, WriteApprovalPolicy } from '@/lib/types';
 import { toast } from '@/components/ui/sonner';
 import { HOME_GREETING } from '@/components/common/workspaceIdentity';
 import { composerDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
+import { formatBytes } from '@/lib/format';
+import {
+  MAX_ATTACHMENT_BYTES,
+  attachmentErrorMessage,
+  localAttachmentMeta,
+  pendingFromFile,
+  shouldUploadAttachmentsRemote,
+  uploadAttachmentRemote,
+  deleteAttachmentRemote,
+} from '@/lib/attachments';
 
 const QUICK_PROMPTS = [
   { label: '幻灯片', icon: Presentation, prompt: '帮我规划一份 10 页的产品发布幻灯片大纲，并给出每页要点。' },
@@ -31,28 +41,148 @@ function readStoredWritePolicy(): WriteApprovalPolicy {
 
 export default function HomePage() {
   const [prompt, setPrompt] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [sending, setSending] = useState(false);
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const mountedRef = useRef(true);
   const [writePolicy, setWritePolicy] = useState<WriteApprovalPolicy>(readStoredWritePolicy);
   const workspaceToolsEnabled = isRemoteDataEnabled();
   const navigate = useNavigate();
   const { openComingSoon } = useComingSoon();
   const state = useWorkspaceState();
-  const { createProject, createSession, addUserMessage } = useWorkspaceActions();
+  const { createProject, createSession, addUserMessage, deleteSession, waitForRemoteWrites } =
+    useWorkspaceActions();
 
   const activeProject = state.projects.find((p) => p.id === state.active_project_id) ?? state.projects[0];
 
-  const startSession = (text: string) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const controller of uploadControllersRef.current.values()) controller.abort();
+      uploadControllersRef.current.clear();
+    };
+  }, []);
+
+  const handleFilesSelected = useCallback((files: File[]) => {
+    const additions = files.map((file) => {
+      const pending = pendingFromFile(file);
+      if (file.size === 0) {
+        return { ...pending, status: 'error' as const, error: '空文件无法上传' };
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        return {
+          ...pending,
+          status: 'error' as const,
+          error: `单个附件不能超过 ${formatBytes(MAX_ATTACHMENT_BYTES)}`,
+        };
+      }
+      return pending;
+    });
+    setPendingAttachments((prev) => [...prev, ...additions]);
+  }, []);
+
+  const handleRemoveAttachment = useCallback((key: string) => {
+    setPendingAttachments((prev) => prev.filter((item) => item.key !== key));
+  }, []);
+
+  const handleRetryAttachment = useCallback((key: string) => {
+    setPendingAttachments((prev) =>
+      prev.map((item) =>
+        item.key === key ? { ...item, status: 'ready' as const, error: undefined } : item,
+      ),
+    );
+  }, []);
+
+  const startSession = async (text: string) => {
     const clean = text.trim();
-    if (!clean) return;
+    if (!clean || sending) return;
+    if (pendingAttachments.some((item) => item.status !== 'ready')) return;
+    const readyFiles = pendingAttachments.filter((item) => item.status === 'ready' && item.file);
 
     // Reuse the active project. If the workspace is empty, bootstrap one on the fly.
     const project = activeProject ?? createProject('我的第一个项目', '由首页输入自动创建的项目。');
+    setSending(true);
     const session = createSession(project.id, clean, 'running', {
       writePolicy: workspaceToolsEnabled ? writePolicy : undefined,
     });
-    addUserMessage(session.id, clean);
+
+    let attachments: AttachmentMeta[] = [];
+    if (readyFiles.length > 0) {
+      if (shouldUploadAttachmentsRemote()) {
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            readyFiles.some((ready) => ready.key === item.key)
+              ? { ...item, status: 'uploading' as const, error: undefined }
+              : item,
+          ),
+        );
+        // 首页首条消息：会话由 createSession 入队远端创建，等其落库后再上传附件。
+        await waitForRemoteWrites();
+        if (!mountedRef.current) return;
+        const results = await Promise.all(
+          readyFiles.map(async (item) => {
+            const controller = new AbortController();
+            uploadControllersRef.current.set(item.key, controller);
+            try {
+              const meta = await uploadAttachmentRemote(session.id, item.file!, controller.signal);
+              return { item, meta };
+            } catch (err) {
+              return { item, error: attachmentErrorMessage(err) };
+            } finally {
+              uploadControllersRef.current.delete(item.key);
+            }
+          }),
+        );
+        if (!mountedRef.current) {
+          for (const result of results) {
+            if ('meta' in result && result.meta) {
+              void deleteAttachmentRemote(session.id, result.meta.id).catch(() => undefined);
+            }
+          }
+          return;
+        }
+        const failures = results.filter(
+          (result): result is { item: PendingAttachment; error: string } => 'error' in result,
+        );
+        if (failures.length > 0) {
+          // 回滚本次创建的空会话；保留待发送附件并标记失败项供重试 / 移除。
+          for (const result of results) {
+            if ('meta' in result && result.meta) {
+              void deleteAttachmentRemote(session.id, result.meta.id).catch(() => undefined);
+            }
+          }
+          deleteSession(session.id);
+          setPendingAttachments((prev) =>
+            prev.map((item) => {
+              const result = results.find((entry) => entry.item.key === item.key);
+              if (!result) return item;
+              if ('meta' in result && result.meta) {
+                return { ...item, status: 'ready' as const, attachment: undefined, error: undefined };
+              }
+              return { ...item, status: 'error' as const, error: result.error };
+            }),
+          );
+          toast('附件上传失败', {
+            description: failures.map((entry) => `${entry.item.filename}：${entry.error}`).join('；'),
+          });
+          setSending(false);
+          return;
+        }
+        attachments = results
+          .filter((result) => 'meta' in result && Boolean(result.meta))
+          .map((result) => result.meta as AttachmentMeta);
+      } else {
+        attachments = readyFiles.map((item) => localAttachmentMeta(session.id, item.file!));
+      }
+    }
+
+    addUserMessage(session.id, clean, attachments);
     // Clear the home draft before navigating away so a sent prompt is not restored later.
     writeStoredDraft(composerDraftKey('home'), '');
     setPrompt('');
+    setPendingAttachments([]);
+    setSending(false);
 
     // The session page picks up `?new=1` and drives the demo run for this message.
     navigate(`/sessions/${session.id}?new=1`);
@@ -91,8 +221,12 @@ export default function HomePage() {
             <Composer
               value={prompt}
               onChange={setPrompt}
-              onSubmit={() => startSession(prompt)}
-              onAttach={() => openComingSoon('attach')}
+              onSubmit={() => void startSession(prompt)}
+              attachments={pendingAttachments}
+              onFilesSelected={handleFilesSelected}
+              onRemoveAttachment={handleRemoveAttachment}
+              onRetryAttachment={handleRetryAttachment}
+              disabled={sending}
               onVoice={() => openComingSoon('tools')}
               onSingleAgent={() => openComingSoon('single-agent')}
               draftKey="home"

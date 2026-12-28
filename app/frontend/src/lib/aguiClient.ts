@@ -27,6 +27,8 @@ export interface AgUiRunOptions {
   existingTaskCount?: number;
   /** True when this run carries the session's first user message (may generate its title). */
   firstUserMessage?: boolean;
+  /** 本次用户消息携带的远端附件 id（通过 AG-UI `forwardedProps.attachmentIds` 提交）。 */
+  attachmentIds?: string[];
   resume?: DemoResumeState;
   /** 仅本地 mock 演示路径使用（提问卡片等待用户作答）；远端模式由后端自动继续或 `question_update` 驱动，不会调用它。 */
   waitForAnswer?: (question: Clarification) => Promise<QuestionAnswer>;
@@ -276,6 +278,9 @@ async function runRemoteAgUi(opts: AgUiRunOptions, endpoint: string): Promise<vo
           threadId: opts.sessionId,
           runId: uid('run'),
           messages: [{ id: uid('msg'), role: 'user', content: opts.prompt }],
+          ...(opts.attachmentIds && opts.attachmentIds.length > 0
+            ? { forwardedProps: { attachmentIds: opts.attachmentIds } }
+            : {}),
         }),
         signal: controller.signal,
       }),

@@ -119,7 +119,13 @@ pub async fn update_session(
 pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
     let _ = get_session(pool, id).await?;
     let mut tx = pool.begin().await?;
-    for table in ["file_artifacts", "process_steps", "tasks", "messages"] {
+    for table in [
+        "attachments",
+        "file_artifacts",
+        "process_steps",
+        "tasks",
+        "messages",
+    ] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE session_id = ?"
         )))

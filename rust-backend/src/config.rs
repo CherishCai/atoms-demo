@@ -192,6 +192,12 @@ pub struct Config {
     pub context_file_top_k: usize,
     /// 单个文件正文摘录的最大字符数（`CONTEXT_FILE_EXCERPT_CHARS`，默认 500）。
     pub context_file_excerpt_chars: usize,
+    /// 单个附件上传大小上限（字节，`ATTACHMENT_MAX_BYTES`，默认 10 MiB）。
+    pub attachment_max_bytes: u64,
+    /// 单个会话允许的附件数量上限（`ATTACHMENT_MAX_PER_SESSION`，默认 20）。
+    pub attachment_max_per_session: usize,
+    /// 单个会话全部附件总大小上限（字节，`ATTACHMENT_MAX_TOTAL_BYTES`，默认 50 MiB）。
+    pub attachment_max_total_bytes: u64,
 }
 
 impl Config {
@@ -342,6 +348,15 @@ impl Config {
             context_file_excerpt_chars: lookup("CONTEXT_FILE_EXCERPT_CHARS")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(DEFAULT_CONTEXT_FILE_EXCERPT_CHARS),
+            attachment_max_bytes: lookup("ATTACHMENT_MAX_BYTES")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(10 * 1024 * 1024),
+            attachment_max_per_session: lookup("ATTACHMENT_MAX_PER_SESSION")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(20),
+            attachment_max_total_bytes: lookup("ATTACHMENT_MAX_TOTAL_BYTES")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(50 * 1024 * 1024),
         }
     }
 }
@@ -395,6 +410,9 @@ mod tests {
         assert_eq!(cfg.max_active_runs, 0);
         assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
         assert_eq!(cfg.max_parallel_subagents, DEFAULT_MAX_PARALLEL_SUBAGENTS);
+        assert_eq!(cfg.attachment_max_bytes, 10 * 1024 * 1024);
+        assert_eq!(cfg.attachment_max_per_session, 20);
+        assert_eq!(cfg.attachment_max_total_bytes, 50 * 1024 * 1024);
     }
 
     #[test]

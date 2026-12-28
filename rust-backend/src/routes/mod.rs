@@ -1,3 +1,4 @@
+mod attachments;
 mod collab;
 mod metrics;
 mod preview;
@@ -11,8 +12,12 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, patch, post, put};
 
+use crate::config::Config;
 use crate::state::AppState;
 
+use self::attachments::{
+    delete_attachment, download_attachment, list_attachments, upload_attachment,
+};
 use self::collab::{
     agui_attach_session, agui_stream_session, answer_question, interrupt_session, stream_session,
     stream_session_get,
@@ -39,8 +44,12 @@ use self::workspace::{
     restore_checkpoint, update_write_policy,
 };
 
-/// `/api` 下的全部路由。
-pub fn api_router() -> Router<AppState> {
+/// `/api` 下的全部路由。`config` 用于按 `ATTACHMENT_MAX_BYTES` 设置上传请求体上限。
+pub fn api_router(config: &Config) -> Router<AppState> {
+    // multipart 请求体比文件本身多出边界与头开销，预留 1 MiB 余量；单文件真实大小在处理器内继续精确校验。
+    let attachment_body_limit = (config.attachment_max_bytes as usize)
+        .saturating_add(1024 * 1024)
+        .clamp(1024 * 1024, 256 * 1024 * 1024);
     Router::new()
         .route("/health", get(health))
         .route("/health/live", get(health_live))
@@ -74,6 +83,21 @@ pub fn api_router() -> Router<AppState> {
         )
         // 会话标题生成（首条用户消息：≤10 词直接取消息，>10 词调用模型总结，失败回退本地规则）
         .route("/sessions/{id}/title", post(generate_session_title))
+        // Session attachments: upload (multipart/form-data, field `file`) / list / download / delete
+        .route(
+            "/sessions/{id}/attachments",
+            get(list_attachments)
+                .post(upload_attachment)
+                .layer(DefaultBodyLimit::max(attachment_body_limit)),
+        )
+        .route(
+            "/sessions/{id}/attachments/{aid}/download",
+            get(download_attachment),
+        )
+        .route(
+            "/sessions/{id}/attachments/{aid}",
+            axum::routing::delete(delete_attachment),
+        )
         // 中断正在进行的运行并立即回收会话状态（允许随后立即发送新消息）
         .route("/sessions/{id}/interrupt", post(interrupt_session))
         // Streaming run (SSE): POST with JSON body, or GET with ?prompt=

@@ -13,6 +13,7 @@ const SOURCE_LABELS: Record<string, string> = {
   recovery: '中断回收',
   restore: '快照恢复',
   initial: '初始版本',
+  upload: '上传附件',
 };
 
 interface FileHistoryPanelProps {

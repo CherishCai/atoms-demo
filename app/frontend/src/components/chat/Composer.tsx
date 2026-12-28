@@ -7,8 +7,9 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import type { WriteApprovalPolicy } from '@/lib/types';
+import type { PendingAttachment, WriteApprovalPolicy } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { PendingAttachmentChip } from './AttachmentChips';
 import {
   composerDraftKey,
   MAX_PROMPT_LENGTH,
@@ -29,7 +30,12 @@ interface ComposerProps {
   /** While a run is active, submitted text joins the session queue instead of sending at once. */
   queueMode?: boolean;
   onQueue?: () => void;
-  onAttach?: () => void;
+  /** 待发送附件（选择后本地 / 远端上传状态）。 */
+  attachments?: PendingAttachment[];
+  /** 用户通过文件选择器选中文件（multiple）。 */
+  onFilesSelected?: (files: File[]) => void;
+  onRemoveAttachment?: (key: string) => void;
+  onRetryAttachment?: (key: string) => void;
   onVoice?: () => void;
   onSingleAgent?: () => void;
   /** Optional persistence key; when set, the draft survives reloads in localStorage. */
@@ -55,7 +61,10 @@ export function Composer({
   compact = false,
   queueMode = false,
   onQueue,
-  onAttach,
+  attachments = [],
+  onFilesSelected,
+  onRemoveAttachment,
+  onRetryAttachment,
   onVoice,
   onSingleAgent,
   draftKey,
@@ -65,6 +74,7 @@ export function Composer({
   onChangeWritePolicy,
 }: ComposerProps) {
   const ref = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const storageKey = draftKey ? composerDraftKey(draftKey) : null;
   const loadedKeyRef = useRef<string | null>(null);
 
@@ -92,8 +102,12 @@ export function Composer({
     el.style.height = `${Math.min(el.scrollHeight, compact ? 132 : 220)}px`;
   }, [value, compact]);
 
-  const canSend = value.trim().length > 0 && !running && !disabled;
-  const canQueue = value.trim().length > 0 && queueMode && !!onQueue;
+  // 上传中或上传失败（需重试 / 移除）时禁用发送，避免消息携带不完整附件发出。
+  const hasBlockedAttachment = attachments.some(
+    (item) => item.status === 'uploading' || item.status === 'error',
+  );
+  const canSend = value.trim().length > 0 && !running && !disabled && !hasBlockedAttachment;
+  const canQueue = value.trim().length > 0 && queueMode && !!onQueue && !hasBlockedAttachment;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
@@ -114,6 +128,21 @@ export function Composer({
       <label className="sr-only" htmlFor={compact ? 'composer-compact' : 'composer-home'}>
         输入你的需求
       </label>
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        tabIndex={-1}
+        className="sr-only"
+        aria-label="选择附件文件"
+        data-testid="composer-file-input"
+        disabled={disabled}
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = '';
+          if (files.length > 0) onFilesSelected?.(files);
+        }}
+      />
       <textarea
         id={compact ? 'composer-compact' : 'composer-home'}
         ref={ref}
@@ -134,12 +163,33 @@ export function Composer({
         )}
       />
 
+      {attachments.length > 0 && (
+        <div
+          className={cn(
+            'flex flex-wrap items-center gap-1.5',
+            compact ? 'px-3 pt-1' : 'px-4 pt-2',
+          )}
+          aria-label="待发送附件"
+        >
+          {attachments.map((item) => (
+            <PendingAttachmentChip
+              key={item.key}
+              attachment={item}
+              onRemove={onRemoveAttachment}
+              onRetry={onRetryAttachment}
+            />
+          ))}
+        </div>
+      )}
+
       <div className={cn('flex flex-wrap items-center gap-1.5', compact ? 'px-3 pb-2.5 pt-1' : 'px-3.5 pb-3.5 pt-2')}>
         <button
           type="button"
-          onClick={onAttach}
-          className="flex h-8 w-8 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-secondary hover:text-ink"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={disabled}
+          className="flex h-8 w-8 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-secondary hover:text-ink disabled:opacity-50"
           aria-label="添加附件"
+          title="添加附件（支持多选）"
         >
           <Plus className="h-4 w-4" aria-hidden />
         </button>

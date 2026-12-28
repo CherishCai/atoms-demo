@@ -19,6 +19,7 @@ import { ClarificationCard } from './ClarificationCard';
 import { ToolCallList } from './ToolCallList';
 import { toolListOf } from './toolListOf';
 import { MessageOutput } from './message/MessageOutput';
+import { MessageAttachmentChip } from './AttachmentChips';
 import { WaitingState } from './message/Thinking';
 import { renderWithMentions } from './message/mentions';
 import { useCopyState } from './message/useCopyState';
@@ -78,6 +79,22 @@ function MessageBubbleComponent({
         <div className="group max-w-[86%] sm:max-w-[76%]">
           <div className="rounded-[16px] rounded-br-[6px] bg-ink px-4 py-3 text-[14px] leading-[1.75] text-white">
             <p className="whitespace-pre-wrap break-words">{message.content}</p>
+            {message.attachments && message.attachments.length > 0 && (
+              <div
+                className="mt-2 flex flex-wrap gap-1.5"
+                aria-label="消息附件"
+                data-testid="message-attachments"
+              >
+                {message.attachments.map((attachment) => (
+                  <MessageAttachmentChip
+                    key={attachment.id}
+                    attachment={attachment}
+                    sessionId={message.session_id}
+                    tone="dark"
+                  />
+                ))}
+              </div>
+            )}
           </div>
           <div className="mt-1 flex items-center justify-end gap-1.5 pr-1 text-[11.5px] text-ink-muted">
             <span className="inline-flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">

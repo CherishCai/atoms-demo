@@ -121,6 +121,38 @@ export interface Assignment {
   status: AssignmentStatus;
 }
 
+/** 会话附件元数据（与后端 `AttachmentMeta` 对齐；字节仅远端保存，本地 mock 只保留元数据）。 */
+export interface AttachmentMeta {
+  id: string;
+  session_id: string;
+  message_id?: string | null;
+  filename: string;
+  mime: string;
+  size_bytes: number;
+  /** 文本附件物化到会话工作区的相对路径（如 `uploads/report.md`）；二进制为 null。 */
+  materialized_path?: string | null;
+  created_at: string;
+  /** 本地来源标记（不发给后端）：`local` 表示仅本地元数据、无远端字节与下载。 */
+  origin?: 'local' | 'remote';
+}
+
+/** Composer 中待发送附件（上传中 / 失败 / 就绪）。 */
+export type PendingAttachmentStatus = 'ready' | 'uploading' | 'error';
+
+export interface PendingAttachment {
+  /** 本地列表 key（不发给后端）。 */
+  key: string;
+  filename: string;
+  mime: string;
+  size_bytes: number;
+  status: PendingAttachmentStatus;
+  error?: string;
+  /** 上传完成（远端）或本地模式构造的元数据。 */
+  attachment?: AttachmentMeta;
+  /** 原始文件，用于上传 / 失败重试（不持久化）。 */
+  file?: File;
+}
+
 export interface Message {
   id: string;
   session_id: string;
@@ -144,6 +176,8 @@ export interface Message {
   /** Parent message id: nested messages are indented under their parent in the timeline. */
   parent_ref?: string;
   created_at: string;
+  /** 用户消息携带的附件元数据（远端由消息接口内嵌返回，本地 mock 由本地元数据持久化）。 */
+  attachments?: AttachmentMeta[];
 }
 
 /** A user message waiting for the active run to finish before it is sent. */
@@ -152,6 +186,8 @@ export interface QueuedMessage {
   session_id: string;
   content: string;
   created_at: string;
+  /** 排队消息携带的附件元数据（发送时一并提交 / 展示）。 */
+  attachments?: AttachmentMeta[];
 }
 
 export type TaskStatus = 'pending' | 'in_progress' | 'done';

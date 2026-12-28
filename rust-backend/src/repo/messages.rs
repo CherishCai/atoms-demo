@@ -9,25 +9,29 @@ use super::{new_id, now_iso};
 // ===================== Messages =====================
 
 pub async fn list_messages(pool: &SqlitePool, session_id: &str) -> Result<Vec<Message>, AppError> {
-    let rows = sqlx::query_as::<_, Message>(
+    let mut rows = sqlx::query_as::<_, Message>(
         "SELECT id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, segments, parent_ref, created_at \
          FROM messages WHERE session_id = ? ORDER BY seq ASC",
     )
     .bind(session_id)
     .fetch_all(pool)
     .await?;
+    // 内嵌每条消息的附件元数据（按消息 id 关联），供时间线展示与后续上下文引用。
+    super::populate_message_attachments(pool, &mut rows).await?;
     Ok(rows)
 }
 
 pub async fn get_message(pool: &SqlitePool, id: &str) -> Result<Message, AppError> {
-    sqlx::query_as::<_, Message>(
+    let mut message = sqlx::query_as::<_, Message>(
         "SELECT id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, segments, parent_ref, created_at \
          FROM messages WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?
-    .ok_or_else(|| AppError::NotFound(format!("message {id} not found")))
+    .ok_or_else(|| AppError::NotFound(format!("message {id} not found")))?;
+    super::populate_one_message_attachments(pool, &mut message).await?;
+    Ok(message)
 }
 
 /// 把可选的 JSON 字段序列化为文本，供 SQLite 的 TEXT 列写入。
@@ -119,6 +123,7 @@ pub async fn create_message(
         segments: input.segments,
         parent_ref: input.parent_ref,
         created_at: now_iso(),
+        attachments: Vec::new(),
     };
     insert_message_next_seq(pool, &mut message).await?;
     Ok(message)

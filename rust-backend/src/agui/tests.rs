@@ -29,6 +29,7 @@ fn msg(
         tools: None,
         segments: None,
         parent_ref: None,
+        attachments: Vec::new(),
         created_at: "2026-01-01T00:00:00.000Z".to_string(),
     }
 }

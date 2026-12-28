@@ -46,12 +46,14 @@ async fn sse_response(
     st: &AppState,
     session_id: String,
     prompt: String,
+    attachment_ids: Vec<String>,
 ) -> Result<Response, AppError> {
     ensure_not_shutting_down()?;
-    let stream = orchestrator::run_session_stream(
+    let stream = orchestrator::run_session_stream_with_attachments(
         st.pool.clone(),
         session_id,
         prompt,
+        attachment_ids,
         st.config.demo_delay_ms,
         st.llm.clone(),
         st.config.llm_model.clone(),
@@ -84,7 +86,7 @@ pub(super) async fn stream_session(
     if session.status == "running" {
         return Err(AppError::Conflict("session is already running".into()));
     }
-    sse_response(&st, id, prompt).await
+    sse_response(&st, id, prompt, body.attachment_ids).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,7 +109,33 @@ pub(super) async fn stream_session_get(
     if session.status == "running" {
         return Err(AppError::Conflict("session is already running".into()));
     }
-    sse_response(&st, id, prompt).await
+    sse_response(&st, id, prompt, Vec::new()).await
+}
+
+/// 从 `RunAgentInput.forwardedProps` 提取附件 id 列表：支持 `attachmentIds` / `attachment_ids` / `attachments`
+/// （字符串数组；`attachments` 也兼容 `{id: "..."}` 对象数组）。
+pub(crate) fn extract_attachment_ids(props: &Value) -> Vec<String> {
+    let raw = props
+        .get("attachmentIds")
+        .or_else(|| props.get("attachment_ids"))
+        .or_else(|| props.get("attachments"));
+    let Some(items) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for item in items {
+        let id = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(id) = id
+            && !ids.iter().any(|existing: &String| existing == id)
+        {
+            ids.push(id.to_string());
+        }
+    }
+    ids
 }
 
 /// `POST /api/ag-ui/sessions/{id}/stream`：AG-UI 协议端点。
@@ -147,6 +175,8 @@ pub(super) async fn agui_stream_session(
     if session.status == "running" {
         return Err(AppError::Conflict("session is already running".into()));
     }
+    // forwardedProps.attachmentIds（兼容 attachment_ids / attachments）指定本次消息携带的附件。
+    let attachment_ids = extract_attachment_ids(&input.forwarded_props);
 
     let accept = headers
         .get(axum::http::header::ACCEPT)
@@ -165,10 +195,11 @@ pub(super) async fn agui_stream_session(
         input.run_id.as_str().to_string()
     };
 
-    let events = orchestrator::run_session_events(
+    let events = orchestrator::run_session_events_with_attachments(
         st.pool.clone(),
         id,
         prompt,
+        attachment_ids,
         st.config.demo_delay_ms,
         st.llm.clone(),
         st.config.llm_model.clone(),

@@ -170,10 +170,11 @@ impl RunContext {
         } else {
             format!("\n\n【你的历史工作】\n{history}")
         };
+        let prompt_with_attachments = self.prompt_with_attachments();
         let user_prompt = if extra_context.trim().is_empty() {
             format!(
                 "用户需求：{}\n\n请以「{}」角色完成「{}」阶段，直接用简洁的中文输出结果（不超过 260 字），不要复述指令。{}",
-                self.prompt,
+                prompt_with_attachments,
                 agent_label(role_id),
                 stage_label(stage),
                 history_block
@@ -181,7 +182,7 @@ impl RunContext {
         } else {
             format!(
                 "用户需求：{}\n\n前序产出摘要：\n{}\n\n请以「{}」角色完成「{}」阶段，直接用简洁的中文输出结果（不超过 260 字），不要复述指令。{}",
-                self.prompt,
+                prompt_with_attachments,
                 extra_context,
                 agent_label(role_id),
                 stage_label(stage),
@@ -1348,6 +1349,7 @@ mod tests {
             ask_limit: crate::agent_tools::MAX_ASK_USER.into(),
             asked_outputs: Mutex::new(Vec::new()),
             write_lock: tokio::sync::Mutex::new(()),
+            attachments: Vec::new(),
         }
     }
 

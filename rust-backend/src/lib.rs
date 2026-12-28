@@ -10,6 +10,7 @@ pub mod agents;
 pub mod agui;
 pub mod approvals;
 pub mod ask_user;
+pub mod attachments;
 pub mod auth;
 pub mod config;
 pub mod context_retrieval;
@@ -86,7 +87,7 @@ pub fn build_app(state: AppState) -> Router {
     let cors_origin = state.config.cors_origin.clone();
     let frontend_dist = state.config.frontend_dist_dir();
     let guard = ApiGuardState::from_config(&state.config);
-    let api_router = routes::api_router().fallback(not_found);
+    let api_router = routes::api_router(&state.config).fallback(not_found);
     // `/api/` 也纳入 API 兜底，避免被 SPA 回退成 index.html。
     let router = Router::new()
         .route("/api/", any(not_found))

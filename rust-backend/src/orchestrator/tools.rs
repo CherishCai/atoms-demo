@@ -211,7 +211,10 @@ impl RunContext {
         };
         let user = format!(
             "【用户当前追问】\n{}\n\n【主控分派的任务】\n标题：{}\n说明：{}{}",
-            self.prompt, title, detail, history_block
+            self.prompt_with_attachments(),
+            title,
+            detail,
+            history_block
         );
         let outcome = match &self.backend {
             TextBackend::Llm { client, model } => {

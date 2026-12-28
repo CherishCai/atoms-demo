@@ -47,6 +47,16 @@ impl ProgressTracker {
 }
 
 impl RunContext {
+    /// 返回带附件清单的用户提示词（无附件时与原始 prompt 完全一致），供真实模型首轮 / 追问上下文使用。
+    pub(super) fn prompt_with_attachments(&self) -> String {
+        let manifest = crate::attachments::format_manifest(&self.attachments);
+        if manifest.is_empty() {
+            self.prompt.clone()
+        } else {
+            format!("{}\n\n{manifest}", self.prompt)
+        }
+    }
+
     pub(super) async fn emit(&self, event: EngineEvent) {
         self.hub.publish(event);
     }
@@ -319,6 +329,7 @@ impl RunContext {
             segments: None,
             parent_ref: parent_ref.map(str::to_string),
             created_at: now_iso(),
+            attachments: Vec::new(),
         };
         repo::insert_message_next_seq(&self.pool, &mut message).await?;
         self.emit(EngineEvent::MessageStart {
