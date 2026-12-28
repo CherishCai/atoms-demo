@@ -9,8 +9,9 @@
 - **会话标题自动生成**：前后端同口径。
   - 词数口径：CJK 字符（汉字 / 假名 / 谚文）每个字符计 1 个词，其他语言按空白与标点切分为连续字母数字片段计词；标点不计。
   - 首条消息 ≤ 10 个词：规范化空白后直接作为标题（`source=message`）。
-  - 首条消息 > 10 个词：调用大模型总结（`source=llm`），未启用模型或失败时回退本地规则（`source=fallback`）；生成标题限制为 ≤ 9 个词且 ≤ 24 个字符，去掉引号与多余标点。
-- **本地持久化**：本地演示模式数据存放在浏览器 `localStorage`（键 `atoms.multiagent.v1`）。
+  - 首条消息 > 10 个词：调用大模型总结（`source=llm`，单次尝试、20 秒超时；超时 / 失败 / 输出被截断时回退本地规则，不重试），未启用模型或失败时回退本地规则（`source=fallback`）；生成标题限制为 ≤ 9 个词且 ≤ 24 个字符，去掉引号与多余标点。
+- **本地持久化**：本地演示模式数据默认存放在浏览器 IndexedDB（数据库 `atoms-workspace` / store `snapshots` / key `main` 的 JSON 快照，异步节流写入并支持配额降级裁剪与告警）；IndexedDB 不可用（如 jsdom / 旧浏览器）时回退 `localStorage`（键 `atoms.multiagent.v1`），首次启用 IndexedDB 时会自动迁移旧 `localStorage` 合法快照并在 IndexedDB 写入成功后清理旧键；IndexedDB 打开/写入发生非配额错误时回退 `localStorage`，两者均失败时提示「本地存储不可用」；启动异步水合完成前不落盘，且若用户已产生新变更则丢弃迟到旧快照。
+- **表单与跨会话隔离**：项目创建对话框名称输入与项目页会话行内重命名在中文输入法组合（`isComposing`）期间按 Enter 不提交 / 不取消；会话切换时重置终端未提交输入 / 历史游标 / 草稿、运行参数与完整命令设置，并清空上一个会话的时间线滚动状态。
 
 ## 2. 对话与消息体验
 
@@ -20,6 +21,7 @@
 - **指派卡片**：主控 → 调研 / 写作 / 编码 / 评审，状态为「待接手 / 已接手 / 已完成 / 已取消」（`pending | accepted | done | cancelled`；追问分派被取消时标记为 `cancelled`，对应任务回落 `pending` 且 `result = "已取消"`）。
 - **终端**：清空仅作用于当前会话的终端记录；无法归属到已登记运行的 `run_output` 增量会被忽略，避免串到其他会话。
 - **错误边界**：应用根部包裹路由级 ErrorBoundary，渲染异常显示可重置 / 重新加载的提示页而非白屏；页脚按实际数据源标注「后端生成」或「演示脚本生成（演示结果）」。
+- **404 与滚动监听**：未知前端路由在应用壳内渲染「页面不存在」404 页并提供返回首页入口；空会话首条消息出现后重新绑定时间线滚动监听，用户上滚可停止自动吸底。
 - **工具调用卡片**：显示动作、目标、入参（可展开）、结果与状态；按时间线出现在对应消息段落之间（单条卡片可展开）；`write_file` 卡片可跳转代码面板查看。单条消息过程超过 3 次工具调用时，仅展示前 3 次及其间过程，其余折叠为「显示 N 个更多 / 收起」，最终回复始终可见。历史消息无分段数据时按「工具在前、正文在后」回退渲染。
 - **继续任务**：本地演示模式下从中断处继续，从首个未完成步骤续跑，已完成的任务 / 文件不重复产出；远端模式下按钮为「重新发起本轮」（发起新一轮，不传续跑参数）。
 
@@ -47,7 +49,7 @@
 ## 5. 中断、状态回收与终止保障
 
 - **中断入口**：只有前端「中断」会触发后端取消（远端模式调用 `POST /api/sessions/{id}/interrupt`）；刷新页面、离开会话页或断开 SSE 连接只结束当前订阅，后台 `agent_loop` 轮次继续运行，重新进入 / 刷新后通过 `GET /api/ag-ui/sessions/{id}/stream` 重放当前运行历史（`replay_complete` 之前的重放事件静默应用，不重复弹 toast / 打开编辑器）并继续监听；流提前结束或连接异常时自动退避重试重连，直到本轮结束或后端返回无活动运行。
-- **取消传播**：全局 active run 注册表按会话记录 `(run_id, watch::Sender<bool>, EventHub)`；取消信号贯穿流式分块、暂停等待、提问等待（`select` 超时 60 秒 / 取消）、模型生成调用、工具循环与阶段切换；被中断的旧运行不会继续写文件、推进状态或覆盖新运行（运行令牌校验 `is_active_run`）。EventHub 保留本轮事件历史并通知订阅者：POST 连接断开不影响后台 worker，GET 重连先重放历史再续听实时事件，运行结束 / 中断后自动关闭。
+- **取消传播**：全局 active run 注册表按会话记录 `(run_id, watch::Sender<bool>, EventHub)`；取消信号贯穿流式分块、暂停等待、提问等待（`select` 超时 60 秒 / 取消）、模型生成调用、工具循环与阶段切换；被中断的旧运行不会继续写文件、推进状态或覆盖新运行（运行令牌校验 `is_active_run`）。EventHub 保留本轮事件历史并通知订阅者：最多 20,000 条事件且近似体积预算 16 MiB，超出从队首淘汰最旧事件并始终至少保留最新一条；重放游标按绝对序号计算，游标早于窗口起点时夹到窗口起点；POST 连接断开不影响后台 worker，GET 重连先重放历史再续听实时事件，运行结束 / 中断后自动关闭。
 - **状态回收**：取消或致命错误后，`recover_after_failure` 将：
   - 会话状态恢复 `idle`；
   - `streaming` 文件归位为 `done`；
@@ -55,7 +57,9 @@
   - `streaming` 消息标记 `error`；
   - 等待中的提问标记为 `skipped`；
   - 追问分派被取消时：子 Agent 嵌套消息以 `error` 收尾、任务回落 `pending` 且 `result` 记为「已取消」、指派卡片标记 `cancelled`（不标记 `done`）。
-- **启动回收**：后端启动时执行 `recover_stale_running_sessions`，回收上次进程异常退出残留的 `running` 会话，避免新消息被「会话正在运行」卡住。
+- **启动回收**：后端启动时执行 `recover_stale_running_sessions`，回收上次进程异常退出残留的 `running` 会话，避免新消息被「会话正在运行」卡住；同时执行 `fail_stale_running_runs` 把残留的 `running` 运行记录标记为 `failed`（保留已有 `exit_code` / `finished_at`，缺失时分别补 130 与当前时间，幂等）。
+- **退出回收与任务闸门**：优雅退出时取消所有活跃协作运行（等待最多 5 秒），关闭沙箱后台任务闸门并等待在途后台任务收尾（最多 10 秒；超时后把残留 `running` 运行记录标记 `failed`），另有 30 秒硬超时看门狗强制结束进程；退出等待期间到达的新协作运行 / 运行 / 终端 / 预览构建请求返回 503 `unavailable`（沙箱后台任务闸门优先于并发上限判定），Agent `run_command` 返回 `ok=false`。
+- **并发上限与运行指标**：`MAX_ACTIVE_RUNS`（默认 0 不限，非法值按 0）限制全局同时活跃的协作会话数，超限时新会话启动（AG-UI 与旧版 SSE）返回 429 `too_many_requests`「当前活跃协作会话数已达上限，请稍后重试」，同一会话已有运行仍返回 409；`MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限，非法值按 0）限制全局在途沙箱后台任务（运行 / 终端 / 预览构建与 Agent `run_command` 共享同一计数），超限返回 429 `too_many_requests`「沙箱后台任务数已达上限，请稍后重试」（预览被拒绝不残留 `building` 占位；`run_command` 返回 `ok=false` 与原因）。`GET /api/metrics`（受访问令牌保护，不在公开白名单）返回 `service` / `version` / `uptime_seconds` / `active_runs` / `max_active_runs` / `active_sandbox_tasks` / `max_concurrent_sandbox_tasks` / `llm_mode` / `sandbox_runtime`。
 - **输出与超时上限**：单条沙箱命令在宿主机侧每条输出流（stdout / stderr）最多保留 / 转发 64K 字符，预览构建输出最多保留末尾 256KB，超限后继续排空管道并附加截断提示；非流式模型收集的总超时覆盖「发起请求 + 读完整个流」（120 秒），避免上游挂起。
 - **工具循环上限**：单轮最多 256 轮模型调用、最多 256 次工具调用；达到任一上限时立即停止，发送 `warning`（以「工具调用已终止：…」开头）并在回复末尾追加引用块说明终止原因，随后正常发出 `message_end` / `session_done`（或进入回退文案）。
 - **前端流式收尾兜底**：远端流若提前结束且未收到 `session_done` / `error`，前端补发带 `session_id` 的 `error` 事件收束运行状态，避免页面一直等待。
@@ -63,10 +67,12 @@
 ## 6. 代码面板
 
 - 深色代码查看器：文件目录树（搜索、展开 / 收起）、行号、多语言语法高亮（Rust / TypeScript / JavaScript / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）。
+- 渲染优化：非自动换行且超过 400 行的大文件按视口窗口化渲染（固定行高 + 上下占位保持滚动高度，滚动 rAF 节流）；长会话时间线超过 40 条消息按估算高度 + 实测校正窗口化渲染，自动滚底与嵌套/折叠行为不变；小文件、自动换行与流式写入保持原全量渲染。
 - 格式化代码、自动换行、复制 / 下载、行数显示。
 - Markdown 文件支持「源码 / 预览」切换。
-- **手动编辑保存**：文件标签（非流式、非工具 / 步骤详情）提供「编辑」按钮进入行号编辑区，支持 Ctrl/Cmd+S 快捷保存、取消与「未保存」提示；保存替换正文、更新大小并追加一条 `user` 版本快照，失败时保留编辑态并显示错误；流式写入或切换只读标签时自动退出编辑。
-- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 手动编辑 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` / `edit_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在 `localStorage` 中记录版本，示例会话预置两版调研报告便于体验。
+- **远端文件正文懒加载**：远端模式进入会话时只拉取文件元数据（`GET /api/sessions/{id}/files?meta=1`，`content` 为空、保留 `size_bytes` 等元数据），打开文件时按需调用 `GET /api/files/{id}` 加载正文并写入工作区（`hydrate_file_content` 不覆盖流式文件或已有正文的文件）；同一文件并发请求去重，加载中显示占位并禁用编辑 / 格式化 / 复制 / 下载 / 运行，失败显示错误与重试按钮；空文件（`size_bytes=0`）与流式文件不触发加载；401 走鉴权提示（不标记离线降级），其它错误降级并抛错；本地演示模式或正文已存在时直接返回。导出会话前会并发加载当前会话待加载文件正文，部分失败仍继续导出并提示。
+- **手动编辑保存与草稿保护**：文件标签（非流式、非工具 / 步骤详情）提供「编辑」按钮进入行号编辑区，支持 Ctrl/Cmd+S 快捷保存、取消与「未保存」提示；保存替换正文、更新大小并追加一条 `user` 版本快照，失败时保留编辑态并显示错误。未保存草稿在关闭代码面板、切换 / 关闭标签、从目录树打开其它文件、外部切换活动文件、文件进入流式或只读状态、站内链接 / 侧栏导航 / 返回首页与页面 `beforeunload` 时确认保护（取消切换会恢复原编辑文件与草稿；原编辑文件已关闭无法恢复时再次确认）；文件被外部更新时显示冲突横幅，可「重新加载最新内容」（放弃草稿）或确认「仍然保存」覆盖最新内容，普通保存遇冲突先确认一次，草稿改为与最新内容一致时冲突状态自动清除；只读 / 流式状态禁用保存按钮与 Ctrl/Cmd+S。
+- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 手动编辑 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` / `edit_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在本地持久化（IndexedDB，回退 `localStorage`）中记录版本（每个文件最多保留最近 20 个本地版本，超出裁剪最旧快照），示例会话预置两版调研报告便于体验；远端版本 / 保存 / 回滚接口返回 401 时走鉴权提示（不标记离线降级、不回退本地版本），404 保持不存在错误，其它 4xx 按业务错误返回，仅网络错误或 5xx 才标记后端降级。
 - 流式写入时自动滚动；可从文件面板「在代码面板打开」、工具卡片「在代码面板查看 →」或点击步骤标题打开。
 - 支持「运行当前文件」，运行输出、命令与退出码摘要合并追加到终端页签。
 
@@ -88,12 +94,12 @@
   - `.md` → `wc -l '<path>' && head -n 20 '<path>'`
   - `.json` → `cat '<path>' | head -n 40`
   - 其他 → `ls -la && head -n 30 '<path>'`
-- 每次运行落库 `run_records`（命令、状态、输出、退出码、容器 id）。
+- 每次运行落库 `run_records`（命令、状态、输出、退出码、容器 id）。远端运行 / 终端流返回 401 / 429 / 503 属于业务拒绝（鉴权失败 / 限流 / 服务关闭或暂不可用）：提示原因后直接结束，不回退本地模拟；404 / 409 仍为业务错误（404 由本地演示继续，409 提示「会话正在运行」并结束）。远端流提前结束但未收到 `run_finished` / `terminal_done` 时，前端补发失败终态（保留已输出内容并附带「运行输出提前结束」/「终端输出提前结束」错误行，退出码 1），取消操作不补发终态。
 
 ### 终端
 
 - 交互：全屏显示 / 退出全屏（Esc 也可退出，顶部有「全屏模式 · 按 Esc 退出」提示）、清屏、执行命令（回车）。
-- 命令历史：↑ / ↓ 调出历史命令与草稿恢复；历史保存在 `localStorage`。
+- 命令历史：↑ / ↓ 调出历史命令与草稿恢复；历史保存在 `localStorage`；切换会话时清空未提交输入、历史游标与草稿，避免跨会话串扰。
 - 命令与文件补全：Tab 补全或点击下方建议命令条。
 - 终端 / 运行命令白名单按 shell 语义解析：
   - `;`、`&&`、`||`、`|`、后台 `&` 与换行作为命令分隔符；
@@ -110,7 +116,7 @@
 - **构建方式**：React 组件写入 `.preview/app`（缺失 `export default` 自动补齐、缺失 CSS 导入补空文件），在会话容器内执行 `npm install`（固定 `--prefer-offline --loglevel=error --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=2000 --fetch-timeout=20000`，`SANDBOX_NPM_IGNORE_SCRIPTS=true` 时追加 `--ignore-scripts`）与 `npm run build`；完整项目则复制全部会话文件到 `.preview/app` 并在项目根目录执行同样命令（若会话同时存在 `.tmp` 文件与 `.tmp/*` 子路径，写入前跳过冲突文件），若 `npm run build` 因类型检查失败但检测到 Vite 工程，自动回退 `./node_modules/.bin/vite build`（跳过类型检查并保留两次日志），输出目录支持 `dist` / `build` / `out`；预览场景启用容器网络（`SANDBOX_PREVIEW_NETWORK` 留空时为运行时默认网络 `atoms.network=default`，设置后使用指定 `--network` 值）且显式清空 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写）等 Podman / 系统注入代理，避免失效代理导致 `npm install` 反复 `ECONNREFUSED` 直到 240 秒超时，不受 `SANDBOX_NETWORK_ENABLED=false` 限制；后续普通运行 / 终端检测到网络标签不一致会自动重建回 `--network none`。
 - **会话级 npm 缓存**：宿主机 `SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）作为根目录，按会话创建子目录挂载到容器 `/npm-cache`，并通过容器环境变量 `NPM_CONFIG_CACHE=/npm-cache` 生效；配合 `--prefer-offline` 与保留的 `node_modules` 加速同会话重建，同时避免跨会话共享可写缓存被投毒（配置变化记入 `atoms.npm_cache` 标签并自动重建容器；留空可禁用缓存挂载）。
 - **静态托管**：`/api/sessions/{id}/preview/` 同源托管构建产物，支持 `no-store`、SPA 无扩展名路由回退入口 HTML、入口重定向、路径穿越拒绝与常见静态资源 MIME。
-- **状态与缓存**：`idle | building | ready | failed`；构建日志截断保留末尾 6000 字符，构建超时会保留已产生的部分输出一并写入错误便于排查；重新构建保留 `app/node_modules` 复用 npm 缓存（首次约 1~2 分钟，二次约十余秒）；最终状态落盘 `.preview/preview.json`，重启后仍可读取。
+- **状态与缓存**：`idle | building | ready | failed`；构建日志截断保留末尾 6000 字符，构建超时会保留已产生的部分输出一并写入错误便于排查；重新构建保留 `app/node_modules` 复用 npm 缓存（首次约 1~2 分钟，二次约十余秒）；最终状态落盘 `.preview/preview.json`，重启后仍可读取；预览构建计入沙箱后台任务上限（超限 429 且不残留 `building` 占位，服务退出期间 503）。
 - **回退与提示**：模拟沙箱运行时检测到 React 组件 / 前端项目时明确提示无法执行 `npm install / vite build`；静态 HTML 预览在模拟运行时可用；未配置后端时前端展示本地 mock 占位预览页。
 - **真实模型前端纠偏**：纯前端 / React 需求下，planner 自动纠正 coder 交付路径为 `src/App.tsx`，并约束模型输出自包含 React 组件（内联样式或 `<style>`、不引入第三方包与不存在的本地模块），使首轮产物即可直接预览。
 - **Node / 预览 e2e**：`tests/e2e/react-preview.spec.ts` 提供真实后端用例（`E2E_REAL_BACKEND=1` 开启）：固定 2048 产物验证 Node 镜像选择 + Vite 构建 + 方向键合并 / 分数 / 重新开始；真实模型用例按提示词「请使用 React 生成一个可直接运行的 2048 小游戏…」走 UI 生成（`AskUserQuestion` 卡片按需出现时自动点击「全部跳过」）并验证可交互预览。
@@ -124,6 +130,7 @@
 - **会话级 npm 缓存挂载**：`SANDBOX_NPM_CACHE_DIR`（默认 `data/npm-cache`）按会话创建 `<根目录>/<session_id>`，以 `-v <绝对路径>:/npm-cache --env NPM_CONFIG_CACHE=/npm-cache` 挂载到沙箱容器；留空则不挂载。预览容器通过 `atoms.proxy_cleared=1` 标签区分旧容器，配置不一致时自动重建；预览构建完成后立即销毁临时联网容器。
 - 容器以 `sleep infinity` 保活，默认 `--network none` 无网络并应用内存 / CPU / 进程限制（`SANDBOX_NETWORK_ENABLED=true` 时使用运行时默认网络，可发起出站请求；不发布入站端口）；容器内命令以非登录 shell（`sh -c`）执行，保留镜像 ENV 的 PATH（如 `/usr/local/cargo/bin`）。
 - `SANDBOX_ENABLED=false` 或启动时未检测到可用运行时（`SANDBOX_RUNTIME=none` 或 podman / docker 均不可用）时自动回退模拟运行 / 模拟终端，接口与事件行为一致；已启用真实运行时但容器准备 / 启动或执行失败时显式失败（`/run` 落库 `failed` 与非零退出码、`/terminal` 非零退出码、`run_command` 返回 `ok=false`），不会静默回退模拟成功。
+- 同会话的预览构建、运行、终端与工具 `run_command` 通过会话级异步互斥锁串行执行（全局锁表使用 `Weak` 引用，无持有者时自动回收条目）；运行 / 终端 / 预览构建与 Agent `run_command` 共享在途后台任务计数与 `MAX_CONCURRENT_SANDBOX_TASKS` 上限：达到上限返回 429 `too_many_requests`（`run_command` 返回 `ok=false`），服务正在退出时关闭闸门并优先返回 503 `unavailable`（`run_command` 返回 `ok=false`）；预览被拒绝时不残留 `building` 占位；优雅退出等待在途后台任务最多 10 秒，超时后回收残留 `running` 运行记录；删除会话 / 项目 / 预览清理在会话忙碌时返回 409。
 - 沙箱环境变量：`SANDBOX_ENABLED`（默认 `true`）、`SANDBOX_RUNTIME`（`auto` 优先 podman 回退 docker / `podman` / `docker` / `none`）、`SANDBOX_IMAGE`（默认镜像，默认 `rust:1-bookworm`）、`SANDBOX_IMAGE_NODE`（前端会话镜像，默认 `node:24-bookworm`）、`SANDBOX_NETWORK_ENABLED`（默认 `false` 即 `--network none`；`true` 使用运行时默认网络，切换后已有容器下次运行自动重建）、`SANDBOX_TIMEOUT_MS`（默认 20000，超时返回退出码 124）、`SANDBOX_MEMORY`（`512m`）、`SANDBOX_CPUS`（`1`）、`SANDBOX_WORKDIR`（默认 `data/sandboxes`）、`SANDBOX_NPM_CACHE_DIR`（npm 缓存根目录，默认 `data/npm-cache`，按会话子目录挂载到容器 `/npm-cache` 并设置 `NPM_CONFIG_CACHE`，留空禁用）、`SANDBOX_READ_ONLY_ROOT`（默认 `true`，只读根文件系统 + `tmpfs /tmp` + `HOME=/tmp` + `CARGO_HOME=/tmp/cargo`）、`SANDBOX_TMPFS_SIZE`（默认 `64m`）、`SANDBOX_DISK_LIMIT_MB`（默认 `512`，真实运行时命令执行前工作区体积上限，`0` 关闭；预览构建路径暂未纳入）、`SANDBOX_PREVIEW_NETWORK`（预览/联网容器 `--network` 值，默认空=运行时默认网络，可设 `none` 或专用网络名）、`SANDBOX_NPM_IGNORE_SCRIPTS`（默认 `false`，为预览 `npm install` 追加 `--ignore-scripts`）。只读根与专用网络需在真实 podman/docker 环境验证。
 
 ### 后端直接托管前端（单服务）
@@ -132,7 +139,8 @@
   - `GET /` 与静态资源由 `tower-http` 的 `ServeDir` 提供；
   - 前端 SPA 路由（如 `/sessions/xxx`）未命中文件时回退 `index.html`；
   - `/api/*` 路由保持 REST / SSE，未知 `/api/*` 仍返回统一 JSON 404，不会回退到页面；
-  - 找不到 `index.html` 时 `GET /` 退回服务信息 JSON，未知路径返回 JSON 404。
+  - 找不到 `index.html` 时 `GET /` 退回服务信息 JSON，未知路径返回 JSON 404；
+  - 所有响应附加 `X-Content-Type-Options: nosniff` 与 `Referrer-Policy: strict-origin-when-cross-origin`；非 `/api` 响应在尚未设置 CSP 时附加前端 CSP（`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self' http: https:; frame-src 'self' http: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'`，其中 `img-src` 允许 Markdown 外链图片、`connect-src` 允许连接任意用户配置的后端地址、`frame-src` 允许跨源预览 iframe，不放行 `ws` / `wss`）；`/api` 响应附加 `Cache-Control: no-store` 且不附加静态 CSP；`/api` 下由框架 / 提取器产生且非 JSON 的 400 / 404 / 405 / 413 / 415 / 422 响应统一改写为 `{"error":{"code","message"}}`（保留状态码与 `Allow` / CORS 等响应头，错误体读取上限 64 KiB）；401 / 429 / 503 等由错误层直接返回同一 JSON 信封。
 - 托管前端且 `AGUI_ENDPOINT` 留空时，`GET /api/config` 按请求头自动推导同源 AG-UI 端点 `<origin>/api/ag-ui`：
   - 主机取 `X-Forwarded-Host` 优先，其次 `Host`；
   - 协议取 `X-Forwarded-Proto`（多值取第一个，仅接受 `http` / `https`，缺省 `http`）；
@@ -148,7 +156,7 @@
 | `LLM_ENABLED=true` | 启用真实模型（adk-rust `OpenAICompatible` 客户端） |
 | `LLM_API_KEY` | 服务 API Key（启用时必填；`rust-backend/.env` 已被 git 忽略，不要提交密钥） |
 | `LLM_BASE_URL` | 接口 Base URL，**不带** `/chat/completions` 后缀（如 `https://api.openai.com/v1`；各供应商兼容路径以实际为准） |
-| `LLM_MODEL` | 模型名（如 `gpt-4o-mini`、`deepseek-chat`）；会话首条消息 > 10 个词时也用它总结标题 |
+| `LLM_MODEL` | 模型名（如 `gpt-4o-mini`、`deepseek-chat`）；会话首条消息 > 10 个词时也用它总结标题（20 秒超时、单次尝试，失败回退本地规则） |
 | `LLM_PROVIDER_NAME` | 可选，日志与错误信息中的供应商标识 |
 
 ### 任务计划与产物
@@ -166,7 +174,7 @@
 ### Tools 工具调用
 
 - 真实模型通过 OpenAI 兼容 function calling 提供工具，声明见 `rust-backend/src/agent_tools.rs`（多问题卡片校验与格式化见 `src/ask_user.rs`，角色历史见 `src/agent_history.rs`）：
-  - 会话工具（首轮各角色、修复复检轮、复检、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`edit_file`（对已有文件按 `old_string` / `new_string` 精确替换，默认要求唯一匹配否则报错并提示补充上下文或 `replace_all=true`，版本化落库并推送 `file_update` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；仅模拟运行时走模拟执行，真实运行时容器准备或执行失败返回 `ok=false` 与错误说明）；
+  - 会话工具（首轮各角色、修复复检轮、复检、追问主控、追问分派子 Agent 可用）：`list_files`（列出工作区文件：路径、语言、大小、摘要）、`read_file`（读取文件内容，截断上限 8000 字符）、`write_file`（创建或覆盖文件，单文件最多 500000 字符，路径清洗，落库并推送 `file_created` / `file_update` / `editor_open` 事件）、`edit_file`（对已有文件按 `old_string` / `new_string` 精确替换，默认要求唯一匹配否则报错并提示补充上下文或 `replace_all=true`，版本化落库并推送 `file_update` 事件）、`run_command`（在会话沙箱容器 `/workspace` 执行命令，受终端白名单限制，输出与退出码回传模型；与运行 / 终端 / 预览共享后台任务闸门与 `MAX_CONCURRENT_SANDBOX_TASKS` 上限，超限或服务关闭返回 `ok=false` 与原因；仅模拟运行时走模拟执行，真实运行时容器准备或执行失败返回 `ok=false` 与错误说明）；
   - `dispatch_agent`（仅主控追问声明）：参数 `agent`（research / writer / coder / reviewer）+ `title` + `description`，建任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅用 5 个会话工具并注入自身历史，结果回填主控；每次追问最多 3 次，非法角色 / 参数 / 超限返回错误结果；
   - `AskUserQuestion`（仅主控声明，规划前澄清 / 评审后决策 / 追问可用）：1–4 题、每题 2–4 个非空选项，支持 `multiSelect` 与自定义输入；发布多问题提问卡片并回填逐题答案，不渲染工具卡片；每次工具循环最多 2 次（评审后决策循环最多 1 次）。
 - 工具集按阶段与角色收敛：子 Agent 仅 5 个会话工具，主控追问为 7 个工具（5 会话 + `dispatch_agent` + `AskUserQuestion`），规划前澄清与评审后决策仅 `AskUserQuestion`；未声明的工具调用只返回错误 `FunctionResponse`，不执行也不生成工具卡片。
@@ -182,19 +190,22 @@
 - **端点配置**：
   - `POST {endpoint}/sessions/{id}/stream`，请求体为 `RunAgentInput`，响应 `text/event-stream`（`data: <单行 JSON>`）；`endpoint` 不含 `/sessions/{id}/stream` 后缀。
   - 优先级：本地「连接设置」覆盖（`localStorage` 键 `atoms.connection.v1`）> `/api/config` 下发的 `AGUI_ENDPOINT`（后端托管前端且未显式配置时自动推导同源 `<origin>/api/ag-ui`；`/api/config` 不可用时回退构建期 `VITE_AGUI_ENDPOINT`）> 本地 mock。
-- **连接设置页**：侧栏齿轮进入 `/settings`（「连接设置」），查看当前数据模式 / AG-UI 端点 / 远端同步状态；填写后端地址（如 `http://127.0.0.1:8080`，无需 `/api` 或 `/ag-ui` 后缀）→「测试连接」调用 `GET {base}/api/health` 展示 `llm_mode` / `sandbox_runtime` →「保存并应用」立即按新地址重新拉取项目与会话；「恢复默认」清除覆盖回到本地演示。页面另提供掩码 `API Token` 输入（`localStorage` 键 `atoms.authToken.v1`），保存 / 清除后自动注入 `Authorization: Bearer <token>` 并刷新工作区（用于启用后端 `API_TOKEN` 的场景）。
-- **平台系统配置：Agent 系统提示词**：连接设置页底部提供「Agent 系统提示词」区块，列出主控调度 / 调研 / 写作 / 编码 / 评审 5 个角色的内置默认值、当前生效值、角色说明与「默认 / 已自定义」状态；支持逐角色编辑保存与恢复默认（`GET /api/settings/agent-prompts`、`PUT /api/settings/agent-prompts/{id}`、`DELETE /api/settings/agent-prompts/{id}`），保存后后续模型调用（含首轮工具调用、任务规划、修复复检与追问）立即使用新提示词。自定义值持久化在 SQLite `agent_prompts` 表（迁移 `0011`），未配置或读取失败时回退内置默认提示词；本地演示模式显示需先连接后端的提示。
+- **连接设置页**：侧栏齿轮进入 `/settings`（「连接设置」），查看当前数据模式 / AG-UI 端点 / 远端同步状态；填写后端地址（如 `http://127.0.0.1:8080`，无需 `/api` 或 `/ag-ui` 后缀）→「测试连接」调用 `GET {base}/api/health` 展示 `llm_mode` / `sandbox_runtime`，并继续携带鉴权头调用受保护的 `GET {base}/api/projects` 验证访问令牌（401 提示「后端已启用访问控制：访问令牌缺失或无效」，其它非 200 提示 `鉴权检查失败（HTTP N）`）→「保存并应用」立即按新地址重新拉取项目与会话；「恢复默认」清除覆盖回到本地演示。地址 / 令牌变化或保存 / 重置后会丢弃过期的测试响应。页面另提供掩码 `API Token` 输入（`localStorage` 键 `atoms.authToken.v1`），保存 / 清除后自动注入 `Authorization: Bearer <token>` 并刷新工作区（用于启用后端 `API_TOKEN` 的场景）。
+- **平台系统配置：Agent 系统提示词**：连接设置页底部提供「Agent 系统提示词」区块，列出主控调度 / 调研 / 写作 / 编码 / 评审 5 个角色的内置默认值、当前生效值、角色说明与「默认 / 已自定义」状态；支持逐角色编辑保存与恢复默认（`GET /api/settings/agent-prompts`、`PUT /api/settings/agent-prompts/{id}`、`DELETE /api/settings/agent-prompts/{id}`）；存在未保存草稿时恢复默认会先确认，保存后后续模型调用（含首轮工具调用、任务规划、修复复检与追问）立即使用新提示词。自定义值持久化在 SQLite `agent_prompts` 表（迁移 `0011`），未配置或读取失败时回退内置默认提示词；本地演示模式显示需先连接后端的提示。
 - **远端数据层（REST）**：`src/lib/remoteData.ts` 封装健康探测（按 base + 30 秒 TTL 缓存）与项目 / 会话 / 消息 / 任务 / 文件 / 步骤 / 运行记录的读写；字段 snake_case 直传（仅 `AgentRole.personName` 为 camelCase）。
   - 远端模式由 `AGUI_ENDPOINT` 自动开启；`VITE_REMOTE_DATA=1` 显式开启，`VITE_REMOTE_DATA=0` 强制关闭。
-  - 启动时拉取 `GET /api/projects` 与 `GET /api/sessions` 写入本地状态，进入会话（或刷新）时并行拉取会话的 `messages` / `tasks` / `files` / `steps` / `runs` 恢复历史。
+  - 启动时拉取 `GET /api/projects` 与 `GET /api/sessions` 写入本地状态，进入会话（或刷新）时并行拉取会话的 `messages` / `tasks` / `steps` / `runs` 与文件元数据（`GET /api/sessions/{id}/files?meta=1`）恢复历史；打开文件时再按需调用 `GET /api/files/{id}` 加载正文（同一文件并发去重，`hydrate_file_content` 不覆盖流式或已有正文的本地文件），导出前加载当前会话待加载文件正文。
   - 新建 / 更新 / 删除项目与会话先乐观更新本地再调用对应 REST 接口（创建时提交本地生成的 `id`，后端沿用该 id）。
   - `user` 消息与 `running` 状态由 AG-UI 流式端点统一落库，前端不重复写入。
-- **远端不可用回退**：探测失败、超时或非 2xx 时标记降级（TTL 内不再重复请求），操作回退本地 mock / `localStorage`，页面顶部显示「后端不可用，已回退本地演示」提示条（附失败原因与关闭按钮）及 toast；流式 / 运行 / 终端请求失败同样回退本地 mock（若远端已输出部分事件后才中断，则以 `error` 收尾，不重复播放演示）。
+- **写入队列分类与手动恢复**：远端写操作失败时，网络错误 / 5xx / 408 / 429 入队并标记后端降级、按 1s→30s 退避自动探测恢复补发；409 冲突与 404 以远端为准对账（冲突提示 / 删除 404 幂等）；401 鉴权失败不标记降级、不自动重试，页面与 toast 标题提示「需要访问令牌」且不回退本地（手动保存地址 / 令牌或刷新工作区后解除阻塞并重新探测）；其它永久 4xx 提示「远端写入失败」并核对远端状态，不阻塞后续队列。恢复补发中如遇冲突 / 永久 4xx 会继续后续项并在结束后以远端列表重新对账；后续新写操作在补发期间继续排队。
+- **Workspace context 拆分**：`WorkspaceProvider` 拆为 state / actions / remoteStatus 三个 context（`useWorkspaceState` / `useWorkspaceActions` / `useWorkspaceRemoteStatus`，保留聚合 `useWorkspace` 兼容旧调用）；actions 集合稳定不随流式 delta 重建，流式消息 / 文件增量只重渲染 state 消费者，远端回退状态变化只影响 remoteStatus 消费者；`SessionPage` 的派生数据使用 `useMemo` 稳定引用。
+- **重连与收尾语义**：AG-UI 重连带 `after` 游标续传；无游标从头重放时解码器跳过 `CUSTOM` 快照已包含的正文重复前缀，游标所属 run 与当前活动运行不一致时忽略游标从头重放；标准 `RUN_FINISHED` 或流结束会结算未完成流式消息，`CUSTOM session_done` / `error` 会按会话收尾流式消息、工具、运行记录与未关闭终端行；重连遇 401 / 429 / 503 终止重试并提示（401 触发鉴权提示）。
+- **远端不可用与业务拒绝**：探测失败、超时或 5xx 等不可用错误标记降级（TTL 内不再重复请求），操作回退本地 mock / `localStorage`，页面顶部显示「后端不可用，已回退本地演示」提示条（支持自定义标题如「需要访问令牌」，附失败原因与关闭按钮）及 toast；流式 / 运行 / 终端请求返回 401 / 429 / 503 属于业务拒绝（鉴权失败 / 限流 / 服务关闭或暂不可用）：提示原因并以 `error` 收尾，不回退本地 mock；若远端已输出部分事件后才中断，同样只收尾不重复播放演示。文件版本 / 保存 / 回滚与加载正文接口的 401 走鉴权提示且不标记离线降级，其它 4xx 按业务错误返回。
 - 完整接口清单、curl 示例与 AG-UI 映射表见 `rust-backend/docs/API.md`。
 
 ## 10. 会话导出
 
-- 页头「导出会话」支持导出为 **Markdown** 或 **JSON**，包含消息、任务、产出文件、过程步骤与运行记录。
+- 页头「导出会话」支持导出为 **Markdown** 或 **JSON**，包含消息、任务、产出文件、过程步骤与运行记录；远端模式下导出前会先加载当前会话待加载的文件正文，部分加载失败时提示「部分文件正文加载失败」并继续导出。
 
 ## 11. 目录结构详解
 
@@ -202,16 +213,16 @@
 atoms-demo/
 ├── app/frontend/              # 前端（React 19 + Vite 7 + TypeScript + Tailwind 4 + React Router 7 + shadcn/ui）
 │   ├── src/
-│   │   ├── pages/             # HomePage / SessionPage / ProjectsPage / SettingsPage / ComingSoonPage
+│   │   ├── pages/             # HomePage / SessionPage / ProjectsPage / SettingsPage / ComingSoonPage / NotFoundPage
 │   │   ├── components/        # chat（时间线、消息气泡、卡片、输入栏）、panel（信息面板、代码面板、终端（含运行输出）/ 预览停靠区）、layout、common、ui
-│   │   └── lib/               # types、store、workspace、remoteData、connection、demoEngine、agui、aguiClient、sandboxClient、config、highlight、fileTree、formatter、sessionTitle、sessionExport、sessionSteps、terminalHistory、seed
+│   │   └── lib/               # types、store、workspace（拆分 state/actions/remoteStatus）、remoteData、connection、demoEngine、agui、aguiClient、sandboxClient、config、editorLeaveGuard、markdown、highlight、fileTree、formatter、sessionTitle、sessionExport、sessionSteps、terminalHistory、seed
 │   ├── tests/                 # unit（纯函数 / 数据层）、integration（组件与页面）、e2e（Playwright）
 │   ├── DESIGN.md              # 视觉与交互设计规范
 │   └── README.md              # 前端目录与命令说明
 ├── rust-backend/              # 后端（Rust edition 2024，adk-rust + axum + sqlx/SQLite）
-│   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、agent_history、ask_user、questions、agui、title、sandbox、preview、agents、routes、error
+│   ├── src/                   # main、lib、config、state、db、models、repo、mock、orchestrator、planner、agent_tools、agent_history、ask_user、questions、agui、title、sandbox（含 workspace 后台任务闸门）、preview、agents、auth、http_guard、routes（含 metrics）、error
 │   ├── migrations/            # 0001–0011 SQL 迁移
-│   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 角色历史 / 追问分派 / 多问题卡片 / 静态托管集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
+│   ├── tests/                 # REST / AG-UI / 沙箱 / LLM 产物 / 交互 / 工具调用 / 角色历史 / 追问分派 / 多问题卡片 / 静态托管 / HTTP 加固 / 懒加载文件 / 运维指标与并发上限 / 启动退出回收集成测试（内存 SQLite、FakeLlm；真实容器分支按需启用）
 │   ├── docs/API.md            # 接口文档（REST、SSE、AG-UI 映射表、前端对接说明）
 │   ├── .env.example           # 环境变量示例
 │   └── README.md              # 后端部署与配置说明
@@ -234,24 +245,28 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
   pnpm exec playwright test tests/e2e/react-preview.spec.ts
 ```
 
-- **单元测试（`tests/unit`）**：格式化、高亮、文件树、标题规则、导出、终端历史 / 补全、步骤中断判定（`sessionSteps`）、AG-UI 编解码与客户端（含远端不可用回退、缺失终止事件补发 `error`、404/409 业务错误）、沙箱客户端（默认命令、`composeRunCommand` 与预览客户端 mock / 远端 / 错误与 204 处理）、演示引擎、工作区归约、远端数据层（`remoteData`：开关 / 基址 / 探测缓存 / 字段映射 / 错误判定 / 提问回答与中断 / Agent 提示词接口映射）、连接设置（地址规范化 / 健康检查解析）、访问令牌存储与请求头注入（`authToken`）、Markdown 安全渲染（raw HTML 禁用 / 危险协议链接拦截）。
-- **集成测试（`tests/integration`）**：代码面板、终端面板（含合并的运行输出、状态 / 重跑与参数 / 完整命令控件）、应用预览面板（mock 自动加载、构建失败日志与重试、就绪与停止、iframe 地址）、聊天卡片、会话页（导出、窄视口、回退提示、运行参数全流程）、远端工作区（启动水合 / 写同步 / 刷新恢复 / 回退）、项目页会话管理（搜索 / 行内重命名 / 删除确认）、连接设置页（状态展示 / 地址校验 / 测试连接 / 保存与恢复默认 / API Token 保存清除与测试连接携带令牌 / Agent 系统提示词加载、保存、恢复默认、本地提示、连接与令牌切换重载及失败重试）。
+- **单元测试（`tests/unit`）**：格式化、高亮、文件树、标题规则、导出、终端历史 / 补全、步骤中断判定（`sessionSteps`）、AG-UI 编解码与客户端（含重放重复前缀去重、RUN_FINISHED 结算、远端不可用回退、缺失终止事件补发 `error`、401 / 429 / 503 业务拒绝、404/409 业务错误）、沙箱客户端（默认命令、`composeRunCommand`、流提前结束补发失败终态、401/429/503 拒绝与预览客户端 mock / 远端 / 错误与 204 处理）、演示引擎、工作区归约（含 `hydrate_file_content` 与本地版本裁剪）、Workspace context 拆分（state / actions / remoteStatus 隔离与引用稳定）、远端数据层（`remoteData`：开关 / 基址 / 探测缓存 / 字段映射 / 401 / 可重试与永久 4xx 判定 / 文件元数据与 `isFileContentPending` / 提问回答与中断 / Agent 提示词接口映射）、远端写队列（401 不自动重试与手动恢复、永久 4xx 不阻塞队列、降级补发与对账）、连接设置（地址规范化 / 健康检查解析 / 受保护接口令牌校验）、访问令牌存储与请求头注入（`authToken`）、编辑器离开守卫（`editorLeaveGuard`）、Markdown 安全渲染（raw HTML 禁用 / 危险协议链接拦截）。
+- **集成测试（`tests/integration`）**：代码面板（草稿保护 / 冲突横幅 / 站内导航与 beforeunload 确认 / 按需加载占位、失败重试与禁用操作）、终端面板（含合并的运行输出、状态 / 重跑与参数 / 完整命令控件、会话切换输入重置）、应用预览面板（mock 自动加载、构建失败日志与重试、就绪与停止、iframe 地址）、聊天卡片、会话页（导出前懒加载正文、窄视口、回退提示、运行参数全流程）、远端工作区（元数据水合 / 按需加载 / 降级与 401 处理 / 写同步 / 刷新恢复 / 回退）、文件版本（账号鉴权 401 提示与回滚）、404 路由、项目页会话管理（搜索 / 行内重命名 / IME 与删除确认）、连接设置页（状态展示 / 地址校验 / 测试连接 / 保存与恢复默认 / API Token 保存清除与测试连接携带令牌 / 测试请求代次防竞态 / Agent 系统提示词加载、保存、恢复默认确认、本地提示、连接与令牌切换重载及失败重试）。
 - **端到端测试（`tests/e2e`）**：样例会话全流程、首页发送需求全流程、会话标题、会话导出、窄视口布局、连接设置页（基于本地 mock 演示引擎）；`react-preview.spec.ts` 在 `E2E_REAL_BACKEND=1` 时针对真实后端验证 Node 沙箱镜像选择、Vite 构建与可交互预览（固定 2048 单组件 / 多文件 Vite 项目 / 真实模型按指定提示词生成 2048 / 静态预览隔离四个用例）。
 
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.95.0 / 1.100.1） | 通过 |
-| 后端 `cargo test` | **290 项全部通过**：172 单元 + 集成 118 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 6 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 9 + `file_versions` 5 + `follow_up_dispatch` 6 + `interaction` 7 + `llm_artifacts` 20 + `preview_api` 8 + `rest_api` 18 + `sandbox_api` 9 + `static_frontend` 4 = 118 项） |
+| 后端 `cargo test` | **370 项全部通过**：220 单元 + 集成 150 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 13 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 = 150 项） |
+| HTTP 加固与统一错误信封 | 集成测试通过：静态页面 / 资源 / SPA 回退带安全头与前端 CSP（`img-src` / `connect-src` / `frame-src` 放开 http(s)，不放行 ws/wss）；`/api` 带 `Cache-Control: no-store` 且无静态 CSP；未知 API 404、405（保留 `Allow`）、畸形 JSON 400、缺少字段 422、415、413 与已有 JSON 错误均保持统一 `{"error":{"code","message"}}` 信封；与 CORS 响应头共存 |
+| 文件列表元数据模式 | 集成测试通过：`?meta=1` / `?meta=true`（大小写不敏感）返回空 `content` 并保留元数据；未知 / 缺失 `meta` 回退完整模式；缺失会话 404；`GET /api/files/{id}` 仍返回完整正文 |
+| 并发上限与运行指标 | 集成测试通过：`GET /api/metrics` 字段与活跃计数、受 `API_TOKEN` 保护；`MAX_ACTIVE_RUNS=1` 时第二个会话 429 `too_many_requests`（AG-UI 与旧版 SSE 均映射），同会话 409 优先；`MAX_CONCURRENT_SANDBOX_TASKS=1` 时终端 / 运行 / 预览均 429 且预览不残留 `building` 占位；`run_command` 共享上限；后台任务闸门关闭 / 等待 / 计数与释放测试通过 |
+| 启动 / 退出回收 | 集成 + 单元测试通过：启动时回收残留 `running` 运行记录为 `failed` 并保留已有退出码 / 结束时间；退出等待覆盖在途后台任务；沙箱后台任务闸门拒绝关闭后的新任务并唤醒等待方 |
 | 沙箱网络开关 | 单元 / 集成测试通过：默认 `none`，`SANDBOX_NETWORK_ENABLED=true` 为 `default`；`/api/health` 返回 `sandbox_network_enabled` |
 | 沙箱镜像选择 | 单元 + 集成测试通过：前端首条用户消息（React / Node / HTML 等）选择 `node:24-bookworm`，其余需求与无消息会话使用默认 `rust:1-bookworm`，后续追问不改变会话镜像 |
-| 应用预览（路线 A） | 单元 + 集成 + 实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；真实 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`，本地修复代理注入后实测单组件会话首次 86 秒、二次 13 秒就绪，含 `.tmp` 文件/目录冲突的项目会话首次 96 秒就绪；会话级 npm 缓存 + 保留 `node_modules` 复用缓存；预览构建结束后自动销毁临时联网容器 |
-| 后端直接托管前端 | 实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
-| 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman 6.2.0 + `rust:1-bookworm`） | 通过：集成分支复跑 `.py` 在只读根文件系统沙箱内运行成功；历史验证覆盖 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器 |
-| 前端 `lint` / `typecheck` / `build` | 通过 |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **34 个文件 400 项全部通过**（含 Markdown 安全、访问令牌设置与注入、代码面板编辑保存与手动版本、Agent 系统提示词配置测试） |
-| 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
-| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 集成分支以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman 6.2.0 + `node:24-slim` 复跑为 **3 passed + 1 skipped**：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（新只读根文件系统/`tmpfs` 下 Vite 构建正常；Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过（本地 VM 代理导致默认 `node:24-bookworm` 未拉取，使用已有 `node:24-slim`） |
-| 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。本轮真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
+| 应用预览（路线 A） | 单元 + 集成 + 历史实机通过：静态 HTML 预览托管 / 入口重定向 / SPA 回退 / MIME / 路径穿越防护 / 重建与清理；模拟运行时 React 明确失败提示；历史真机 Podman + `node:24-slim` 在启用默认网络容器内完成 `npm install && vite build`，单组件会话首次 86 秒、二次 13 秒就绪，含 `.tmp` 文件/目录冲突的项目会话首次 96 秒就绪；会话级 npm 缓存 + 保留 `node_modules` 复用缓存；预览构建结束后自动销毁临时联网容器 |
+| 后端直接托管前端 | 历史实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
+| 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`） | 本轮本地环境无可用 podman / docker（且未设置启用环境变量），`sandbox_api` 的 `run_python_artifact_in_real_container_when_enabled` 按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 6.2.0 + `rust:1-bookworm` 复跑通过：`.py` 在只读根文件系统沙箱内运行成功，历史验证覆盖 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器 |
+| 前端 `lint` / `typecheck` / `build` | 历史验证通过（本轮本机无 node / pnpm 未复跑） |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **44 个文件 620 项全部通过**（含草稿保护 / 冲突 / 离开确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与恢复、404 路由、编辑器离开守卫、Markdown 安全、访问令牌设置与注入、Agent 系统提示词配置测试） |
+| 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过；本轮本机未复跑） |
+| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 历史复跑为 **3 passed + 1 skipped**（mock LLM + Podman 6.2.0 + `node:24-slim`）：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过。本轮本机无 Podman/Docker 与 Node 环境未复跑 |
+| 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
 
 ### 后端测试命令
 
@@ -264,8 +279,8 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
   run_python_artifact_in_real_container_when_enabled -- --nocapture
 ```
 
-- 单元测试内嵌于 `src/*.rs` 的 `#[cfg(test)]` 模块（配置、沙箱命令校验、标题规则、mock 文案、planner 解析 / 清洗、AG-UI 映射等）。
-- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/agent_history.rs`、`tests/ask_user.rs`、`tests/follow_up_dispatch.rs`、`tests/static_frontend.rs`、`tests/preview_api.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`agent_history` 验证按角色重建历史；`ask_user` 验证多问题卡片应答接口校验与兼容；`follow_up_dispatch` 验证追问 `dispatch_agent` 分派、消息顺序与取消回收；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导；`preview_api` 使用临时沙箱工作目录验证静态预览托管、路径穿越、重建清理与 React 模拟运行时提示）。
+- 单元测试内嵌于 `src/*.rs` 的 `#[cfg(test)]` 模块（配置、沙箱命令校验、标题规则与 20 秒单次超时回退、mock 文案、planner 解析 / 清洗、AG-UI 映射、EventHub 字节预算、后台任务闸门与会话锁、HTTP 错误改写、auth 限流等）。
+- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/agent_history.rs`、`tests/ask_user.rs`、`tests/follow_up_dispatch.rs`、`tests/agent_prompts_api.rs`、`tests/auth_api.rs`、`tests/file_versions.rs`、`tests/http_hardening.rs`、`tests/lazy_files.rs`、`tests/ops_platform.rs`、`tests/preview_api.rs`、`tests/runtime_recovery.rs`、`tests/static_frontend.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`agent_history` 验证按角色重建历史；`ask_user` 验证多问题卡片应答接口校验与兼容；`follow_up_dispatch` 验证追问 `dispatch_agent` 分派、消息顺序与取消回收；`agent_prompts_api` / `auth_api` / `file_versions` 覆盖平台配置、鉴权限流与版本；`http_hardening` 验证安全头 / CSP / `no-store` / 统一错误信封；`lazy_files` 验证元数据模式与单文件完整正文；`ops_platform` 验证指标与并发上限 429/409；`runtime_recovery` 验证残留运行记录回收；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导；`preview_api` 使用临时沙箱工作目录验证静态预览托管、路径穿越、重建清理与 React 模拟运行时提示）。
 
 ## 13. 已知限制
 
@@ -273,10 +288,13 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - **真实 LLM 依赖外部服务**：需自备 OpenAI 兼容服务的 Key 与可达的 Base URL；模型输出长度与质量受模型与提示词约束，失败时按级别回退演示计划 / 占位内容 / 演示文案并发送 `warning`。
 - **自动化前端 e2e 覆盖范围**：默认套件（6 条）仍走本地 mock；真实后端 Node / React 预览链路已有 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`，含真实模型 2048 提示词用例），其余真实模型链路（如 Python / Rust 产物运行）仍通过后端集成测试与接口级实测验证。
 - **工具调用范围与限制**：会话工具在修复复检轮与多轮追问（含追问分派子 Agent）启用；规划前澄清与评审后决策仅声明 `AskUserQuestion`；`dispatch_agent` 每次追问最多 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；`run_command` 受终端白名单限制（不含 `sh` / `bash`、`cd` 等），模型可能需要自行调整命令；仅模拟运行时下自动回退模拟执行，真实运行时容器准备 / 启动或执行失败返回 `ok=false` 与失败原因。
-- **前端本地缓存与远端数据并存**：远端模式下项目 / 会话列表、会话历史在启动与进入会话时从后端恢复，同时仍写入 `localStorage` 作为离线缓存；`user` 消息与运行态由 AG-UI 流式端点统一落库；后端不可用时整条链路回退本地 mock / `localStorage`。
+- **前端本地缓存与远端数据并存**：远端模式下项目 / 会话列表、会话历史在启动与进入会话时从后端恢复，同时仍写入本地持久化（IndexedDB，不可用时回退 `localStorage`）作为离线缓存；`user` 消息与运行态由 AG-UI 流式端点统一落库；后端不可用（网络错误 / 5xx 等）时整条链路回退本地 mock / 本地持久化，401 / 429 / 503 与永久 4xx 属于业务拒绝，不回退本地 mock。
 - **沙箱为演示级隔离**：单会话单容器、无交互式 PTY、命令级白名单，生产使用前需按需加固。
+- **旧浏览器的浏览器前进 / 后退 history 保护**：代码面板未保存草稿已覆盖关闭 / 切标签 / 外部更新 / 站内链接与命令式导航（侧栏、返回首页）及 `beforeunload` 确认，并在支持 Navigation API 的浏览器中拦截前进 / 后退（`navigate` 事件，取消后地址栏与草稿不变）；不支持 Navigation API 的旧浏览器仍无法在 `popstate` 阶段阻止离开，需要强保护时请先保存或取消编辑。
+- **本地持久化与存储配额**：工作区数据默认使用 IndexedDB（`atoms-workspace` / `snapshots`），IndexedDB 不可用或非配额写入失败时回退 `localStorage`（`atoms.multiagent.v1`），IndexedDB 保存成功后清理旧 `localStorage` 快照；连接覆盖、访问令牌、终端历史仍保存在 `localStorage`（`atoms.connection.v1`、`atoms.authToken.v1` 等）。配额不足时按现有降级策略裁剪文件版本 / 终端行 / 运行记录并告警；长列表 / 大文件已窗口化渲染，但超大文件正文仍受单文件 50 万字符与浏览器存储配额约束。
+- **真实容器与真实 LLM 依赖外部环境**：真实容器集成测试需要本机 podman / docker 与镜像（未设置 `ATOMS_REAL_CONTAINER_TESTS=1`、运行时不可用或镜像缺失时按预期跳过）；真实模型与真实后端 Node / 预览 e2e 需要外部 OpenAI 兼容服务或容器运行时，当前本地环境缺失时相关分支跳过 / 回退，不代表功能在无外部环境时可端到端工作。
 - **预览仅覆盖路线 A（静态构建产物）**：React 场景由内置 Vite 模板打包后静态托管，不支持 Vite dev server / HMR / SSR、常驻 Node 服务与入站端口发布（这些属于路线 B）；React 产物需具备 `.tsx` / `.jsx` 组件或含 React 标记的 `.js` / `.ts`，静态站点需含 `.html`；首次 `npm install` 需要容器可访问 npm registry（预览容器自动启用默认网络），包版本固定为模板内的 React 18 + Vite 5，不读取会话自带的 `package.json`；预览响应带 CSP `sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'`（并追加 `CORS_ORIGIN` 中显式配置的前端来源），iframe 不再授予 `allow-same-origin`；模型生成的页面运行在 opaque origin 下，无法读取主应用存储 / 调用同源 API，localStorage 由注入脚本在内存中模拟（刷新后不保留）。仍建议仅在可信环境运行模型生成代码。
-- **访问控制为可选的单令牌模式**：设置 `API_TOKEN` 后所有 `/api/*` 需携带 `Authorization: Bearer <token>`（`GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检与预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...` 除外），未设置时默认无鉴权；`RATE_LIMIT_PER_MINUTE` 提供内存级按 IP 限流（默认关闭，多实例不共享）。无多用户体系与项目级权限；预览静态资源按高熵会话 id 作为能力凭证公开读取（旧版本地缓存中 8 位随机 id 的会话或调用方自定义的短 id 熵较低，建议通过反代保护预览或重新创建会话；静态站点构建会复制会话文件，对内容保密有要求时请用反代保护或关闭预览）。
+- **访问控制为可选的单令牌模式**：设置 `API_TOKEN` 后所有 `/api/*` 需携带 `Authorization: Bearer <token>`（`GET /api/health`、`GET /api/health/live`、`GET /api/config`、`OPTIONS` 预检与预览 iframe 只读静态资源 `GET /api/sessions/{id}/preview/...` 除外；`GET /api/metrics` 受令牌保护），未设置时默认无鉴权；`RATE_LIMIT_PER_MINUTE` 提供内存级按 IP 限流（默认关闭，多实例不共享），`MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 提供进程内并发上限（默认 0 不限，多实例不共享；超限 429，退出期间 503）。无多用户体系与项目级权限；预览静态资源按高熵会话 id 作为能力凭证公开读取（旧版本地缓存中 8 位随机 id 的会话或调用方自定义的短 id 熵较低，建议通过反代保护预览或重新创建会话；静态站点构建会复制会话文件，对内容保密有要求时请用反代保护或关闭预览）。
 - **演示阶段不做兼容性**：`edition = "2024"`、依赖均为最新稳定版，不承诺旧版本工具链兼容。
 
 ## 14. 后续可扩展方向

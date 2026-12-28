@@ -3,6 +3,14 @@
 基础地址：`http://127.0.0.1:8080`，全部业务接口位于 `/api` 前缀下。
 前端执行 `pnpm run build` 后，后端会直接托管 `FRONTEND_DIST`（默认 `../app/frontend/dist`）下的页面与静态资源：`GET /` 返回 `index.html`，非 `/api` 的前端 SPA 路由未命中文件时回退 `index.html`，`/api/*` 仍为 REST / SSE 接口；找不到 `index.html` 时 `GET /` 返回服务信息 JSON。
 请求与响应均为 `application/json; charset=utf-8`；时间字段为 RFC 3339 字符串（UTC）。
+
+**响应安全头与统一错误信封**：
+
+- 所有响应附带 `X-Content-Type-Options: nosniff` 与 `Referrer-Policy: strict-origin-when-cross-origin`。
+- `/api` 响应附带 `Cache-Control: no-store`，不附加静态 CSP；非 `/api` 响应（托管前端页面 / 静态资源 / 未托管时的根 JSON）在尚未设置 CSP 时附加：
+  `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self' http: https:; frame-src 'self' http: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'`（`img-src` 允许 Markdown 外链图片、`connect-src` 允许连接任意用户配置的后端地址、`frame-src` 允许跨源预览 iframe，不放行 `ws` / `wss`；预览路由自带 CSP `sandbox` 保持不变）。
+- `/api` 下由 axum 提取器 / 框架产生且非 JSON 的 `400 / 404 / 405 / 413 / 415 / 422` 响应统一改写为 JSON 错误信封（保留状态码与 `Allow` / CORS 等响应头，移除过期 `Content-Length`；错误体读取上限 64 KiB，超限使用兜底说明）；既有 JSON 错误不二次包装。`401` / `429` / `503` 等由错误层直接返回同一信封。
+
 错误统一格式：
 
 ```json
@@ -11,20 +19,28 @@
 
 | HTTP | code | 含义 |
 |------|------|------|
-| 400 | `bad_request` | 参数缺失或取值非法 |
+| 400 | `bad_request` | 参数缺失、取值非法或 JSON 格式错误 |
 | 401 | `unauthorized` | 已启用 `API_TOKEN` 但缺少或无效的访问令牌 |
-| 404 | `not_found` | 资源不存在 |
-| 409 | `conflict` | 会话正在运行中，不能重复发起 |
+| 404 | `not_found` | 资源不存在（含未知 `/api` 路由） |
+| 405 | `method_not_allowed` | 路径存在但 HTTP 方法不被允许（保留 `Allow` 头） |
+| 409 | `conflict` | 资源冲突（会话正在运行中 / id 已存在等） |
+| 413 | `payload_too_large` | 请求体超过上限（JSON 默认约 2 MiB） |
+| 415 | `unsupported_media_type` | 请求 `Content-Type` 不是 JSON 等 |
+| 422 | `unprocessable_entity` | JSON 缺少必填字段或类型不符 |
 | 429 | `rate_limited` | 超过 `RATE_LIMIT_PER_MINUTE` 限流阈值 |
+| 429 | `too_many_requests` | 达到 `MAX_ACTIVE_RUNS` 或 `MAX_CONCURRENT_SANDBOX_TASKS` 并发上限 |
 | 500 | `internal_error` | 数据库等内部错误 |
+| 503 | `unavailable` | 服务正在退出 / 暂不可用（新协作运行、终端或预览构建被拒绝）；健康检查数据库不可用时返回 `{"status":"degraded","db_ok":false,...}`（非错误信封） |
 
-**访问控制（可选）**：设置 `API_TOKEN` 后，除以下公开端点外，所有 `/api/*` 请求必须携带 `Authorization: Bearer <token>`（常量时间比较）：
+**访问控制（可选）**：设置 `API_TOKEN` 后，除以下公开端点外，所有 `/api/*` 请求必须携带 `Authorization: Bearer <token>`（常量时间比较；`GET /api/metrics` 不在公开端点内，需令牌）：
 
 - `GET` / `HEAD` `/api/health`、`/api/health/live`、`/api/config`；
 - `OPTIONS` 跨域预检；
 - `GET` / `HEAD` `/api/sessions/{id}/preview/` 与 `/api/sessions/{id}/preview/{*path}`（预览 iframe 只读静态资源；iframe 导航无法附加 Authorization 头，内容经 CSP sandbox 隔离并按高熵会话 id 作为能力凭证；预览状态 `GET /api/sessions/{id}/preview` 与 `POST` / `DELETE` 仍需令牌）。
 
 `RATE_LIMIT_PER_MINUTE>0` 时按客户端 IP 做 60 秒固定窗口限流：默认使用 `ConnectInfo` 中的直接 peer IP 并忽略 `X-Forwarded-For`；仅当 peer IP 命中 `TRUSTED_PROXIES`（逗号分隔 IP / IPv4 CIDR，默认空）时，才从右向左解析 `X-Forwarded-For`，跳过可信代理取第一个非可信合法 IP，取不到则回退 peer IP。除 `OPTIONS` 预检外所有 `/api/*` 请求（含健康检查与公开预览静态资源）均计入窗口，最多跟踪 4096 个客户端键。前端可在「连接设置」保存同名 `API_TOKEN` 并自动注入请求头。
+
+**并发上限（可选）**：`MAX_ACTIVE_RUNS`（默认 0 不限，非法值按 0）限制全局活跃协作会话数，超限时新会话启动返回 `429 too_many_requests`（同会话仍 409；服务退出期间优先 503）；`MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限，非法值按 0）限制全局在途沙箱后台任务（运行 / 终端 / 预览构建与 Agent `run_command` 共享计数），超限返回 `429 too_many_requests`（服务退出期间优先 503）；两者均可在 `GET /api/metrics` 观测。
 
 > 路径参数说明：服务基于 **axum 0.8**，路由路径参数使用 `{id}` 语法（axum 0.8 起不再支持 `:id`）。下文表格统一写作 `/api/projects/{id}` 等形式。
 
@@ -121,8 +137,9 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/` | 后端托管前端时返回 `dist/index.html`（SPA 路由同样回退到页面）；未找到前端产物时返回服务信息 JSON（`service` / `version` / `api_base`） |
-| GET | `/api/health` | 健康检查：`{"status":"ok","service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true,"sandbox_network_enabled":false}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`）；`PRAGMA quick_check` 结果缓存 30 秒，连接池关闭时立即返回 503 `degraded` |
+| GET | `/api/health` | 健康检查：`{"status":"ok","db_ok":true,"service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true,"sandbox_network_enabled":false}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`）；`PRAGMA quick_check` 结果缓存 30 秒，连接池关闭时立即返回 503 `degraded` |
 | GET | `/api/health/live` | 轻量存活探针：不访问数据库，返回 `{"status":"ok"}` |
+| GET | `/api/metrics` | 运行指标（受 `API_TOKEN` 保护，不在公开白名单）：`{"service":"multiagent-backend","version":"0.2.0","uptime_seconds":12,"active_runs":0,"max_active_runs":0,"active_sandbox_tasks":0,"max_concurrent_sandbox_tasks":0,"llm_mode":"mock","sandbox_runtime":"simulated"}`；`active_runs` / `active_sandbox_tasks` 为当前全局活跃协作运行数 / 沙箱后台任务数，`max_*` 为配置上限（0 表示不限） |
 | GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
 | GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`。`API_BASE_URL` 优先按请求 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 推导浏览器可达来源，无法推导时回退配置的 `host:port`；`AGUI_ENDPOINT` 优先取环境变量显式配置；留空且后端托管前端时按同一来源规则推导 `<origin>/api/ag-ui`；留空且未托管前端时为 `""`（前端使用本地 mock 数据源） |
 
@@ -163,7 +180,7 @@
 
 - **词数口径**：CJK 字符（汉字 / 假名 / 谚文）每个字符计 1 个词；其他语言的连续字母数字串（按空白与标点切分）每个片段计 1 个词；标点不计入词数。
 - **≤ 10 个词**：规范化空白（折叠换行与首尾空白）后直接作为标题，`source = "message"`。
-- **> 10 个词**：调用大模型总结（复用 `LLM_ENABLED` / `LLM_MODEL` 配置，提示词要求「少于 10 个词」），`source = "llm"`；模型未启用或调用失败时回退本地规则（去客套前缀与功能词后取关键词），`source = "fallback"`。
+- **> 10 个词**：调用大模型总结（复用 `LLM_ENABLED` / `LLM_MODEL` 配置，提示词要求「少于 10 个词」，单次尝试、20 秒超时），`source = "llm"`；模型未启用、超时、调用失败、输出被截断或清洗后为空时回退本地规则（去客套前缀与功能词后取关键词），`source = "fallback"`，不重试。
 - **长度约束**：总结与回退生成的标题均 ≤ 9 个词且 ≤ 24 个字符，去掉「标题：」前缀、引号与首尾多余标点；本地回退截断时直接按上限截断，不追加 `…`（与前端 `localTitle` 口径一致）。
 - **自动触发**：`POST /api/ag-ui/sessions/{id}/stream` 与旧版 `/api/sessions/{id}/stream` 在某会话**首条**用户消息落库后自动执行一次（已有用户消息的会话不再重新生成），同步写入 `sessions.title` 并下发 `session_title` 事件；日志输出 `会话标题已生成（source=…）：…`，回退时另输出 `warn`。新建会话仍默认标题「新的协作会话」。
 
@@ -203,7 +220,7 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/sessions/{id}/files` | 会话产出文件列表 |
+| GET | `/api/sessions/{id}/files` | 会话产出文件列表；支持 `?meta=1` / `?meta=true`（大小写不敏感）元数据模式：`content` 固定为空串，`size_bytes` / `path` / `language` / `summary` 等元数据与完整模式一致，其它值或缺失参数按完整模式返回 `content`；会话不存在返回 404 |
 | POST | `/api/sessions/{id}/files` | 新增文件 `{task_id?, agent_id?, name, path, language?, size_bytes?, summary?, content}` → 201（`status` 固定为 `done`） |
 | GET | `/api/files/{id}` | 文件详情（含 content） |
 | PATCH | `/api/files/{id}` | 代码面板手动编辑保存 `{content, summary?}` → 返回 `{file, version}`（单事务校验并替换正文、更新大小、追加 `user` 版本；内容未变化 400，文件生成中 409，正文上限 500000 字符） |
@@ -212,6 +229,7 @@
 | GET | `/api/files/{id}/versions/{version}` | 指定版本完整内容（`FileVersion`，含 content；版本号不存在 404，`<=0` 返回 400） |
 | POST | `/api/files/{id}/rollback` | 回滚到指定版本，请求体 `{"version": N}` → 返回 `{file, version}`（更新后的文件与新建的 rollback 版本记录） |
 
+- **元数据模式（懒加载）**：前端远端会话水合使用 `GET /api/sessions/{id}/files?meta=1` 仅拉取文件元数据（不读取正文），打开文件或导出前再调用 `GET /api/files/{id}` 获取完整正文。
 - **版本记录**：文件创建（`source=api`）、模型生成完成（`model`）、`write_file` / `edit_file` 工具更新或创建（`tool`）、代码面板手动编辑保存（`user`）、中断回收（`recovery`）与回滚（`rollback`）时自动追加版本快照；流式增量（`streaming`）不逐块记录。回滚为非破坏性：恢复目标版本正文并追加新版本，历史版本保留。Diff 由前端基于两个版本正文计算（不提供独立 diff 接口）。删除文件/会话/项目时版本记录级联清理；旧库升级迁移 `0009_file_versions.sql` 会为既有非空文件补一条 `initial` 快照。
 
 ### 过程步骤 Steps
@@ -236,8 +254,9 @@
 - **运行时回退**：`SANDBOX_RUNTIME=auto` 优先 `podman`、回退 `docker`；`SANDBOX_ENABLED=false`、`SANDBOX_RUNTIME=none` 或启动时两者都不可用时使用「模拟运行」（`runtime="simulated"`），事件序列与 SSE 帧保持一致。一旦启用真实运行时，镜像缺失、容器准备 / 启动或执行失败会显式失败：`/run` 正常发送 `run_started` / `run_output` / `run_finished`，落库 `status="failed"` 与非零退出码并保留错误说明；`/terminal` 输出错误说明并以非零 `exitCode` 结束；`run_command` 返回 `ok=false` 与失败原因，不会静默回退模拟成功。
 - **终端 / 运行校验**：命令不能为空、最多 400 字符；`/run`、`/terminal` 与 `run_command` 工具共用 `validate_terminal_command`。按 shell 语义解析组合命令（`;` / `&&` / `||` / `|` / `&` 后台 / 换行分段，引号与反斜杠转义内的分隔符属于参数，`2>&1` / `&>` 重定向不拆分，支持 `VAR=value` 前缀），每段首词需在允许列表内（`ls/cat/pwd/echo/whoami/id/uname/head/tail/wc/grep/sed/find/env/date/tree/file/stat/df/du/free/ps/which/rustc/cargo/node/npm/pnpm/npx/python/python3/go/sqlite3/git/jq/diff/cmp/sort/uniq/cut/tr/tee/nl/seq/basename/dirname/realpath/readlink/printf/touch/mkdir/patch/gcc/g++/clang/javac/java/true/false`，**不含 `sh`/`bash` 等 shell 解释器、`cp`/`mv` 与 `make`**）；`env` 会递归校验嵌套命令，默认 Rust 产物 `/tmp/app` 仅允许在同一条命令中紧跟 `rustc -o /tmp/app` 构建后执行，不接受其他相对 / 绝对可执行路径；包含 `rm -rf /`、`mkfs`、`dd if=`、`shutdown`、`reboot`、`sudo ` 等危险模式、`$(...)` / 反引号 / 进程替换、`find -exec` / `-delete`、`sed` 的 `e` 执行命令 / `-f` 脚本文件或 `LD_PRELOAD` / `NODE_OPTIONS` / `BASH_ENV` / `RUSTC_WRAPPER` / `PYTHONPATH` / `GIT_EXTERNAL_DIFF` 等危险环境变量直接返回 `400 {"error":{"code":"bad_request","message":"..."}}`。白名单是「首词级过滤 + 危险模式黑名单 + 替换 / 嵌套拦截 + 容器隔离（默认 `--network none`，可选 `SANDBOX_NETWORK_ENABLED=true` 使用默认网络；`--pids-limit`/`--memory`/`--cpus`）」的多层防护，单用户演示期可接受；面向多人共享环境时应改为命令模板白名单。
 - **超时**：单条命令超过 `SANDBOX_TIMEOUT_MS`（默认 20000 ms）会被终止（`kill` 后再 `wait` 回收子进程），输出追加超时说明，退出码 `124`。
+- **并发上限与退出拒绝**：`/run`、`/terminal`、`/preview` 构建与 Agent `run_command` 共享沙箱后台任务计数，达到 `MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限）时返回 429 `too_many_requests`「沙箱后台任务数已达上限，请稍后重试」（预览拒绝不残留 `building` 占位；`run_command` 返回 `ok=false`）；服务优雅退出期间优先返回 503 `unavailable`「服务正在关闭，无法启动新的运行 / 终端命令 / 预览构建」。同会话的预览构建、运行、终端与 `run_command` 由会话级互斥锁串行执行，删除 / 清理在忙碌时返回 409。
 - **SSE 帧格式**：与 AG-UI 端点一致，单行 `data: {"type":"CUSTOM","name":"<事件名>","value":{...}}\n\n`（不带 `event:` 行），前端可直接用 `AgUiDecoder` 解码；每 15 秒 keep-alive。
-- **落库**：每次运行写入 `run_records`（迁移 `0006_run_records.sql`），开始时 `status=running`，结束后更新为 `success`/`failed`、完整输出、退出码与 `finished_at`；删除会话/项目时级联清理并回收容器。
+- **落库与回收**：每次运行写入 `run_records`（迁移 `0006_run_records.sql`），开始时 `status=running`，结束后更新为 `success`/`failed`、完整输出、退出码与 `finished_at`；删除会话/项目时级联清理并回收容器。服务启动时把残留 `running` 运行记录标记为 `failed`（保留已有 `exit_code` / `finished_at`，缺失时分别补 130 / 当前时间），优雅退出时取消活跃协作、关闭后台任务闸门并等待在途后台任务（超时回收残留 running 记录，30 秒看门狗强制退出）。
 
 `run_started` / `run_finished` 的 `value`：`{"run": RunRecord}`；`run_output`：`{"runId","stream":"stdout"|"stderr","delta"}`；`terminal_output`：`{"sessionId","stream","delta"}`；`terminal_done`：`{"sessionId","command","exitCode","runtime"}`。
 
@@ -246,7 +265,7 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/sessions/{id}/preview` | 读取预览状态（`PreviewStatus`）：`status=idle|building|ready|failed`，`kind=react|static`，`entry`、`out_dir`、`log`、`error`、`runtime`、`updated_at` |
-| POST | `/api/sessions/{id}/preview` | 异步启动预览构建：原子占位 `building` 后立即返回 `200` + `status=building`，后台任务完成后通过 GET 查询到 `ready` / `failed`；并发构建返回 `409` |
+| POST | `/api/sessions/{id}/preview` | 异步启动预览构建：原子占位 `building` 后立即返回 `200` + `status=building`，后台任务完成后通过 GET 查询到 `ready` / `failed`；并发构建返回 `409`；达到 `MAX_CONCURRENT_SANDBOX_TASKS` 返回 429（不残留 `building` 占位），服务退出期间返回 503 |
 | DELETE | `/api/sessions/{id}/preview` | 清理预览产物与状态 → `204`（不删除会话文件与容器；构建进行中返回 `409`） |
 | GET | `/api/sessions/{id}/preview/` | 预览入口（iframe 地址）；静态入口非根 `index.html` 时 `302` 重定向到 `entry` |
 | GET | `/api/sessions/{id}/preview/{*path}` | 托管构建后的静态资源（`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、SPA 无扩展名路由回退入口 HTML、缺失资源 404、拒绝 `..` / 反斜杠路径穿越） |
@@ -268,7 +287,7 @@
 | GET | `/api/sessions/{id}/stream?prompt=...` | 同上，便于 `EventSource` / `curl -N` 直接订阅 |
 | POST | `/api/ag-ui/sessions/{id}/stream` | **AG-UI 1.0 协议端点**：请求体为 `RunAgentInput`，响应为标准 AG-UI SSE 事件流 |
 
-- 会话 `status=running` 时再次调用返回 `409 conflict`。
+- 会话 `status=running` 时再次调用返回 `409 conflict`；达到 `MAX_ACTIVE_RUNS`（默认 0 不限）全局活跃会话上限时，新会话启动返回 `429 too_many_requests`「当前活跃协作会话数已达上限，请稍后重试」（同会话 409 优先）；服务优雅退出期间返回 `503 unavailable`「服务正在关闭，无法启动新的协作运行」（优先于并发上限）。AG-UI 与旧版 SSE 启动端点共用同一映射。
 - 响应帧格式：`event: <事件名>\ndata: <JSON>\n\n`，每 15 秒发送一次 keep-alive 注释帧。
 - 同一次调用中，`prompt` 会被保存为一条 `user` 消息，随后由主控编排写入其余消息、任务、步骤与文件。
 
@@ -281,7 +300,7 @@
 
 交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；演示模式保留首轮与评审后两张固定单问题模板卡片（第一张方向写入规划提示词，第二张选择 `opt_note` / `opt_ship` 时跳过修复复检轮）。真实模型模式改用主控按需调用 `AskUserQuestion`（1–4 题多问题卡片，支持多选与自定义；规划前澄清与评审后决策工具循环只声明 `AskUserQuestion`，每次工具循环最多 2 次、评审后决策循环最多 1 次，信息明确时不提问、不产生卡片），评审后在内部工具循环中解析 `{"action":"fix"|"skip","note":"..."}` 决策 JSON 决定是否修复复检（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON 或调用失败发 `warning` 并按 `fix` 默认继续）。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话（含提问卡片问答摘要）、已产出文件与任务上下文回复（不重跑提问 / 拆解），真实模型模式可调用 5 个会话工具 + `dispatch_agent`（每次追问最多 3 次分派）+ `AskUserQuestion`（每次工具循环最多 2 次），演示模式按关键词路由（`coder → reviewer → research → writer`）命中时走任务 + 指派卡片 + 子 Agent 嵌套消息 + 主控汇总流程，未命中直接回复。
 
-真实模型工具调用（`src/agent_tools.rs`、`src/ask_user.rs`、`src/agent_history.rs`）：子 Agent 请求仅声明 `list_files` / `read_file` / `write_file` / `edit_file` / `run_command` 五个会话工具；主控追问声明 7 个工具（5 会话 + `dispatch_agent` + `AskUserQuestion`）；规划前澄清与评审后决策只声明 `AskUserQuestion`。工具执行受本次请求声明的工具集约束：未声明的工具调用不执行、不生成工具卡片，只返回错误 `FunctionResponse`；已声明工具（如 `dispatch_agent` / 会话工具）参数非法时仍可能生成一张 `error` 状态的工具卡片（不建任务 / 不发指派卡片）。工具循环最多 256 轮模型调用 / 256 次工具调用；达到上限会发送 `warning`（`工具调用已终止：…`）并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 与后续终止事件；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码；`dispatch_agent` 建任务 + 指派卡片 + 嵌套子 Agent 消息并把结果以 `FunctionResponse` 回填主控；`AskUserQuestion` 发布多问题提问卡片并按题回填答案（不渲染工具卡片）；各角色模型请求注入自身历史工作轨迹（≤4000 字、最近 6 个任务，子 Agent 互不可见）。首轮调研 / 写作 / 编码 / 评审阶段也通过该工具循环写入交付文件（任务计划每个任务支持 1–5 个 `deliverables`，兼容旧单文件 `deliverable`；模型未写出时回退单文件生成与占位内容）；修复复检轮提示词附带工作区文件清单并把修改写回产物，复检轮同样声明会话工具。
+真实模型工具调用（`src/agent_tools.rs`、`src/ask_user.rs`、`src/agent_history.rs`）：子 Agent 请求仅声明 `list_files` / `read_file` / `write_file` / `edit_file` / `run_command` 五个会话工具；主控追问声明 7 个工具（5 会话 + `dispatch_agent` + `AskUserQuestion`）；规划前澄清与评审后决策只声明 `AskUserQuestion`。工具执行受本次请求声明的工具集约束：未声明的工具调用不执行、不生成工具卡片，只返回错误 `FunctionResponse`；已声明工具（如 `dispatch_agent` / 会话工具）参数非法时仍可能生成一张 `error` 状态的工具卡片（不建任务 / 不发指派卡片）。工具循环最多 256 轮模型调用 / 256 次工具调用；达到上限会发送 `warning`（`工具调用已终止：…`）并在消息末尾追加引用块说明终止原因，随后正常发出 `message_end` 与后续终止事件；模型返回 `FunctionCall` 时逐个执行并广播真实 `tool_update`（`running → done / error`，含入参、输出与起止时间），`write_file` 落库并推送 `file_created` / `file_update` / `editor_open`，`run_command` 复用终端白名单在会话沙箱容器执行并回传输出与退出码（与运行 / 终端 / 预览共享沙箱后台任务闸门与 `MAX_CONCURRENT_SANDBOX_TASKS` 上限，超限或服务退出时返回 `ok=false`）；`dispatch_agent` 建任务 + 指派卡片 + 嵌套子 Agent 消息并把结果以 `FunctionResponse` 回填主控；`AskUserQuestion` 发布多问题提问卡片并按题回填答案（不渲染工具卡片）；各角色模型请求注入自身历史工作轨迹（≤4000 字、最近 6 个任务，子 Agent 互不可见）。首轮调研 / 写作 / 编码 / 评审阶段也通过该工具循环写入交付文件（任务计划每个任务支持 1–5 个 `deliverables`，兼容旧单文件 `deliverable`；模型未写出时回退单文件生成与占位内容）；修复复检轮提示词附带工作区文件清单并把修改写回产物，复检轮同样声明会话工具。
 
 **追问分派事件与顺序（`dispatch_agent` 或演示模式关键词命中）**：
 
@@ -393,9 +412,6 @@ event: session_done
 data: {"type":"session_done","session_id":"ses_xxx"}
 ```
 
-event: step_update
-data: {"type":"step_update","step":{"id":"stp_run_xxx_decompose","seq":1,"key":"decompose","status":"pending",...}}
-
 event: message_delta
 data: {"type":"message_delta","message_id":"msg_4","delta":"收到需求（已确认：先做"}
 
@@ -474,8 +490,8 @@ curl -s -X DELETE http://127.0.0.1:8080/api/projects/prj_xxx -i   # 204，级联
 
 - `threadId` 可缺省（默认取路径中的会话 id），`runId` 可缺省（服务端生成）；
 - 提示词取自最后一条 `role=user` 消息的文本（`content` 为字符串或文本 parts），也可用 `forwardedProps.prompt`；
-- 会话 `status=running` 时 `POST` 返回 `409 conflict`；HTTP/SSE 连接断开不会取消后台运行；
-- 重连：`GET /api/ag-ui/sessions/{id}/stream`（`Accept: text/event-stream`）先重放当前活动运行已产生的全部事件，再下发 `CUSTOM replay_complete` 标记，随后继续推送实时事件直到 `RUN_FINISHED` / `RUN_ERROR`；没有活动运行时返回 `204`；
+- 会话 `status=running` 时 `POST` 返回 `409 conflict`；全局活跃会话达到 `MAX_ACTIVE_RUNS` 时新会话启动返回 `429 too_many_requests`；服务优雅退出期间返回 `503 unavailable`；HTTP/SSE 连接断开不会取消后台运行；
+- 重连：`GET /api/ag-ui/sessions/{id}/stream`（`Accept: text/event-stream`）先重放当前活动运行已产生的事件（EventHub 历史窗口最多 20,000 条事件且近似体积上限 16 MiB，超限从队首淘汰最旧事件并至少保留最新一条），再下发 `CUSTOM replay_complete` 标记，随后继续推送实时事件直到 `RUN_FINISHED` / `RUN_ERROR`；没有活动运行时返回 `204`；`after` 为下一条期望的绝对事件序号（早于窗口起点时夹到窗口起点，缺省从窗口起点重放；带 `run` 且与当前活动运行不一致时忽略 `after` 从头重放）；
 - 响应头 `Content-Type: text/event-stream`，SSE 帧形如 `data: {"type":"RUN_STARTED",...}\n\n`，空闲时每 15 秒发送 `: keep-alive` 注释帧；
 - 事件类型与 SSE 编码使用 `ag-ui` crate（`ag_ui::Event`、`ag_ui::axum::SseResponse`）；编排器（演示 / 真实模型两种模式）仍走原有 `EngineEvent` 流程，由 `src/agui.rs` 的 `AgUiMapper` 映射为标准事件。
 
@@ -565,8 +581,8 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 切换真实后端时：
 
 1. 前端 `src/lib/remoteData.ts` 已封装下表全部 REST 读写，远端模式下 `WorkspaceProvider` 启动即探测 `GET /api/health` 并拉取 `GET /api/projects`、`GET /api/sessions` 写入本地状态；
-2. `runAgUiSession` 在远端模式下发送 `POST {endpoint}/sessions/{id}/stream`，`AgUiDecoder` 把事件交给同一个 `applyEngineEvent`（含 `question_update`、`assignment_update`、`tool_update`）；
-3. 进入会话（或刷新）时通过 `GET /api/sessions/{id}/{messages,tasks,files,steps,runs}` 恢复完整历史（`?new=1` 待发起协作的新会话跳过，避免覆盖待发送的用户消息）；
+2. `runAgUiSession` 在远端模式下发送 `POST {endpoint}/sessions/{id}/stream`，`AgUiDecoder` 把事件交给同一个 `applyEngineEvent`（含 `question_update`、`assignment_update`、`tool_update`）；重连 `GET /api/ag-ui/sessions/{id}/stream` 支持 `after` 游标与从前重放时的正文前缀去重，`RUN_FINISHED` 结算未完成流式消息；
+3. 进入会话（或刷新）时通过 `GET /api/sessions/{id}/files?meta=1` 拉取文件元数据，并通过 `GET /api/sessions/{id}/{messages,tasks,steps,runs}` 恢复完整历史（`?new=1` 待发起协作的新会话跳过，避免覆盖待发送的用户消息）；打开文件或导出前再按需调用 `GET /api/files/{id}` 加载完整正文；
 4. 提问卡片会等待用户作答（前端提交到 `POST /api/messages/{id}/answer`：单问题卡片提交 `{option_id}` / `{custom_text}` / `{skip}`，多问题卡片提交 `{answers}` 透传每题 `selected_option_ids` 与可选 `custom_text`；超时 / 跳过按默认选项继续），用户选择反映到后续规划与修复复检决策中；队列消息由前端在本轮结束后逐条发起新的 run 请求。会话已有用户消息时，新的流式请求进入多轮追问，由主控结合历史对话与已产出文件直接回复（真实模型模式可按需 `dispatch_agent` 分派子 Agent，产生任务 / 指派卡片 / 嵌套消息，主控汇总消息在最后创建）。
 5. 远端模式下新建项目 / 会话会带上本地生成的 `id` 调用 `POST /api/projects`、`POST /api/sessions`，后端沿用该 id，保证前后端记录一致；`user` 消息与 `running` 状态由流式端点统一落库，前端不重复 `POST /messages` 或提前 `PATCH status`（避免与流式端点的 `409` 校验冲突）。
-6. 远端不可用（探测失败、超时、非 2xx）时前端回退本地 mock / `localStorage`，显示「后端不可用，已回退本地演示」提示条与 toast，TTL 内不再重复请求远端；`VITE_REMOTE_DATA=0` 可强制关闭远端数据层，`VITE_REMOTE_DATA=1` 可在无 `AGUI_ENDPOINT` 时按 `API_BASE_URL` 显式开启。
+6. 远端不可用（探测失败、超时、5xx 等）时前端回退本地 mock / `localStorage`，显示「后端不可用，已回退本地演示」提示条与 toast，TTL 内不再重复请求远端；401 / 429 / 503 属于业务拒绝，提示原因（401 引导在连接设置保存访问令牌）并以 `error` 收尾，不回退本地 mock；写队列中 401 停止自动重试并需手动恢复，永久 4xx 不阻塞后续队列，仅网络错误 / 5xx / 408 / 429 进入退避重试。`VITE_REMOTE_DATA=0` 可强制关闭远端数据层，`VITE_REMOTE_DATA=1` 可在无 `AGUI_ENDPOINT` 时按 `API_BASE_URL` 显式开启。
