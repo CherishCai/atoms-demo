@@ -130,21 +130,11 @@ const MARKDOWN_OPTIONS: ComponentProps<typeof Markdown>['options'] = {
 
 interface MarkdownContentProps {
   content: string;
-  /** While the message is still streaming, skip full markdown parsing / highlighting. */
-  streaming?: boolean;
 }
 
 export const MarkdownContent = memo(function MarkdownContent({
   content,
-  streaming = false,
 }: MarkdownContentProps) {
-  if (streaming) {
-    return (
-      <div className="whitespace-pre-wrap break-words" data-streaming="true">
-        {content}
-      </div>
-    );
-  }
   return (
     <Markdown options={MARKDOWN_OPTIONS}>
       {content}

@@ -86,15 +86,15 @@ describe('MarkdownContent security', () => {
     expect(screen.getByRole('link', { name: 'anchor' })).toHaveAttribute('href', '#intro');
   });
 
-  it('keeps code blocks and the streaming fast path unchanged', () => {
-    const { container, rerender } = renderMarkdown('```ts\nconst answer = 42;\n```');
-    expect(screen.getByTestId('code-block')).toHaveAttribute('data-language', 'typescript');
-    expect(container.textContent).toContain('const answer = 42;');
+  it('renders markdown and highlighted code while the message is still streaming', () => {
+    const { rerender } = renderMarkdown('```ts\nconst answer = 42;');
+    const block = screen.getByTestId('code-block');
+    expect(block).toHaveAttribute('data-language', 'typescript');
+    expect(block.textContent).toContain('const answer = 42;');
+    expect(block.querySelector('span[style]')).not.toBeNull();
 
-    rerender(<MarkdownContent content="**still streaming**" streaming />);
-    const streaming = container.querySelector('[data-streaming="true"]');
-    expect(streaming?.textContent).toBe('**still streaming**');
-    expect(screen.queryByTestId('code-block')).not.toBeInTheDocument();
+    rerender(<MarkdownContent content="**still streaming**" />);
+    expect(screen.getByText('still streaming', { selector: 'strong' })).toBeInTheDocument();
   });
 });
 

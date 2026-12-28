@@ -82,7 +82,7 @@ export const MessageOutput = memo(function MessageOutput({
     if (!segment.content) return null;
     return (
       <div key={segment.id} className="mt-2 first:mt-0">
-        <MarkdownContent content={segment.content} streaming={streaming && segment === lastSegment} />
+        <MarkdownContent content={segment.content} />
         {streaming && segment === lastSegment && <span className="stream-caret" aria-hidden />}
       </div>
     );

@@ -494,23 +494,25 @@ describe('MessageBubble ordered output', () => {
     expect(screen.getByRole('button', { name: '复制代码' })).toBeInTheDocument();
   });
 
-  it('renders lightweight text while streaming, then parses markdown once finished', () => {
+  it('parses markdown and highlights code while streaming, then keeps it when finished', () => {
     const baseMessage: Message = {
       ...message,
-      content: '示例代码：\n\n```ts\nconst answer: number = 42;\n```',
+      content: '示例代码：\n\n```ts\nconst answer: number = 42;',
       status: 'streaming',
       segments: [
         {
           id: 'seg_code_stream',
           type: 'message',
-          content: '示例代码：\n\n```ts\nconst answer: number = 42;\n```',
+          content: '示例代码：\n\n```ts\nconst answer: number = 42;',
         },
       ],
     };
     const { rerender } = render(<MessageBubble message={baseMessage} />);
     expect(screen.getByText('输出中')).toBeInTheDocument();
-    expect(screen.queryByTestId('code-block')).not.toBeInTheDocument();
-    expect(screen.getByText(/const answer: number = 42;/)).toBeInTheDocument();
+    const streamingBlock = screen.getByTestId('code-block');
+    expect(streamingBlock).toHaveAttribute('data-language', 'typescript');
+    expect(streamingBlock).toHaveTextContent('const answer: number = 42;');
+    expect(streamingBlock.querySelector('span[style]')).not.toBeNull();
 
     rerender(<MessageBubble message={{ ...baseMessage, status: 'done' }} />);
     const block = screen.getByTestId('code-block');
