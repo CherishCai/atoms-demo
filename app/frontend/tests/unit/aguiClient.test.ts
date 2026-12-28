@@ -195,14 +195,14 @@ describe('runAgUiSession (remote backend unavailable)', () => {
 
   it('falls back when the backend answers with an HTTP error', async () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('boom', { status: 503 }));
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('boom', { status: 500 }));
     const onFallback = vi.fn();
     const { opts, events } = remoteOptions({ onFallback });
 
     await runAgUiSession(opts);
 
     expect(onFallback).toHaveBeenCalledTimes(1);
-    expect(onFallback.mock.calls[0][0]).toContain('HTTP 503');
+    expect(onFallback.mock.calls[0][0]).toContain('HTTP 500');
     expect(events.some((e) => e.type === 'session_status' && e.status === 'running')).toBe(true);
   });
 
@@ -293,6 +293,26 @@ describe('runAgUiSession (remote backend unavailable)', () => {
     expect(events.map((e) => e.type)).toEqual(['session_status', 'error']);
   });
 
+  it('treats HTTP 401 as an auth error: notifies rejection and does not fall back to mock', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('unauthorized', { status: 401 }));
+    const onFallback = vi.fn();
+    const onRemoteRejected = vi.fn();
+    const { opts, events } = remoteOptions({ onFallback, onRemoteRejected });
+
+    await runAgUiSession(opts);
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(onRemoteRejected).toHaveBeenCalledWith(401, '需要访问令牌：请在「连接设置」中保存访问令牌');
+    expect(events).toEqual([
+      {
+        type: 'error',
+        message: '需要访问令牌：请在「连接设置」中保存访问令牌',
+        session_id: 'ses_1',
+      },
+    ]);
+  });
+
   it('treats HTTP 409 as a business error: notifies rejection and settles without mock replay', async () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('running', { status: 409 }));
@@ -321,6 +341,26 @@ describe('runAgUiSession (remote backend unavailable)', () => {
     // 本地演示接管：收到 running 状态并继续产出事件。
     expect(events.some((e) => e.type === 'session_status' && e.status === 'running')).toBe(true);
   });
+
+  it.each([
+    [429, '请求过于频繁，请稍后重试'],
+    [503, '服务暂不可用或正在关闭，请稍后重试'],
+  ] as const)(
+    'treats HTTP %i as a business rejection: notifies rejection and settles without falling back to mock',
+    async (status, message) => {
+      vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('rejected', { status }));
+      const onFallback = vi.fn();
+      const onRemoteRejected = vi.fn();
+      const { opts, events } = remoteOptions({ onFallback, onRemoteRejected });
+
+      await runAgUiSession(opts);
+
+      expect(onFallback).not.toHaveBeenCalled();
+      expect(onRemoteRejected).toHaveBeenCalledWith(status, message);
+      expect(events).toEqual([{ type: 'error', message, session_id: 'ses_1' }]);
+    },
+  );
 });
 
 

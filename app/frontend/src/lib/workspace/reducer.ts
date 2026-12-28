@@ -14,6 +14,7 @@ import type {
 } from '../types';
 import { nowIso } from '../format';
 import { applyEngineEvent } from './events';
+import { capFileVersions } from './fileVersions';
 import {
   mergeByUpdatedAt,
   mergeFiles,
@@ -68,6 +69,8 @@ export type Action =
   | { type: 'engine_event'; event: EngineEvent; recordVersions?: boolean }
   | { type: 'apply_file_rollback'; file: FileArtifact; version?: FileVersion }
   | { type: 'apply_file_save'; file: FileArtifact; version?: FileVersion }
+  | { type: 'hydrate_file_content'; file: FileArtifact }
+  | { type: 'hydrate_persisted'; state: WorkspaceState }
   | { type: 'open_file'; sessionId: string; fileId: string }
   | { type: 'close_editor' }
   | { type: 'close_file_tab'; fileId: string }
@@ -128,6 +131,9 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         steps: state.steps.filter((s) => !sessionIds.includes(s.session_id)),
         queued: state.queued.filter((q) => !sessionIds.includes(q.session_id)),
         runs: (state.runs ?? []).filter((r) => !sessionIds.includes(r.session_id)),
+        terminal: (state.terminal ?? []).filter(
+          (line) => !line.session_id || !sessionIds.includes(line.session_id),
+        ),
         editor:
           state.editor && sessionIds.includes(state.editor.session_id) ? null : state.editor ?? null,
         active_project_id,
@@ -314,6 +320,7 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         steps: state.steps.filter((s) => s.session_id !== action.id),
         queued: state.queued.filter((q) => q.session_id !== action.id),
         runs: (state.runs ?? []).filter((r) => r.session_id !== action.id),
+        terminal: (state.terminal ?? []).filter((line) => line.session_id !== action.id),
         editor: state.editor?.session_id === action.id ? null : state.editor ?? null,
         active_session_id:
           state.active_session_id === action.id ? null : state.active_session_id,
@@ -348,7 +355,7 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       const versions = state.file_versions ?? [];
       const nextVersions =
         action.version && !versions.some((v) => v.id === action.version!.id)
-          ? [...versions, action.version]
+          ? capFileVersions([...versions, action.version], action.version.file_id)
           : versions;
       return {
         ...state,
@@ -360,7 +367,7 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       const versions = state.file_versions ?? [];
       const nextVersions =
         action.version && !versions.some((v) => v.id === action.version!.id)
-          ? [...versions, action.version]
+          ? capFileVersions([...versions, action.version], action.version.file_id)
           : versions;
       return {
         ...state,
@@ -368,6 +375,24 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         file_versions: nextVersions,
       };
     }
+    case 'hydrate_file_content': {
+      const existing = state.files.find((f) => f.id === action.file.id);
+      if (!existing) {
+        return { ...state, files: upsertFile(state.files, action.file) };
+      }
+      // 本地仍在流式写入或已经有正文（例如已加载 / 本地编辑）时不回退为远端快照。
+      if (existing.status === 'streaming' || existing.content !== '') return state;
+      const hydrated: FileArtifact = {
+        ...existing,
+        ...action.file,
+        id: existing.id,
+        session_id: existing.session_id,
+      };
+      return { ...state, files: upsertFile(state.files, hydrated) };
+    }
+    case 'hydrate_persisted':
+      // 异步 IndexedDB 快照水合：仅在启动竞态检查通过后替换初始加载状态。
+      return action.state;
     case 'open_file':
       return openEditorTab(state, action.sessionId, action.fileId);
     case 'close_editor':

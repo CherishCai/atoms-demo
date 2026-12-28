@@ -3,6 +3,7 @@ import { runDemoSession, type DemoResumeState } from './demoEngine';
 import { AgUiDecoder, MockAgUiEncoder, type AgUiEvent } from './agui';
 import { getAgUiEndpoint } from './config';
 import { authHeaders } from './authToken';
+import { remoteRejectedMessage } from './remoteData';
 import { uid } from './format';
 import { generateSessionTitle } from './sessionTitle';
 
@@ -32,7 +33,7 @@ export interface AgUiRunOptions {
   emit: (event: EngineEvent) => void;
   /** Called when the configured remote backend is unreachable or returns no usable events and the run falls back to the local mock stream. */
   onFallback?: (reason: string) => void;
-  /** Called when the remote backend rejects the run as a business error (HTTP 404 / 409) instead of being unreachable. */
+  /** Called when the remote backend rejects the run as a business error (HTTP 401 / 409 / 429 / 503, or 404 which continues with the local demo) instead of being unreachable. */
   onRemoteRejected?: (status: number, message: string) => void;
   /** Reports which data source actually produces this run (remote backend or local demo fallback). */
   onSource?: (source: AgUiSource) => void;
@@ -65,9 +66,9 @@ export function aguiSource(): AgUiSource {
  * - 本地 mock：演示脚本的 EngineEvent 先编码为 AG-UI 事件，再经同一个解码器还原到 UI。
  * - 远端不可达、返回错误或没有产出任何事件时，通知 `onFallback` 并回退到本地 mock 事件流，
  *   保证演示继续完成而不是停在加载态；若远端已输出部分事件后才失败，则发送 `error` 事件收尾。
- * - 远端返回 404（本地演示会话在远端不存在）/ 409（远端会话正在运行）属于业务错误：
- *   通过 `onRemoteRejected` 提示原因，不触发「后端不可用」回退；404 直接按本地演示继续，
- *   409 以 `error` 事件收尾（避免重复播放演示产生重复消息）。
+ * - 远端返回 401（鉴权失败）/ 409（远端会话正在运行）/ 429（并发或限流拒绝）/ 503（服务关闭或暂不可用）
+ *   以及 404（本地演示会话在远端不存在）属于业务错误：通过 `onRemoteRejected` 提示原因，不触发「后端不可用」回退；
+ *   404 直接按本地演示继续，其余以 `error` 事件收尾（避免重复播放演示产生重复消息）。
  */
 export async function runAgUiSession(opts: AgUiRunOptions): Promise<void> {
   const endpoint = getAgUiEndpoint();
@@ -99,6 +100,12 @@ export async function runAgUiSession(opts: AgUiRunOptions): Promise<void> {
     } catch (err) {
       if (opts.signal.cancelled) return;
       const status = err instanceof RemoteHttpError ? err.status : null;
+      if (status === 401) {
+        const message = remoteRejectedMessage(401);
+        opts.onRemoteRejected?.(401, message);
+        opts.emit({ type: 'error', message, session_id: opts.sessionId });
+        return;
+      }
       if (status === 404) {
         opts.onRemoteRejected?.(404, '远端无此会话，已按本地演示处理');
         opts.onSource?.('mock');
@@ -108,6 +115,13 @@ export async function runAgUiSession(opts: AgUiRunOptions): Promise<void> {
       if (status === 409) {
         const message = '会话正在运行，请稍候';
         opts.onRemoteRejected?.(409, message);
+        opts.emit({ type: 'error', message, session_id: opts.sessionId });
+        return;
+      }
+      if (status === 429 || status === 503) {
+        // 并发 / 限流拒绝与服务关闭 / 暂不可用同属业务拒绝：提示原因并以 error 收尾，不回退本地演示。
+        const message = remoteRejectedMessage(status);
+        opts.onRemoteRejected?.(status, message);
         opts.emit({ type: 'error', message, session_id: opts.sessionId });
         return;
       }
@@ -134,6 +148,7 @@ async function runMockAgUi(opts: AgUiRunOptions): Promise<void> {
     sessionId: opts.sessionId,
     nextSeq: opts.existingMessageCount,
     skipUserEcho: true,
+    replayFromStart: false,
   });
   const forward = (event: EngineEvent) => {
     for (const aguiEvent of encoder.push(event)) {
@@ -195,6 +210,8 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
     nextSeq: opts.existingMessageCount,
     skipUserEcho: true,
     existingMessages: opts.existingMessages,
+    // 无 after 游标时后端会从头重放当前运行历史，需要跳过预置消息里已含的重复正文前缀。
+    replayFromStart: opts.after === undefined,
   });
   const query = new URLSearchParams();
   if (opts.after !== undefined) query.set('after', String(opts.after));
@@ -246,6 +263,7 @@ async function runRemoteAgUi(opts: AgUiRunOptions, endpoint: string): Promise<vo
     sessionId: opts.sessionId,
     nextSeq: opts.existingMessageCount,
     skipUserEcho: true,
+    replayFromStart: false,
   });
   const url = `${endpoint}/sessions/${encodeURIComponent(opts.sessionId)}/stream`;
   const firstByteMs = opts.timeouts?.firstByteTimeoutMs ?? AGUI_FIRST_BYTE_TIMEOUT_MS;

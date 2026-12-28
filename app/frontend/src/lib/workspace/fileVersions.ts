@@ -5,20 +5,44 @@ import {
   getFileVersion as getFileVersionRemote,
   isRemoteDataEnabled,
   isRemoteNotFound,
+  isRemoteUnauthorized,
   listFileVersions as listFileVersionsRemote,
   markBackendDegraded,
+  remoteAuthFailureMessage,
   remoteErrorMessage,
   remoteOperational,
+  remoteRejectedTitle,
   rollbackFileVersion as rollbackFileVersionRemote,
   updateFileContent as updateFileContentRemote,
 } from '../remoteData';
 import { byteLength } from '../format';
-import { makeLocalFileVersion, nextLocalFileVersion, type Action } from './reducer';
+import { makeLocalFileVersion, nextLocalFileVersion } from './helpers';
+import type { Action } from './reducer';
+
+/** 每个文件最多保留的本地历史版本数，避免持续追加完整文件快照撑大持久化体积。 */
+export const MAX_LOCAL_FILE_VERSIONS = 20;
+
+/**
+ * 按 file_id 保留最新的 `MAX_LOCAL_FILE_VERSIONS` 个版本，其他文件的版本不受影响。
+ * 供 reducer 的本地保存 / 回滚追加版本后统一裁剪，避免 localStorage 配额被无界撑爆。
+ */
+export function capFileVersions(versions: FileVersion[], fileId: string): FileVersion[] {
+  const related = versions.filter((v) => v.file_id === fileId);
+  if (related.length <= MAX_LOCAL_FILE_VERSIONS) return versions;
+  const keep = new Set(
+    related
+      .slice()
+      .sort((a, b) => b.version - a.version)
+      .slice(0, MAX_LOCAL_FILE_VERSIONS)
+      .map((v) => v.id),
+  );
+  return versions.filter((v) => v.file_id !== fileId || keep.has(v.id));
+}
 
 interface FileVersionActionsOptions {
   stateRef: { current: WorkspaceState };
   dispatch: Dispatch<Action>;
-  notifyRemoteFallback: (reason: string) => void;
+  notifyRemoteFallback: (reason: string, options?: { title?: string; skipDegrade?: boolean }) => void;
 }
 
 export function useFileVersionActions({
@@ -26,6 +50,23 @@ export function useFileVersionActions({
   dispatch,
   notifyRemoteFallback,
 }: FileVersionActionsOptions) {
+  /** 统一处理版本相关远端失败：401 走鉴权提示（不回退本地），其它错误标记降级。 */
+  const handleRemoteFailure = useCallback(
+    (err: unknown) => {
+      if (isRemoteUnauthorized(err)) {
+        notifyRemoteFallback(remoteAuthFailureMessage(err), {
+          title: remoteRejectedTitle(401),
+          skipDegrade: true,
+        });
+        return 'auth' as const;
+      }
+      const reason = remoteErrorMessage(err);
+      markBackendDegraded(reason);
+      notifyRemoteFallback(reason);
+      return 'degraded' as const;
+    },
+    [notifyRemoteFallback],
+  );
   const listFileVersions = useCallback(
     async (fileId: string): Promise<FileVersionMeta[]> => {
       if (isRemoteDataEnabled() && remoteOperational()) {
@@ -33,9 +74,8 @@ export function useFileVersionActions({
           return await listFileVersionsRemote(fileId);
         } catch (err) {
           if (!isRemoteNotFound(err)) {
-            const reason = remoteErrorMessage(err);
-            markBackendDegraded(reason);
-            notifyRemoteFallback(reason);
+            const kind = handleRemoteFailure(err);
+            if (kind === 'auth') throw err;
           }
         }
       }
@@ -52,7 +92,7 @@ export function useFileVersionActions({
           created_at,
         }));
     },
-    [notifyRemoteFallback, stateRef],
+    [handleRemoteFailure, stateRef],
   );
 
   const getFileVersion = useCallback(
@@ -65,9 +105,7 @@ export function useFileVersionActions({
             // 远端文件/版本不存在时直接报错，不回退到可能过期的本地版本。
             throw new Error(`版本 v${version} 不存在`);
           }
-          const reason = remoteErrorMessage(err);
-          markBackendDegraded(reason);
-          notifyRemoteFallback(reason);
+          if (handleRemoteFailure(err) === 'auth') throw err;
         }
       }
       const found = (stateRef.current.file_versions ?? []).find(
@@ -76,7 +114,7 @@ export function useFileVersionActions({
       if (!found) throw new Error(`版本 v${version} 不存在`);
       return found;
     },
-    [notifyRemoteFallback, stateRef],
+    [handleRemoteFailure, stateRef],
   );
 
   const rollbackFileVersion = useCallback(
@@ -88,9 +126,7 @@ export function useFileVersionActions({
           return result.version;
         } catch (err) {
           if (!isRemoteNotFound(err)) {
-            const reason = remoteErrorMessage(err);
-            markBackendDegraded(reason);
-            notifyRemoteFallback(reason);
+            handleRemoteFailure(err);
           }
           throw err;
         }
@@ -119,7 +155,7 @@ export function useFileVersionActions({
       dispatch({ type: 'apply_file_rollback', file: updated, version: nextVersion });
       return nextVersion;
     },
-    [notifyRemoteFallback, dispatch, stateRef],
+    [handleRemoteFailure, dispatch, stateRef],
   );
 
   const saveFileContent = useCallback(
@@ -136,12 +172,16 @@ export function useFileVersionActions({
           dispatch({ type: 'apply_file_save', file: result.file, version: remoteVersion });
           return result.version;
         } catch (err) {
-          // 仅网络错误或 5xx 判定后端降级；4xx（内容未变化 / 正在生成 / 鉴权等）属于业务错误，直接反馈。
-          const status = err instanceof RemoteError ? err.status : undefined;
-          if (status === undefined || status >= 500) {
-            const reason = remoteErrorMessage(err);
-            markBackendDegraded(reason);
-            notifyRemoteFallback(reason);
+          // 401 走鉴权提示；仅网络错误或 5xx 判定后端降级；其它 4xx 属于业务错误，直接反馈。
+          if (isRemoteUnauthorized(err)) {
+            handleRemoteFailure(err);
+          } else {
+            const status = err instanceof RemoteError ? err.status : undefined;
+            if (status === undefined || status >= 500) {
+              const reason = remoteErrorMessage(err);
+              markBackendDegraded(reason);
+              notifyRemoteFallback(reason);
+            }
           }
           throw err;
         }
@@ -168,7 +208,7 @@ export function useFileVersionActions({
       dispatch({ type: 'apply_file_save', file: updated, version: nextVersion });
       return nextVersion;
     },
-    [notifyRemoteFallback, dispatch, stateRef],
+    [handleRemoteFailure, notifyRemoteFallback, dispatch, stateRef],
   );
 
   return { listFileVersions, getFileVersion, rollbackFileVersion, saveFileContent };

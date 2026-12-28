@@ -134,6 +134,100 @@ describe('useRemoteSync write conflicts', () => {
     expect(task).toHaveBeenCalledTimes(1);
     unmount();
   });
+
+  it('drops permanent 4xx writes without degrading or blocking later writes', async () => {
+    let postCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/health') return json({ status: 'ok' });
+      if (method === 'GET') return json([]);
+      if (url.pathname === '/api/projects' && method === 'POST') {
+        postCount += 1;
+        if (postCount === 1) return json({ error: { message: '名称非法' } }, 400);
+        return json(
+          { id: 'prj_ok', name: 'ok', description: '', created_at: '', updated_at: '' },
+          201,
+        );
+      }
+      return json({}, 404);
+    });
+
+    const dispatch = vi.fn();
+    const { result, unmount } = renderHook(() => useRemoteSync(dispatch));
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    result.current.runRemoteWrite(async () => {
+      await createProject({ id: 'prj_bad', name: 'bad' });
+    });
+    await waitFor(() =>
+      expect(mocks.toast).toHaveBeenCalledWith(
+        '远端写入失败',
+        expect.objectContaining({ description: '名称非法' }),
+      ),
+    );
+    expect(result.current.remoteFallback).toBeNull();
+
+    result.current.runRemoteWrite(async () => {
+      await createProject({ id: 'prj_ok', name: 'ok' });
+    });
+    await waitFor(() => expect(postCount).toBe(2));
+    expect(result.current.remoteFallback).toBeNull();
+    unmount();
+  });
+
+  it('reports 401 as requiring an access token and keeps the rejected write queued for recovery', async () => {
+    let postCount = 0;
+    let allowWrite = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/health') return json({ status: 'ok' });
+      if (method === 'GET') return json([]);
+      if (url.pathname === '/api/projects' && method === 'POST') {
+        postCount += 1;
+        if (!allowWrite) {
+          return json({ error: { message: '缺少或无效的访问令牌' } }, 401);
+        }
+        return json({ id: 'prj_auth', name: 'auth', description: '', created_at: '', updated_at: '' }, 201);
+      }
+      return json({}, 404);
+    });
+
+    const dispatch = vi.fn();
+    const { result, unmount } = renderHook(() => useRemoteSync(dispatch));
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    result.current.runRemoteWrite(async () => {
+      await createProject({ id: 'prj_auth', name: 'auth' });
+    });
+    await waitFor(() =>
+      expect(mocks.toast).toHaveBeenCalledWith(
+        '需要访问令牌',
+        expect.objectContaining({ description: '缺少或无效的访问令牌' }),
+      ),
+    );
+    expect(postCount).toBe(1);
+    expect(result.current.remoteFallback).toBe('缺少或无效的访问令牌');
+    expect(result.current.remoteFallbackTitle).toBe('需要访问令牌');
+
+    // 令牌仍无效时手动刷新会重新尝试补发，但失败后写操作仍保留在队列中。
+    await act(async () => {
+      await result.current.refreshRemoteWorkspace();
+    });
+    expect(postCount).toBe(2);
+    expect(result.current.remoteFallbackTitle).toBe('需要访问令牌');
+
+    // 令牌恢复后再次刷新，队列中的写操作被补发成功并清理鉴权提示。
+    allowWrite = true;
+    await act(async () => {
+      await result.current.refreshRemoteWorkspace();
+    });
+    expect(postCount).toBe(3);
+    expect(result.current.remoteFallback).toBeNull();
+    expect(result.current.remoteFallbackTitle).toBeNull();
+    unmount();
+  });
 });
 
 describe('useRemoteSync automatic recovery', () => {
@@ -148,6 +242,54 @@ describe('useRemoteSync automatic recovery', () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     resetRemoteState();
+  });
+
+  it('stops automatic retries when a queued write is rejected with 401 after recovery', async () => {
+    let healthy = false;
+    let postCount = 0;
+    let healthCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/health') {
+        healthCalls += 1;
+        return healthy ? json({ status: 'ok' }) : json({ error: { message: 'down' } }, 500);
+      }
+      if (url.pathname === '/api/projects' && method === 'POST') {
+        postCount += 1;
+        return json({ error: { message: '缺少或无效的访问令牌' } }, 401);
+      }
+      if (method === 'GET') return json([]);
+      return json({}, 404);
+    });
+
+    const dispatch = vi.fn();
+    const { result, unmount } = renderHook(() => useRemoteSync(dispatch));
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    expect(result.current.remoteFallback).toBeTruthy();
+
+    vi.useFakeTimers();
+    result.current.runRemoteWrite(async () => {
+      await createProject({ id: 'prj_auth', name: 'auth' });
+    });
+
+    healthy = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WRITE_RETRY_BASE_MS);
+    });
+    expect(postCount).toBe(1);
+    expect(result.current.remoteFallbackTitle).toBe('需要访问令牌');
+
+    // 401 后不再排期探测重试，且鉴权回退提示与标题保持存在。
+    const callsAfterAuth = healthCalls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WRITE_RETRY_MAX_MS * 2);
+    });
+    expect(healthCalls).toBe(callsAfterAuth);
+    expect(postCount).toBe(1);
+    expect(result.current.remoteFallback).toBe('缺少或无效的访问令牌');
+    expect(result.current.remoteFallbackTitle).toBe('需要访问令牌');
+    unmount();
   });
 
   it('auto-probes with exponential backoff and replays queued writes in order after recovery', async () => {
@@ -326,6 +468,43 @@ describe('useRemoteSync automatic recovery', () => {
     expect(secondTask).toHaveBeenCalledTimes(1);
     expect(writes).toEqual(['prj_first', 'prj_second']);
     expect(result.current.remoteFallback).toBeNull();
+    unmount();
+  });
+
+  it('re-fetches remote lists when manual refresh overlaps an in-flight recovery', async () => {
+    let resolveProjects: ((response: Response) => void) | null = null;
+    let projectListCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/health') return json({ status: 'ok' });
+      if (url.pathname === '/api/projects' && method === 'GET') {
+        projectListCalls += 1;
+        if (projectListCalls === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveProjects = resolve;
+          });
+        }
+        return json([]);
+      }
+      if (url.pathname === '/api/sessions' && method === 'GET') return json([]);
+      return json({}, 404);
+    });
+
+    const dispatch = vi.fn();
+    const { result, unmount } = renderHook(() => useRemoteSync(dispatch));
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    expect(projectListCalls).toBe(1);
+
+    const first = result.current.refreshRemoteWorkspace();
+    await waitFor(() => expect(projectListCalls).toBe(2));
+    expect(resolveProjects).toBeTypeOf('function');
+    const second = result.current.refreshRemoteWorkspace();
+    resolveProjects!(json([]));
+    await act(async () => {
+      await Promise.all([first, second]);
+    });
+    expect(projectListCalls).toBe(3);
     unmount();
   });
 

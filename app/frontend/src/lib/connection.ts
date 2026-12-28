@@ -9,6 +9,9 @@ import { authHeaders } from './authToken';
 /** 健康检查超时时间（毫秒）。 */
 export const HEALTH_TIMEOUT_MS = 8_000;
 
+/** 后端开启访问控制但令牌缺失或错误时的连接测试提示。 */
+export const AUTH_TEST_FAILURE_REASON = '后端已启用访问控制：访问令牌缺失或无效';
+
 /** rust-backend `GET /api/health` 的响应字段（只声明界面展示所需的可选项）。 */
 export interface BackendHealth {
   status: string;
@@ -45,7 +48,11 @@ export function parseHealthPayload(body: unknown): BackendHealth | null {
   return record as unknown as BackendHealth;
 }
 
-/** 测试后端连接：`GET {base}/api/health`，成功要求 HTTP 2xx 且 `status === "ok"`。 */
+/**
+ * 测试后端连接：先 `GET {base}/api/health`（要求 HTTP 2xx 且 `status === "ok"`），
+ * 再用同一超时 / AbortSignal 携带鉴权头请求 `GET {base}/api/projects` 验证访问令牌：
+ * 仅 200 视为通过，401 提示需要访问令牌，其它非 2xx 返回对应失败原因。
+ */
 export async function testBackendConnection(
   rawBase: string,
   timeoutMs = HEALTH_TIMEOUT_MS,
@@ -57,6 +64,7 @@ export async function testBackendConnection(
 
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  let health: BackendHealth | undefined;
   try {
     const url = `${base}/api/health`;
     const response = await fetch(url, {
@@ -72,10 +80,29 @@ export async function testBackendConnection(
     } catch {
       return { ok: false, base, reason: '健康检查返回了无法解析的响应' };
     }
-    const health = parseHealthPayload(body);
-    if (!health) return { ok: false, base, reason: '健康检查返回异常响应' };
-    if (health.status !== 'ok') {
-      return { ok: false, base, health, reason: '健康检查返回异常状态' };
+    const parsedHealth = parseHealthPayload(body);
+    if (!parsedHealth) return { ok: false, base, reason: '健康检查返回异常响应' };
+    if (parsedHealth.status !== 'ok') {
+      return { ok: false, base, health: parsedHealth, reason: '健康检查返回异常状态' };
+    }
+    health = parsedHealth;
+
+    // 健康检查是公开端点：继续访问受保护接口，实际验证访问令牌是否有效。
+    const authUrl = `${base}/api/projects`;
+    const authResponse = await fetch(authUrl, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', ...authHeaders(authUrl) },
+    });
+    if (authResponse.status === 401) {
+      return { ok: false, base, health, reason: AUTH_TEST_FAILURE_REASON };
+    }
+    if (authResponse.status !== 200) {
+      return {
+        ok: false,
+        base,
+        health,
+        reason: `鉴权检查失败（HTTP ${authResponse.status}）`,
+      };
     }
     return { ok: true, base, health };
   } catch (err) {
@@ -84,6 +111,7 @@ export async function testBackendConnection(
     return {
       ok: false,
       base,
+      ...(health ? { health } : {}),
       reason: aborted ? '请求超时' : err instanceof Error && err.message ? err.message : '网络请求失败',
     };
   } finally {

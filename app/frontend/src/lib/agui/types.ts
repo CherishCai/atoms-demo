@@ -65,6 +65,13 @@ export interface AgUiDecodeContext {
    * 这样从事件游标中途重放的 `TEXT_MESSAGE_CONTENT` 能追加到已有消息而不是被丢弃。
    */
   existingMessages?: readonly Message[];
+  /**
+   * 流是否从头重放（例如不带 after 游标的断线重连，默认 true）。
+   * 从头重放时，若 CUSTOM 预置的 streaming 消息已包含部分正文，而标准
+   * `TEXT_MESSAGE_START/CONTENT` 又从零重发，解码器会跳过与已有正文重复的前缀；
+   * 设为 false（游标续传 / 全新运行）时所有 `TEXT_MESSAGE_CONTENT` 都按新增量处理。
+   */
+  replayFromStart?: boolean;
 }
 
 export function isAgentId(value: string): value is AgentId {

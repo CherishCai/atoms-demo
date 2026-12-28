@@ -117,6 +117,21 @@ describe('store', () => {
               started_at: ts,
             },
           ],
+          segments: [
+            {
+              id: 'seg_t1',
+              type: 'tool',
+              tool: {
+                id: 't1',
+                name: 'read_file',
+                action: '读取文件',
+                target: 'a',
+                status: 'running',
+                started_at: ts,
+              },
+              created_at: ts,
+            },
+          ],
           created_at: ts,
         },
       ],
@@ -179,11 +194,14 @@ describe('store', () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     const loaded = loadState();
 
-    expect(loaded.sessions[0].status).toBe('done');
+    expect(loaded.sessions[0].status).toBe('idle');
     expect(loaded.messages[0].status).toBe('done');
     expect(loaded.messages[1].question?.status).toBe('skipped');
-    expect(loaded.messages[2].tools?.[0].status).toBe('done');
+    // 中途刷新的工具按错误回收语义结算，已完成的工具保持不变。
+    expect(loaded.messages[2].tools?.[0].status).toBe('error');
+    expect(loaded.messages[2].tools?.[0].finished_at).toBeTruthy();
     expect(loaded.messages[2].tools?.[1].status).toBe('done');
+    expect(loaded.messages[2].segments?.[0].tool?.status).toBe('error');
     expect(loaded.tasks[0].status).toBe('pending');
     expect(loaded.steps[0].status).toBe('pending');
     expect(loaded.files[0].status).toBe('done');

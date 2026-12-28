@@ -502,4 +502,32 @@ describe('useSessionRun actual source and run cleanup', () => {
     expect(secondOpts.resume).toMatchObject({ runId: 'run_resume_1' });
     unmount();
   });
+
+  it('maps remote rejection statuses to distinct toast titles with the server message', async () => {
+    const cases: Array<[number, string]> = [
+      [401, '需要访问令牌'],
+      [403, '远端请求被拒绝'],
+      [404, '远端无此会话'],
+      [409, '会话正在运行'],
+      [429, '请求过于频繁'],
+      [503, '服务暂不可用'],
+      [418, '远端请求被拒绝'],
+    ];
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      for (const [status] of cases) {
+        opts.onRemoteRejected?.(status, `server-${status}`);
+      }
+    });
+    const props = makeProps();
+    const { result, unmount } = renderHook(() => useSessionRun(props));
+
+    act(() => {
+      result.current.sendPrompt('hello');
+    });
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledTimes(cases.length));
+    for (const [status, title] of cases) {
+      expect(mocks.toast).toHaveBeenCalledWith(title, { description: `server-${status}` });
+    }
+    unmount();
+  });
 });

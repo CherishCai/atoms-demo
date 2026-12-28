@@ -548,3 +548,98 @@ describe('reducer hydrate_session file versions', () => {
     expect(next.file_versions).toEqual([versionForHydrated, versionForOther]);
   });
 });
+
+describe('reducer file content hydration', () => {
+  it('hydrates content and size_bytes for a pending meta file', () => {
+    const state = baseState({
+      sessions: [session('ses_1', 'prj_1')],
+      files: [file('fil_1', 'ses_1', { content: '', size_bytes: 10, status: 'done' })],
+    });
+    const next = reducer(state, {
+      type: 'hydrate_file_content',
+      file: file('fil_1', 'ses_1', {
+        content: '# 完整正文\n',
+        size_bytes: 14,
+        status: 'done',
+        summary: '远端文件',
+      }),
+    });
+    expect(next.files[0]).toMatchObject({
+      id: 'fil_1',
+      content: '# 完整正文\n',
+      size_bytes: 14,
+      status: 'done',
+    });
+  });
+
+  it('keeps locally streaming or already loaded files instead of overwriting them', () => {
+    const streamingState = baseState({
+      files: [file('fil_stream', 'ses_1', { status: 'streaming', content: 'partial', size_bytes: 7 })],
+    });
+    const afterStreaming = reducer(streamingState, {
+      type: 'hydrate_file_content',
+      file: file('fil_stream', 'ses_1', { status: 'done', content: 'full', size_bytes: 4 }),
+    });
+    expect(afterStreaming.files[0]).toMatchObject({ status: 'streaming', content: 'partial' });
+    expect(afterStreaming).toBe(streamingState);
+
+    const loadedState = baseState({
+      files: [file('fil_loaded', 'ses_1', { status: 'done', content: 'local content', size_bytes: 13 })],
+    });
+    const afterLoaded = reducer(loadedState, {
+      type: 'hydrate_file_content',
+      file: file('fil_loaded', 'ses_1', { status: 'done', content: 'remote content', size_bytes: 14 }),
+    });
+    expect(afterLoaded.files[0]).toMatchObject({ content: 'local content', size_bytes: 13 });
+  });
+
+  it('adds a file hydrated for an unknown id', () => {
+    const state = baseState();
+    const next = reducer(state, {
+      type: 'hydrate_file_content',
+      file: file('fil_new', 'ses_1', { content: 'new', size_bytes: 3 }),
+    });
+    expect(next.files).toHaveLength(1);
+    expect(next.files[0]).toMatchObject({ id: 'fil_new', content: 'new', size_bytes: 3 });
+  });
+
+  it('preserves loaded content when a same-size meta snapshot is hydrated', () => {
+    const state = baseState({
+      files: [file('fil_1', 'ses_1', { content: 'old content', size_bytes: 11 })],
+    });
+    const next = reducer(state, {
+      type: 'hydrate_session',
+      sessionId: 'ses_1',
+      messages: [],
+      tasks: [],
+      files: [file('fil_1', 'ses_1', { content: '', size_bytes: 11, status: 'done' })],
+      steps: [],
+      runs: [],
+    });
+    expect(next.files.find((f) => f.id === 'fil_1')).toMatchObject({
+      content: 'old content',
+      size_bytes: 11,
+      status: 'done',
+    });
+  });
+
+  it('clears stale local content when meta snapshot reports a different size', () => {
+    const state = baseState({
+      files: [file('fil_1', 'ses_1', { content: 'old content', size_bytes: 11 })],
+    });
+    const next = reducer(state, {
+      type: 'hydrate_session',
+      sessionId: 'ses_1',
+      messages: [],
+      tasks: [],
+      files: [file('fil_1', 'ses_1', { content: '', size_bytes: 12, status: 'done' })],
+      steps: [],
+      runs: [],
+    });
+    expect(next.files.find((f) => f.id === 'fil_1')).toMatchObject({
+      content: '',
+      size_bytes: 12,
+      status: 'done',
+    });
+  });
+});

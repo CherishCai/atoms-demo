@@ -19,7 +19,12 @@ import {
   runAgUiSession,
   type AgUiSource,
 } from '@/lib/aguiClient';
-import { answerQuestion, interruptSessionRemote } from '@/lib/remoteData';
+import {
+  answerQuestion,
+  interruptSessionRemote,
+  remoteRejectedMessage,
+  remoteRejectedTitle,
+} from '@/lib/remoteData';
 import { toast } from '@/components/ui/sonner';
 
 import { effectiveRunSource, persistRunSource, storedRunSource } from '@/lib/runSource';
@@ -85,7 +90,7 @@ export interface UseSessionRunOptions {
     options?: { silent?: boolean; source?: AgUiSource },
   ) => void;
   interruptSession: (sessionId: string) => void;
-  notifyRemoteFallback: (reason: string) => void;
+  notifyRemoteFallback: (reason: string, options?: { title?: string; skipDegrade?: boolean }) => void;
   dismissRemoteFallback: () => void;
   refreshSession: (sessionId: string) => Promise<boolean>;
   waitForRemoteWrites: () => Promise<void>;
@@ -232,8 +237,9 @@ export function useSessionRun({
             emit: (event) => applyEngineEvent(event, { source: runSource }),
             onFallback: handleBackendFallback,
             onRemoteRejected: (status: number, message: string) => {
-              // 404 / 409 是业务错误（会话不存在 / 正在运行），不是「后端不可用」：只 toast 提示原因。
-              toast(status === 409 ? '会话正在运行' : '远端无此会话', { description: message });
+              // 401 / 403 / 404 / 409 / 429 / 503 是业务拒绝（鉴权 / 权限 / 无会话 / 运行中 / 限流 / 服务关闭），
+              // 不是「后端不可用」：只 toast 提示原因。
+              toast(remoteRejectedTitle(status), { description: message });
             },
             onSource: (source) => {
               runSource = source;
@@ -445,6 +451,21 @@ export function useSessionRun({
               interruptSession(sessionId);
               return;
             }
+          } else if (
+            err instanceof RemoteHttpError &&
+            (err.status === 401 || err.status === 429 || err.status === 503)
+          ) {
+            const message = remoteRejectedMessage(err.status);
+            if (err.status === 401) {
+              notifyRemoteFallback(message, {
+                title: remoteRejectedTitle(401),
+                skipDegrade: true,
+              });
+            } else {
+              toast(remoteRejectedTitle(err.status), { description: message });
+            }
+            applyEngineEvent({ type: 'error', message, session_id: sessionId });
+            return;
           } else if (!warned) {
             warned = true;
             toast('输出连接中断，正在重连…', {
@@ -493,6 +514,7 @@ export function useSessionRun({
     applyEngineEvent,
     refreshSession,
     interruptSession,
+    notifyRemoteFallback,
     clearActiveRunSession,
     actualSourceFor,
     rememberSource,

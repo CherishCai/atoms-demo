@@ -21,6 +21,10 @@ interface MessageTrack {
   complete: boolean;
   /** 流式消息由后端 CUSTOM `message_end` 显式收尾；TEXT_MESSAGE_END 只代表文本分段关闭（如工具调用前）。 */
   awaitCustomEnd: boolean;
+  /** 是否已针对 CUSTOM 预置正文检查过重放重复前缀。 */
+  replayChecked: boolean;
+  /** 从头重放时用于跳过已存在于 CUSTOM 快照中的正文前缀。 */
+  replaySkip: { base: string; offset: number } | null;
 }
 
 /**
@@ -54,6 +58,8 @@ export class AgUiDecoder {
         closed: !streaming,
         complete: !streaming,
         awaitCustomEnd: streaming,
+        replayChecked: !streaming,
+        replaySkip: null,
       });
     }
   }
@@ -70,6 +76,8 @@ export class AgUiDecoder {
         break;
       }
       case 'RUN_FINISHED': {
+        // 标准 AG-UI 流可能只以 RUN_FINISHED 收尾（没有 CUSTOM message_end）：结算仍未完成的消息 track。
+        this.settleOpenMessages(out);
         if (!this.sawDone) {
           this.sawDone = true;
           out.push({ type: 'session_done', session_id: this.ctx.sessionId });
@@ -85,14 +93,15 @@ export class AgUiDecoder {
         break;
       }
       case 'TEXT_MESSAGE_START': {
-        const existing = this.messages.get(String(e.messageId ?? ''));
+        const id = String(e.messageId ?? '');
+        const existing = id ? this.messages.get(id) : undefined;
         if (existing) {
-          // 已存在（含重连预置的快照）的流式消息：完整重放的正文重置由 CUSTOM message 负责；
-          // 这里只重开文本分段，不重复 message_start，也不清空已水合正文 / 工具 / 分段。
-          if (!existing.complete) {
-            existing.closed = false;
-            existing.opened = true;
-          }
+          // 非流式 / 用户回显消息不接受后续标准文本事件。
+          if (existing.complete) break;
+          if (!existing.replayChecked) this.activateReplaySkip(existing);
+          // 同一流式消息在工具调用前后可能多次开启文本分段：重开分段但不丢失前序正文。
+          existing.opened = true;
+          existing.closed = false;
           break;
         }
         this.ensureMessage(e, out);
@@ -101,7 +110,11 @@ export class AgUiDecoder {
       case 'TEXT_MESSAGE_CONTENT': {
         const track = this.messages.get(String(e.messageId));
         if (track && !track.closed && !track.complete) {
-          out.push({ type: 'message_delta', message_id: track.message.id, delta: String(e.delta ?? '') });
+          if (!track.replayChecked) this.activateReplaySkip(track);
+          const delta = this.consumeReplayPrefix(track, String(e.delta ?? ''));
+          if (delta) {
+            out.push({ type: 'message_delta', message_id: track.message.id, delta });
+          }
         }
         break;
       }
@@ -191,8 +204,69 @@ export class AgUiDecoder {
       closed: false,
       complete: false,
       awaitCustomEnd: false,
+      replayChecked: true,
+      replaySkip: null,
     });
     out.push({ type: 'message_start', message });
+  }
+
+  /** 仅在从头重放且 CUSTOM 预置消息已含正文时启用前缀去重。 */
+  private activateReplaySkip(track: MessageTrack): void {
+    track.replayChecked = true;
+    if (this.ctx.replayFromStart === false) {
+      track.replaySkip = null;
+      return;
+    }
+    const base = track.message.content;
+    track.replaySkip = base.length > 0 ? { base, offset: 0 } : null;
+  }
+
+  /**
+   * 从头重放时，TEXT_MESSAGE_CONTENT 可能从零重发 CUSTOM 快照里已有的正文；
+   * 跳过与已有正文一致的前缀，仅返回真正新增的尾部增量。
+   */
+  private consumeReplayPrefix(track: MessageTrack, delta: string): string {
+    const skip = track.replaySkip;
+    if (!skip) return delta;
+    const { base } = skip;
+    let index = 0;
+    let offset = skip.offset;
+    while (index < delta.length && offset < base.length && delta[index] === base[offset]) {
+      index += 1;
+      offset += 1;
+    }
+    if (index === delta.length && offset < base.length) {
+      // 整个增量仍在已有正文前缀内：记录进度并跳过。
+      skip.offset = offset;
+      return '';
+    }
+    track.replaySkip = null;
+    if (offset >= base.length) {
+      // 已追平已有正文，剩余部分（若有）作为新增量输出。
+      return delta.slice(index);
+    }
+    if (index === 0) {
+      // 首字符即不匹配（例如游标续传或内容已分叉）：正常输出整个增量。
+      return delta;
+    }
+    // 前缀匹配后出现分歧：跳过已匹配部分，输出剩余内容。
+    return delta.slice(index);
+  }
+
+  /** RUN_FINISHED / 流结束时结算所有未完成的流式消息，避免永久停在 streaming。 */
+  private settleOpenMessages(out: EngineEvent[]): void {
+    for (const track of this.messages.values()) {
+      if (track.complete) continue;
+      track.complete = true;
+      track.closed = true;
+      track.replaySkip = null;
+      track.message.status = 'done';
+      out.push({
+        type: 'message_end',
+        message_id: track.message.id,
+        kind: track.message.kind,
+      });
+    }
   }
 
   private pushCustom(name: string, value: unknown, out: EngineEvent[]): void {
@@ -209,6 +283,8 @@ export class AgUiDecoder {
             closed: true,
             complete: true,
             awaitCustomEnd: false,
+            replayChecked: true,
+            replaySkip: null,
           });
           break;
         }
@@ -219,6 +295,8 @@ export class AgUiDecoder {
           closed: !streaming,
           complete: !streaming,
           awaitCustomEnd: streaming,
+          replayChecked: !streaming,
+          replaySkip: null,
         });
         out.push({ type: 'message_start', message });
         break;

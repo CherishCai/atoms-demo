@@ -154,6 +154,50 @@ describe('AgUiDecoder messages', () => {
     ).toEqual([]);
   });
 
+  it('skips duplicated content when a pre-seeded streaming message is replayed from the start and settles on RUN_FINISHED', () => {
+    const d = decoder();
+    const seeded = d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.message,
+      value: { message: message({ status: 'streaming', content: '部分正文' }) },
+    });
+    expect(seeded[0].type).toBe('message_start');
+    expect(d.push({ type: 'RUN_STARTED', threadId: 'ses_1', runId: 'r1' })).toEqual([
+      { type: 'session_status', session_id: 'ses_1', status: 'running' },
+    ]);
+    expect(d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' })).toEqual([]);
+    // 从头重放：先重发已有前缀（分片亦兼容），再输出真正新增的正文。
+    expect(d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: '部分' })).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: '正文继续' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_1', delta: '继续' }]);
+    // 标准 AG-UI 的 TEXT_MESSAGE_END 只是分段结束，消息仍等待 CUSTOM message_end 或 RUN_FINISHED 收尾。
+    expect(d.push({ type: 'TEXT_MESSAGE_END', messageId: 'msg_1' })).toEqual([]);
+    expect(d.push({ type: 'RUN_FINISHED', threadId: 'ses_1', runId: 'r1' })).toEqual([
+      { type: 'message_end', message_id: 'msg_1', kind: undefined },
+      { type: 'session_done', session_id: 'ses_1' },
+    ]);
+  });
+
+  it('appends only new deltas when continuing from a cursor after a pre-seeded streaming message', () => {
+    const d = new AgUiDecoder({
+      sessionId: 'ses_1',
+      nextSeq: 10,
+      skipUserEcho: true,
+      replayFromStart: false,
+    });
+    d.push({
+      type: 'CUSTOM',
+      name: AGUI_CUSTOM.message,
+      value: { message: message({ status: 'streaming', content: '已有正文' }) },
+    });
+    expect(d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_1', role: 'assistant' })).toEqual([]);
+    // 游标续传的增量按原样追加，即使开头与已有正文相同也不能当作重放前缀剥掉。
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_1', delta: '已有续写' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_1', delta: '已有续写' }]);
+  });
+
   it('reopens a streaming message segment after TEXT_MESSAGE_END and keeps streaming deltas', () => {
     const d = decoder();
     const started = d.push({
@@ -280,6 +324,25 @@ describe('AgUiDecoder messages', () => {
 });
 
 describe('AgUiDecoder reconnect with existing messages', () => {
+  it('keeps new segment content that shares a prefix with hydrated text when continuing from a cursor', () => {
+    const existing = message({ id: 'msg_stream', content: '已有正文', status: 'streaming' });
+    const d = new AgUiDecoder({
+      sessionId: 'ses_1',
+      nextSeq: 1,
+      existingMessages: [existing],
+      replayFromStart: false,
+    });
+    // 游标续传时 TEXT_MESSAGE_START 可能来自工具调用后的分段重开，不能按从头重放剥离前缀。
+    expect(d.push({ type: 'TEXT_MESSAGE_START', messageId: 'msg_stream', role: 'assistant' })).toEqual([]);
+    expect(
+      d.push({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'msg_stream', delta: '已有续写' }),
+    ).toEqual([{ type: 'message_delta', message_id: 'msg_stream', delta: '已有续写' }]);
+    expect(d.push({ type: 'RUN_FINISHED', threadId: 'ses_1', runId: 'r2' })).toEqual([
+      { type: 'message_end', message_id: 'msg_stream', kind: undefined },
+      { type: 'session_done', session_id: 'ses_1' },
+    ]);
+  });
+
   it('adopts an existing streaming message for mid-stream TEXT_MESSAGE_CONTENT deltas', () => {
     const existing = message({ id: 'msg_stream', content: '你好世', status: 'streaming' });
     const d = new AgUiDecoder({

@@ -1,6 +1,7 @@
 import type { EngineEvent, FileArtifact, RunRecord } from './types';
 import { AgUiDecoder } from './agui';
 import { parseSse, RemoteHttpError } from './aguiClient';
+import { remoteRejectedMessage } from './remoteData';
 import { getAgUiEndpoint } from './config';
 import { authHeaders } from './authToken';
 import { nowIso, uid } from './format';
@@ -126,7 +127,7 @@ export interface RunArtifactOptions {
   emit: (event: EngineEvent) => void;
   /** Called when the configured remote backend is unreachable and the run falls back to the mock stream. */
   onFallback?: (reason: string) => void;
-  /** Called when the remote backend rejects the run as a business error (HTTP 404 / 409) instead of being unreachable. */
+  /** Called when the remote backend rejects the run as a business error (HTTP 401 / 409 / 429 / 503, or 404 which continues locally) instead of being unreachable. */
   onRemoteRejected?: (status: number, message: string) => void;
   /** 取消标记（兼容现有 `{ cancelled }` 约定）。 */
   signal?: { cancelled: boolean };
@@ -182,63 +183,113 @@ export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
     let startedRun: RunRecord | null = null;
     let emittedStart = false;
     let emittedAny = false;
+    let terminal = false;
+    let streamedOutput = '';
     const emit = (event: EngineEvent) => {
       emittedAny = true;
       if (event.type === 'run_started') {
         emittedStart = true;
         startedRun = event.run;
+      } else if (event.type === 'run_output') {
+        streamedOutput += event.delta;
+      } else if (event.type === 'run_finished' || event.type === 'error') {
+        terminal = true;
       }
       opts.emit(event);
+    };
+    const buildFailedRun = (reason: string): RunRecord => {
+      const started = startedRun as RunRecord | null;
+      const now = nowIso();
+      const command = started?.command ?? opts.command ?? defaultRunCommand(opts.file);
+      const base: RunRecord = started ?? {
+        id: uid('run'),
+        session_id: opts.sessionId,
+        file_id: opts.file.id,
+        command,
+        status: 'running',
+        output: '',
+        exit_code: null,
+        container_id: null,
+        runtime: 'podman',
+        created_at: now,
+        finished_at: null,
+      };
+      const existing = `${base.output ?? ''}${streamedOutput}`;
+      const separator = existing && !existing.endsWith('\n') ? '\n' : '';
+      return {
+        ...base,
+        status: 'failed',
+        exit_code: 1,
+        output: `${existing}${separator}[error] ${reason}\n`,
+        finished_at: now,
+      };
+    };
+    const emitRejectedRun = (message: string) => {
+      const command = opts.command ?? defaultRunCommand(opts.file);
+      const now = nowIso();
+      opts.emit({ type: 'terminal_output', session_id: opts.sessionId, stream: 'stderr', delta: `${message}\n` });
+      opts.emit({
+        type: 'terminal_done',
+        session_id: opts.sessionId,
+        command,
+        exit_code: 1,
+      });
+      opts.emit({
+        type: 'run_finished',
+        run: {
+          id: uid('run'),
+          session_id: opts.sessionId,
+          file_id: opts.file.id,
+          command,
+          status: 'failed',
+          output: `${message}\n`,
+          exit_code: 1,
+          container_id: null,
+          runtime: 'rejected',
+          created_at: now,
+          finished_at: now,
+        },
+      });
     };
     try {
       await runArtifactRemote({ ...opts, emit }, endpoint);
       if (isCancelled(opts)) return;
-      if (emittedAny) return;
+      if (emittedAny) {
+        if (!terminal) {
+          // 远端流提前结束但未收到 run_finished / error（服务端异常或连接被截断）：
+          // 补发失败终态收尾 RunRecord，避免永久停留在 running 阻塞重跑与终端输入。
+          opts.emit({
+            type: 'run_finished',
+            run: buildFailedRun('运行输出提前结束（未收到完成信号）'),
+          });
+        }
+        return;
+      }
       opts.onFallback?.('后端未返回运行输出，已回退本地演示');
     } catch (err) {
       if (isCancelled(opts)) return;
       if (err instanceof RunRejected) {
-        const command = opts.command ?? defaultRunCommand(opts.file);
-        const now = nowIso();
-        opts.emit({ type: 'terminal_output', session_id: opts.sessionId, stream: 'stderr', delta: `${err.message}\n` });
-        opts.emit({
-          type: 'terminal_done',
-          session_id: opts.sessionId,
-          command,
-          exit_code: 1,
-        });
-        opts.emit({
-          type: 'run_finished',
-          run: {
-            id: uid('run'),
-            session_id: opts.sessionId,
-            file_id: opts.file.id,
-            command,
-            status: 'failed',
-            output: `${err.message}\n`,
-            exit_code: 1,
-            container_id: null,
-            runtime: 'rejected',
-            created_at: now,
-            finished_at: now,
-          },
-        });
+        emitRejectedRun(err.message);
         return;
       }
-      if (err instanceof RemoteHttpError && (err.status === 404 || err.status === 409)) {
-        // 404 / 409 是业务错误（远端会话不存在 / 正在运行），不是「后端不可用」：提示原因、不触发回退提示条。
-        const message = err.status === 409 ? '会话正在运行，请稍候' : '远端无此会话，已按本地演示处理';
+      if (
+        err instanceof RemoteHttpError &&
+        (err.status === 401 || err.status === 409 || err.status === 429 || err.status === 503)
+      ) {
+        // 业务拒绝：补齐终端输出/完成与失败 RunRecord，避免先写入的 `$ cmd` 行永久停留在 open 状态。
+        const message = remoteRejectedMessage(err.status);
+        emitRejectedRun(message);
         opts.onRemoteRejected?.(err.status, message);
-        if (err.status === 409) return;
+        return;
+      }
+      if (err instanceof RemoteHttpError && err.status === 404) {
+        // 404 是业务错误（本地演示会话在远端不存在）：提示原因、不触发回退提示条，继续本地演示。
+        opts.onRemoteRejected?.(404, '远端无此会话，已按本地演示处理');
       } else if (emittedStart && startedRun) {
-        const failed: RunRecord = {
-          ...(startedRun as RunRecord),
-          status: 'failed',
-          exit_code: 1,
-          output: `${(startedRun as RunRecord).output}${(startedRun as RunRecord).output ? '\n' : ''}[error] 沙箱请求失败：${err instanceof Error ? err.message : '连接失败'}\n`,
-          finished_at: nowIso(),
-        };
-        opts.emit({ type: 'run_finished', run: failed });
+        opts.emit({
+          type: 'run_finished',
+          run: buildFailedRun(`沙箱请求失败：${err instanceof Error ? err.message : '连接失败'}`),
+        });
         return;
       } else if (emittedAny) {
         opts.emit({
@@ -423,7 +474,7 @@ export interface TerminalOptions {
   emit: (event: EngineEvent) => void;
   /** Called when the configured remote backend is unreachable and the command falls back to the mock shell. */
   onFallback?: (reason: string) => void;
-  /** Called when the remote backend rejects the command as a business error (HTTP 404 / 409) instead of being unreachable. */
+  /** Called when the remote backend rejects the command as a business error (HTTP 401 / 409 / 429 / 503, or 404 which continues locally) instead of being unreachable. */
   onRemoteRejected?: (status: number, message: string) => void;
   /** 取消标记（兼容现有 `{ cancelled }` 约定）。 */
   signal?: { cancelled: boolean };
@@ -437,14 +488,41 @@ export async function runTerminalCommand(opts: TerminalOptions): Promise<void> {
   const endpoint = getAgUiEndpoint();
   if (endpoint) {
     let emittedAny = false;
+    let terminalDone = false;
+    let observedSessionId = opts.sessionId;
+    let observedCommand = opts.command;
     const emit = (event: EngineEvent) => {
       emittedAny = true;
+      if (event.type === 'terminal_output') {
+        observedSessionId = event.session_id || observedSessionId;
+      } else if (event.type === 'terminal_done') {
+        terminalDone = true;
+        observedSessionId = event.session_id || observedSessionId;
+        observedCommand = event.command || observedCommand;
+      }
       opts.emit(event);
     };
     try {
       await terminalRemote({ ...opts, emit }, endpoint);
       if (isCancelled(opts)) return;
-      if (emittedAny) return;
+      if (emittedAny) {
+        if (!terminalDone) {
+          // 远端终端流提前结束但未收到 terminal_done：补发结束事件关闭终端行并恢复 busy 状态。
+          opts.emit({
+            type: 'terminal_output',
+            session_id: observedSessionId,
+            stream: 'stderr',
+            delta: '[error] 终端输出提前结束（未收到完成信号）\n',
+          });
+          opts.emit({
+            type: 'terminal_done',
+            session_id: observedSessionId,
+            command: observedCommand,
+            exit_code: 1,
+          });
+        }
+        return;
+      }
       opts.onFallback?.('后端未返回终端输出，已回退本地演示');
     } catch (err) {
       if (isCancelled(opts)) return;
@@ -453,11 +531,20 @@ export async function runTerminalCommand(opts: TerminalOptions): Promise<void> {
         opts.emit({ type: 'terminal_done', session_id: opts.sessionId, command: opts.command, exit_code: 1 });
         return;
       }
-      if (err instanceof RemoteHttpError && (err.status === 404 || err.status === 409)) {
-        // 404 / 409 是业务错误（远端会话不存在 / 正在运行），不是「后端不可用」：提示原因、不触发回退提示条。
-        const message = err.status === 409 ? '会话正在运行，请稍候' : '远端无此会话，已按本地演示处理';
+      if (
+        err instanceof RemoteHttpError &&
+        (err.status === 401 || err.status === 409 || err.status === 429 || err.status === 503)
+      ) {
+        // 业务拒绝：补齐 stderr 与 terminal_done，避免先写入的 `$ cmd` 行永久停留在 open 状态。
+        const message = remoteRejectedMessage(err.status);
+        opts.emit({ type: 'terminal_output', session_id: opts.sessionId, stream: 'stderr', delta: `${message}\n` });
+        opts.emit({ type: 'terminal_done', session_id: opts.sessionId, command: opts.command, exit_code: 1 });
         opts.onRemoteRejected?.(err.status, message);
-        if (err.status === 409) return;
+        return;
+      }
+      if (err instanceof RemoteHttpError && err.status === 404) {
+        // 404 是业务错误（本地演示会话在远端不存在）：提示原因、不触发回退提示条，继续本地演示。
+        opts.onRemoteRejected?.(404, '远端无此会话，已按本地演示处理');
       } else if (emittedAny) {
         opts.emit({
           type: 'error',

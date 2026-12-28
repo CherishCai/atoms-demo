@@ -6,6 +6,7 @@ import {
   useMemo,
   useReducer,
   useRef,
+  useState,
   type ReactNode,
 } from 'react';
 import type {
@@ -20,7 +21,24 @@ import type {
   SessionStatus,
   WorkspaceState,
 } from './types';
-import { consumeLoadWarning, loadState, saveStateWithStatus } from './store';
+import {
+  buildDegradedStateCandidates,
+  consumeLoadWarning,
+  decodePersistedSnapshot,
+  isQuotaError,
+  loadState,
+  saveStateWithStatus,
+  serializeWorkspaceState,
+  STORAGE_FALLBACK_KEY,
+  STORAGE_KEY,
+  type StorageLoadIssue,
+  type StorageSaveStatus,
+} from './store';
+import {
+  idbLoadSnapshot,
+  idbSaveSnapshot,
+  isIndexedDbAvailable,
+} from './persistence';
 import { nowIso, uid } from './format';
 import { provisionalTitle } from './sessionTitle';
 import { toast } from '@/components/ui/sonner';
@@ -29,13 +47,20 @@ import {
   createSession as createSessionRemote,
   deleteProject as deleteProjectRemote,
   deleteSession as deleteSessionRemote,
+  getFile as getFileRemote,
+  isFileContentPending,
   isRemoteDataEnabled,
+  isRemoteUnauthorized,
+  markBackendDegraded,
+  remoteAuthFailureMessage,
+  remoteErrorMessage,
+  remoteRejectedTitle,
   updateProject as updateProjectRemote,
   updateSession as updateSessionRemote,
 } from './remoteData';
-import { reducer } from './workspace/reducer';
+import { reducer, type Action } from './workspace/reducer';
 import { useFileVersionActions } from './workspace/fileVersions';
-import { useRemoteSync } from './workspace/remoteSync';
+import { useRemoteSync, type NotifyRemoteFallbackOptions } from './workspace/remoteSync';
 import type { AgUiSource } from './aguiClient';
 
 /** 高频流式更新下的持久化节流间隔：首次变更后最多等待该时间必写一次。 */
@@ -43,8 +68,8 @@ export const PERSIST_THROTTLE_MS = 500;
 /** 存储失败 / 降级告警的重复提示间隔，避免连续流式失败刷屏，同时不会永久静默。 */
 export const STORAGE_WARN_INTERVAL_MS = 15000;
 
-interface WorkspaceContextValue {
-  state: WorkspaceState;
+/** 稳定动作集合：不包含任何 state，引用不随流式状态更新变化。 */
+export interface WorkspaceActions {
   createProject: (name: string, description: string) => Project;
   updateProject: (id: string, patch: Partial<Project>) => void;
   deleteProject: (id: string) => void;
@@ -76,17 +101,13 @@ interface WorkspaceContextValue {
   /** Clears terminal lines; pass a sessionId to clear only that session. */
   clearTerminal: (sessionId?: string) => void;
   interruptSession: (sessionId: string) => void;
-  /** 远端后端不可用时的回退原因（用于提示条）；为 null 表示未回退。 */
-  remoteFallback: string | null;
-  /** 记录一次后端回退：显示提示条并弹出 toast。 */
-  notifyRemoteFallback: (reason: string) => void;
+  /** 记录一次后端回退：显示提示条并弹出 toast；`options.title` 可自定义标题。 */
+  notifyRemoteFallback: (reason: string, options?: NotifyRemoteFallbackOptions) => void;
   dismissRemoteFallback: () => void;
   /** 远端模式：拉取指定会话的消息 / 任务 / 文件 / 步骤 / 运行记录并写入本地状态；成功返回 true。 */
   refreshSession: (sessionId: string) => Promise<boolean>;
   /** 远端模式：从后端重新拉取项目与会话列表，并刷新当前会话详情。 */
   refreshRemoteWorkspace: () => Promise<void>;
-  /** 远端模式初始水合是否进行中（用于页面显示加载占位，避免闪现空状态）。 */
-  remoteLoading: boolean;
   /** 等待已排队的远端写操作（例如新建项目 / 会话）完成，再发起依赖它们的流式请求。 */
   waitForRemoteWrites: () => Promise<void>;
   /** 文件版本列表（远端读取后端；本地演示读取 localStorage 中的版本记录）。 */
@@ -97,18 +118,91 @@ interface WorkspaceContextValue {
   rollbackFileVersion: (fileId: string, version: number) => Promise<FileVersionMeta>;
   /** 代码面板手动编辑保存：更新文件正文并追加一条 `user` 版本快照。 */
   saveFileContent: (fileId: string, content: string) => Promise<FileVersionMeta>;
+  /** 按需加载文件正文（远端模式读取 GET /api/files/{id} 并写入本地状态）；本地模式或已加载时直接返回。 */
+  loadFileContent: (fileId: string) => Promise<void>;
 }
 
-const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
+/** 远端回退 / 水合状态：仅在回退提示或加载状态变化时更新。 */
+export interface WorkspaceRemoteStatus {
+  /** 远端后端不可用时的回退原因（用于提示条）；为 null 表示未回退。 */
+  remoteFallback: string | null;
+  /** 回退提示条标题（例如鉴权失败时显示「需要访问令牌」）；null 使用默认标题。 */
+  remoteFallbackTitle: string | null;
+  /** 远端模式初始水合是否进行中（用于页面显示加载占位，避免闪现空状态）。 */
+  remoteLoading: boolean;
+  /** 记录一次后端回退：显示提示条并弹出 toast；`options.title` 可自定义标题。 */
+  notifyRemoteFallback: (reason: string, options?: NotifyRemoteFallbackOptions) => void;
+  dismissRemoteFallback: () => void;
+  /** 远端模式：拉取指定会话的消息 / 任务 / 文件 / 步骤 / 运行记录并写入本地状态；成功返回 true。 */
+  refreshSession: (sessionId: string) => Promise<boolean>;
+  /** 远端模式：从后端重新拉取项目与会话列表，并刷新当前会话详情。 */
+  refreshRemoteWorkspace: () => Promise<void>;
+}
+
+/** 兼容旧调用点的聚合视图（状态 + 动作 + 远端回退状态）。新代码请使用细粒度 hooks。 */
+export interface WorkspaceContextValue extends WorkspaceActions, WorkspaceRemoteStatus {
+  state: WorkspaceState;
+}
+
+const WorkspaceStateContext = createContext<WorkspaceState | null>(null);
+const WorkspaceActionsContext = createContext<WorkspaceActions | null>(null);
+const WorkspaceRemoteStatusContext = createContext<WorkspaceRemoteStatus | null>(null);
+
+function toastLoadIssue(issue: StorageLoadIssue): void {
+  toast('本地快照已损坏', {
+    description: issue.message,
+    duration: 10000,
+  });
+}
+
+function clearLegacySnapshotStorage(): void {
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(STORAGE_FALLBACK_KEY);
+  } catch {
+    // 清理旧快照失败不影响新存储。
+  }
+}
+
+function markLocalStorageFallback(): void {
+  try {
+    window.localStorage.setItem(STORAGE_FALLBACK_KEY, String(Date.now()));
+  } catch {
+    // 回退标记写入失败不影响 localStorage 主快照。
+  }
+}
+
+/** 仅水合类动作不视为用户变更，避免启动期远端/本地水合阻断 IDB 快照恢复。 */
+const NON_USER_ACTION_TYPES = new Set<Action['type']>([
+  'hydrate_persisted',
+  'hydrate_remote',
+]);
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, undefined, loadState);
+  const [state, rawDispatch] = useReducer(reducer, undefined, loadState);
+  // 用户产生过真实变更时阻止迟到的 IndexedDB 旧快照覆盖新状态；仅远端列表水合不算用户变更。
+  const userChangedRef = useRef(false);
+  // 是否存在需要落盘的状态变更；仅 hydrate_persisted 不触发保存。
+  const stateDirtyRef = useRef(false);
+  const dispatch = useCallback<typeof rawDispatch>(
+    (action) => {
+      if (action.type !== 'hydrate_persisted') stateDirtyRef.current = true;
+      if (!NON_USER_ACTION_TYPES.has(action.type)) userChangedRef.current = true;
+      rawDispatch(action);
+    },
+    [rawDispatch],
+  );
   const stateRef = useRef(state);
+  const mountedRef = useRef(true);
+  const idbHydrationDoneRef = useRef(!isIndexedDbAvailable());
+  const idbWriteBrokenRef = useRef(false);
+  const [persistenceReady, setPersistenceReady] = useState(() => !isIndexedDbAvailable());
 
   const storageWarnedRef = useRef(false);
   const lastStorageWarnAtRef = useRef(0);
   const {
     remoteFallback,
+    remoteFallbackTitle,
     remoteLoading,
     notifyRemoteFallback,
     dismissRemoteFallback,
@@ -124,6 +218,41 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       notifyRemoteFallback,
     });
 
+  /** 同一文件的正文加载去重：进行中的请求复用同一个 Promise。 */
+  const fileLoadInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const loadFileContent = useCallback(
+    (fileId: string): Promise<void> => {
+      if (!isRemoteDataEnabled()) return Promise.resolve();
+      const existing = stateRef.current.files.find((f) => f.id === fileId);
+      if (!existing || !isFileContentPending(existing)) return Promise.resolve();
+      const inflight = fileLoadInFlightRef.current.get(fileId);
+      if (inflight) return inflight;
+      const task = (async () => {
+        try {
+          const loaded = await getFileRemote(fileId);
+          dispatch({ type: 'hydrate_file_content', file: loaded });
+        } catch (err) {
+          if (isRemoteUnauthorized(err)) {
+            notifyRemoteFallback(remoteAuthFailureMessage(err), {
+              title: remoteRejectedTitle(401),
+              skipDegrade: true,
+            });
+          } else {
+            const reason = remoteErrorMessage(err);
+            markBackendDegraded(reason);
+            notifyRemoteFallback(reason);
+          }
+          throw err;
+        } finally {
+          fileLoadInFlightRef.current.delete(fileId);
+        }
+      })();
+      fileLoadInFlightRef.current.set(fileId, task);
+      return task;
+    },
+    [dispatch, notifyRemoteFallback],
+  );
+
   // 在提交后的 effect 中同步 stateRef，避免在 render 期间产生副作用。
   useEffect(() => {
     stateRef.current = state;
@@ -133,52 +262,261 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const issue = consumeLoadWarning();
     if (!issue) return;
-    toast('本地快照已损坏', {
-      description: issue.message,
-      duration: 10000,
-    });
+    toastLoadIssue(issue);
   }, []);
 
+  // 组件卸载时停止后续异步保存告警，但仍允许卸载触发的最后一次落盘继续执行。
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // IndexedDB 异步启动加载、损坏降级与首次从 localStorage 迁移。
+  useEffect(() => {
+    if (!isIndexedDbAvailable()) {
+      idbHydrationDoneRef.current = true;
+      setPersistenceReady(true);
+      return;
+    }
+    let cancelled = false;
+    let legacyRaw: string | null = null;
+    let fallbackMarked = false;
+    try {
+      legacyRaw = window.localStorage.getItem(STORAGE_KEY);
+      fallbackMarked = window.localStorage.getItem(STORAGE_FALLBACK_KEY) !== null;
+    } catch {
+      legacyRaw = null;
+      fallbackMarked = false;
+    }
+    const markReady = () => {
+      if (cancelled) return;
+      idbHydrationDoneRef.current = true;
+      setPersistenceReady(true);
+    };
+    const run = async () => {
+      let raw: string | null = null;
+      try {
+        raw = await idbLoadSnapshot();
+      } catch {
+        raw = null;
+      }
+      if (cancelled) return;
+      if (raw !== null && fallbackMarked && legacyRaw !== null) {
+        // 上次会话 IndexedDB 写入失败后已回退 localStorage 且带标记：localStorage 快照比旧 IDB 更新，
+        // 初始 state 已由 loadState 从 localStorage 载入；优先保留它并尝试重新迁移到 IDB。
+        const fallback = decodePersistedSnapshot(legacyRaw);
+        if (fallback.state) {
+          if (userChangedRef.current) {
+            markReady();
+            return;
+          }
+          stateRef.current = fallback.state;
+          dispatch({ type: 'hydrate_persisted', state: fallback.state });
+          try {
+            await idbSaveSnapshot(serializeWorkspaceState(fallback.state));
+            if (!userChangedRef.current) clearLegacySnapshotStorage();
+          } catch {
+            // 仍无法写入 IDB：保留 localStorage 回退快照与标记，避免读取旧 IDB 快照。
+          }
+          markReady();
+          if (isRemoteDataEnabled()) void refreshRemoteWorkspace();
+          return;
+        }
+        // localStorage 回退快照不可用：清理过期标记后继续以 IDB 快照为准。
+        clearLegacySnapshotStorage();
+      }
+      if (raw !== null) {
+        const decoded = decodePersistedSnapshot(raw);
+        if (!decoded.state) {
+          if (decoded.issue) toastLoadIssue(decoded.issue);
+          markReady();
+          return;
+        }
+        // 竞态保护：异步读取完成前用户已产生新状态时，不用旧快照覆盖新状态；
+        // 远端列表水合（hydrate_remote）不算用户变更，恢复后重新拉取远端列表对账。
+        if (userChangedRef.current) {
+          markReady();
+          return;
+        }
+        stateRef.current = decoded.state;
+        dispatch({ type: 'hydrate_persisted', state: decoded.state });
+        clearLegacySnapshotStorage();
+        markReady();
+        if (isRemoteDataEnabled()) void refreshRemoteWorkspace();
+        return;
+      }
+      // 首次迁移：IDB 无快照但 localStorage 有合法旧快照时写入一次。
+      if (legacyRaw === null) {
+        markReady();
+        return;
+      }
+      const legacy = decodePersistedSnapshot(legacyRaw);
+      if (!legacy.state) {
+        markReady();
+        return;
+      }
+      if (userChangedRef.current) {
+        markReady();
+        return;
+      }
+      stateRef.current = legacy.state;
+      dispatch({ type: 'hydrate_persisted', state: legacy.state });
+      try {
+        await idbSaveSnapshot(serializeWorkspaceState(legacy.state));
+        if (!userChangedRef.current) clearLegacySnapshotStorage();
+      } catch {
+        // 迁移失败不阻断启动；旧 localStorage 快照保留作为回退。
+      }
+      markReady();
+      if (isRemoteDataEnabled()) void refreshRemoteWorkspace();
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [dispatch, refreshRemoteWorkspace]);
+
   const saveTimerRef = useRef<number | null>(null);
-  const persist = useCallback(() => {
-    const result = saveStateWithStatus(stateRef.current);
-    if (result.status === 'saved') {
-      // 存储恢复后允许下次失败再次提示。
-      storageWarnedRef.current = false;
-      lastStorageWarnAtRef.current = 0;
-      return;
-    }
-    const now = Date.now();
-    if (
-      storageWarnedRef.current &&
-      now - lastStorageWarnAtRef.current < STORAGE_WARN_INTERVAL_MS
-    ) {
-      return;
-    }
-    storageWarnedRef.current = true;
-    lastStorageWarnAtRef.current = now;
-    if (result.status === 'degraded') {
+  const idbSaveInFlightRef = useRef(false);
+  const idbSavePendingRef = useRef(false);
+
+  const reportStorageStatus = useCallback(
+    (status: StorageSaveStatus, reason: 'quota' | 'unavailable' = 'quota') => {
+      if (status === 'saved') {
+        // 存储恢复后允许下次失败再次提示。
+        storageWarnedRef.current = false;
+        lastStorageWarnAtRef.current = 0;
+        return;
+      }
+      const now = Date.now();
+      if (
+        storageWarnedRef.current &&
+        now - lastStorageWarnAtRef.current < STORAGE_WARN_INTERVAL_MS
+      ) {
+        return;
+      }
+      storageWarnedRef.current = true;
+      lastStorageWarnAtRef.current = now;
+      if (status === 'degraded') {
+        toast('本地存储空间不足', {
+          description: '已自动裁剪历史版本与旧终端输出以继续保存；如需保留完整历史请导出或删除旧会话。',
+          duration: 8000,
+        });
+        return;
+      }
+      if (reason === 'unavailable') {
+        toast('本地存储不可用', {
+          description: '浏览器本地存储写入失败，刷新页面可能丢失未保存改动。',
+          duration: 8000,
+        });
+        return;
+      }
       toast('本地存储空间不足', {
-        description: '已自动裁剪历史版本与旧终端输出以继续保存；如需保留完整历史请导出或删除旧会话。',
+        description: '最新会话数据未写入浏览器缓存，请导出或删除旧会话；刷新页面可能丢失未保存改动。',
         duration: 8000,
       });
+    },
+    [],
+  );
+
+  const saveStateToIndexedDb = useCallback(
+    async (snapshot: WorkspaceState): Promise<StorageSaveStatus | 'unavailable'> => {
+      try {
+        await idbSaveSnapshot(serializeWorkspaceState(snapshot));
+        return 'saved';
+      } catch (err) {
+        if (!isQuotaError(err)) return 'unavailable';
+      }
+      for (const candidate of buildDegradedStateCandidates(snapshot)) {
+        try {
+          await idbSaveSnapshot(serializeWorkspaceState(candidate));
+          return 'degraded';
+        } catch (err) {
+          if (!isQuotaError(err)) return 'unavailable';
+        }
+      }
+      return 'failed';
+    },
+    [],
+  );
+
+  const persistToIndexedDb = useCallback(() => {
+    if (idbSaveInFlightRef.current) {
+      // 同一时刻最多一个 in-flight 写入；期间的变更合并到完成后补写最新 state。
+      idbSavePendingRef.current = true;
       return;
     }
-    toast('本地存储空间不足', {
-      description: '最新会话数据未写入浏览器缓存，请导出或删除旧会话；刷新页面可能丢失未保存改动。',
-      duration: 8000,
-    });
-  }, []);
+    idbSaveInFlightRef.current = true;
+    void (async () => {
+      try {
+        do {
+          idbSavePendingRef.current = false;
+          const status: StorageSaveStatus | 'unavailable' = idbWriteBrokenRef.current
+            ? 'unavailable'
+            : await saveStateToIndexedDb(stateRef.current);
+          if (status === 'unavailable') {
+            // IndexedDB 非配额错误（打开/写入失败）立即回退 localStorage，避免丢失未保存改动。
+            idbWriteBrokenRef.current = true;
+            const fallback = saveStateWithStatus(stateRef.current);
+            if (fallback.status !== 'failed') markLocalStorageFallback();
+            if (mountedRef.current) {
+              reportStorageStatus(
+                fallback.status,
+                fallback.status === 'saved' ? 'quota' : 'unavailable',
+              );
+            }
+          } else {
+            if (status !== 'failed') clearLegacySnapshotStorage();
+            if (mountedRef.current) reportStorageStatus(status);
+          }
+        } while (idbSavePendingRef.current);
+      } catch {
+        idbWriteBrokenRef.current = true;
+        const fallback = saveStateWithStatus(stateRef.current);
+        if (fallback.status !== 'failed') markLocalStorageFallback();
+        if (mountedRef.current) {
+          reportStorageStatus(
+            fallback.status,
+            fallback.status === 'saved' ? 'quota' : 'unavailable',
+          );
+        }
+      } finally {
+        idbSaveInFlightRef.current = false;
+      }
+    })();
+  }, [reportStorageStatus, saveStateToIndexedDb]);
+
+  const persist = useCallback(() => {
+    if (!stateDirtyRef.current) return;
+    if (
+      isIndexedDbAvailable() &&
+      !idbWriteBrokenRef.current &&
+      idbHydrationDoneRef.current
+    ) {
+      persistToIndexedDb();
+      return;
+    }
+    // IndexedDB 不可用/非配额失败，或启动水合尚未完成（如 pagehide 提前关闭）时写入 localStorage 并标记，
+    // 下次启动优先使用该回退快照，避免被旧 IDB 快照覆盖。
+    const result = saveStateWithStatus(stateRef.current);
+    if (result.status !== 'failed') markLocalStorageFallback();
+    reportStorageStatus(result.status);
+  }, [persistToIndexedDb, reportStorageStatus]);
 
   // Throttled persistence: streaming deltas arrive every ~30ms, so never reset the timer on each delta.
   // The first change schedules a write within PERSIST_THROTTLE_MS; the latest state is read via stateRef.
+  // 启动水合完成前不落盘，避免初始状态抢先覆盖 IDB 中较新的快照。
   useEffect(() => {
+    if (!persistenceReady) return;
+    if (!stateDirtyRef.current) return;
     if (saveTimerRef.current !== null) return;
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
       persist();
     }, PERSIST_THROTTLE_MS);
-  }, [state, persist]);
+  }, [state, persist, persistenceReady]);
 
   useEffect(() => {
     const flush = () => {
@@ -224,7 +562,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       { entity: 'project', id: project.id, operation: 'create' },
     );
     return project;
-  }, [runRemoteWrite]);
+  }, [dispatch, runRemoteWrite]);
 
   const updateProject = useCallback((id: string, patch: Partial<Project>) => {
     dispatch({ type: 'update_project', id, patch });
@@ -240,7 +578,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         { entity: 'project', id, operation: 'update' },
       );
     }
-  }, [runRemoteWrite]);
+  }, [dispatch, runRemoteWrite]);
 
   const deleteProject = useCallback((id: string) => {
     dispatch({ type: 'delete_project', id });
@@ -250,11 +588,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       },
       { entity: 'project', id, operation: 'delete' },
     );
-  }, [runRemoteWrite]);
+  }, [dispatch, runRemoteWrite]);
 
   const setActiveProject = useCallback((id: string | null) => {
     dispatch({ type: 'set_active_project', id });
-  }, []);
+  }, [dispatch]);
 
   const createSession = useCallback(
     (projectId: string, titleSource: string, status: SessionStatus = 'idle') => {
@@ -289,7 +627,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       );
       return session;
     },
-    [runRemoteWrite],
+    [dispatch, runRemoteWrite],
   );
 
   const updateSession = useCallback(
@@ -303,7 +641,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         { entity: 'session', id, operation: 'update' },
       );
     },
-    [runRemoteWrite],
+    [dispatch, runRemoteWrite],
   );
 
   const addUserMessage = useCallback((sessionId: string, content: string): Message => {
@@ -329,7 +667,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     // 远端模式下 user 消息与 running 状态由流式端点（AG-UI / stream）统一落库，
     // 这里不再 POST 消息或提前 PATCH status（否则会与流式端点的 409 校验冲突）。
     return message;
-  }, []);
+  }, [dispatch]);
 
   const enqueueMessage = useCallback((sessionId: string, content: string): QueuedMessage => {
     const item: QueuedMessage = {
@@ -340,11 +678,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
     dispatch({ type: 'enqueue_message', item });
     return item;
-  }, []);
+  }, [dispatch]);
 
   const removeQueued = useCallback((id: string) => {
     dispatch({ type: 'remove_queued', id });
-  }, []);
+  }, [dispatch]);
 
   const deleteSession = useCallback((id: string) => {
     dispatch({ type: 'delete_session', id });
@@ -354,11 +692,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       },
       { entity: 'session', id, operation: 'delete' },
     );
-  }, [runRemoteWrite]);
+  }, [dispatch, runRemoteWrite]);
 
   const setActiveSession = useCallback((id: string | null) => {
     dispatch({ type: 'set_active_session', id });
-  }, []);
+  }, [dispatch]);
 
   const applyEngineEvent = useCallback(
     (event: EngineEvent, options?: { silent?: boolean; source?: AgUiSource }) => {
@@ -381,36 +719,36 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         options?.source !== undefined ? options.source === 'mock' : !isRemoteDataEnabled();
       dispatch({ type: 'engine_event', event, recordVersions });
     },
-    [],
+    [dispatch],
   );
 
   const openFile = useCallback((sessionId: string, fileId: string) => {
     dispatch({ type: 'open_file', sessionId, fileId });
-  }, []);
+  }, [dispatch]);
 
   const closeEditor = useCallback(() => {
     dispatch({ type: 'close_editor' });
-  }, []);
+  }, [dispatch]);
 
   const closeFileTab = useCallback((fileId: string) => {
     dispatch({ type: 'close_file_tab', fileId });
-  }, []);
+  }, [dispatch]);
 
   const setActiveFile = useCallback((fileId: string) => {
     dispatch({ type: 'set_active_file', fileId });
-  }, []);
+  }, [dispatch]);
 
   const clearTerminal = useCallback((sessionId?: string) => {
     dispatch({ type: 'clear_terminal', sessionId });
-  }, []);
+  }, [dispatch]);
 
   const interruptSession = useCallback((sessionId: string) => {
     dispatch({ type: 'interrupt_session', sessionId });
-  }, []);
+  }, [dispatch]);
 
-  const value = useMemo<WorkspaceContextValue>(
+  // 动作全部是稳定回调：依赖列表不包含 state，流式 delta 更新不会重建此对象。
+  const actionsValue = useMemo<WorkspaceActions>(
     () => ({
-      state,
       createProject,
       updateProject,
       deleteProject,
@@ -429,20 +767,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveFile,
       clearTerminal,
       interruptSession,
-      remoteFallback,
       notifyRemoteFallback,
       dismissRemoteFallback,
       refreshSession,
       refreshRemoteWorkspace,
-      remoteLoading,
       waitForRemoteWrites,
       listFileVersions,
       getFileVersion,
       rollbackFileVersion,
       saveFileContent,
+      loadFileContent,
     }),
     [
-      state,
       createProject,
       updateProject,
       deleteProject,
@@ -461,27 +797,82 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveFile,
       clearTerminal,
       interruptSession,
-      remoteFallback,
       notifyRemoteFallback,
       dismissRemoteFallback,
       refreshSession,
       refreshRemoteWorkspace,
-      remoteLoading,
       waitForRemoteWrites,
       listFileVersions,
       getFileVersion,
       rollbackFileVersion,
       saveFileContent,
+      loadFileContent,
     ],
   );
 
-  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+  const remoteStatusValue = useMemo<WorkspaceRemoteStatus>(
+    () => ({
+      remoteFallback,
+      remoteFallbackTitle,
+      remoteLoading,
+      notifyRemoteFallback,
+      dismissRemoteFallback,
+      refreshSession,
+      refreshRemoteWorkspace,
+    }),
+    [
+      remoteFallback,
+      remoteFallbackTitle,
+      remoteLoading,
+      notifyRemoteFallback,
+      dismissRemoteFallback,
+      refreshSession,
+      refreshRemoteWorkspace,
+    ],
+  );
+
+  return (
+    <WorkspaceStateContext.Provider value={state}>
+      <WorkspaceActionsContext.Provider value={actionsValue}>
+        <WorkspaceRemoteStatusContext.Provider value={remoteStatusValue}>
+          {children}
+        </WorkspaceRemoteStatusContext.Provider>
+      </WorkspaceActionsContext.Provider>
+    </WorkspaceStateContext.Provider>
+  );
 }
 
-export function useWorkspace(): WorkspaceContextValue {
-  const ctx = useContext(WorkspaceContext);
-  if (!ctx) throw new Error('useWorkspace must be used inside WorkspaceProvider');
+/** 仅订阅工作区状态；流式 delta 会触发该 hook 的消费者重渲染。 */
+export function useWorkspaceState(): WorkspaceState {
+  const ctx = useContext(WorkspaceStateContext);
+  if (!ctx) throw new Error('useWorkspaceState must be used inside WorkspaceProvider');
   return ctx;
 }
 
+/** 仅订阅稳定动作回调集合；不会随状态更新而重渲染。 */
+export function useWorkspaceActions(): WorkspaceActions {
+  const ctx = useContext(WorkspaceActionsContext);
+  if (!ctx) throw new Error('useWorkspaceActions must be used inside WorkspaceProvider');
+  return ctx;
+}
+
+/** 仅订阅远端回退 / 水合状态；普通消息 / 文件 delta 不会触发重渲染。 */
+export function useWorkspaceRemoteStatus(): WorkspaceRemoteStatus {
+  const ctx = useContext(WorkspaceRemoteStatusContext);
+  if (!ctx) throw new Error('useWorkspaceRemoteStatus must be used inside WorkspaceProvider');
+  return ctx;
+}
+
+/** 兼容旧调用点的聚合 hook：等价于同时订阅状态、动作与远端回退状态。 */
+export function useWorkspace(): WorkspaceContextValue {
+  const state = useWorkspaceState();
+  const actions = useWorkspaceActions();
+  const remoteStatus = useWorkspaceRemoteStatus();
+  return useMemo<WorkspaceContextValue>(
+    () => ({ state, ...actions, ...remoteStatus }),
+    [state, actions, remoteStatus],
+  );
+}
+
 export type { FileArtifact };
+export { isFileContentPending };

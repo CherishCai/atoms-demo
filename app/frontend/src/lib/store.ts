@@ -1,7 +1,10 @@
 import type { Message, WorkspaceState } from './types';
 import { createSeedState } from './seed';
+import { settleMessageTools } from './workspace/helpers';
 
 export const STORAGE_KEY = 'atoms.multiagent.v1';
+/** 标记 localStorage 中存在因 IndexedDB 不可用/写入失败而落盘的较新回退快照。 */
+export const STORAGE_FALLBACK_KEY = 'atoms.multiagent.storageFallback';
 /** 损坏快照的原始内容备份 key，便于手动排查或恢复。 */
 export const STORAGE_BACKUP_KEY = 'atoms.multiagent.v1.corrupt-backup';
 
@@ -43,6 +46,7 @@ export function getLastSaveStatus(): StorageSaveResult {
 
 /** Interrupted runs (page reloaded mid-stream) are normalized back to a stable state. */
 function normalize(state: WorkspaceState): WorkspaceState {
+  const now = new Date().toISOString();
   const messages = state.messages.map((m) => {
     const base =
       m.status === 'streaming'
@@ -50,14 +54,12 @@ function normalize(state: WorkspaceState): WorkspaceState {
         : m.kind === 'question' && m.question?.status === 'waiting'
           ? { ...m, question: { ...m.question, status: 'skipped' as const } }
           : m;
-    // Tool calls left running by an interrupted run settle into a non-spinning state.
-    if (base.tools?.some((t) => t.status === 'running')) {
-      return { ...base, tools: base.tools.map((t) => (t.status === 'running' ? { ...t, status: 'done' as const } : t)) };
-    }
-    return base;
+    // Tool calls left running by an interrupted run settle as failed (error), matching error recovery.
+    return settleMessageTools(base, now);
   });
+  // A session left running by a page reload has no active local loop: return to idle, not done.
   const sessions = state.sessions.map((s) =>
-    s.status === 'running' ? { ...s, status: 'done' as const } : s,
+    s.status === 'running' ? { ...s, status: 'idle' as const } : s,
   );
   const tasks = state.tasks.map((t) =>
     t.status === 'in_progress' ? { ...t, status: 'pending' as const } : t,
@@ -128,7 +130,8 @@ function expandMessageFromStorage(message: Message): Message {
   return message;
 }
 
-function serializeState(state: WorkspaceState): string {
+/** 序列化工作区状态（消息正文与分段去重），供 localStorage 与异步持久化复用。 */
+export function serializeWorkspaceState(state: WorkspaceState): string {
   const compacted: WorkspaceState =
     state.messages.length > 0
       ? { ...state, messages: state.messages.map(compactMessageForStorage) }
@@ -167,6 +170,48 @@ function recordLoadIssue(kind: StorageLoadIssueKind, raw: string): void {
   };
 }
 
+export interface DecodedPersistedSnapshot {
+  state: WorkspaceState | null;
+  issue: StorageLoadIssue | null;
+}
+
+function pureLoadIssue(kind: StorageLoadIssueKind): StorageLoadIssue {
+  return {
+    kind,
+    backupSaved: false,
+    message: '本地快照数据异常，已恢复为演示数据。',
+  };
+}
+
+/**
+ * 纯函数：解码持久化 JSON 快照并做结构校验与中断状态归一化。
+ * 损坏/非法时只返回 issue 与 null，不写 localStorage、不修改模块级 lastLoadIssue。
+ */
+export function decodePersistedSnapshot(raw: string): DecodedPersistedSnapshot {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { state: null, issue: pureLoadIssue('parse') };
+  }
+
+  if (!isWorkspaceState(parsed)) {
+    return { state: null, issue: pureLoadIssue('invalid') };
+  }
+
+  try {
+    return {
+      state: normalize({
+        ...parsed,
+        messages: parsed.messages.map(expandMessageFromStorage),
+      }),
+      issue: null,
+    };
+  } catch {
+    return { state: null, issue: pureLoadIssue('invalid') };
+  }
+}
+
 export function loadState(): WorkspaceState {
   lastLoadIssue = null;
   let raw: string | null;
@@ -177,39 +222,27 @@ export function loadState(): WorkspaceState {
   }
   if (!raw) return createSeedState();
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    recordLoadIssue('parse', raw);
+  const decoded = decodePersistedSnapshot(raw);
+  if (!decoded.state) {
+    if (decoded.issue) recordLoadIssue(decoded.issue.kind, raw);
     return createSeedState();
   }
-
-  if (!isWorkspaceState(parsed)) {
-    recordLoadIssue('invalid', raw);
-    return createSeedState();
-  }
-
-  try {
-    return normalize({
-      ...parsed,
-      messages: parsed.messages.map(expandMessageFromStorage),
-    });
-  } catch {
-    recordLoadIssue('invalid', raw);
-    return createSeedState();
-  }
+  return decoded.state;
 }
 
-function isQuotaError(err: unknown): boolean {
+/** 判断错误是否为存储配额不足（localStorage 与 IndexedDB 共用）。 */
+export function isQuotaError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const error = err as { name?: string; code?: number };
-  return (
+  const error = err as { name?: string; code?: number; message?: string };
+  if (
     error.name === 'QuotaExceededError' ||
     error.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
     error.code === 22 ||
     error.code === 1014
-  );
+  ) {
+    return true;
+  }
+  return typeof error.message === 'string' && /quota/i.test(error.message);
 }
 
 /** 降级候选 1：丢弃可再生的文件历史版本（完整正文快照，最占空间）。 */
@@ -238,7 +271,11 @@ function withTrimmedOldData(state: WorkspaceState): WorkspaceState | null {
   return { ...state, terminal: trimmedTerminal, runs: trimmedRuns };
 }
 
-function buildDegradedCandidates(state: WorkspaceState): WorkspaceState[] {
+/**
+ * 降级裁剪候选（按空间收益从大到小）：丢弃文件历史版本，再裁剪旧终端与运行输出。
+ * 供 localStorage 与 IndexedDB 配额失败时重试。
+ */
+export function buildDegradedStateCandidates(state: WorkspaceState): WorkspaceState[] {
   const candidates: WorkspaceState[] = [];
   const noVersions = withoutFileVersions(state);
   if (noVersions) candidates.push(noVersions);
@@ -254,7 +291,7 @@ function buildDegradedCandidates(state: WorkspaceState): WorkspaceState[] {
  */
 export function saveStateWithStatus(state: WorkspaceState): StorageSaveResult {
   try {
-    window.localStorage.setItem(STORAGE_KEY, serializeState(state));
+    window.localStorage.setItem(STORAGE_KEY, serializeWorkspaceState(state));
     lastSaveResult = { ok: true, status: 'saved' };
     return lastSaveResult;
   } catch (err) {
@@ -264,9 +301,9 @@ export function saveStateWithStatus(state: WorkspaceState): StorageSaveResult {
     }
   }
 
-  for (const candidate of buildDegradedCandidates(state)) {
+  for (const candidate of buildDegradedStateCandidates(state)) {
     try {
-      window.localStorage.setItem(STORAGE_KEY, serializeState(candidate));
+      window.localStorage.setItem(STORAGE_KEY, serializeWorkspaceState(candidate));
       lastSaveResult = { ok: true, status: 'degraded' };
       return lastSaveResult;
     } catch (err) {

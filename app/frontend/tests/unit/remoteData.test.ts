@@ -6,10 +6,16 @@ import {
   deleteProject,
   deleteSession,
   fetchSessionData,
+  getFile,
   interruptSessionRemote,
+  isFileContentPending,
   isRemoteConflict,
+  listFiles,
   isRemoteDataEnabled,
   isRemoteNotFound,
+  isRemotePermanentClientError,
+  isRemoteRetryableError,
+  isRemoteUnauthorized,
   listAgentPrompts,
   listProjects,
   listSessions,
@@ -336,7 +342,7 @@ describe('remoteData REST mapping', () => {
       const url = String(input);
       if (url.endsWith('/messages')) return jsonResponse([{ id: 'msg_1', session_id: 'ses_remote', seq: 1, role: 'user', content: 'hi', status: 'done', created_at: ts }]);
       if (url.endsWith('/tasks')) return jsonResponse([]);
-      if (url.endsWith('/files')) return jsonResponse([]);
+      if (url.includes('/files')) return jsonResponse([]);
       if (url.endsWith('/steps')) return jsonResponse([]);
       if (url.endsWith('/runs')) return jsonResponse([]);
       return jsonResponse({}, 404);
@@ -353,11 +359,57 @@ describe('remoteData REST mapping', () => {
       [
         `${BASE}/api/sessions/ses_remote/messages`,
         `${BASE}/api/sessions/ses_remote/tasks`,
-        `${BASE}/api/sessions/ses_remote/files`,
+        `${BASE}/api/sessions/ses_remote/files?meta=1`,
         `${BASE}/api/sessions/ses_remote/steps`,
         `${BASE}/api/sessions/ses_remote/runs`,
       ].sort(),
     );
+  });
+
+  it('supports meta-only file listing and fetches a full file by id', async () => {
+    const metaFile = {
+      id: 'fil_meta_1',
+      session_id: 'ses_remote',
+      name: 'a.md',
+      path: 'docs/a.md',
+      language: 'markdown',
+      size_bytes: 12,
+      summary: 'meta',
+      content: '',
+      status: 'done',
+      created_at: ts,
+    };
+    const fullFile = { ...metaFile, content: '# 完整正文\n' };
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse([metaFile]))
+      .mockResolvedValueOnce(jsonResponse(fullFile))
+      .mockResolvedValueOnce(jsonResponse([fullFile]));
+
+    const metaFiles = await listFiles('ses_remote', { meta: true });
+    expect(metaFiles).toEqual([metaFile]);
+    expect(isFileContentPending(metaFiles[0])).toBe(true);
+
+    const loaded = await getFile('fil_meta_1');
+    expect(loaded.content).toBe('# 完整正文\n');
+
+    const plainFiles = await listFiles('ses_remote');
+    expect(plainFiles[0].content).toBe('# 完整正文\n');
+
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/sessions/ses_remote/files?meta=1`);
+    expect(calls[0].init?.method).toBeUndefined();
+    expect(calls[1].url).toBe(`${BASE}/api/files/fil_meta_1`);
+    expect(calls[1].init?.method).toBeUndefined();
+    expect(calls[2].url).toBe(`${BASE}/api/sessions/ses_remote/files`);
+  });
+
+  it('classifies pending file content only for non-streaming files with declared non-zero size', () => {
+    expect(isFileContentPending({ status: 'done', size_bytes: 10, content: '' })).toBe(true);
+    expect(isFileContentPending({ status: undefined, size_bytes: 10, content: '' })).toBe(true);
+    expect(isFileContentPending({ status: 'streaming', size_bytes: 10, content: '' })).toBe(false);
+    expect(isFileContentPending({ status: 'done', size_bytes: 0, content: '' })).toBe(false);
+    expect(isFileContentPending({ status: 'done', size_bytes: 10, content: 'x' })).toBe(false);
   });
 
   it('maps non-2xx responses to RemoteError with the backend message', async () => {
@@ -418,7 +470,7 @@ describe('remoteData REST mapping', () => {
       if (url.endsWith('/tasks')) {
         return jsonResponse({ error: { code: 'internal_error', message: 'tasks down' } }, 500);
       }
-      if (url.endsWith('/files')) return jsonResponse([{ id: 'fil_1', session_id: 'ses_remote', name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 1, summary: '', content: 'x', created_at: ts }]);
+      if (url.includes('/files')) return jsonResponse([{ id: 'fil_1', session_id: 'ses_remote', name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 1, summary: '', content: '', created_at: ts }]);
       if (url.endsWith('/steps')) return jsonResponse([]);
       if (url.endsWith('/runs')) return jsonResponse([]);
       return jsonResponse({}, 404);
@@ -436,7 +488,7 @@ describe('remoteData REST mapping', () => {
       if (url.endsWith('/tasks')) {
         return jsonResponse({ error: { code: 'not_found', message: 'no tasks' } }, 404);
       }
-      if (url.endsWith('/files')) return jsonResponse([{ id: 'fil_1', session_id: 'ses_remote', name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 1, summary: '', content: 'x', created_at: ts }]);
+      if (url.includes('/files')) return jsonResponse([{ id: 'fil_1', session_id: 'ses_remote', name: 'a.md', path: 'docs/a.md', language: 'markdown', size_bytes: 1, summary: '', content: '', created_at: ts }]);
       if (url.endsWith('/steps')) return jsonResponse([]);
       if (url.endsWith('/runs')) return jsonResponse([]);
       return jsonResponse({}, 404);
@@ -465,5 +517,23 @@ describe('remoteData REST mapping', () => {
     expect(isRemoteConflict(new RemoteError('exists', 409))).toBe(true);
     expect(isRemoteNotFound(new RemoteError('exists', 409))).toBe(false);
     expect(isRemoteConflict(new Error('plain'))).toBe(false);
+  });
+
+  it('classifies retryable, auth and permanent client errors', () => {
+    expect(isRemoteUnauthorized(new RemoteError('bad token', 401))).toBe(true);
+    expect(isRemoteUnauthorized(new Error('network'))).toBe(false);
+
+    expect(isRemoteRetryableError(new Error('network'))).toBe(true);
+    expect(isRemoteRetryableError(new RemoteError('boom', 502))).toBe(true);
+    expect(isRemoteRetryableError(new RemoteError('timeout', 408))).toBe(true);
+    expect(isRemoteRetryableError(new RemoteError('limited', 429))).toBe(true);
+    expect(isRemoteRetryableError(new RemoteError('bad request', 400))).toBe(false);
+
+    expect(isRemotePermanentClientError(new RemoteError('bad request', 400))).toBe(true);
+    expect(isRemotePermanentClientError(new RemoteError('forbidden', 403))).toBe(true);
+    expect(isRemotePermanentClientError(new RemoteError('invalid', 422))).toBe(true);
+    expect(isRemotePermanentClientError(new RemoteError('unauthorized', 401))).toBe(false);
+    expect(isRemotePermanentClientError(new RemoteError('limited', 429))).toBe(false);
+    expect(isRemotePermanentClientError(new Error('network'))).toBe(false);
   });
 });

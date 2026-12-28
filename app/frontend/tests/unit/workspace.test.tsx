@@ -119,6 +119,21 @@ describe('workspace store actions', () => {
     act(() => result.current.clearTerminal());
     expect(result.current.state.terminal).toEqual([]);
   });
+
+  it('loads file content as a no-op in local mode without hitting the network', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      const { result } = renderHook(() => useWorkspace(), { wrapper });
+      const before = result.current.state.files.find((f) => f.id === 'fil_demo_research');
+      await act(async () => {
+        await expect(result.current.loadFileContent('fil_demo_research')).resolves.toBeUndefined();
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(result.current.state.files.find((f) => f.id === 'fil_demo_research')).toEqual(before);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
 
 describe('workspace applyEngineEvent', () => {
@@ -989,6 +1004,99 @@ describe('workspace 阶段 1 回归：收尾与隔离', () => {
     act(() => result.current.applyEngineEvent({ type: 'session_done', session_id: sessionId }));
     expect(result.current.state.runs?.find((r) => r.id === 'run_done_target')?.status).toBe('failed');
     expect(result.current.state.runs?.find((r) => r.id === 'run_done_other')?.status).toBe('running');
+  });
+
+  it('settles streaming messages, tools and open terminal lines on session_done for that session only', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let sessionId = '';
+    act(() => {
+      const project = result.current.createProject('结束结算消息', '');
+      sessionId = result.current.createSession(project.id, '结束结算会话', 'running').id;
+    });
+    act(() => {
+      for (const [msgId, sid] of [
+        ['msg_done_target', sessionId],
+        ['msg_done_other', 'ses_other'],
+      ] as const) {
+        result.current.applyEngineEvent({
+          type: 'message_start',
+          message: {
+            id: msgId,
+            session_id: sid,
+            seq: 1,
+            role: 'agent',
+            agent_id: 'lead',
+            content: '',
+            status: 'streaming',
+            created_at: ts,
+          },
+        });
+      }
+      result.current.applyEngineEvent({
+        type: 'tool_update',
+        message_id: 'msg_done_target',
+        tool: {
+          id: 'tool_done_target',
+          name: 'read_file',
+          action: '读取文件',
+          target: 'a.md',
+          status: 'running',
+          started_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: sessionId,
+        stream: 'stdout',
+        delta: 'done\n',
+      });
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_other',
+        stream: 'stdout',
+        delta: 'other\n',
+      });
+    });
+    act(() => result.current.applyEngineEvent({ type: 'session_done', session_id: sessionId }));
+
+    const target = result.current.state.messages.find((m) => m.id === 'msg_done_target')!;
+    expect(target.status).toBe('done');
+    expect(target.tools?.[0].status).toBe('error');
+    expect(target.tools?.[0].finished_at).toBeTruthy();
+    expect(result.current.state.messages.find((m) => m.id === 'msg_done_other')?.status).toBe(
+      'streaming',
+    );
+    const terminal = result.current.state.terminal ?? [];
+    expect(terminal.find((l) => l.session_id === sessionId)?.open).toBe(false);
+    expect(terminal.find((l) => l.session_id === 'ses_other')?.open).toBe(true);
+  });
+
+  it('closes open terminal lines on error, scoped by session_id or globally when absent', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_demo',
+        stream: 'stdout',
+        delta: 'demo\n',
+      });
+      result.current.applyEngineEvent({
+        type: 'terminal_output',
+        session_id: 'ses_other',
+        stream: 'stderr',
+        delta: 'other\n',
+      });
+    });
+    act(() =>
+      result.current.applyEngineEvent({ type: 'error', message: 'boom', session_id: 'ses_demo' }),
+    );
+    let terminal = result.current.state.terminal ?? [];
+    expect(terminal.find((l) => l.session_id === 'ses_demo')?.open).toBe(false);
+    expect(terminal.find((l) => l.session_id === 'ses_other')?.open).toBe(true);
+
+    act(() => result.current.applyEngineEvent({ type: 'error', message: 'all down' }));
+    terminal = result.current.state.terminal ?? [];
+    expect(terminal.every((l) => !l.open)).toBe(true);
   });
 
   it('ignores unattributable run_output events instead of attaching them to the active session', () => {

@@ -54,6 +54,83 @@ export function isRemoteConflict(err: unknown): boolean {
   return err instanceof RemoteError && err.status === 409;
 }
 
+/** 取远端错误的 HTTP 状态码；非 RemoteError（例如网络错误）时返回 undefined。 */
+export function remoteErrorStatus(err: unknown): number | undefined {
+  return err instanceof RemoteError ? err.status : undefined;
+}
+
+/** 401：后端已启用访问控制（API_TOKEN），访问令牌缺失或无效。 */
+export function isRemoteUnauthorized(err: unknown): boolean {
+  return remoteErrorStatus(err) === 401;
+}
+
+/** 可重试错误：网络错误（无状态码）/ 5xx / 408 / 429。 */
+export function isRemoteRetryableError(err: unknown): boolean {
+  const status = remoteErrorStatus(err);
+  if (status === undefined) return true;
+  if (status >= 500) return true;
+  return status === 408 || status === 429;
+}
+
+/** 永久客户端错误：其它 4xx（不含 401 / 408 / 429），重试无意义。 */
+export function isRemotePermanentClientError(err: unknown): boolean {
+  const status = remoteErrorStatus(err);
+  return (
+    status !== undefined &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 401 &&
+    !isRemoteRetryableError(err)
+  );
+}
+
+/** 鉴权失败引导文案（401）。 */
+export const REMOTE_AUTH_REQUIRED_MESSAGE =
+  '需要访问令牌：请在「连接设置」中保存访问令牌';
+
+/** 将 401 响应转换为统一的鉴权引导文案，避免界面出现裸 `HTTP 401`。 */
+export function remoteAuthFailureMessage(input: unknown): string {
+  const message = (typeof input === 'string' ? input : remoteErrorMessage(input)).trim();
+  if (!message || /^HTTP\s+401$/i.test(message)) return REMOTE_AUTH_REQUIRED_MESSAGE;
+  return message;
+}
+
+/** 远端业务拒绝状态码对应的统一 toast 标题。 */
+export function remoteRejectedTitle(status: number): string {
+  switch (status) {
+    case 401:
+      return '需要访问令牌';
+    case 403:
+      return '远端请求被拒绝';
+    case 404:
+      return '远端无此会话';
+    case 409:
+      return '会话正在运行';
+    case 429:
+      return '请求过于频繁';
+    case 503:
+      return '服务暂不可用';
+    default:
+      return '远端请求被拒绝';
+  }
+}
+
+/** 远端流式业务拒绝的统一说明文案（401 / 429 / 503 等）。 */
+export function remoteRejectedMessage(status: number): string {
+  switch (status) {
+    case 401:
+      return REMOTE_AUTH_REQUIRED_MESSAGE;
+    case 409:
+      return '会话正在运行，请稍候';
+    case 429:
+      return '请求过于频繁，请稍后重试';
+    case 503:
+      return '服务暂不可用或正在关闭，请稍后重试';
+    default:
+      return '远端请求被拒绝';
+  }
+}
+
 interface ProbeCache {
   base: string;
   ok: boolean;
@@ -468,8 +545,21 @@ export function deleteTask(id: string): Promise<void> {
 
 // ===================== Files =====================
 
-export function listFiles(sessionId: string): Promise<FileArtifact[]> {
-  return request<FileArtifact[]>(`/sessions/${encodeURIComponent(sessionId)}/files`);
+export { isFileContentPending } from './workspace/helpers';
+
+export interface ListFilesOptions {
+  /** 仅返回文件元数据（`content: ""`），正文按需通过 `getFile` 加载。 */
+  meta?: boolean;
+}
+
+export function listFiles(sessionId: string, options?: ListFilesOptions): Promise<FileArtifact[]> {
+  const query = options?.meta ? '?meta=1' : '';
+  return request<FileArtifact[]>(`/sessions/${encodeURIComponent(sessionId)}/files${query}`);
+}
+
+/** 读取单个文件的完整产物（包含正文）。 */
+export function getFile(fileId: string): Promise<FileArtifact> {
+  return request<FileArtifact>(`/files/${encodeURIComponent(fileId)}`);
 }
 
 export function createFile(
@@ -576,7 +666,7 @@ export async function fetchSessionData(sessionId: string): Promise<RemoteSession
   const [messagesRes, tasksRes, filesRes, stepsRes, runsRes] = await Promise.allSettled([
     listMessages(sessionId),
     listTasks(sessionId),
-    listFiles(sessionId),
+    listFiles(sessionId, { meta: true }),
     listSteps(sessionId),
     listRuns(sessionId),
   ]);

@@ -10,6 +10,7 @@ import {
   runTerminalCommand,
 } from '@/lib/sandboxClient';
 import { toast } from '@/components/ui/sonner';
+import { remoteRejectedTitle } from '@/lib/remoteData';
 
 export interface UseSandboxActionsOptions {
   sessionId: string;
@@ -54,9 +55,13 @@ export function useSandboxActions({
         terminalSignalRef.current.cancelled = true;
         terminalSignalRef.current = null;
       }
-      // 切换会话（组件不卸载）时旧流已被取消，其 .finally 不会再匹配 ref，这里必须主动恢复运行态。
+      // 切换会话（组件不卸载）时旧流已被取消，其 .finally 不会再匹配 ref：
+      // 这里主动恢复运行态并清空上一个会话的运行参数 / 命令设置，避免串到下一个会话。
       setRunBusy(false);
       setTerminalBusy(false);
+      setRunArgs('');
+      setRunCommandMode('args');
+      setRunCustomCommand('');
     };
   }, [sessionId]);
 
@@ -107,7 +112,7 @@ export function useSandboxActions({
         emit: applyEngineEvent,
         onFallback: handleBackendFallback,
         onRemoteRejected: (status: number, message: string) => {
-          toast(status === 409 ? '会话正在运行' : '远端无此会话', { description: message });
+          toast(remoteRejectedTitle(status), { description: message });
         },
         signal,
       }).finally(() => {
@@ -190,7 +195,7 @@ export function useSandboxActions({
         emit: applyEngineEvent,
         onFallback: handleBackendFallback,
         onRemoteRejected: (status: number, message: string) => {
-          toast(status === 409 ? '会话正在运行' : '远端无此会话', { description: message });
+          toast(remoteRejectedTitle(status), { description: message });
         },
         signal,
       }).finally(() => {

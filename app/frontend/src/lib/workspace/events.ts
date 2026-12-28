@@ -21,22 +21,9 @@ import {
   upsertFile,
   upsertRun,
 } from './helpers';
+import { capFileVersions } from './fileVersions';
 
-/** 每个文件最多保留的本地历史版本数，避免持续追加完整文件快照撑大持久化体积。 */
-export const MAX_LOCAL_FILE_VERSIONS = 20;
-
-function capFileVersions(versions: FileVersion[], fileId: string): FileVersion[] {
-  const related = versions.filter((v) => v.file_id === fileId);
-  if (related.length <= MAX_LOCAL_FILE_VERSIONS) return versions;
-  const keep = new Set(
-    related
-      .slice()
-      .sort((a, b) => b.version - a.version)
-      .slice(0, MAX_LOCAL_FILE_VERSIONS)
-      .map((v) => v.id),
-  );
-  return versions.filter((v) => v.file_id !== fileId || keep.has(v.id));
-}
+export { MAX_LOCAL_FILE_VERSIONS } from './fileVersions';
 
 export function applyEngineEvent(
   state: WorkspaceState,
@@ -299,13 +286,17 @@ export function applyEngineEvent(
             ? { ...f, status: 'done' as const }
             : f,
         ),
-        messages: state.messages.map((m) =>
-          m.session_id === event.session_id ? settleMessageTools(m, now) : m,
-        ),
+        messages: state.messages.map((m) => {
+          if (m.session_id !== event.session_id) return m;
+          const settled = settleMessageTools(m, now);
+          // 缺少 message_end 的流式消息随会话结束收尾，避免永久显示“输出中”。
+          return settled.status === 'streaming' ? { ...settled, status: 'done' as const } : settled;
+        }),
         runs: settleRunningRuns(state.runs, event.session_id, now),
         sessions: state.sessions.map((s) =>
           s.id === event.session_id ? { ...s, status: 'done', updated_at: now } : s,
         ),
+        terminal: closeOpenTerminalLines(state.terminal ?? [], event.session_id),
       };
     }
     case 'warning':
@@ -351,6 +342,7 @@ export function applyEngineEvent(
             ? { ...s, status: 'pending', updated_at: now }
             : s,
         ),
+        terminal: closeOpenTerminalLines(state.terminal ?? [], target),
       };
     }
     default:

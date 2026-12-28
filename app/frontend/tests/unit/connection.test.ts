@@ -15,6 +15,7 @@ import {
   saveConnectionOverride,
 } from '@/lib/config';
 import { healthUrl, parseHealthPayload, testBackendConnection } from '@/lib/connection';
+import { clearAuthToken, resetAuthTokenCache, saveAuthToken } from '@/lib/authToken';
 import { isRemoteDataEnabled, remoteApiBase, resetRemoteState } from '@/lib/remoteData';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -248,6 +249,39 @@ describe('connection test helpers', () => {
     expect(result.base).toBe('http://127.0.0.1:8080');
     expect(result.health?.llm_mode).toBe('mock');
     expect(result.health?.sandbox_runtime).toBe('none');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/api/projects',
+      expect.objectContaining({ headers: { Accept: 'application/json' } }),
+    );
+  });
+
+  it('fails the connection test when the protected endpoint rejects the token', async () => {
+    saveAuthToken('secret-token');
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/health')) return jsonResponse({ status: 'ok' });
+      if (url.endsWith('/api/projects')) {
+        return jsonResponse({ error: { code: 'unauthorized', message: '缺少或无效的访问令牌' } }, 401);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    try {
+      const result = await testBackendConnection('http://127.0.0.1:8080');
+      expect(result.ok).toBe(false);
+      expect(result.reason).toBe('后端已启用访问控制：访问令牌缺失或无效');
+      expect(result.health?.status).toBe('ok');
+      const [, authCall] = fetchMock.mock.calls;
+      expect(String(authCall[0])).toBe('http://127.0.0.1:8080/api/projects');
+      expect(authCall[1]).toEqual(
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: 'Bearer secret-token' }),
+        }),
+      );
+    } finally {
+      clearAuthToken();
+      resetAuthTokenCache();
+    }
   });
 
   it('reports the reason for HTTP errors, abnormal status and network failures', async () => {

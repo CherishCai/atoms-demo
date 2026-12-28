@@ -20,6 +20,13 @@ export function upsertFile(list: FileArtifact[], file: FileArtifact): FileArtifa
   return next;
 }
 
+/** 判定文件正文尚未加载：非流式、声明有正文体积，但 meta 列表返回空正文。 */
+export function isFileContentPending(
+  file: Pick<FileArtifact, 'status' | 'size_bytes' | 'content'>,
+): boolean {
+  return file.status !== 'streaming' && file.size_bytes > 0 && file.content === '';
+}
+
 /** Opens a file tab in the code panel (or focuses it when already open). */
 export function openEditorTab(state: WorkspaceState, sessionId: string, fileId: string): WorkspaceState {
   if (!state.files.some((f) => f.id === fileId && f.session_id === sessionId)) return state;
@@ -165,9 +172,12 @@ export function mergeByUpdatedAt<T extends { id: string; updated_at: string; seq
   return sortBySeq(kept);
 }
 
-/** 合并文件产物：快照权威，只保留本地仍在流式的文件；同 id 流式取内容更长一方。 */
+/** 合并文件产物：快照权威，只保留本地仍在流式的文件；同 id 流式取内容更长一方。
+ *  列表元数据快照（`?meta=1`）正文为空且大小未变时保留本地已加载/编辑中的正文，避免后台刷新清空。 */
 export function mergeFiles(local: FileArtifact[], snapshot: FileArtifact[]): FileArtifact[] {
   const snapshotIds = new Set(snapshot.map((file) => file.id));
+  const localById = new Map(local.map((file) => [file.id, file]));
+  const snapshotById = new Map(snapshot.map((file) => [file.id, file]));
   const merged = mergeById(local, snapshot, (l, s) => {
     if (l.status === 'streaming' && s.status === 'streaming') {
       return l.content.length >= s.content.length;
@@ -175,7 +185,25 @@ export function mergeFiles(local: FileArtifact[], snapshot: FileArtifact[]): Fil
     if (l.status !== 'streaming' && s.status === 'streaming') return true;
     return false;
   });
-  return merged.filter((file) => snapshotIds.has(file.id) || file.status === 'streaming');
+  return merged
+    .filter((file) => snapshotIds.has(file.id) || file.status === 'streaming')
+    .map((file) => {
+      const snap = snapshotById.get(file.id);
+      const previous = localById.get(file.id);
+      if (
+        !snap ||
+        !previous ||
+        snap.content !== '' ||
+        snap.size_bytes <= 0 ||
+        snap.size_bytes !== previous.size_bytes ||
+        previous.content === '' ||
+        snap.status === 'streaming' ||
+        previous.status === 'streaming'
+      ) {
+        return file;
+      }
+      return { ...file, content: previous.content };
+    });
 }
 
 /** 合并运行记录：快照权威，只保留本地仍在运行的记录；同 id 完成态优先于运行中。 */

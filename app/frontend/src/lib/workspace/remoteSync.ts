@@ -5,12 +5,16 @@ import {
   isRemoteConflict,
   isRemoteDataEnabled,
   isRemoteNotFound,
+  isRemotePermanentClientError,
+  isRemoteUnauthorized,
   listProjects as listProjectsRemote,
   listSessions as listSessionsRemote,
   markBackendDegraded,
   probeBackendDetailed,
+  remoteAuthFailureMessage,
   remoteErrorMessage,
   remoteOperational,
+  REMOTE_AUTH_REQUIRED_MESSAGE,
 } from '../remoteData';
 import { subscribeRuntimeConfig } from '../config';
 import type { Action } from './reducer';
@@ -19,6 +23,21 @@ import type { Action } from './reducer';
 export const WRITE_RETRY_BASE_MS = 1_000;
 /** 降级写队列自动恢复探测的最大退避间隔（毫秒）。 */
 export const WRITE_RETRY_MAX_MS = 30_000;
+/** 默认回退提示标题。 */
+export const DEFAULT_FALLBACK_TITLE = '后端不可用，已回退本地演示';
+/** 鉴权失败提示标题。 */
+export const AUTH_REQUIRED_TITLE = '需要访问令牌';
+/** 鉴权失败且服务端未提供说明时的引导文案。 */
+export const AUTH_REQUIRED_DESCRIPTION = '请在「连接设置」中保存访问令牌';
+/** 永久 4xx 写失败提示标题。 */
+export const WRITE_REJECTED_TITLE = '远端写入失败';
+
+export interface NotifyRemoteFallbackOptions {
+  /** 自定义 toast 标题；默认保持「后端不可用，已回退本地演示」。 */
+  title?: string;
+  /** 仅提示鉴权等业务错误、不写入离线降级缓存（保持远端可用，后续请求继续尝试远端）。 */
+  skipDegrade?: boolean;
+}
 
 /** 远端写操作对应的实体与动作，用于恢复水合时保护未完成写入的本地乐观状态。 */
 export interface RemoteWriteMeta {
@@ -32,7 +51,14 @@ interface RemoteWriteEntry {
   meta?: RemoteWriteMeta;
 }
 
-type WriteErrorOutcome = 'continue' | 'reconcile' | 'stop';
+type WriteErrorOutcome = 'continue' | 'reconcile' | 'stop' | 'auth';
+
+function authFailureDescription(input: unknown): string {
+  const message = remoteAuthFailureMessage(input);
+  return message === REMOTE_AUTH_REQUIRED_MESSAGE
+    ? AUTH_REQUIRED_DESCRIPTION
+    : message;
+}
 
 interface HydrateProtection {
   pendingProjectIds?: string[];
@@ -43,8 +69,9 @@ interface HydrateProtection {
 
 interface RemoteSync {
   remoteFallback: string | null;
+  remoteFallbackTitle: string | null;
   remoteLoading: boolean;
-  notifyRemoteFallback: (reason: string) => void;
+  notifyRemoteFallback: (reason: string, options?: NotifyRemoteFallbackOptions) => void;
   dismissRemoteFallback: () => void;
   runRemoteWrite: (task: () => Promise<void>, meta?: RemoteWriteMeta) => void;
   refreshSession: (sessionId: string) => Promise<boolean>;
@@ -55,6 +82,7 @@ interface RemoteSync {
 export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   /** 远端回退提示（提示条 + toast）；由 `notifyRemoteFallback` 统一写入。 */
   const [remoteFallback, setRemoteFallback] = useState<string | null>(null);
+  const [remoteFallbackTitle, setRemoteFallbackTitle] = useState<string | null>(null);
   const [remoteLoading, setRemoteLoading] = useState<boolean>(() => isRemoteDataEnabled());
   const hydratedRef = useRef(false);
   /** 远端写操作串行队列：保证先创建项目再创建会话等依赖顺序。 */
@@ -69,6 +97,8 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 下一次自动恢复探测的退避间隔（指数增长，上限 `WRITE_RETRY_MAX_MS`）。 */
   const retryDelayRef = useRef<number>(WRITE_RETRY_BASE_MS);
+  /** 鉴权失败标记：在手动重试成功前不排期自动探测重试。 */
+  const authBlockedRef = useRef(false);
   /** 正在进行中的恢复流程：避免自动重试与手动刷新并发重复探测/补发。 */
   const recoveryRef = useRef<Promise<void> | null>(null);
   /** 定时器回调始终调用最新的恢复函数（避免与回调定义顺序循环依赖）。 */
@@ -77,13 +107,24 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   /** 是否存在进行中的恢复流程（用函数读取 ref，避免 TS 对 ref 属性做控制流收窄）。 */
   const hasPendingRecovery = useCallback(() => recoveryRef.current !== null, []);
 
-  const notifyRemoteFallback = useCallback((reason: string) => {
-    setRemoteFallback(reason);
-    markBackendDegraded(reason);
-    toast('后端不可用，已回退本地演示', { description: reason, duration: 6000 });
+  const notifyRemoteFallback = useCallback(
+    (reason: string, options?: NotifyRemoteFallbackOptions) => {
+      // 默认不写标题，让 AppShell / SessionComposer 维持各自原有的默认文案。
+      const customTitle = options?.title ?? null;
+      setRemoteFallback(reason);
+      setRemoteFallbackTitle(customTitle);
+      if (options?.skipDegrade !== true) markBackendDegraded(reason);
+      toast(customTitle ?? DEFAULT_FALLBACK_TITLE, { description: reason, duration: 6000 });
+    },
+    [],
+  );
+
+  const clearRemoteFallback = useCallback(() => {
+    setRemoteFallback(null);
+    setRemoteFallbackTitle(null);
   }, []);
 
-  const dismissRemoteFallback = useCallback(() => setRemoteFallback(null), []);
+  const dismissRemoteFallback = clearRemoteFallback;
 
   const clearRetryTimer = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -91,6 +132,18 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
       retryTimerRef.current = null;
     }
   }, []);
+
+  const reportAuthFailure = useCallback(
+    (input: unknown) => {
+      authBlockedRef.current = true;
+      clearRetryTimer();
+      notifyRemoteFallback(authFailureDescription(input), {
+        title: AUTH_REQUIRED_TITLE,
+        skipDegrade: true,
+      });
+    },
+    [clearRetryTimer, notifyRemoteFallback],
+  );
 
   /** 计算当前尚未完成写入的实体保护集合，供 hydrate_remote 保留本地乐观状态。 */
   const getHydrateProtection = useCallback((): HydrateProtection => {
@@ -140,13 +193,23 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         toast('远端写入冲突', { description: remoteErrorMessage(err), duration: 6000 });
         return 'reconcile';
       }
+      if (isRemoteUnauthorized(err)) {
+        // 401 写操作保留在队列头部等待令牌恢复后补发，不静默丢弃本地乐观实体。
+        pendingWritesRef.current.unshift(entry);
+        reportAuthFailure(err);
+        return 'auth';
+      }
+      if (isRemotePermanentClientError(err)) {
+        toast(WRITE_REJECTED_TITLE, { description: remoteErrorMessage(err), duration: 6000 });
+        return 'reconcile';
+      }
       pendingWritesRef.current.unshift(entry);
       const reason = remoteErrorMessage(err);
       markBackendDegraded(reason);
       notifyRemoteFallback(reason);
       return 'stop';
     },
-    [notifyRemoteFallback],
+    [notifyRemoteFallback, reportAuthFailure],
   );
 
   /** 拉取远端权威列表并水合本地状态（同时保护其它尚未完成的乐观写）。 */
@@ -164,14 +227,18 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         sessions,
         ...getHydrateProtection(),
       });
-      setRemoteFallback(null);
+      clearRemoteFallback();
     } catch (err) {
       if (!mountedRef.current) return;
+      if (isRemoteUnauthorized(err)) {
+        reportAuthFailure(err);
+        return;
+      }
       const reason = remoteErrorMessage(err);
       markBackendDegraded(reason);
       notifyRemoteFallback(reason);
     }
-  }, [dispatch, getHydrateProtection, notifyRemoteFallback]);
+  }, [clearRemoteFallback, dispatch, getHydrateProtection, notifyRemoteFallback, reportAuthFailure]);
 
   const removeUnsettled = useCallback((entry: RemoteWriteEntry) => {
     unsettledWritesRef.current = unsettledWritesRef.current.filter((item) => item !== entry);
@@ -181,6 +248,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   const scheduleRetry = useCallback(() => {
     if (!mountedRef.current) return;
     if (!isRemoteDataEnabled()) return;
+    if (authBlockedRef.current) return;
     if (pendingWritesRef.current.length === 0) return;
     if (retryTimerRef.current !== null) return;
     const delay = retryDelayRef.current;
@@ -203,13 +271,14 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
       } catch (err) {
         if (!mountedRef.current) return 'continue';
         const outcome = handleWriteError(err, entry);
-        // 'stop' 表示已放回重试队列，仍需保护其乐观实体；其余情况写操作已结束并交由远端对账。
-        if (outcome !== 'stop') removeUnsettled(entry);
-        else scheduleRetry();
+        // 'stop' / 'auth' 表示已放回待补发队列，仍需保护其乐观实体；其余情况写操作已结束并交由远端对账。
+        if (outcome === 'stop') scheduleRetry();
+        else if (outcome !== 'auth') removeUnsettled(entry);
+        if (outcome === 'auth') clearRetryTimer();
         return outcome;
       }
     },
-    [handleWriteError, removeUnsettled, scheduleRetry],
+    [clearRetryTimer, handleWriteError, removeUnsettled, scheduleRetry],
   );
 
   /** 远端写操作：仅在远端启用且可用时执行；降级、存在待补发队列或恢复补发期间入队，失败（非 404/409）标记降级并保留重试。 */
@@ -238,18 +307,21 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     [executeWrite, reconcileFromRemote, scheduleRetry],
   );
 
-  /** 探测恢复后按序补发降级期间排队的写操作；全部成功前不打断，失败则保留未完成项等待下次恢复。 */
-  const replayPendingWrites = useCallback(async () => {
-    if (!isRemoteDataEnabled() || pendingWritesRef.current.length === 0) return;
+  /** 探测恢复后按序补发降级期间排队的写操作；返回是否遇到需要以远端为准重新对账的失败。 */
+  const replayPendingWrites = useCallback(async (): Promise<boolean> => {
+    if (!isRemoteDataEnabled() || pendingWritesRef.current.length === 0) return false;
+    let needsReconcile = false;
     remoteChainRef.current = remoteChainRef.current.then(async () => {
       while (mountedRef.current && pendingWritesRef.current.length > 0 && remoteOperational()) {
         const entry = pendingWritesRef.current.shift()!;
         const outcome = await executeWrite(entry);
-        // 冲突/404 已在 handleWriteError 中提示；refreshRemoteWorkspace 随后拉取远端权威列表完成对账。
-        if (outcome === 'stop') break;
+        if (outcome === 'reconcile') needsReconcile = true;
+        // 冲突/404/永久 4xx 已在 handleWriteError 中提示；继续后续项，网络失败或鉴权失败则停止。
+        if (outcome === 'stop' || outcome === 'auth') break;
       }
     });
     await remoteChainRef.current.catch(() => undefined);
+    return needsReconcile;
   }, [executeWrite]);
 
   /** 拉取单个会话的消息 / 任务 / 文件 / 步骤 / 运行记录并写入本地状态。 */
@@ -263,17 +335,21 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
       if (!isRemoteDataEnabled() || !remoteOperational()) return false;
       try {
         await loadSessionIntoStore(sessionId);
-        setRemoteFallback(null);
+        clearRemoteFallback();
         return true;
       } catch (err) {
         if (isRemoteNotFound(err)) return false;
+        if (isRemoteUnauthorized(err)) {
+          reportAuthFailure(err);
+          return false;
+        }
         const reason = remoteErrorMessage(err);
         markBackendDegraded(reason);
         notifyRemoteFallback(reason);
         return false;
       }
     },
-    [loadSessionIntoStore, notifyRemoteFallback],
+    [clearRemoteFallback, loadSessionIntoStore, notifyRemoteFallback, reportAuthFailure],
   );
 
   /**
@@ -281,17 +357,22 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
    * `silent` 用于后台自动重试，探测失败时不重复弹 toast，但仍更新降级缓存并继续退避。
    */
   const recoverRemoteWorkspace = useCallback(
-    async (options: { forceProbe?: boolean; silent?: boolean } = {}) => {
+    async (options: { forceProbe?: boolean; silent?: boolean; forceHydrate?: boolean } = {}) => {
       if (!isRemoteDataEnabled()) return;
       const inflight = recoveryRef.current;
       if (inflight) {
         await inflight;
         if (options.silent) return;
-        if (remoteOperational() && pendingWritesRef.current.length === 0) return;
+        // manual refresh（forceHydrate）需要重新拉取列表对账，即使等待的恢复流程已成功完成。
+        if (!options.forceHydrate && remoteOperational() && pendingWritesRef.current.length === 0) {
+          return;
+        }
         // 等待期间若又有新的恢复流程启动，交给它继续处理；否则按手动语义重新强制探测一次。
         if (hasPendingRecovery()) return;
       }
       const work = (async () => {
+        // 手动恢复（如保存新地址/令牌）先解除旧的鉴权阻塞，避免新探测失败后永久抑制自动重试。
+        if (!options.silent) authBlockedRef.current = false;
         // 已降级（或还有待补发队列）时必须强制重新探测，否则会继续命中失败缓存而永远无法恢复补发队列。
         const forceProbe =
           options.forceProbe ?? (!remoteOperational() || pendingWritesRef.current.length > 0);
@@ -303,15 +384,18 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
           scheduleRetry();
           return;
         }
+        // 探测成功（含手动重试）：解除鉴权阻塞，允许补发队列并重新校验令牌。
+        authBlockedRef.current = false;
         // 从探测成功开始阻塞新写操作直接执行：它们进入队列，排在旧待补发操作之后。
         replayingRef.current = true;
         try {
           // 先按序重放未完成写，再拉取远端权威列表：避免恢复水合先删除本地乐观创建的实体。
           await replayPendingWrites();
           if (!mountedRef.current) return;
+          if (authBlockedRef.current) return;
           if (!remoteOperational()) {
-            // 补发遇到网络故障已降级：保留本地乐观状态，等待下次恢复继续重试。
-            scheduleRetry();
+            // 补发遇到网络故障已降级（401 已触发鉴权提示并阻止重试）：保留本地乐观状态等待恢复。
+            if (!authBlockedRef.current) scheduleRetry();
             return;
           }
           try {
@@ -326,25 +410,35 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
               sessions,
               ...getHydrateProtection(),
             });
-            setRemoteFallback(null);
+            clearRemoteFallback();
           } catch (err) {
             if (!mountedRef.current) return;
+            if (isRemoteUnauthorized(err)) {
+              reportAuthFailure(err);
+              return;
+            }
             const reason = remoteErrorMessage(err);
             markBackendDegraded(reason);
             notifyRemoteFallback(reason);
             scheduleRetry();
             return;
           }
-          // 列表拉取期间新入队的写操作继续按序补发（水合已保护其乐观实体）。
-          await replayPendingWrites();
+          // 列表拉取期间新入队的写操作继续按序补发（水合已保护其乐观实体）；
+          // 若补发遇到永久 4xx / 冲突，需要再以远端列表对账一次。
+          const needsReconcile = await replayPendingWrites();
           if (!mountedRef.current) return;
+          if (authBlockedRef.current) return;
+          if (needsReconcile) await reconcileFromRemote();
+          if (!mountedRef.current) return;
+          if (authBlockedRef.current) return;
           if (remoteOperational()) {
-            setRemoteFallback(null);
+            authBlockedRef.current = false;
+            clearRemoteFallback();
             if (pendingWritesRef.current.length === 0) {
               clearRetryTimer();
               retryDelayRef.current = WRITE_RETRY_BASE_MS;
             }
-          } else {
+          } else if (!authBlockedRef.current) {
             scheduleRetry();
           }
         } finally {
@@ -360,8 +454,11 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     },
     [
       notifyRemoteFallback,
+      reportAuthFailure,
       dispatch,
       replayPendingWrites,
+      reconcileFromRemote,
+      clearRemoteFallback,
       getHydrateProtection,
       scheduleRetry,
       clearRetryTimer,
@@ -370,7 +467,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   );
 
   const refreshRemoteWorkspace = useCallback(async () => {
-    await recoverRemoteWorkspace();
+    await recoverRemoteWorkspace({ forceHydrate: true });
   }, [recoverRemoteWorkspace]);
 
   useEffect(() => {
@@ -420,9 +517,13 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         });
       } catch (err) {
         if (cancelled) return;
-        const reason = remoteErrorMessage(err);
-        markBackendDegraded(reason);
-        notifyRemoteFallback(reason);
+        if (isRemoteUnauthorized(err)) {
+          reportAuthFailure(err);
+        } else {
+          const reason = remoteErrorMessage(err);
+          markBackendDegraded(reason);
+          notifyRemoteFallback(reason);
+        }
       } finally {
         if (!cancelled) setRemoteLoading(false);
       }
@@ -460,6 +561,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
 
   return {
     remoteFallback,
+    remoteFallbackTitle,
     remoteLoading,
     notifyRemoteFallback,
     dismissRemoteFallback,
