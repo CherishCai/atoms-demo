@@ -52,7 +52,10 @@ describe('WriteApprovalDialog', () => {
     await waitFor(() => expect(onReject).toHaveBeenCalledWith('保持旧返回值'));
     expect(onApprove).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole('button', { name: '批准写入' }));
+    // 等待拒绝请求处理完成、按钮解除禁用后再批准，避免立即点击被 busy 状态忽略。
+    const approveButton = screen.getByRole('button', { name: '批准写入' });
+    await waitFor(() => expect(approveButton).not.toBeDisabled());
+    fireEvent.click(approveButton);
     await waitFor(() => expect(onApprove).toHaveBeenCalledTimes(1));
 
     // 已批准 / 已拒绝状态可见且不再显示操作按钮。
