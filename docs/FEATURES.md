@@ -17,7 +17,7 @@
 
 - **时间线**：展示用户消息、主控与子 Agent 回复、嵌套「子任务回复」、活动卡片（「已处理 N 个步骤」折叠 / 展开）、指派卡片与工具调用卡片；中断 / 错误 / 会话结束时自动把遗留 running 的工具与运行结算为错误 / 失败，避免一直转圈；每个 Agent 输出框按发生顺序交错渲染 `thinking`（思考过程，可折叠，完成后自动收起）→ `message`（正文）→ `tool`（工具卡片），不再把正文固定压在前部、工具全部堆到末尾。
 - **消息操作**：消息复制、重新发送。
-- **消息队列**：协作进行中继续输入，输入框提示「按 Return 将消息加入队列」，队列显示「队列 (N)」，本轮结束后自动发送。
+- **消息队列**：协作进行中继续输入，输入框 placeholder 提示「按 Return 将消息加入队列 · 本轮协作结束后自动发送」，队列显示「队列 (N)」，本轮结束后自动发送。
 - **指派卡片**：主控 → 调研 / 写作 / 编码 / 评审，状态为「待接手 / 已接手 / 已完成 / 已取消」（`pending | accepted | done | cancelled`；追问分派被取消时标记为 `cancelled`，对应任务回落 `pending` 且 `result = "已取消"`）。
 - **终端**：清空仅作用于当前会话的终端记录；无法归属到已登记运行的 `run_output` 增量会被忽略，避免串到其他会话。
 - **错误边界**：应用根部包裹路由级 ErrorBoundary，渲染异常显示可重置 / 重新加载的提示页而非白屏；页脚按实际数据源标注「后端生成」或「演示脚本生成（演示结果）」。
@@ -67,14 +67,19 @@
 ## 6. 代码面板
 
 - 深色代码查看器：文件目录树（搜索、展开 / 收起）、行号、多语言语法高亮（Rust / TypeScript / JavaScript / JSON / Markdown / HTML / CSS / Python / Shell / SQL / TOML / YAML）。
-- 渲染优化：非自动换行且超过 400 行的大文件按视口窗口化渲染（固定行高 + 上下占位保持滚动高度，滚动 rAF 节流）；长会话时间线超过 40 条消息按估算高度 + 实测校正窗口化渲染，自动滚底与嵌套/折叠行为不变；小文件、自动换行与流式写入保持原全量渲染。
+- 渲染与编辑：源码 / Diff 视图使用 CodeMirror 6 原生视口虚拟化，行号、折叠、搜索替换、多光标、括号匹配、原生撤销 / 重做栈；超过 50 万字符的只读大文件关闭语法解析与折叠以保持响应；长会话时间线超过 40 条消息按估算高度 + 实测校正窗口化渲染，自动滚底与嵌套/折叠行为不变。
 - 格式化代码、自动换行、复制 / 下载、行数显示。
 - Markdown 文件支持「源码 / 预览」切换。
 - **远端文件正文懒加载**：远端模式进入会话时只拉取文件元数据（`GET /api/sessions/{id}/files?meta=1`，`content` 为空、保留 `size_bytes` 等元数据），打开文件时按需调用 `GET /api/files/{id}` 加载正文并写入工作区（`hydrate_file_content` 不覆盖流式文件或已有正文的文件）；同一文件并发请求去重，加载中显示占位并禁用编辑 / 格式化 / 复制 / 下载 / 运行，失败显示错误与重试按钮；空文件（`size_bytes=0`）与流式文件不触发加载；401 走鉴权提示（不标记离线降级），其它错误降级并抛错；本地演示模式或正文已存在时直接返回。导出会话前会并发加载当前会话待加载文件正文，部分失败仍继续导出并提示。
-- **手动编辑保存与草稿保护**：文件标签（非流式、非工具 / 步骤详情）提供「编辑」按钮进入行号编辑区，支持 Ctrl/Cmd+S 快捷保存、取消与「未保存」提示；保存替换正文、更新大小并追加一条 `user` 版本快照，失败时保留编辑态并显示错误。未保存草稿在关闭代码面板、切换 / 关闭标签、从目录树打开其它文件、外部切换活动文件、文件进入流式或只读状态、站内链接 / 侧栏导航 / 返回首页与页面 `beforeunload` 时确认保护（取消切换会恢复原编辑文件与草稿；原编辑文件已关闭无法恢复时再次确认）；文件被外部更新时显示冲突横幅，可「重新加载最新内容」（放弃草稿）或确认「仍然保存」覆盖最新内容，普通保存遇冲突先确认一次，草稿改为与最新内容一致时冲突状态自动清除；只读 / 流式状态禁用保存按钮与 Ctrl/Cmd+S。
-- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 手动编辑 / 中断回收 / 回滚，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` / `edit_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在本地持久化（IndexedDB，回退 `localStorage`）中记录版本（每个文件最多保留最近 20 个本地版本，超出裁剪最旧快照），示例会话预置两版调研报告便于体验；远端版本 / 保存 / 回滚接口返回 401 时走鉴权提示（不标记离线降级、不回退本地版本），404 保持不存在错误，其它 4xx 按业务错误返回，仅网络错误或 5xx 才标记后端降级。
+- **手动编辑保存与草稿保护**：文件标签（非流式、非工具 / 步骤详情）提供「编辑」按钮进入 CodeMirror 6 编辑器（行号、语法高亮、括号匹配、折叠、搜索替换、多光标、撤销 / 重做），支持 Ctrl/Cmd+S 快捷保存、取消与「未保存」提示；保存替换正文、更新大小并追加一条 `user` 版本快照，失败时保留编辑态并显示错误。未保存草稿在关闭代码面板、切换 / 关闭标签、从目录树打开其它文件、外部切换活动文件、文件进入流式或只读状态、站内链接 / 侧栏导航 / 返回首页与页面 `beforeunload` 时确认保护（取消切换会恢复原编辑文件与草稿；原编辑文件已关闭无法恢复时再次确认）；文件被外部更新时显示冲突横幅，可「重新加载最新内容」（放弃草稿）或确认「仍然保存」覆盖最新内容，普通保存遇冲突先确认一次，草稿改为与最新内容一致时冲突状态自动清除；只读 / 流式状态禁用保存按钮与 Ctrl/Cmd+S。
+- **文件版本历史与 Diff / 回滚**：代码面板「历史版本」抽屉列出文件版本（来源：接口创建 / 模型生成 / 工具修改 / 手动编辑 / 中断回收 / 回滚 / 快照恢复，含摘要、大小与时间）；选中任一版本可按行对比当前内容（Unified Diff，`+` 新增 / `-` 删除与行号），也可确认后回滚——回滚恢复目标版本正文并追加一条 `rollback` 版本，不丢失当前内容。后端在创建文件、模型生成完成、`write_file` / `edit_file` 工具修改、中断回收时自动记录版本（流式增量不逐块记录），并兼容旧库首次升级快照；后端每个文件最多保留最近 50 个版本，超出后自动清理更早快照；本地演示模式在本地持久化（IndexedDB，回退 `localStorage`）中记录版本（每个文件最多保留最近 20 个本地版本，超出裁剪最旧快照），示例会话预置两版调研报告便于体验；远端版本 / 保存 / 回滚接口返回 401 时走鉴权提示（不标记离线降级、不回退本地版本），404 保持不存在错误，其它 4xx 按业务错误返回，仅网络错误或 5xx 才标记后端降级。
 - 流式写入时自动滚动；可从文件面板「在代码面板打开」、工具卡片「在代码面板查看 →」或点击步骤标题打开。
 - 支持「运行当前文件」，运行输出、命令与退出码摘要合并追加到终端页签。
+
+### 会话级工作区快照与写文件审批
+
+- **工作区快照（checkpoint）**：会话页页头「快照」入口打开抽屉，列出自动（每轮协作开始前创建，说明「协作开始前自动快照」）与手动快照（可填写说明），支持查看文件清单（路径 / 大小）、恢复与删除。恢复确认会提示覆盖当前工作区，若有未保存的文件草稿先走草稿守卫确认；可选择是否「删除快照之后新增的文件」（默认勾选）。恢复后：快照内文件缺失则新建、内容 / 元信息变化则更新并追加 `restore` 版本（历史版本保留），快照后新增文件软删除（写入 `deleted_at` 并追加 `restore` 版本，不物理删除版本历史），前端随后刷新会话文件并关闭已不存在的编辑器标签。上限：每会话最多 20 个自动快照、总数最多 50 个（超出淘汰最旧自动优先）。接口：`/api/sessions/{id}/checkpoints`（列表 / 创建）、`/checkpoints/{cid}`（详情 / 删除）、`/checkpoints/{cid}/restore`（恢复）；会话运行中或有文件流式生成时恢复返回 409。仅远端模式支持，本地演示模式隐藏入口。
+- **Agent 写文件前审批策略**：会话级策略 `auto`（默认，自动应用，保持既有行为）| `ask`（写前审批），通过会话页或首页输入框底部操作栏（「多智能体调度」旁）的「写文件审批」下拉切换（首页选择会在新建会话时一并写入该会话策略并记住上次选择）（`GET/PUT /api/sessions/{id}/write-policy`，按会话隔离）。`ask` 模式下，模型在首轮角色工具循环、修复复检轮、多轮追问与 `dispatch_agent` 分派子 Agent 中调用 `write_file` / `edit_file` 写文件前，后端先生成 old/new 统一 diff 并落库 `pending` 审批记录，工具卡片切换为「待审批」（`awaiting_approval`，带 `approval_id`，可点击「查看审批详情」定位），前端弹出审批对话框展示文件路径、新建 / 修改类型、Unified Diff（复用 `diffLines` 与 `DiffView`），支持批准或填写拒绝原因拒绝；批准后落库并追加 `tool` 版本继续模型循环，拒绝不写文件并把失败原因回传模型；重复审批返回 409。待审批状态随 `write_approval_update` 事件及刷新时 `GET /api/sessions/{id}/approvals` 恢复，事件重放不会重复执行写操作；超过 `WRITE_APPROVAL_TIMEOUT_MS`（默认 300000 毫秒）自动 `expired` 并跳过写入；会话中断 / 服务关闭 / 启动恢复将挂起审批收束为 `cancelled` 并清理等待注册表。审批记录保留 `decided_by`（`user` / `system`）与时间供审计。写前审批开启时，模型未调用工具触发的单文件生成回退会被跳过并发出 warning（不绕过审批落库）；演示编排内置文件生成不经过审批。
 
 ## 7. 运行、终端与容器沙箱
 
@@ -158,6 +163,7 @@
 | `LLM_BASE_URL` | 接口 Base URL，**不带** `/chat/completions` 后缀（如 `https://api.openai.com/v1`；各供应商兼容路径以实际为准） |
 | `LLM_MODEL` | 模型名（如 `gpt-4o-mini`、`deepseek-chat`）；会话首条消息 > 10 个词时也用它总结标题（20 秒超时、单次尝试，失败回退本地规则） |
 | `LLM_PROVIDER_NAME` | 可选，日志与错误信息中的供应商标识 |
+| `WRITE_APPROVAL_TIMEOUT_MS` | 可选，ask 模式写文件审批等待超时毫秒数（默认 `300000`，超时置 expired 并跳过写入） |
 
 ### 任务计划与产物
 
@@ -252,7 +258,7 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 检查项 | 结果 |
 | --- | --- |
 | 后端构建（Rust 1.95.0 / 1.100.1） | 通过 |
-| 后端 `cargo test` | **370 项全部通过**：220 单元 + 集成 150 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 13 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 = 150 项） |
+| 后端 `cargo test` | **380 项全部通过**：220 单元 + 集成 160 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 13 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 + `workspace_checkpoints` 4 + `write_approval` 6 = 160 项） |
 | HTTP 加固与统一错误信封 | 集成测试通过：静态页面 / 资源 / SPA 回退带安全头与前端 CSP（`img-src` / `connect-src` / `frame-src` 放开 http(s)，不放行 ws/wss）；`/api` 带 `Cache-Control: no-store` 且无静态 CSP；未知 API 404、405（保留 `Allow`）、畸形 JSON 400、缺少字段 422、415、413 与已有 JSON 错误均保持统一 `{"error":{"code","message"}}` 信封；与 CORS 响应头共存 |
 | 文件列表元数据模式 | 集成测试通过：`?meta=1` / `?meta=true`（大小写不敏感）返回空 `content` 并保留元数据；未知 / 缺失 `meta` 回退完整模式；缺失会话 404；`GET /api/files/{id}` 仍返回完整正文 |
 | 并发上限与运行指标 | 集成测试通过：`GET /api/metrics` 字段与活跃计数、受 `API_TOKEN` 保护；`MAX_ACTIVE_RUNS=1` 时第二个会话 429 `too_many_requests`（AG-UI 与旧版 SSE 均映射），同会话 409 优先；`MAX_CONCURRENT_SANDBOX_TASKS=1` 时终端 / 运行 / 预览均 429 且预览不残留 `building` 占位；`run_command` 共享上限；后台任务闸门关闭 / 等待 / 计数与释放测试通过 |
@@ -263,9 +269,9 @@ E2E_REAL_BACKEND=1 E2E_BACKEND_URL=http://127.0.0.1:8080 \
 | 后端直接托管前端 | 历史实机通过：`pnpm run build` 后访问后端根路径返回页面，SPA 路由回退、静态资源与 MIME、`/api` 正常、未知 API JSON 404、同源 `AGUI_ENDPOINT` 推导 |
 | 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`） | 本轮本地环境无可用 podman / docker（且未设置启用环境变量），`sandbox_api` 的 `run_python_artifact_in_real_container_when_enabled` 按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 6.2.0 + `rust:1-bookworm` 复跑通过：`.py` 在只读根文件系统沙箱内运行成功，历史验证覆盖 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器 |
 | 前端 `lint` / `typecheck` / `build` | 历史验证通过（本轮本机无 node / pnpm 未复跑） |
-| 前端 Vitest（`tests/unit` + `tests/integration`） | **44 个文件 620 项全部通过**（含草稿保护 / 冲突 / 离开确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与恢复、404 路由、编辑器离开守卫、Markdown 安全、访问令牌设置与注入、Agent 系统提示词配置测试） |
-| 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过；本轮本机未复跑） |
-| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 历史复跑为 **3 passed + 1 skipped**（mock LLM + Podman 6.2.0 + `node:24-slim`）：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过。本轮本机无 Podman/Docker 与 Node 环境未复跑 |
+| 前端 Vitest（`tests/unit` + `tests/integration`） | **49 个文件 647 项全部通过**（含 CodeMirror 编辑器 / Diff / 草稿保存与只读禁用、工作区快照列表 / 创建 / 恢复确认 / 草稿保护 / 删除与等长内容恢复刷新、写文件审批策略切换、审批卡片 Diff 与批准 / 拒绝、SessionPage 刷新恢复未决审批、事件解码与终态不回退，以及既有草稿保护 / 冲突 / 离开确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与恢复、404 路由、编辑器离开守卫、Markdown 安全、访问令牌设置与注入、Agent 系统提示词配置测试） |
+| 前端 Playwright 默认 e2e | **6/6 通过**（本地 mock 演示引擎，本轮使用本地 Chromium 复跑；`react-preview.spec.ts` 4 项在未设置 `E2E_REAL_BACKEND=1` 时跳过） |
+| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1`） | 本轮复跑 **3 passed + 1 skipped**（mock LLM + Podman 6.2.0 + `node:24-slim`）：固定 2048 单组件、多文件 Vite 项目两个构建 fixture 与静态预览隔离 fixture 通过（Node 镜像选择、方向键合并 / 计分 / 重新开始、opaque origin 模块脚本与 localStorage 兜底、父页面隔离）；真实模型用例因未启用真实模型跳过 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 历史实测：模型生成计划与 4 个交付文件（含 `.py`），无回退 `warning`；生成的脚本在 Podman 容器运行成功；真实工具调用（`list_files → read_file → run_command → write_file`）为流程改造前实测。真实模型 `AskUserQuestion` 按需提问与追问 `dispatch_agent` 分派由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`） |
 
 ### 后端测试命令
@@ -280,7 +286,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 ```
 
 - 单元测试内嵌于 `src/*.rs` 的 `#[cfg(test)]` 模块（配置、沙箱命令校验、标题规则与 20 秒单次超时回退、mock 文案、planner 解析 / 清洗、AG-UI 映射、EventHub 字节预算、后台任务闸门与会话锁、HTTP 错误改写、auth 限流等）。
-- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/agent_history.rs`、`tests/ask_user.rs`、`tests/follow_up_dispatch.rs`、`tests/agent_prompts_api.rs`、`tests/auth_api.rs`、`tests/file_versions.rs`、`tests/http_hardening.rs`、`tests/lazy_files.rs`、`tests/ops_platform.rs`、`tests/preview_api.rs`、`tests/runtime_recovery.rs`、`tests/static_frontend.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`agent_history` 验证按角色重建历史；`ask_user` 验证多问题卡片应答接口校验与兼容；`follow_up_dispatch` 验证追问 `dispatch_agent` 分派、消息顺序与取消回收；`agent_prompts_api` / `auth_api` / `file_versions` 覆盖平台配置、鉴权限流与版本；`http_hardening` 验证安全头 / CSP / `no-store` / 统一错误信封；`lazy_files` 验证元数据模式与单文件完整正文；`ops_platform` 验证指标与并发上限 429/409；`runtime_recovery` 验证残留运行记录回收；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导；`preview_api` 使用临时沙箱工作目录验证静态预览托管、路径穿越、重建清理与 React 模拟运行时提示）。
+- 集成测试位于 `tests/rest_api.rs`、`tests/agui_stream.rs`、`tests/llm_artifacts.rs`、`tests/sandbox_api.rs`、`tests/interaction.rs`、`tests/agent_tools.rs`、`tests/agent_history.rs`、`tests/ask_user.rs`、`tests/follow_up_dispatch.rs`、`tests/agent_prompts_api.rs`、`tests/auth_api.rs`、`tests/file_versions.rs`、`tests/http_hardening.rs`、`tests/lazy_files.rs`、`tests/ops_platform.rs`、`tests/preview_api.rs`、`tests/runtime_recovery.rs`、`tests/static_frontend.rs`、`tests/workspace_checkpoints.rs`、`tests/write_approval.rs`（内存 SQLite、`demo_delay_ms=0`、模拟沙箱运行时；`llm_artifacts` 注入 `FakeLlm`；`agent_history` 验证按角色重建历史；`ask_user` 验证多问题卡片应答接口校验与兼容；`follow_up_dispatch` 验证追问 `dispatch_agent` 分派、消息顺序与取消回收；`agent_prompts_api` / `auth_api` / `file_versions` 覆盖平台配置、鉴权限流与版本；`http_hardening` 验证安全头 / CSP / `no-store` / 统一错误信封；`lazy_files` 验证元数据模式与单文件完整正文；`ops_platform` 验证指标与并发上限 429/409；`runtime_recovery` 验证残留运行记录回收；`static_frontend` 使用临时 `dist` 目录验证静态托管与端点推导；`preview_api` 使用临时沙箱工作目录验证静态预览托管、路径穿越、重建清理与 React 模拟运行时提示）。
 
 ## 13. 已知限制
 
