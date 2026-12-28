@@ -220,6 +220,10 @@ impl AgUiMapper {
             EngineEvent::ToolUpdate { message_id, tool } => {
                 self.on_tool_update(&mut out, message_id, tool)
             }
+            EngineEvent::WriteApprovalUpdate { approval } => out.push(Event::custom(
+                CUSTOM_WRITE_APPROVAL_UPDATE,
+                json!({ "approval": approval }),
+            )),
             EngineEvent::StepUpdate { step } => self.on_step_update(&mut out, step),
             EngineEvent::TaskUpdate { task } => {
                 out.push(Event::custom(CUSTOM_TASK_UPDATE, json!({ "task": task })))
@@ -382,7 +386,10 @@ impl AgUiMapper {
             CUSTOM_TOOL_UPDATE,
             json!({ "messageId": message_id, "tool": tool }),
         ));
-        if status != "running" && self.open_tool_calls.remove(&tool_id) {
+        if status != "running"
+            && status != "awaiting_approval"
+            && self.open_tool_calls.remove(&tool_id)
+        {
             out.push(Event::tool_call_end(tool_id.clone()));
             let output = tool
                 .get("output")

@@ -8,6 +8,8 @@ pub const CUSTOM_QUESTION_UPDATE: &str = "question_update";
 pub const CUSTOM_ASSIGNMENT_UPDATE: &str = "assignment_update";
 /// 工具调用完整对象（含 action / target / note / input / output / status）。
 pub const CUSTOM_TOOL_UPDATE: &str = "tool_update";
+/// Agent 写文件前审批状态更新（`approval` 为完整审批记录，含统一 diff）。
+pub const CUSTOM_WRITE_APPROVAL_UPDATE: &str = "write_approval_update";
 /// 模型思考过程增量（与正文、工具卡片按发生顺序交错下发）。
 pub const CUSTOM_THINKING_DELTA: &str = "thinking_delta";
 /// 重连流中的历史事件重放结束标记。

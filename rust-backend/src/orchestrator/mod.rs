@@ -5,6 +5,7 @@
 //! - `LLM_ENABLED=true`：每个阶段通过 `adk_rust::prelude::Llm::generate_content` 流式调用模型，
 //!   收到的增量再按小块节奏推给 SSE，失败时自动回退到演示文案。
 
+mod approval;
 mod ask;
 mod context;
 mod flow;

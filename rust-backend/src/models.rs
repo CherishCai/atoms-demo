@@ -237,10 +237,15 @@ pub enum EngineEvent {
         message_id: String,
         assignment: serde_json::Value,
     },
-    /// 工具调用新增或状态更新（running → done / error），`tool` 为更新后的完整 ToolCall 对象。
+    /// 工具调用新增或状态更新（running → awaiting_approval → done / error），`tool` 为更新后的完整 ToolCall 对象。
     ToolUpdate {
         message_id: String,
         tool: serde_json::Value,
+    },
+    /// Agent 写文件前审批状态更新（pending → approved / rejected / expired / cancelled），
+    /// `approval` 为完整审批记录（含文件路径、变更类型与统一 diff）。
+    WriteApprovalUpdate {
+        approval: WriteApproval,
     },
     StepUpdate {
         step: ProcessStep,
@@ -321,6 +326,7 @@ impl EngineEvent {
             EngineEvent::QuestionUpdate { .. } => "question_update",
             EngineEvent::AssignmentUpdate { .. } => "assignment_update",
             EngineEvent::ToolUpdate { .. } => "tool_update",
+            EngineEvent::WriteApprovalUpdate { .. } => "write_approval_update",
             EngineEvent::StepUpdate { .. } => "step_update",
             EngineEvent::TaskUpdate { .. } => "task_update",
             EngineEvent::FileCreated { .. } => "file_created",
@@ -475,4 +481,134 @@ pub struct AgentPromptEntry {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct UpdateAgentPrompt {
     pub prompt: String,
+}
+
+// ===== 会话级工作区 checkpoint =====
+
+/// 会话工作区快照元数据（列表接口不返回文件正文）。`kind`: manual | auto。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct WorkspaceCheckpoint {
+    pub id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub reason: String,
+    pub file_count: i64,
+    pub total_bytes: i64,
+    pub created_at: String,
+}
+
+/// 快照内单个文件的快照（包含完整正文，用于恢复与文件清单查看）。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct CheckpointFile {
+    pub checkpoint_id: String,
+    pub file_id: String,
+    pub path: String,
+    pub name: String,
+    pub language: String,
+    pub summary: String,
+    pub size_bytes: i64,
+    pub content: String,
+    pub agent_id: Option<String>,
+    pub task_id: Option<String>,
+    pub status: String,
+    pub created_at: String,
+}
+
+/// 快照详情：元数据 + 文件清单（含正文）。
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointDetail {
+    #[serde(flatten)]
+    pub checkpoint: WorkspaceCheckpoint,
+    pub files: Vec<CheckpointFile>,
+}
+
+/// 创建手动快照请求体；`reason` 缺省时使用默认说明。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct CreateCheckpointRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// 恢复快照请求体：`prune_extra` 默认 true（精确恢复到快照状态，删除快照之后新增的文件；
+/// 文件仅软删除，版本历史保留）。传 false 时保留快照之后新增的文件。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RestoreCheckpointRequest {
+    #[serde(default = "default_true")]
+    pub prune_extra: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for RestoreCheckpointRequest {
+    fn default() -> Self {
+        Self { prune_extra: true }
+    }
+}
+
+/// 恢复快照的受影响文件条目。action: created | updated | deleted | unchanged。
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreAffectedFile {
+    pub path: String,
+    pub action: String,
+    pub file_id: Option<String>,
+}
+
+/// 恢复整个工作区到指定快照的结果：受影响文件列表 + 分类路径 + 恢复后的快照内文件。
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreCheckpointResponse {
+    pub checkpoint: WorkspaceCheckpoint,
+    pub restored: Vec<FileArtifact>,
+    pub created: Vec<String>,
+    pub updated: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub deleted: Vec<String>,
+    pub affected: Vec<RestoreAffectedFile>,
+    pub prune_extra: bool,
+}
+
+// ===== Agent 写文件前审批 =====
+
+/// 写文件审批记录（数据库落库 + 事件推送 + 审计查询共用）。
+/// status: pending | approved | rejected | expired | cancelled；change_type: create | update。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct WriteApproval {
+    pub id: String,
+    pub session_id: String,
+    pub message_id: Option<String>,
+    pub tool_id: Option<String>,
+    pub tool_name: String,
+    pub agent_id: String,
+    pub path: String,
+    pub change_type: String,
+    pub old_content: String,
+    pub new_content: String,
+    pub diff: String,
+    pub status: String,
+    pub reason: String,
+    pub requested_at: String,
+    pub decided_at: Option<String>,
+    pub decided_by: String,
+}
+
+/// 会话级写文件审批策略：auto | ask。
+#[derive(Debug, Clone, Serialize)]
+pub struct WriteApprovalPolicy {
+    pub session_id: String,
+    pub policy: String,
+}
+
+/// 更新会话写文件审批策略请求体。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpdateWritePolicyRequest {
+    pub policy: String,
+}
+
+/// 提交审批决定请求体：decision = approve | reject，reason 为可选拒绝原因。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WriteApprovalDecisionRequest {
+    pub decision: String,
+    #[serde(default)]
+    pub reason: Option<String>,
 }

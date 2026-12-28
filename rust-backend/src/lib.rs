@@ -8,6 +8,7 @@ pub mod agent_history;
 pub mod agent_tools;
 pub mod agents;
 pub mod agui;
+pub mod approvals;
 pub mod ask_user;
 pub mod auth;
 pub mod config;

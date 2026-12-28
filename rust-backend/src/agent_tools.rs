@@ -397,24 +397,71 @@ async fn read_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
     }
 }
 
-async fn write_file(
+/// 会修改工作区文件的工具名（写前审批策略 ask 模式下需要先审批）。
+pub fn is_write_tool(name: &str) -> bool {
+    matches!(name, "write_file" | "edit_file")
+}
+
+/// 写文件目标：新建（带摘要）或更新已有文件。
+#[derive(Debug, Clone)]
+pub enum WriteTarget {
+    Create { summary: String },
+    Update { existing: Box<FileArtifact> },
+}
+
+/// 校验并计算出的一次写文件计划（未落库）：供 ask 模式先审批、批准后再真正应用。
+#[derive(Debug, Clone)]
+pub struct PreparedWrite {
+    pub tool_name: String,
+    pub path: String,
+    pub content: String,
+    /// create | update
+    pub change_type: String,
+    pub old_content: String,
+    pub target: WriteTarget,
+    /// edit_file 替换处数（write_file 固定为 1）。
+    pub occurrences: usize,
+}
+
+impl PreparedWrite {
+    pub fn summary_for_apply(&self) -> &'static str {
+        match self.tool_name.as_str() {
+            "edit_file" => "模型通过 edit_file 编辑文件",
+            _ => "模型通过 write_file 更新文件",
+        }
+    }
+}
+
+/// 校验工具入参并准备写文件计划（不修改数据库）；校验失败返回给模型的错误文本。
+pub async fn prepare_write(
     pool: &SqlitePool,
     session_id: &str,
-    agent_id: &str,
-    task_id: Option<&str>,
+    name: &str,
     args: &Value,
-) -> ToolResult {
+) -> Result<PreparedWrite, String> {
+    match name {
+        "write_file" => prepare_write_file(pool, session_id, args).await,
+        "edit_file" => prepare_edit_file(pool, session_id, args).await,
+        other => Err(format!("未知写文件工具：{other}")),
+    }
+}
+
+async fn prepare_write_file(
+    pool: &SqlitePool,
+    session_id: &str,
+    args: &Value,
+) -> Result<PreparedWrite, String> {
     let Some(raw_path) = string_arg(args, "path") else {
-        return ToolResult::err("缺少参数 path");
+        return Err("缺少参数 path".into());
     };
     let Some(content) = args.get("content").and_then(Value::as_str) else {
-        return ToolResult::err("缺少参数 content");
+        return Err("缺少参数 content".into());
     };
     let Some(path) = planner::sanitize_rel_path(&raw_path) else {
-        return ToolResult::err("文件路径无效（不能为空或仅包含 .. / 非法字符）");
+        return Err("文件路径无效（不能为空或仅包含 .. / 非法字符）".into());
     };
     if content.chars().count() > MAX_FILE_CHARS {
-        return ToolResult::err(format!("文件内容过大（最多 {MAX_FILE_CHARS} 字符）"));
+        return Err(format!("文件内容过大（最多 {MAX_FILE_CHARS} 字符）"));
     }
     let files = match repo::list_files(pool, session_id).await {
         Ok(files) => files,
@@ -422,110 +469,58 @@ async fn write_file(
             tracing::error!(
                 "工具 write_file 查询会话 {session_id} 文件列表失败（path={path}）：{err}"
             );
-            return ToolResult::err("文件操作失败，请稍后重试");
+            return Err("文件操作失败，请稍后重试".into());
         }
     };
-    let size_bytes = repo::byte_len(content);
     if let Some(existing) = files.iter().find(|f| f.path == path) {
-        if let Err(err) = repo::update_file_content_versioned(
-            pool,
-            &existing.id,
-            content,
-            size_bytes,
-            "done",
-            "tool",
-            "模型通过 write_file 更新文件",
-        )
-        .await
-        {
-            tracing::error!(
-                "工具 write_file 更新文件失败（session={session_id} file_id={} path={path}）：{err}",
-                existing.id
-            );
-            return ToolResult::err("文件操作失败，请稍后重试");
-        }
-        let mut updated = existing.clone();
-        updated.content = content.to_string();
-        updated.size_bytes = size_bytes;
-        updated.status = "done".to_string();
-        let mut result = ToolResult::ok(format!(
-            "已更新文件 {path}（{} 字符，{} 字节）",
-            content.chars().count(),
-            size_bytes
-        ));
-        result
-            .events
-            .push(EngineEvent::FileUpdate { file: updated });
-        result
-    } else {
-        let summary = string_arg(args, "summary")
-            .unwrap_or_else(|| "由模型通过 write_file 工具写入".to_string());
-        let file = FileArtifact {
-            id: repo::new_id("fil"),
-            session_id: session_id.to_string(),
-            task_id: task_id.map(str::to_string),
-            agent_id: Some(agent_id.to_string()),
-            name: planner::file_name_from_path(&path),
-            path: path.clone(),
-            language: repo::language_from_name(&path),
-            size_bytes,
-            summary,
+        let old_content = existing.content.clone();
+        return Ok(PreparedWrite {
+            tool_name: "write_file".to_string(),
+            path,
             content: content.to_string(),
-            status: "done".to_string(),
-            created_at: repo::now_iso(),
-        };
-        if let Err(err) = repo::insert_file(pool, &file).await {
-            tracing::error!(
-                "工具 write_file 创建文件失败（session={session_id} path={path}）：{err}"
-            );
-            return ToolResult::err("文件操作失败，请稍后重试");
-        }
-        if let Err(err) = repo::append_file_version(
-            pool,
-            &file.id,
-            content,
-            size_bytes,
-            "tool",
-            "模型通过 write_file 创建文件",
-        )
-        .await
-        {
-            tracing::warn!("写入文件版本失败（{}）：{err}", file.id);
-        }
-        let mut result = ToolResult::ok(format!(
-            "已创建文件 {path}（{} 字符，{} 字节）",
-            content.chars().count(),
-            size_bytes
-        ));
-        result
-            .events
-            .push(EngineEvent::FileCreated { file: file.clone() });
-        result.events.push(EngineEvent::EditorOpen {
-            session_id: session_id.to_string(),
-            file_id: file.id,
+            change_type: "update".to_string(),
+            old_content,
+            target: WriteTarget::Update {
+                existing: Box::new(existing.clone()),
+            },
+            occurrences: 1,
         });
-        result
     }
+    let summary =
+        string_arg(args, "summary").unwrap_or_else(|| "由模型通过 write_file 工具写入".to_string());
+    Ok(PreparedWrite {
+        tool_name: "write_file".to_string(),
+        path,
+        content: content.to_string(),
+        change_type: "create".to_string(),
+        old_content: String::new(),
+        target: WriteTarget::Create { summary },
+        occurrences: 1,
+    })
 }
 
-async fn edit_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolResult {
+async fn prepare_edit_file(
+    pool: &SqlitePool,
+    session_id: &str,
+    args: &Value,
+) -> Result<PreparedWrite, String> {
     let Some(raw_path) = string_arg(args, "path") else {
-        return ToolResult::err("缺少参数 path");
+        return Err("缺少参数 path".into());
     };
     let Some(old_string) = args.get("old_string").and_then(Value::as_str) else {
-        return ToolResult::err("缺少参数 old_string");
+        return Err("缺少参数 old_string".into());
     };
     let Some(new_string) = args.get("new_string").and_then(Value::as_str) else {
-        return ToolResult::err("缺少参数 new_string");
+        return Err("缺少参数 new_string".into());
     };
     if old_string.is_empty() {
-        return ToolResult::err("old_string 不能为空");
+        return Err("old_string 不能为空".into());
     }
     if old_string == new_string {
-        return ToolResult::err("old_string 与 new_string 相同，未做修改");
+        return Err("old_string 与 new_string 相同，未做修改".into());
     }
     let Some(path) = planner::sanitize_rel_path(&raw_path) else {
-        return ToolResult::err("文件路径无效（不能为空或仅包含 .. / 非法字符）");
+        return Err("文件路径无效（不能为空或仅包含 .. / 非法字符）".into());
     };
     let files = match repo::list_files(pool, session_id).await {
         Ok(files) => files,
@@ -533,11 +528,11 @@ async fn edit_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
             tracing::error!(
                 "工具 edit_file 查询会话 {session_id} 文件列表失败（path={path}）：{err}"
             );
-            return ToolResult::err("读取文件失败，请稍后重试");
+            return Err("读取文件失败，请稍后重试".into());
         }
     };
     let Some(existing) = files.into_iter().find(|f| f.path == path) else {
-        return ToolResult::err(format!("文件不存在：{path}（新建文件请使用 write_file）"));
+        return Err(format!("文件不存在：{path}（新建文件请使用 write_file）"));
     };
     let replace_all = args
         .get("replace_all")
@@ -545,12 +540,12 @@ async fn edit_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
         .unwrap_or(false);
     let occurrences = existing.content.matches(old_string).count();
     if occurrences == 0 {
-        return ToolResult::err(format!(
+        return Err(format!(
             "在 {path} 中未找到 old_string（请先 read_file 核对精确内容与空白）"
         ));
     }
     if occurrences > 1 && !replace_all {
-        return ToolResult::err(format!(
+        return Err(format!(
             "old_string 在 {path} 中出现了 {occurrences} 次；请补充上下文使其唯一，或设置 replace_all=true"
         ));
     }
@@ -560,40 +555,242 @@ async fn edit_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
         existing.content.replacen(old_string, new_string, 1)
     };
     if new_content.chars().count() > MAX_FILE_CHARS {
-        return ToolResult::err(format!("文件内容过大（最多 {MAX_FILE_CHARS} 字符）"));
+        return Err(format!("文件内容过大（最多 {MAX_FILE_CHARS} 字符）"));
     }
-    let size_bytes = repo::byte_len(&new_content);
-    if let Err(err) = repo::update_file_content_versioned(
-        pool,
-        &existing.id,
-        &new_content,
-        size_bytes,
-        "done",
-        "tool",
-        "模型通过 edit_file 编辑文件",
-    )
-    .await
-    {
-        tracing::error!(
-            "工具 edit_file 更新文件失败（session={session_id} file_id={} path={path}）：{err}",
-            existing.id
-        );
-        return ToolResult::err("更新文件失败，请稍后重试");
-    }
-    let mut updated = existing;
-    updated.content = new_content;
-    updated.size_bytes = size_bytes;
-    updated.status = "done".to_string();
-    let mut result = ToolResult::ok(format!(
-        "已编辑文件 {path}（替换 {} 处，{} 字符，{} 字节）",
+    let old_content = existing.content.clone();
+    Ok(PreparedWrite {
+        tool_name: "edit_file".to_string(),
+        path,
+        content: new_content,
+        change_type: "update".to_string(),
+        old_content,
+        target: WriteTarget::Update {
+            existing: Box::new(existing),
+        },
         occurrences,
-        updated.content.chars().count(),
-        size_bytes
-    ));
-    result
-        .events
-        .push(EngineEvent::FileUpdate { file: updated });
-    result
+    })
+}
+
+/// 应用已准备的写文件计划：真正落库并追加版本快照，返回结果与文件事件。
+pub async fn apply_prepared_write(
+    pool: &SqlitePool,
+    session_id: &str,
+    agent_id: &str,
+    task_id: Option<&str>,
+    plan: &PreparedWrite,
+) -> ToolResult {
+    match &plan.target {
+        WriteTarget::Update { existing } => {
+            match repo::get_file(pool, &existing.id).await {
+                Ok(current) if current.content == plan.old_content => {}
+                Ok(_) => {
+                    return ToolResult::err(format!(
+                        "文件 {} 在审批等待期间已被修改，请先 read_file 查看最新内容后重试",
+                        plan.path
+                    ));
+                }
+                Err(_) => {
+                    return ToolResult::err(format!(
+                        "文件 {} 已被移出工作区或删除，请重新查看工作区后重试",
+                        plan.path
+                    ));
+                }
+            }
+            let size_bytes = repo::byte_len(&plan.content);
+            let summary = plan.summary_for_apply();
+            if let Err(err) = repo::update_file_content_versioned(
+                pool,
+                &existing.id,
+                &plan.content,
+                size_bytes,
+                "done",
+                "tool",
+                summary,
+            )
+            .await
+            {
+                tracing::error!(
+                    "工具 {} 更新文件失败（session={session_id} file_id={} path={}）：{err}",
+                    plan.tool_name,
+                    existing.id,
+                    plan.path
+                );
+                return ToolResult::err("文件操作失败，请稍后重试");
+            }
+            let mut updated = (**existing).clone();
+            updated.content = plan.content.clone();
+            updated.size_bytes = size_bytes;
+            updated.status = "done".to_string();
+            let output = if plan.tool_name == "edit_file" {
+                format!(
+                    "已编辑文件 {}（替换 {} 处，{} 字符，{} 字节）",
+                    plan.path,
+                    plan.occurrences,
+                    updated.content.chars().count(),
+                    size_bytes
+                )
+            } else {
+                format!(
+                    "已更新文件 {}（{} 字符，{} 字节）",
+                    plan.path,
+                    updated.content.chars().count(),
+                    size_bytes
+                )
+            };
+            let mut result = ToolResult::ok(output);
+            result
+                .events
+                .push(EngineEvent::FileUpdate { file: updated });
+            result
+        }
+        WriteTarget::Create { summary } => {
+            if let Ok(files) = repo::list_files(pool, session_id).await
+                && files.iter().any(|f| f.path == plan.path)
+            {
+                return ToolResult::err(format!(
+                    "文件 {} 已在审批等待期间被创建，请先 read_file 查看最新内容后重试",
+                    plan.path
+                ));
+            }
+            let size_bytes = repo::byte_len(&plan.content);
+            let file = FileArtifact {
+                id: repo::new_id("fil"),
+                session_id: session_id.to_string(),
+                task_id: task_id.map(str::to_string),
+                agent_id: Some(agent_id.to_string()),
+                name: planner::file_name_from_path(&plan.path),
+                path: plan.path.clone(),
+                language: repo::language_from_name(&plan.path),
+                size_bytes,
+                summary: summary.clone(),
+                content: plan.content.clone(),
+                status: "done".to_string(),
+                created_at: repo::now_iso(),
+            };
+            if let Err(err) = repo::insert_file(pool, &file).await {
+                tracing::error!(
+                    "工具 {} 创建文件失败（session={session_id} path={}）：{err}",
+                    plan.tool_name,
+                    plan.path
+                );
+                return ToolResult::err("文件操作失败，请稍后重试");
+            }
+            if let Err(err) = repo::append_file_version(
+                pool,
+                &file.id,
+                &plan.content,
+                size_bytes,
+                "tool",
+                "模型通过 write_file 创建文件",
+            )
+            .await
+            {
+                tracing::warn!("写入文件版本失败（{}）：{err}", file.id);
+            }
+            let mut result = ToolResult::ok(format!(
+                "已创建文件 {}（{} 字符，{} 字节）",
+                plan.path,
+                plan.content.chars().count(),
+                size_bytes
+            ));
+            result
+                .events
+                .push(EngineEvent::FileCreated { file: file.clone() });
+            result.events.push(EngineEvent::EditorOpen {
+                session_id: session_id.to_string(),
+                file_id: file.id,
+            });
+            result
+        }
+    }
+}
+
+async fn write_file(
+    pool: &SqlitePool,
+    session_id: &str,
+    agent_id: &str,
+    task_id: Option<&str>,
+    args: &Value,
+) -> ToolResult {
+    match prepare_write(pool, session_id, "write_file", args).await {
+        Ok(plan) => apply_prepared_write(pool, session_id, agent_id, task_id, &plan).await,
+        Err(msg) => ToolResult::err(msg),
+    }
+}
+
+async fn edit_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolResult {
+    match prepare_write(pool, session_id, "edit_file", args).await {
+        Ok(plan) => apply_prepared_write(pool, session_id, "", None, &plan).await,
+        Err(msg) => ToolResult::err(msg),
+    }
+}
+
+/// 生成 old → new 的统一 diff 文本（`--- a/path` / `+++ b/path` + 单 hunk）。
+/// 行数乘积超过 100 万时退化为「全删全加」，避免超大文件占用过多内存。
+pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
+    fn lines(text: &str) -> Vec<&str> {
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            text.split('\n').collect()
+        }
+    }
+    const MAX_LCS_CELLS: usize = 1_000_000;
+    let old_lines = lines(old);
+    let new_lines = lines(new);
+    let mut ops: Vec<(char, &str)> = Vec::new();
+    if old_lines.len() * new_lines.len() > MAX_LCS_CELLS {
+        ops.extend(old_lines.iter().map(|l| ('-', *l)));
+        ops.extend(new_lines.iter().map(|l| ('+', *l)));
+    } else {
+        let rows = old_lines.len() + 1;
+        let cols = new_lines.len() + 1;
+        let mut dp = vec![0u32; rows * cols];
+        for i in (0..old_lines.len()).rev() {
+            for j in (0..new_lines.len()).rev() {
+                dp[i * cols + j] = if old_lines[i] == new_lines[j] {
+                    dp[(i + 1) * cols + j + 1] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old_lines.len() && j < new_lines.len() {
+            if old_lines[i] == new_lines[j] {
+                ops.push((' ', old_lines[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+                ops.push(('-', old_lines[i]));
+                i += 1;
+            } else {
+                ops.push(('+', new_lines[j]));
+                j += 1;
+            }
+        }
+        while i < old_lines.len() {
+            ops.push(('-', old_lines[i]));
+            i += 1;
+        }
+        while j < new_lines.len() {
+            ops.push(('+', new_lines[j]));
+            j += 1;
+        }
+    }
+    let old_start = if old_lines.is_empty() { 0 } else { 1 };
+    let new_start = if new_lines.is_empty() { 0 } else { 1 };
+    let mut out = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -{old_start},{old_len} +{new_start},{new_len} @@\n",
+        old_len = old_lines.len(),
+        new_len = new_lines.len()
+    );
+    for (kind, line) in ops {
+        out.push(kind);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 async fn run_command(

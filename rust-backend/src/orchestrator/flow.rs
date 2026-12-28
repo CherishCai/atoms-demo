@@ -275,8 +275,28 @@ write_file 创建或覆盖文件，edit_file 修改已有文件，run_command �
             .into_iter()
             .map(|f| f.path)
             .collect();
+        let ask_policy = repo::get_write_policy(&self.pool, &self.session_id)
+            .await
+            .map(|policy| policy == "ask")
+            .unwrap_or(false);
         for deliverable in &plan.deliverables {
             if existing.contains(&deliverable.path) {
+                continue;
+            }
+            if ask_policy {
+                // 写前审批模式下，回退生成同样不能绕过审批直接落库；提示模型改用 write_file 工具。
+                tracing::info!(
+                    "ask 模式跳过未审批的交付文件回退生成：{}（session={}）",
+                    deliverable.path,
+                    self.session_id
+                );
+                self.emit(EngineEvent::Warning {
+                    message: format!(
+                        "写前审批已开启，模型未通过 write_file 写入 {}，已跳过自动回退写入；请重新发起或切换为自动应用",
+                        deliverable.path
+                    ),
+                })
+                .await;
                 continue;
             }
             let resolved = self
@@ -546,6 +566,12 @@ pub(super) async fn execute_run(
         session_id: session_id.clone(),
         status: "running".into(),
     });
+    // 每轮协作开始前自动保存一次工作区快照（供用户回退到本轮开始前的状态）。
+    if let Err(err) =
+        repo::create_checkpoint(&pool, &session_id, "auto", "协作开始前自动快照").await
+    {
+        tracing::warn!("创建自动工作区快照失败（会话 {session_id}）：{err}");
+    }
 
     // 会话标题只在首条用户消息时生成（此时用户消息尚未落库）。
     let has_prior_user = repo::list_messages(&pool, &session_id)
