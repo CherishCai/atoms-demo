@@ -3,6 +3,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
+import { WRITE_RETRY_BASE_MS } from '@/lib/workspace/remoteSync';
 import { resetRemoteState } from '@/lib/remoteData';
 import SessionPage from '@/pages/SessionPage';
 import { ComingSoonProvider } from '@/components/common/ComingSoon';
@@ -276,6 +277,7 @@ describe('remote workspace data layer', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     resetRemoteState();
@@ -359,6 +361,61 @@ describe('remote workspace data layer', () => {
           (c.body as { id?: string } | undefined)?.id === projectId,
       ),
     ).toHaveLength(1);
+  });
+
+  it('auto-replays queued writes after the backend recovers without manual refresh', async () => {
+    const backend = mockBackend({ healthy: false });
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    expect(result.current.remoteFallback).toBeTruthy();
+
+    vi.useFakeTimers();
+    let projectId = '';
+    let sessionId = '';
+    act(() => {
+      const createdProject = result.current.createProject('自动补发项目', '恢复后自动补发');
+      projectId = createdProject.id;
+      const createdSession = result.current.createSession(createdProject.id, '自动补发会话', 'idle');
+      sessionId = createdSession.id;
+    });
+    expect(backend.calls.some((c) => c.method === 'POST')).toBe(false);
+    expect(result.current.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(result.current.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+
+    backend.state.healthy = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WRITE_RETRY_BASE_MS);
+    });
+
+    expect(backend.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(backend.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+    // 自动补发与恢复水合后，本地乐观创建的项目/会话仍然保留。
+    expect(result.current.state.projects.some((p) => p.id === projectId)).toBe(true);
+    expect(result.current.state.sessions.some((s) => s.id === sessionId)).toBe(true);
+    expect(result.current.remoteFallback).toBeNull();
+    const posts = backend.calls.filter(
+      (c) =>
+        c.method === 'POST' &&
+        (c.path === '/api/projects' || c.path === '/api/sessions') &&
+        ((c.body as { id?: string } | undefined)?.id === projectId ||
+          (c.body as { id?: string } | undefined)?.id === sessionId),
+    );
+    expect(posts.map((c) => c.path)).toEqual(['/api/projects', '/api/sessions']);
+
+    // 成功后自动重试定时器已清理：继续推进时间不会重复补发。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WRITE_RETRY_BASE_MS * 8);
+    });
+    expect(
+      backend.calls.filter(
+        (c) =>
+          c.method === 'POST' &&
+          (c.path === '/api/projects' || c.path === '/api/sessions') &&
+          ((c.body as { id?: string } | undefined)?.id === projectId ||
+            (c.body as { id?: string } | undefined)?.id === sessionId),
+      ),
+    ).toHaveLength(2);
   });
 
   it('keeps local seed state and notifies fallback when the backend is unreachable', async () => {
