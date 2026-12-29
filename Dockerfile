@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- 1. 构建前端静态产物 ----
-FROM node:24-bookworm AS frontend
+FROM node:26-bookworm AS frontend
 RUN npm install -g pnpm@12.21.0
 WORKDIR /build/app/frontend
 COPY app/frontend/package.json app/frontend/pnpm-lock.yaml app/frontend/pnpm-workspace.yaml ./
@@ -11,7 +11,7 @@ COPY app/frontend/ ./
 RUN pnpm run build
 
 # ---- 2. 构建后端 release 二进制 ----
-FROM rust:1.95-bookworm AS backend
+FROM rust:1.100-bookworm AS backend
 # aws-lc-sys（rustls 加密后端）构建依赖 cmake；rust 官方镜像不带 cmake。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \
