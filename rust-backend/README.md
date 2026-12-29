@@ -167,7 +167,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `MAX_ACTIVE_RUNS` | `0` | 全局同时活跃的协作会话数上限；`0` 不限制，非法值按 `0`；超限时新会话启动返回 429 `too_many_requests`「当前活跃协作会话数已达上限，请稍后重试」（同一会话已有运行仍返回 409，服务优雅退出期间优先返回 503 `unavailable`）；可通过 `GET /api/metrics` 观测 |
 | `MAX_CONCURRENT_SANDBOX_TASKS` | `0` | 全局同时运行中的沙箱后台任务数上限（运行 / 终端 / 预览构建与 Agent `run_command` 共享同一计数）；`0` 不限制，非法值按 `0`；超限返回 429 `too_many_requests`「沙箱后台任务数已达上限，请稍后重试」（预览拒绝不残留 `building` 占位，`run_command` 返回 `ok=false`；服务优雅退出期间优先返回 503 / 工具返回 `ok=false`）；可通过 `GET /api/metrics` 观测 |
 | `MAX_PARALLEL_SUBAGENTS` | `4` | 首轮子 Agent 并行最大并发数（`1..=8`）；`1` 串行，`0` / 非法值回退 `4`，超过 `8` 按 `8` 处理；无交付或与更早任务共享交付路径的任务保留顺序执行；评审 / 修复复检 / 汇总仍顺序执行 |
-| `ATTACHMENT_MAX_BYTES` | `10485760` | 单附件大小上限（字节，默认 10 MiB）；超限返回 413 `payload_too_large` |
+| `ATTACHMENT_MAX_BYTES` | `10485760` | 单附件大小上限（字节，默认 10 MiB）；`0` 表示不限制（受请求体硬上限 256 MiB 约束）；超限返回 413 `payload_too_large` |
 | `ATTACHMENT_MAX_PER_SESSION` | `20` | 单会话附件数量上限；超限返回 400 `attachment_limit_exceeded` |
 | `ATTACHMENT_MAX_TOTAL_BYTES` | `52428800` | 单会话全部附件总大小上限（字节，默认 50 MiB）；超限返回 413 `payload_too_large` |
 | `DEMO_DELAY_MS` | `30` | 流式分块基准间隔（毫秒），演示与真实模型共用；`0` 为瞬时 |

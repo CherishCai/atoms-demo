@@ -159,6 +159,19 @@ async fn search_applies_limit_default_and_clamps_range() {
 }
 
 #[tokio::test]
+async fn search_clamps_limit_above_fifty() {
+    let t = new_app().await;
+    let (_, sid) = setup_project_session(&t.app, "上限会话").await;
+    for i in 0..60 {
+        add_message(&t.app, &sid, "user", &format!("clampword 第 {i} 条")).await;
+    }
+
+    let (status, body) = get_search(&t.app, "/api/search?q=clampword&limit=999").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 50);
+}
+
+#[tokio::test]
 async fn search_rejects_blank_query_and_escapes_like_wildcards() {
     let t = new_app().await;
     let (_, s1) = setup_project_session(&t.app, "转义会话").await;

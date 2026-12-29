@@ -920,8 +920,8 @@ async fn zero_attachment_max_bytes_means_unlimited_in_route_and_repo() {
     let t = new_app_with_config(config).await;
     let sid = setup_session(&t.app).await;
 
-    // 单文件上限为 0 表示不限制：未超过配置上限的大文件也应上传成功。
-    let payload = vec![b'x'; 16 * 1024];
+    // 单文件上限为 0 表示不限制：超过 1 MiB 的上传请求体余量硬上限也不应被拒绝（受 256 MiB 约束）。
+    let payload = vec![b'x'; 2 * 1024 * 1024];
     let (status, meta) = upload(&t.app, &sid, "large.txt", Some("text/plain"), &payload).await;
     assert_eq!(status, StatusCode::CREATED, "meta={meta}");
     assert_eq!(meta["size_bytes"], payload.len() as i64);

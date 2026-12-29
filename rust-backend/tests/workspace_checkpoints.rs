@@ -377,9 +377,35 @@ async fn auto_checkpoint_is_created_before_a_run_and_pruned_to_limit() {
 async fn checkpoint_handles_duplicate_file_paths_without_primary_key_failure() {
     let t = new_app().await;
     let sid = setup_session(&t.app).await;
-    // 历史数据通过 POST /files 可能产生同路径多行；快照按路径保留最新一条并成功创建。
-    let _first = create_file(&t.app, &sid, "docs/dup.md", "old\n").await;
-    let second = create_file(&t.app, &sid, "docs/dup.md", "new\n").await;
+    // 仓储层 / 历史数据中可能存在同路径多行（API 新建已拒绝重复路径）；
+    // 快照按路径保留最新一条并成功创建。
+    let first_id = repo::new_id("fil");
+    let second_id = repo::new_id("fil");
+    for (id, content, created_at) in [
+        (&first_id, "old\n", "2026-01-01T00:00:00.000Z"),
+        (&second_id, "new\n", "2026-01-02T00:00:00.000Z"),
+    ] {
+        repo::insert_file(
+            &t.pool,
+            &multiagent_backend::models::FileArtifact {
+                id: id.clone(),
+                session_id: sid.clone(),
+                task_id: None,
+                agent_id: None,
+                name: "dup.md".into(),
+                path: "docs/dup.md".into(),
+                language: "markdown".into(),
+                size_bytes: content.len() as i64,
+                summary: String::new(),
+                content: content.into(),
+                status: "done".into(),
+                created_at: created_at.into(),
+            },
+        )
+        .await
+        .expect("insert duplicate path file");
+    }
+    let second = second_id;
     let cp = create_checkpoint(&t.app, &sid, "重复路径").await;
     assert_eq!(cp["file_count"], 1);
     let cp_id = str_field(&cp, "id");

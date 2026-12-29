@@ -396,6 +396,154 @@ async fn fork_from_checkpoint_uses_snapshot_files_ignoring_current_files() {
 }
 
 #[tokio::test]
+async fn fork_normalizes_in_flight_states_and_preserves_timestamps() {
+    let t = new_app().await;
+    let (_, sid) = setup_session(&t.app, "运行中会话").await;
+
+    // 任务 in_progress；步骤 in_progress（带固定时间戳验证分叉保留源记录时间）。
+    let task_id = create_task(&t.app, &sid, "进行中任务").await;
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/tasks/{task_id}"),
+            &json!({ "status": "in_progress" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update task: {body:?}");
+    repo::insert_step(
+        &t.pool,
+        &ProcessStep {
+            id: repo::new_id("stp"),
+            session_id: sid.clone(),
+            seq: 1,
+            key: "execute".into(),
+            title: "执行中步骤".into(),
+            detail: "进行中".into(),
+            agent_id: "coder".into(),
+            status: "in_progress".into(),
+            created_at: "2026-02-02T01:02:03.000Z".into(),
+            updated_at: "2026-02-02T04:05:06.000Z".into(),
+        },
+    )
+    .await
+    .expect("insert step");
+
+    // 消息：提问 waiting + 工具 awaiting_approval / running + 分段内嵌工具，随后置为 streaming。
+    let msg_id = create_message(
+        &t.app,
+        &sid,
+        &json!({
+            "role": "agent",
+            "agent_id": "lead",
+            "content": "等待提问与工具完成",
+            "kind": "question",
+            "question": { "prompt": "选择方案？", "options": [], "status": "waiting" },
+            "tools": [
+                { "id": "tool_a", "name": "write_file", "action": "写文件", "target": "a.md", "status": "awaiting_approval", "started_at": "2026-01-01T00:00:00.000Z" },
+                { "id": "tool_b", "name": "read_file", "action": "读文件", "target": "b.md", "status": "running", "started_at": "2026-01-01T00:00:00.000Z" },
+                { "id": "tool_c", "name": "read_file", "action": "读文件", "target": "c.md", "status": "done", "started_at": "2026-01-01T00:00:00.000Z" }
+            ],
+            "segments": [
+                { "id": "seg_1", "type": "tool", "tool": { "id": "tool_a", "name": "write_file", "action": "写文件", "target": "a.md", "status": "awaiting_approval", "started_at": "2026-01-01T00:00:00.000Z" } }
+            ]
+        }),
+    )
+    .await;
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/messages/{msg_id}"),
+            &json!({ "status": "streaming" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update message: {body:?}");
+
+    let source_tasks = list_json(&t.app, &format!("/api/sessions/{sid}/tasks")).await;
+    let source_task = &source_tasks.as_array().unwrap()[0];
+
+    let (status, target) = fork_session(&t.app, &sid, None).await;
+    assert_eq!(status, StatusCode::CREATED, "fork: {target}");
+    let new_sid = str_field(&target, "id");
+
+    // 消息 status streaming → done；question waiting → skipped；工具 running / awaiting_approval → error。
+    let target_messages = list_json(&t.app, &format!("/api/sessions/{new_sid}/messages")).await;
+    let msgs = target_messages.as_array().unwrap();
+    assert_eq!(msgs.len(), 1, "messages={target_messages}");
+    let msg = &msgs[0];
+    assert_eq!(msg["status"], "done", "message={msg}");
+    assert_eq!(msg["question"]["status"], "skipped", "message={msg}");
+    let tools = msg["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["status"], "error", "tools={tools:?}");
+    assert_eq!(tools[1]["status"], "error", "tools={tools:?}");
+    assert_eq!(tools[2]["status"], "done", "tools={tools:?}");
+    let segments = msg["segments"].as_array().unwrap();
+    assert_eq!(
+        segments[0]["tool"]["status"], "error",
+        "segments={segments:?}"
+    );
+
+    // 任务 in_progress → pending 且保留源记录时间戳。
+    let target_tasks = list_json(&t.app, &format!("/api/sessions/{new_sid}/tasks")).await;
+    let task = &target_tasks.as_array().unwrap()[0];
+    assert_eq!(task["status"], "pending", "task={task}");
+    assert_eq!(task["created_at"], source_task["created_at"]);
+    assert_eq!(task["updated_at"], source_task["updated_at"]);
+
+    // 步骤 in_progress → pending 且保留源记录时间戳。
+    let target_steps = list_json(&t.app, &format!("/api/sessions/{new_sid}/steps")).await;
+    let step = &target_steps.as_array().unwrap()[0];
+    assert_eq!(step["status"], "pending", "step={step}");
+    assert_eq!(step["created_at"], "2026-02-02T01:02:03.000Z");
+    assert_eq!(step["updated_at"], "2026-02-02T04:05:06.000Z");
+
+    // 源会话在途状态保持不变。
+    let source_messages = list_json(&t.app, &format!("/api/sessions/{sid}/messages")).await;
+    let source_msg = &source_messages.as_array().unwrap()[0];
+    assert_eq!(source_msg["status"], "streaming");
+    assert_eq!(source_msg["question"]["status"], "waiting");
+    assert_eq!(source_msg["tools"][0]["status"], "awaiting_approval");
+
+    // 二次校验源任务状态仍为 in_progress。
+    let source_tasks = list_json(&t.app, &format!("/api/sessions/{sid}/tasks")).await;
+    assert_eq!(source_tasks.as_array().unwrap()[0]["status"], "in_progress");
+}
+
+#[tokio::test]
+async fn fork_requires_authentication_when_token_enabled() {
+    let mut config = test_config();
+    config.api_token = Some("fork-secret".to_string());
+    let t = new_app_with_config(config).await;
+
+    let (status, _, _) = send(
+        &t.app,
+        req_json(Method::POST, "/api/sessions/ses_any/fork", &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/sessions/ses_any/fork")
+        .header("authorization", "Bearer fork-secret")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .expect("auth fork request");
+    let (status, _, body) = send(&t.app, req).await;
+    // 通过鉴权后进入业务校验：源会话不存在返回 404。
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(parse_json(&body)["error"]["code"], "not_found");
+}
+
+#[tokio::test]
 async fn fork_returns_404_for_missing_source_and_truncates_long_title() {
     let t = new_app().await;
     let (status, body) = fork_session(&t.app, "ses_missing_fork_source", Some(&json!({}))).await;

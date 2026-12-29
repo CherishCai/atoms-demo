@@ -51,9 +51,15 @@ use self::workspace::{
 /// `/api` 下的全部路由。`config` 用于按 `ATTACHMENT_MAX_BYTES` 设置上传请求体上限。
 pub fn api_router(config: &Config) -> Router<AppState> {
     // multipart 请求体比文件本身多出边界与头开销，预留 1 MiB 余量；单文件真实大小在处理器内继续精确校验。
-    let attachment_body_limit = (config.attachment_max_bytes as usize)
-        .saturating_add(1024 * 1024)
-        .clamp(1024 * 1024, 256 * 1024 * 1024);
+    // `ATTACHMENT_MAX_BYTES=0` 表示不限制单文件大小，路由请求体硬上限放宽到 256 MiB。
+    const MAX_ATTACHMENT_BODY_BYTES: usize = 256 * 1024 * 1024;
+    let attachment_body_limit = if config.attachment_max_bytes == 0 {
+        MAX_ATTACHMENT_BODY_BYTES
+    } else {
+        (config.attachment_max_bytes as usize)
+            .saturating_add(1024 * 1024)
+            .clamp(1024 * 1024, MAX_ATTACHMENT_BODY_BYTES)
+    };
     Router::new()
         .route("/health", get(health))
         .route("/health/live", get(health_live))

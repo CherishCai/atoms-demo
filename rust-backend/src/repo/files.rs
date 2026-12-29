@@ -152,6 +152,16 @@ pub async fn create_file(
         created_at: now_iso(),
     };
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let conflict: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM file_artifacts WHERE session_id = ? AND path = ? AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(&file.path)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if conflict.is_some() {
+        return Err(AppError::Conflict(format!("文件路径已存在：{}", file.path)));
+    }
     insert_file_on(&mut tx, &file).await?;
     append_file_version_on(
         &mut tx,

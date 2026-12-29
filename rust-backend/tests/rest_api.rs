@@ -619,6 +619,32 @@ async fn create_file_validates_content_and_computes_size_server_side() {
     .await;
     assert_eq!(parse_json(&body)["size_bytes"], "你好world".len() as i64);
 
+    // 同会话同路径重复创建返回 409 conflict，且不追加文件 / 版本。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({ "name": "note.txt", "path": "note.txt", "content": "重复" }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "dup body={}",
+        String::from_utf8_lossy(&body)
+    );
+    let payload = parse_json(&body);
+    assert_eq!(payload["error"]["code"], "conflict");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("文件路径已存在"),
+        "unexpected error message: {payload}"
+    );
+
     // 超长正文返回 400，且不落库。
     let huge = "x".repeat(500_001);
     let (status, _, body) = send(

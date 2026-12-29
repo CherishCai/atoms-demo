@@ -210,7 +210,7 @@ pub struct Config {
     pub context_file_top_k: usize,
     /// 单个文件正文摘录的最大字符数（`CONTEXT_FILE_EXCERPT_CHARS`，默认 500）。
     pub context_file_excerpt_chars: usize,
-    /// 单个附件上传大小上限（字节，`ATTACHMENT_MAX_BYTES`，默认 10 MiB）。
+    /// 单个附件上传大小上限（字节，`ATTACHMENT_MAX_BYTES`，默认 10 MiB；`0` 表示不限制，受请求体硬上限 256 MiB 约束）。
     pub attachment_max_bytes: u64,
     /// 单个会话允许的附件数量上限（`ATTACHMENT_MAX_PER_SESSION`，默认 20）。
     pub attachment_max_per_session: usize,

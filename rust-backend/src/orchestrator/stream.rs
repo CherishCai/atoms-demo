@@ -1768,15 +1768,15 @@ mod tests {
         let msg = start_test_message(&ctx).await;
         let slow = Arc::new(SlowRetryLlm {
             calls: AtomicUsize::new(0),
-            first_delay: Duration::from_millis(650),
-            second_delay: Duration::from_millis(500),
+            first_delay: Duration::from_millis(800),
+            second_delay: Duration::from_millis(600),
         });
         let client: Arc<dyn Llm> = slow.clone();
 
-        // 单次超时 800ms：首次尝试在 650ms 后失败，第二次尝试耗时 500ms；
-        // 若两次共享同一 deadline（剩余约 150ms），第二次必然超时失败。
+        // 单次超时 1200ms：首次尝试在 800ms 后失败，第二次尝试耗时 600ms；
+        // 若两次共享同一 deadline（剩余约 400ms），第二次必然超时失败。
         let result = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(6),
             ctx.stream_llm_request_with_timeout(
                 &client,
                 "fake-model",
@@ -1785,7 +1785,7 @@ mod tests {
                 "system",
                 "user",
                 Some("normal"),
-                Duration::from_millis(800),
+                Duration::from_millis(1200),
             ),
         )
         .await

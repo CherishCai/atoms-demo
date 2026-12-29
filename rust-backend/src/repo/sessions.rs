@@ -210,9 +210,73 @@ fn fork_title(source_title: &str) -> String {
     format!("{base}{FORK_TITLE_SUFFIX}")
 }
 
+/// 分叉时归一化在途状态：`streaming` → `done`。
+fn normalize_fork_message_status(status: &str) -> String {
+    match status {
+        "streaming" => "done".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 分叉时归一化任务 / 步骤状态：`in_progress` → `pending`。
+fn normalize_fork_progress_status(status: &str) -> String {
+    match status {
+        "in_progress" => "pending".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 归一化单个工具调用 JSON 对象的状态：`running` / `awaiting_approval` → `error`。
+fn normalize_fork_tool_value(tool: &mut serde_json::Value) {
+    // 审批记录不随会话复制，移除 approval_id 避免副本引用源会话审批。
+    if let serde_json::Value::Object(map) = tool {
+        map.remove("approval_id");
+    }
+    if let Some(status) = tool.get_mut("status")
+        && matches!(status.as_str(), Some("running" | "awaiting_approval"))
+    {
+        *status = serde_json::Value::String("error".to_string());
+    }
+}
+
+fn normalize_fork_tools(tools: &mut Option<serde_json::Value>) {
+    if let Some(serde_json::Value::Array(items)) = tools {
+        for item in items {
+            normalize_fork_tool_value(item);
+        }
+    }
+}
+
+/// 归一化分段中内嵌工具调用的状态（与 `tools[*]` 保持一致）。
+fn normalize_fork_segments(segments: &mut Option<serde_json::Value>) {
+    if let Some(serde_json::Value::Array(items)) = segments {
+        for item in items {
+            if item.get("type").and_then(|kind| kind.as_str()) == Some("tool")
+                && let Some(tool) = item.get_mut("tool")
+            {
+                normalize_fork_tool_value(tool);
+            }
+        }
+    }
+}
+
+/// 归一化提问卡片 JSON：`status=waiting` → `skipped`，避免副本停留在等待回答状态。
+fn normalize_fork_question(question: &mut Option<serde_json::Value>) {
+    if let Some(serde_json::Value::Object(map)) = question
+        && map.get("status").and_then(|status| status.as_str()) == Some("waiting")
+    {
+        map.insert(
+            "status".to_string(),
+            serde_json::Value::String("skipped".to_string()),
+        );
+    }
+}
+
 /// 在单个写事务内分叉会话：新建同项目的 `idle` 会话（标题追加 ` (副本)`），复制消息（可按
 /// `up_to_message_id` 截断）、任务、步骤与活跃文件（或 `from_checkpoint_id` 快照文件），
 /// 重建各实体 id 并映射 `parent_ref` / `task_ref` / 文件 `task_id`，为每个文件追加 `fork` 初始版本。
+/// 在途状态会归一化：消息 `streaming` → `done`、提问 `waiting` → `skipped`、工具
+/// `running` / `awaiting_approval` → `error`、任务 / 步骤 `in_progress` → `pending`、流式文件 → `done`。
 /// 附件关联、运行记录与会话摘要不复制。源会话 / 快照不属于源会话返回 404，消息不属于源会话返回 400。
 pub async fn fork_session(
     pool: &SqlitePool,
@@ -323,10 +387,10 @@ pub async fn fork_session(
         .bind(&task.title)
         .bind(&task.description)
         .bind(&task.assignee_agent_id)
-        .bind(&task.status)
+        .bind(normalize_fork_progress_status(&task.status))
         .bind(&task.result)
-        .bind(&now)
-        .bind(&now)
+        .bind(&task.created_at)
+        .bind(&task.updated_at)
         .execute(&mut *tx)
         .await?;
     }
@@ -348,6 +412,12 @@ pub async fn fork_session(
         .map(|m| (m.id.clone(), new_id("msg")))
         .collect();
     for old in &selected {
+        let mut question = old.question.clone();
+        normalize_fork_question(&mut question);
+        let mut tools = old.tools.clone();
+        normalize_fork_tools(&mut tools);
+        let mut segments = old.segments.clone();
+        normalize_fork_segments(&mut segments);
         let new_message = Message {
             id: message_id_map[&old.id].clone(),
             session_id: new_session.id.clone(),
@@ -355,17 +425,17 @@ pub async fn fork_session(
             role: old.role.clone(),
             agent_id: old.agent_id.clone(),
             content: old.content.clone(),
-            status: old.status.clone(),
+            status: normalize_fork_message_status(&old.status),
             kind: old.kind.clone(),
             task_ref: old
                 .task_ref
                 .as_ref()
                 .and_then(|task_id| task_id_map.get(task_id).cloned()),
             run_ref: old.run_ref.clone(),
-            question: old.question.clone(),
+            question,
             assignment: old.assignment.clone(),
-            tools: old.tools.clone(),
-            segments: old.segments.clone(),
+            tools,
+            segments,
             parent_ref: old
                 .parent_ref
                 .as_ref()
@@ -396,9 +466,9 @@ pub async fn fork_session(
         .bind(&step.title)
         .bind(&step.detail)
         .bind(&step.agent_id)
-        .bind(&step.status)
-        .bind(&now)
-        .bind(&now)
+        .bind(normalize_fork_progress_status(&step.status))
+        .bind(&step.created_at)
+        .bind(&step.updated_at)
         .execute(&mut *tx)
         .await?;
     }
