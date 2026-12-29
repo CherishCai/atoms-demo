@@ -103,7 +103,11 @@ fn assert_common_security_headers(headers: &axum::http::HeaderMap, label: &str) 
         "same-origin",
         "label={label}"
     );
-    assert_eq!(header_str(headers, "x-xss-protection"), "0", "label={label}");
+    assert_eq!(
+        header_str(headers, "x-xss-protection"),
+        "0",
+        "label={label}"
+    );
 }
 
 #[tokio::test]

@@ -113,9 +113,11 @@ fn apply_security_headers(mut response: Response, is_api: bool) -> Response {
         .entry(X_FRAME_OPTIONS)
         .or_insert(HeaderValue::from_static("SAMEORIGIN"));
     // 仅在 HTTPS 下被浏览器采纳；纯 HTTP 部署会被忽略，不影响本地开发。
-    headers.entry(STRICT_TRANSPORT_SECURITY).or_insert(
-        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
-    );
+    headers
+        .entry(STRICT_TRANSPORT_SECURITY)
+        .or_insert(HeaderValue::from_static(
+            "max-age=31536000; includeSubDomains",
+        ));
     headers
         .entry(HeaderName::from_static("permissions-policy"))
         .or_insert(HeaderValue::from_static(

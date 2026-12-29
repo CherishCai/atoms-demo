@@ -2,6 +2,7 @@
 //!
 //! 说明：从 `sandbox.rs` 拆出，保留原有实现与行为不变。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -363,14 +364,46 @@ where
     }
 }
 
-async fn container_label(bin: &str, name: &str, label: &str) -> String {
-    let format = format!(r#"{{{{index .Config.Labels "{label}"}}}}"#);
-    cli_output(bin, ["inspect", "-f", format.as_str(), name], CLI_TIMEOUT)
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+/// 一次 `inspect` 读取容器全部标签 JSON（`{{json .Config.Labels}}`），避免逐标签调用 7 次 CLI。
+async fn container_labels_raw(bin: &str, name: &str) -> String {
+    cli_output(
+        bin,
+        ["inspect", "-f", "{{json .Config.Labels}}", name],
+        CLI_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .unwrap_or_default()
+}
+
+/// 解析 `inspect -f '{{json .Config.Labels}}'` 输出为标签表；空输出 / `null` / 非法 JSON 返回空表
+/// （缺失标签按空字符串比对，触发容器重建保持安全默认）。
+fn parse_container_labels(raw: &str) -> HashMap<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return HashMap::new();
+    }
+    serde_json::from_str::<HashMap<String, Option<String>>>(trimmed)
         .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| (key, value.unwrap_or_default()))
+        .collect()
+}
+
+/// 由标签表构造容器指纹；缺失标签统一按空字符串处理。
+fn fingerprint_from_labels(labels: &HashMap<String, String>) -> ContainerFingerprint {
+    let read = |key: &str| labels.get(key).cloned().unwrap_or_default();
+    ContainerFingerprint {
+        image: read("atoms.image"),
+        network: read("atoms.network"),
+        npm_cache: read("atoms.npm_cache"),
+        proxy_cleared: read("atoms.proxy_cleared"),
+        hardened: read("atoms.hardened"),
+        session: read("atoms.session"),
+        workdir: read("atoms.workdir"),
+    }
 }
 
 /// 确保会话容器存在并处于运行状态；返回容器名。模拟模式下返回 None。
@@ -596,15 +629,8 @@ async fn ensure_container_with_image(
     .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
     .unwrap_or(false);
     if running {
-        let current = ContainerFingerprint {
-            image: container_label(bin, &name, "atoms.image").await,
-            network: container_label(bin, &name, "atoms.network").await,
-            npm_cache: container_label(bin, &name, "atoms.npm_cache").await,
-            proxy_cleared: container_label(bin, &name, "atoms.proxy_cleared").await,
-            hardened: container_label(bin, &name, "atoms.hardened").await,
-            session: container_label(bin, &name, "atoms.session").await,
-            workdir: container_label(bin, &name, "atoms.workdir").await,
-        };
+        let raw_labels = container_labels_raw(bin, &name).await;
+        let current = fingerprint_from_labels(&parse_container_labels(&raw_labels));
         if current == expected_fingerprint {
             return Ok(Some(name));
         }
@@ -904,5 +930,57 @@ mod tests {
         assert_eq!(cache_dir, host_npm_cache_dir(&config, session_id).unwrap());
         assert!(std::path::Path::new(&cache_dir).is_dir());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_container_labels_reads_fingerprint_from_single_inspect_json() {
+        let expected = ContainerFingerprint::new(
+            "rust:1-bookworm",
+            "none",
+            "/cache/ses_1",
+            "",
+            "1",
+            "ses_1",
+            "/host/sandboxes",
+        );
+        let raw = serde_json::json!({
+            "atoms.image": expected.image,
+            "atoms.network": expected.network,
+            "atoms.npm_cache": expected.npm_cache,
+            "atoms.proxy_cleared": expected.proxy_cleared,
+            "atoms.hardened": expected.hardened,
+            "atoms.session": expected.session,
+            "atoms.workdir": expected.workdir,
+            "unrelated.label": "ignored",
+        })
+        .to_string();
+        let parsed = fingerprint_from_labels(&parse_container_labels(&raw));
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.image, "rust:1-bookworm");
+        assert_eq!(parsed.proxy_cleared, "");
+        assert_eq!(parsed.workdir, "/host/sandboxes");
+    }
+
+    #[test]
+    fn parse_container_labels_handles_null_missing_and_invalid_output() {
+        for raw in ["", "  ", "null", "{invalid", "[]"] {
+            let labels = parse_container_labels(raw);
+            assert!(labels.is_empty(), "raw={raw:?} should yield empty labels");
+            let fp = fingerprint_from_labels(&labels);
+            assert_eq!(fp.image, "");
+            assert_eq!(fp.network, "");
+            assert_eq!(fp.session, "");
+        }
+        // 缺失字段与 null 值都按空字符串处理，不与正常指纹误判相等。
+        let parsed = fingerprint_from_labels(&parse_container_labels(
+            r#"{"atoms.image":"rust:1-bookworm","atoms.network":null}"#,
+        ));
+        assert_eq!(parsed.image, "rust:1-bookworm");
+        assert_eq!(parsed.network, "");
+        assert_eq!(parsed.hardened, "");
+        assert_eq!(
+            parsed,
+            ContainerFingerprint::new("rust:1-bookworm", "", "", "", "", "", "")
+        );
     }
 }

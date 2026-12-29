@@ -24,12 +24,11 @@ use crate::models::{EngineEvent, FileArtifact, Message, Task};
 use crate::planner;
 use crate::repo::{self, byte_len, new_id, now_iso};
 use crate::sandbox::Runtime;
+use crate::text::{truncate_chars, truncate_collapsed};
 
 use super::context::ProgressTracker;
 use super::hub::{EventHub, wait_cancel};
-use super::{
-    RunContext, TextBackend, agent_label, chunk_delay, clip_text, split_chunks, step_defs,
-};
+use super::{RunContext, TextBackend, agent_label, chunk_delay, split_chunks, step_defs};
 
 impl RunContext {
     /// 按角色构建带滚动摘要与最近窗口的历史上下文（使用会话配置与当前模型后端）。
@@ -272,7 +271,7 @@ write_file 创建或覆盖文件，edit_file 修改已有文件，run_command �
         let context_block = if context.trim().is_empty() {
             "（无）".to_string()
         } else {
-            mock::truncate_chars(context, 2000)
+            truncate_collapsed(context, 2000)
         };
         let user = format!(
             "用户需求：{}\n\n请以「{}」角色完成「{}」阶段。\n任务标题：{}\n任务说明：{}\n\
@@ -429,7 +428,7 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
         }
         let line = match m.role.as_str() {
             "user" => {
-                let mut line = format!("用户：{}", clip_text(&m.content, 300));
+                let mut line = format!("用户：{}", truncate_chars(&m.content, 300, true));
                 if !m.attachments.is_empty() {
                     let names: Vec<&str> =
                         m.attachments.iter().map(|a| a.filename.as_str()).collect();
@@ -441,7 +440,7 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
                 .question
                 .as_ref()
                 .and_then(crate::ask_user::summarize_question_for_history)
-                .map(|summary| format!("主控提问：{}", clip_text(&summary, 300))),
+                .map(|summary| format!("主控提问：{}", truncate_chars(&summary, 300, true))),
             "agent"
                 if matches!(
                     m.kind.as_deref(),
@@ -449,7 +448,7 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
                 ) =>
             {
                 let name = m.agent_id.as_deref().map(agent_label).unwrap_or("Agent");
-                Some(format!("{name}：{}", clip_text(&m.content, 400)))
+                Some(format!("{name}：{}", truncate_chars(&m.content, 400, true)))
             }
             _ => None,
         };
@@ -583,7 +582,7 @@ async fn finish_follow_up_run(
         // 复用分派执行：内部会创建任务 / 指派卡片 / 子 Agent 消息并返回子 Agent 结果文本
         let args = serde_json::json!({
             "agent": role,
-            "title": format!("处理追问：{}", mock::truncate_chars(&ctx.prompt, 20)),
+            "title": format!("处理追问：{}", truncate_collapsed(&ctx.prompt, 20)),
             "description": ctx.prompt.clone(),
         });
         let result = ctx.dispatch_follow_up_agent(&args).await;
@@ -1064,10 +1063,7 @@ pub(super) async fn execute_run(
     }
 
     // 会话标题只在首条用户消息时生成（此时用户消息尚未落库）。
-    let has_prior_user = repo::list_messages(&pool, &session_id)
-        .await?
-        .iter()
-        .any(|m| m.role == "user");
+    let has_prior_user = repo::session_has_user_message(&pool, &session_id).await?;
 
     let run_id = new_id("run");
     let mut ctx = RunContext {
@@ -1168,7 +1164,7 @@ pub(super) async fn execute_run(
             let prefix = if confirmed.trim().is_empty() {
                 "需求较明确，直接开始拆解".to_string()
             } else {
-                format!("已确认：{}", mock::truncate_chars(&confirmed, 120))
+                format!("已确认：{}", truncate_collapsed(&confirmed, 120))
             };
             (confirmed, prefix)
         }
@@ -1248,7 +1244,7 @@ pub(super) async fn execute_run(
     if ctx.is_cancelled() {
         return Ok(());
     }
-    let topic = mock::truncate_chars(&prompt, 30);
+    let topic = truncate_collapsed(&prompt, 30);
     let plan_brief = plans
         .iter()
         .enumerate()
@@ -1446,7 +1442,7 @@ pub(super) async fn execute_run(
     ctx.update_task(review_idx, "in_progress", None).await?;
     let review_context = exec_results
         .iter()
-        .map(|r| mock::truncate_chars(r, 90))
+        .map(|r| truncate_collapsed(r, 90))
         .collect::<Vec<_>>()
         .join("\n");
     let review_msg = ctx
@@ -1639,7 +1635,7 @@ pub(super) async fn execute_run(
                 let user_prompt = format!(
                     "用户需求：{}\n\n评审意见：\n{}\n\n前序产出摘要：\n{}\n\n当前工作区产物：\n{}\n\n请修复上述问题（必要时修改文件并运行验证）。{}",
                     prompt_with_attachments,
-                    clip_text(&review_result, 1500),
+                    truncate_chars(&review_result, 1500, true),
                     review_context,
                     workspace_list,
                     history_block
@@ -1737,7 +1733,7 @@ pub(super) async fn execute_run(
                 let user_prompt = format!(
                     "用户需求：{}\n\n编码 Agent 的修复说明：\n{}\n\n请复检修复结果，验证工作区产物文件是否已更新，并给出复检结论。{}",
                     ctx.prompt_with_attachments(),
-                    clip_text(&fix_result, 2000),
+                    truncate_chars(&fix_result, 2000, true),
                     history_block
                 );
                 match ctx
@@ -1857,19 +1853,19 @@ pub(super) async fn execute_run(
             let fix_text = if skip_fix {
                 "已按用户选择跳过".to_string()
             } else {
-                mock::truncate_chars(&fix_result, 120)
+                truncate_collapsed(&fix_result, 120)
             };
             let recheck_text = if skip_fix {
                 "已按用户选择跳过".to_string()
             } else {
-                mock::truncate_chars(&recheck_result, 120)
+                truncate_collapsed(&recheck_result, 120)
             };
             let context = format!(
                 "调研：{}\n写作：{}\n编码：{}\n评审：{}\n修复：{}\n复检：{}\n产出文件：{}",
-                mock::truncate_chars(exec_result_text(&exec_results, 0), 120),
-                mock::truncate_chars(exec_result_text(&exec_results, 1), 120),
-                mock::truncate_chars(exec_result_text(&exec_results, 2), 120),
-                mock::truncate_chars(&review_result, 120),
+                truncate_collapsed(exec_result_text(&exec_results, 0), 120),
+                truncate_collapsed(exec_result_text(&exec_results, 1), 120),
+                truncate_collapsed(exec_result_text(&exec_results, 2), 120),
+                truncate_collapsed(&review_result, 120),
                 fix_text,
                 recheck_text,
                 file_list.join("、")

@@ -230,10 +230,6 @@ pub enum RunStartError {
     ShuttingDown,
 }
 
-/// 兼容旧类型名：仅覆盖类型位置（如 `Result<_, RunAlreadyActive>`）；
-/// 旧代码若用 `Err(RunAlreadyActive)` 做值/模式匹配，需迁移为 `RunStartError::AlreadyActive`。
-pub type RunAlreadyActive = RunStartError;
-
 pub(super) fn active_runs() -> &'static Mutex<HashMap<String, ActiveRun>> {
     static ACTIVE: OnceLock<Mutex<HashMap<String, ActiveRun>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -245,21 +241,8 @@ pub fn active_run_count() -> usize {
     runs.len()
 }
 
-/// 返回指定会话当前活动运行的事件流与运行令牌（不存在则返回 None）。
-pub fn attach_session_events(
-    session_id: &str,
-    after: Option<u64>,
-    client_run_id: Option<&str>,
-) -> Option<(impl Stream<Item = EngineEvent> + Send + 'static, String)> {
-    let (hub, after, run_id) = attach_target(session_id, after, client_run_id)?;
-    Some((
-        subscribe_hub(hub, true, after, Some(run_id.clone())),
-        run_id,
-    ))
-}
-
-/// 同 [`attach_session_events`]，但额外返回游标之前被跳过的历史事件，用于预热上层映射器状态
-/// （例如 AG-UI 重连时从流式消息中间恢复，需让 mapper 知道该消息已开启）。
+/// 返回指定会话当前活动运行的事件流与运行令牌，并额外返回游标之前被跳过的历史事件，
+/// 用于预热上层映射器状态（例如 AG-UI 重连时从流式消息中间恢复，需让 mapper 知道该消息已开启）。
 pub fn attach_session_events_with_warmup(
     session_id: &str,
     after: Option<u64>,
@@ -396,6 +379,33 @@ pub(super) fn subscribe_hub_with_warmup(
         }
     };
     (warmup, events)
+}
+
+fn session_op_locks() -> &'static Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 获取会话级进程内异步操作锁，用于串行化「快照恢复」与「运行启动登记」两个副作用较大的操作，
+/// 避免恢复在工作区文件生成途中执行而破坏运行状态。
+///
+/// 返回的 `OwnedMutexGuard` 在 drop 时释放；与 `sandbox/workspace.rs` 的会话锁相同，
+/// 全局表只保留 `Weak` 引用并在获取时清理失效条目，避免会话 id 无界累积。
+/// 锁顺序约定：先获取本操作锁，再访问 `active_runs()`，两个调用方保持一致避免死锁。
+pub async fn acquire_session_op_lock(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut map = session_op_locks().lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(session_id).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            map.insert(session_id.to_string(), Arc::downgrade(&lock));
+            lock
+        }
+    };
+    lock.lock_owned().await
 }
 
 /// 请求取消指定会话当前正在进行的运行（若存在）；返回是否找到活动运行。
@@ -727,5 +737,62 @@ mod tests {
         .expect("stream should end after terminal event");
         assert!(saw_done, "stream should deliver terminal event then end");
         assert_eq!(last_cursor, 6);
+    }
+
+    #[tokio::test]
+    async fn session_op_lock_serializes_restore_and_run_registration() {
+        let sid = "op_lock_mutual_exclusion";
+        // 模拟恢复流程先获取会话操作锁。
+        let restore_guard = acquire_session_op_lock(sid).await;
+
+        // 模拟运行启动：按 run.rs 的顺序先拿同一把操作锁，再登记 active run。
+        let run_sid = sid.to_string();
+        let starter = tokio::spawn(async move {
+            let guard = acquire_session_op_lock(&run_sid).await;
+            let (cancel_tx, _cancel_rx) = watch::channel(false);
+            let (_done_tx, done_rx) = watch::channel(false);
+            active_runs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    run_sid.clone(),
+                    ActiveRun {
+                        run_id: "run_op_lock".to_string(),
+                        cancel: cancel_tx,
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        done: done_rx,
+                        hub: EventHub::new(),
+                    },
+                );
+            drop(guard);
+        });
+
+        // 持锁期间运行启动被阻塞，尚未登记 active run；其他会话不受影响。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !has_active_run(sid),
+            "run registration must wait for the session op lock"
+        );
+        let other = tokio::time::timeout(
+            Duration::from_millis(100),
+            acquire_session_op_lock("op_lock_other_session"),
+        )
+        .await
+        .expect("different sessions should not block each other");
+        drop(other);
+
+        drop(restore_guard);
+        starter.await.expect("run registration task");
+        assert!(
+            has_active_run(sid),
+            "run registers only after restore releases the lock"
+        );
+
+        // 运行已登记后恢复重新获取锁并检查 has_active_run：必须看到运行并拒绝恢复。
+        let restore_again = acquire_session_op_lock(sid).await;
+        assert!(has_active_run(sid));
+        unregister_active_run(sid, "run_op_lock");
+        drop(restore_again);
+        assert!(!has_active_run(sid));
     }
 }

@@ -6,10 +6,10 @@ use std::sync::OnceLock;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use common::{new_app, new_app_with_config, parse_json, req_get, send, test_config, TestApp};
+use common::{TestApp, new_app, new_app_with_config, parse_json, req_get, send, test_config};
 use multiagent_backend::auth::{self, CSRF_HEADER_NAME, SESSION_COOKIE_NAME};
 use multiagent_backend::config::Config;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const ADMIN_USER: &str = "admin";
 const ADMIN_PASS: &str = "Str0ng-Admin-Pass!";
@@ -122,7 +122,12 @@ async fn auth_disabled_by_default_and_login_reports_disabled() {
 #[tokio::test]
 async fn auth_enabled_requires_login_for_protected_routes() {
     let t = auth_app().await;
-    for uri in ["/api/projects", "/api/agents", "/api/metrics", "/api/sessions/x"] {
+    for uri in [
+        "/api/projects",
+        "/api/agents",
+        "/api/metrics",
+        "/api/sessions/x",
+    ] {
         let (status, headers, body) = send(&t.app, req_get(uri)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "uri={uri}");
         assert_error_code(&parse_json(&body), "unauthorized");
@@ -193,7 +198,10 @@ async fn login_creates_hardened_http_only_session_cookie_and_hashes_token_in_db(
     assert!(raw_cookie.contains("SameSite=Strict"));
     assert!(raw_cookie.contains("Path=/"));
     assert!(raw_cookie.contains("Max-Age="));
-    assert!(!raw_cookie.contains("Secure"), "plain HTTP request should not force Secure");
+    assert!(
+        !raw_cookie.contains("Secure"),
+        "plain HTTP request should not force Secure"
+    );
     let token = raw_cookie
         .split(';')
         .next()
@@ -214,7 +222,12 @@ async fn login_creates_hardened_http_only_session_cookie_and_hashes_token_in_db(
     // 携带 cookie 可访问受保护接口
     let (status, _, _) = send(
         &t.app,
-        req_with_cookie(Method::GET, "/api/projects", &format!("{SESSION_COOKIE_NAME}={token}"), None),
+        req_with_cookie(
+            Method::GET,
+            "/api/projects",
+            &format!("{SESSION_COOKIE_NAME}={token}"),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -311,7 +324,12 @@ async fn cookie_writes_require_csrf_token_including_side_effecting_stream_get() 
     // 带副作用的 GET /stream 同样要求 CSRF 头（在进入路由前拦截）
     let (status, _, body) = send(
         &t.app,
-        req_with_cookie(Method::GET, "/api/sessions/x/stream?prompt=hi", &cookie, None),
+        req_with_cookie(
+            Method::GET,
+            "/api/sessions/x/stream?prompt=hi",
+            &cookie,
+            None,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -344,7 +362,11 @@ async fn logout_invalidates_session_and_clears_cookie() {
         req_with_cookie(Method::GET, "/api/projects", &cookie, None),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "rejected logout must keep session alive");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "rejected logout must keep session alive"
+    );
 
     let (status, headers, _) = send(
         &t.app,
@@ -380,7 +402,10 @@ async fn multiple_sessions_are_independent_and_logout_revokes_only_current() {
     let t = auth_app().await;
     let (cookie_a, csrf_a) = login(&t).await;
     let (cookie_b, _csrf_b) = login(&t).await;
-    assert_ne!(cookie_a, cookie_b, "each login must issue a distinct session");
+    assert_ne!(
+        cookie_a, cookie_b,
+        "each login must issue a distinct session"
+    );
 
     let (status, _, _) = send(
         &t.app,
@@ -400,7 +425,11 @@ async fn multiple_sessions_are_independent_and_logout_revokes_only_current() {
         req_with_cookie(Method::GET, "/api/projects", &cookie_b, None),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "other device session should stay valid");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "other device session should stay valid"
+    );
 }
 
 #[tokio::test]
@@ -500,7 +529,12 @@ async fn login_rejects_oversized_or_malformed_body() {
         status == StatusCode::PAYLOAD_TOO_LARGE || status == StatusCode::BAD_REQUEST,
         "unexpected status {status}"
     );
-    assert!(!parse_json(&body)["error"]["code"].as_str().unwrap_or("").is_empty());
+    assert!(
+        !parse_json(&body)["error"]["code"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
 
     let req = Request::builder()
         .method(Method::POST)
@@ -582,7 +616,11 @@ async fn preview_assets_stay_capability_public_while_state_endpoints_require_log
     let t = auth_app().await;
     let (status, _, _) = send(&t.app, req_get("/api/sessions/ses_missing/preview/")).await;
     assert_ne!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, _) = send(&t.app, req_get("/api/sessions/ses_missing/preview/index.html")).await;
+    let (status, _, _) = send(
+        &t.app,
+        req_get("/api/sessions/ses_missing/preview/index.html"),
+    )
+    .await;
     assert_ne!(status, StatusCode::UNAUTHORIZED);
     let (status, _, _) = send(&t.app, req_get("/api/sessions/ses_missing/preview")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);

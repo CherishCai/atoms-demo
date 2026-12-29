@@ -288,7 +288,7 @@
 | POST | `/api/approvals/{id}` | 提交决定 `{"decision":"approve"\|"reject","reason"?}`（也接受 `approved`/`rejected`）→ 返回更新后的 `WriteApproval`；记录非 `pending`、重复提交或等待已失效返回 409；非法 decision 400；不存在 404 |
 
 - **策略语义**：`auto`（默认，保持历史行为）写文件直接应用；`ask` 下模型通过 `write_file` / `edit_file` 写文件前，编排器校验入参并计算新内容，生成 old/new 统一 diff（`--- a/path` / `+++ b/path` + hunk），先落库 `status=pending` 的审批记录（`message_id` / `tool_id` / `tool_name` / `agent_id` / `path` / `change_type=create|update` / `old_content` / `new_content` / `diff` / `requested_at`），把工具卡片状态置为 `awaiting_approval` 并携带 `approval_id`，广播 `write_approval_update` 后挂起工具执行；覆盖首轮角色工具循环、修复复检轮、多轮追问主控与 `dispatch_agent` 分派子 Agent 的全部写文件调用。
-- **决定与收束**：批准后真正落库并追加 `tool` 版本，继续 Agent 循环；拒绝不写文件，返回 `ok=false` 与拒绝原因给模型继续；等待超过 `WRITE_APPROVAL_TIMEOUT_MS`（默认 300000）自动置 `expired` 并跳过写入；会话中断 / 服务关闭 / 启动恢复会把挂起审批收束为 `cancelled` 并清理进程内等待注册表（`approvals::pending_count()==0`）。每次状态变化广播 `write_approval_update`（`approval` 为完整记录），断线重连重放事件不会重复执行写操作。审批记录记录 `decided_by`（用户提交为 `user`，超时 / 取消 / 恢复清理为 `system`）与 `decided_at` 供审计。
+- **决定与收束**：批准后真正落库并追加 `tool` 版本，继续 Agent 循环；拒绝不写文件，返回 `ok=false` 与拒绝原因给模型继续；等待超过 `WRITE_APPROVAL_TIMEOUT_MS`（默认 300000）自动置 `expired` 并跳过写入；会话中断 / 服务关闭 / 启动恢复会把挂起审批收束为 `cancelled` 并清理进程内等待注册表（无残留等待项）。每次状态变化广播 `write_approval_update`（`approval` 为完整记录），断线重连重放事件不会重复执行写操作。审批记录记录 `decided_by`（用户提交为 `user`，超时 / 取消 / 恢复清理为 `system`）与 `decided_at` 供审计。
 - **限制**：ask 拦截工具写文件路径；模型未调用工具时由 `ensure_planned_deliverables` 触发的单文件生成回退（`stream_file`）在 ask 模式下会被跳过并发出 warning，不绕过审批落库；演示编排内置文件生成不经过审批。软删除文件对单文件读取 / 保存 / 回滚返回 404，历史版本接口仍保留查询。
 
 ### 过程步骤 Steps

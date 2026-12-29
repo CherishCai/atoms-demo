@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::models::Message;
 use crate::repo;
 use crate::session_context;
+use crate::text::truncate_trimmed_after;
 
 /// 渲染结果的最大字符数上限（含需求、省略提示与全部任务块）。
 pub const MAX_AGENT_HISTORY_CHARS: usize = 4000;
@@ -46,17 +47,6 @@ pub struct HistoryTask {
     pub files: Vec<String>,
 }
 
-/// 按字符上限截断文本并追加 `…`；未超限时仅去除首尾空白。
-fn clip(text: &str, max: usize) -> String {
-    let count = text.chars().count();
-    if count <= max {
-        return text.trim().to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out.trim().to_string()
-}
-
 /// 把原始需求与任务历史渲染为提示词片段（不带滚动摘要，保留最近 6 个任务）。
 ///
 /// - 需求与任务均为空、或没有任何任务时返回空字符串；
@@ -82,12 +72,12 @@ pub fn render_agent_history_with_summary(
     }
     let mut header = format!(
         "【用户原始需求】\n{}\n",
-        clip(requirement, MAX_REQUIREMENT_CHARS)
+        truncate_trimmed_after(requirement, MAX_REQUIREMENT_CHARS)
     );
     if let Some(summary) = summary.filter(|s| !s.trim().is_empty()) {
         header.push_str(&format!(
             "\n【早期工作摘要】\n{}\n",
-            clip(summary, MAX_AGENT_HISTORY_CHARS / 2)
+            truncate_trimmed_after(summary, MAX_AGENT_HISTORY_CHARS / 2)
         ));
     }
     let limit = recent_task_limit.max(1);
@@ -99,7 +89,7 @@ pub fn render_agent_history_with_summary(
             if !reply.content.trim().is_empty() {
                 block.push_str(&format!(
                     "\n回复：{}",
-                    clip(&reply.content, MAX_AGENT_HISTORY_REPLY_CHARS)
+                    truncate_trimmed_after(&reply.content, MAX_AGENT_HISTORY_REPLY_CHARS)
                 ));
             }
             for tool in &reply.tools {
@@ -134,7 +124,7 @@ pub fn render_agent_history_with_summary(
         } else {
             // 单个任务块超出剩余预算：最新块裁剪后装入，其余块丢弃。
             if kept.is_empty() {
-                kept.push(clip(block, remaining.saturating_sub(1)));
+                kept.push(truncate_trimmed_after(block, remaining.saturating_sub(1)));
             }
             break;
         }
@@ -236,7 +226,10 @@ async fn collect_role_history(
         let mut entry = format!("任务：{}；说明：{}", task.title, task.description);
         for reply in &replies {
             if !reply.content.trim().is_empty() {
-                entry.push_str(&format!("；回复：{}", clip(&reply.content, 300)));
+                entry.push_str(&format!(
+                    "；回复：{}",
+                    truncate_trimmed_after(&reply.content, 300)
+                ));
             }
         }
         summary_items.push((task.seq, entry));

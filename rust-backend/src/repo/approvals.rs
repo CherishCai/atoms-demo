@@ -3,7 +3,7 @@ use sqlx::SqlitePool;
 use crate::error::AppError;
 use crate::models::WriteApproval;
 
-use super::{now_iso, validate_custom_id};
+use super::now_iso;
 
 /// 默认写文件审批策略：自动应用（保持历史行为）。
 pub const DEFAULT_WRITE_POLICY: &str = "auto";
@@ -200,9 +200,4 @@ pub async fn cancel_pending_approvals_for_session(
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
-}
-
-/// 生成 / 校验审批 id（供工具与测试复用）。
-pub fn validate_approval_id(id: &str) -> Result<(), AppError> {
-    validate_custom_id(id, "approval")
 }

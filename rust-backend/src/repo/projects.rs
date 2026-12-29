@@ -3,6 +3,7 @@ use sqlx::SqlitePool;
 use crate::error::AppError;
 use crate::models::{CreateProject, Project, UpdateProject};
 
+use super::sessions::delete_session_rows;
 use super::{new_id, now_iso, validate_custom_id};
 
 // ===================== Projects =====================
@@ -102,22 +103,7 @@ pub async fn delete_project(pool: &SqlitePool, id: &str) -> Result<(), AppError>
             .fetch_all(&mut *tx)
             .await?;
     for (sid,) in &session_ids {
-        sqlx::query("DELETE FROM file_artifacts WHERE session_id = ?")
-            .bind(sid)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM process_steps WHERE session_id = ?")
-            .bind(sid)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM tasks WHERE session_id = ?")
-            .bind(sid)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM messages WHERE session_id = ?")
-            .bind(sid)
-            .execute(&mut *tx)
-            .await?;
+        delete_session_rows(&mut tx, sid).await?;
     }
     sqlx::query("DELETE FROM sessions WHERE project_id = ?")
         .bind(id)

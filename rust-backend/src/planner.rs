@@ -472,7 +472,7 @@ pub async fn generate_deliverable_content(
     let context_block = if context.trim().is_empty() {
         "（无）".to_string()
     } else {
-        crate::mock::truncate_chars(context, 2000)
+        crate::text::truncate_collapsed(context, 2000)
     };
     let history_block = if agent_history.trim().is_empty() {
         String::new()

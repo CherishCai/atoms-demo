@@ -39,7 +39,9 @@ pub(super) async fn upload_attachment(
         };
         let content_type = field.content_type().map(str::to_string);
         let bytes = field.bytes().await.map_err(map_multipart_error)?;
-        if bytes.len() as u64 > st.config.attachment_max_bytes {
+        // 与仓储层保持一致：`ATTACHMENT_MAX_BYTES=0` 表示不限制单文件大小。
+        if st.config.attachment_max_bytes > 0 && bytes.len() as u64 > st.config.attachment_max_bytes
+        {
             return Err(AppError::PayloadTooLarge(format!(
                 "单个附件不能超过 {} 字节",
                 st.config.attachment_max_bytes

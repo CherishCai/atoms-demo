@@ -212,6 +212,30 @@ impl RunContext {
         user_prompt: &str,
         kind: Option<&str>,
     ) -> Result<String, String> {
+        self.stream_llm_request_with_timeout(
+            client,
+            model,
+            msg,
+            system,
+            user_prompt,
+            kind,
+            agents::LLM_REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// 同 [`Self::stream_llm_request`]，但允许指定单次尝试的超时窗口（单测用于验证重试预算）。
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_llm_request_with_timeout(
+        &self,
+        client: &Arc<dyn Llm>,
+        model: &str,
+        msg: &Message,
+        system: &str,
+        user_prompt: &str,
+        kind: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let request = LlmRequest::new(
             model.to_string(),
             vec![
@@ -219,12 +243,14 @@ impl RunContext {
                 Content::new("user").with_text(user_prompt),
             ],
         );
-        let deadline = tokio::time::Instant::now() + agents::LLM_REQUEST_TIMEOUT;
+        let mut deadline = tokio::time::Instant::now() + timeout;
         let mut cancel = self.cancel.clone();
         let mut stream = {
             let mut last_err = String::new();
             let mut opened = None;
             for attempt in 0..2 {
+                // 每次尝试重新计算完整超时窗口：首次尝试失败 / 超时后重试不继承剩余时间。
+                deadline = tokio::time::Instant::now() + timeout;
                 let generated = tokio::select! {
                     res = tokio::time::timeout_at(deadline, client.generate_content(request.clone(), true)) => match res {
                         Ok(Ok(stream)) => Ok(stream),
@@ -1156,7 +1182,7 @@ impl RunContext {
     pub(super) fn mock_follow_up_text(&self) -> String {
         format!(
             "已收到你的后续消息：「{}」。我会沿用上一轮协作的上下文继续与你讨论，不会重新执行整套拆解与分派流程；你可以继续追问细节，或指出需要调整的方案与文件。",
-            mock::truncate_chars(&self.prompt, 120)
+            crate::text::truncate_collapsed(&self.prompt, 120)
         )
     }
 
@@ -1329,6 +1355,41 @@ mod tests {
                     Ok(stream)
                 }
             }
+        }
+    }
+
+    /// 首次调用耗时较长后失败、第二次调用正常返回的假模型：用于验证重试获得独立超时窗口。
+    struct SlowRetryLlm {
+        calls: AtomicUsize,
+        first_delay: Duration,
+        second_delay: Duration,
+    }
+
+    #[adk_rust::async_trait]
+    impl Llm for SlowRetryLlm {
+        fn name(&self) -> &str {
+            "slow-retry-llm"
+        }
+
+        async fn generate_content(
+            &self,
+            _req: LlmRequest,
+            _stream: bool,
+        ) -> adk_rust::Result<LlmResponseStream> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                tokio::time::sleep(self.first_delay).await;
+                return Err(adk_rust::AdkError::model("first attempt failed"));
+            }
+            tokio::time::sleep(self.second_delay).await;
+            let stream: LlmResponseStream =
+                Box::pin(futures_util::stream::iter(vec![Ok(LlmResponse {
+                    content: Some(Content::new("model").with_text("重试成功")),
+                    partial: false,
+                    turn_complete: true,
+                    ..Default::default()
+                })]));
+            Ok(stream)
         }
     }
 
@@ -1650,6 +1711,45 @@ mod tests {
             warnings[0].contains("结果可能不完整") && warnings[0].contains("fake generate failure"),
             "warning should explain truncation: {}",
             warnings[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_llm_request_retry_gets_fresh_timeout_window() {
+        let pool = stream_test_pool().await;
+        let (_tx, rx) = watch::channel(false);
+        let ctx = test_context(pool, rx);
+        let msg = start_test_message(&ctx).await;
+        let slow = Arc::new(SlowRetryLlm {
+            calls: AtomicUsize::new(0),
+            first_delay: Duration::from_millis(650),
+            second_delay: Duration::from_millis(500),
+        });
+        let client: Arc<dyn Llm> = slow.clone();
+
+        // 单次超时 800ms：首次尝试在 650ms 后失败，第二次尝试耗时 500ms；
+        // 若两次共享同一 deadline（剩余约 150ms），第二次必然超时失败。
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            ctx.stream_llm_request_with_timeout(
+                &client,
+                "fake-model",
+                &msg,
+                "system",
+                "user",
+                Some("normal"),
+                Duration::from_millis(800),
+            ),
+        )
+        .await
+        .expect("retry should finish promptly")
+        .expect("second attempt must receive a full timeout window");
+
+        assert_eq!(result, "重试成功");
+        assert_eq!(
+            slow.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "first attempt should fail then retry exactly once"
         );
     }
 }

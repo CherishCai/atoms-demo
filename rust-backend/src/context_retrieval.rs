@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use crate::models::FileArtifact;
+use crate::text::truncate_trimmed;
 
 /// 单条文本摘录中为路径和摘要预留的固定开销估算（字符）。
 const ENTRY_OVERHEAD_CHARS: usize = 160;
@@ -163,19 +164,6 @@ pub fn excerpt_for(content: &str, query_tokens: &[String], max_chars: usize) -> 
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= max {
-        return trimmed.to_string();
-    }
-    if max == 0 {
-        return String::new();
-    }
-    let mut out: String = trimmed.chars().take(max - 1).collect();
-    out.push('…');
-    out
-}
-
 /// 渲染按需检索的已产出文件区块：Top-K 相关文件 + 每条正文摘录，遵守总字符预算并提示省略数量。
 ///
 /// 空工作区 / 无匹配时返回简洁说明。
@@ -201,7 +189,7 @@ pub fn render_file_context(
     for idx in ranked {
         let file = &files[idx];
         let excerpt = excerpt_for(&file.content, &query_tokens, excerpt_chars);
-        let summary = clip(&file.summary, MAX_SUMMARY_IN_EXCERPT);
+        let summary = truncate_trimmed(&file.summary, MAX_SUMMARY_IN_EXCERPT);
         let entry = if excerpt.is_empty() {
             format!("- {}（{}）：{}", file.path, summary, "（暂无正文摘录）")
         } else {
@@ -213,7 +201,7 @@ pub fn render_file_context(
         }
         if lines.is_empty() && cost > entry_budget {
             // 单条超预算时按预算裁剪，保证整体不超限。
-            lines.push(clip(&entry, entry_budget));
+            lines.push(truncate_trimmed(&entry, entry_budget));
             break;
         }
         used += cost;
@@ -250,7 +238,7 @@ pub fn render_file_list(query: &str, files: &[FileArtifact], top_k: usize) -> St
                 file.path,
                 file.language,
                 file.content.chars().count(),
-                clip(&file.summary, MAX_SUMMARY_IN_LIST)
+                truncate_trimmed(&file.summary, MAX_SUMMARY_IN_LIST)
             )
         })
         .collect();

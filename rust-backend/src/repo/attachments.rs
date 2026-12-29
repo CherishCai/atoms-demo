@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use sqlx::SqlitePool;
 
 use crate::attachments::{
-    UPLOAD_DIR, mime_from_filename, sanitize_filename, sanitize_mime, text_content_for_workspace,
+    mime_from_filename, sanitize_filename, sanitize_mime, text_content_for_workspace,
     unique_upload_path,
 };
 use crate::config::Config;
@@ -409,6 +409,3 @@ pub async fn claim_attachments(
     }
     Ok(metas)
 }
-
-/// 供工作区路径确认使用的常量导出（便于测试断言 `uploads/` 前缀）。
-pub const WORKSPACE_UPLOAD_DIR: &str = UPLOAD_DIR;

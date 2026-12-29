@@ -678,7 +678,10 @@ mod tests {
             ("AUTH_ENABLED", "TRUE"),
             ("ADMIN_USERNAME", "  root  "),
             ("ADMIN_PASSWORD", "  Secret-Password-1!  "),
-            ("ADMIN_PASSWORD_HASH", "  $argon2id$v=19$m=65536,t=3,p=1$abc$def  "),
+            (
+                "ADMIN_PASSWORD_HASH",
+                "  $argon2id$v=19$m=65536,t=3,p=1$abc$def  ",
+            ),
             ("AUTH_SESSION_TTL_HOURS", "24"),
             ("AUTH_COOKIE_SECURE", "1"),
         ]);

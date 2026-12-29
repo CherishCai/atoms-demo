@@ -912,3 +912,19 @@ async fn model_prompts_include_attachment_manifest_in_first_round_and_follow_up(
     assert_eq!(user_msgs[0]["attachments"][0]["id"], aid.as_str());
     assert_eq!(user_msgs[1]["attachments"][0]["id"], image_id.as_str());
 }
+
+#[tokio::test]
+async fn zero_attachment_max_bytes_means_unlimited_in_route_and_repo() {
+    let mut config = test_config();
+    config.attachment_max_bytes = 0;
+    let t = new_app_with_config(config).await;
+    let sid = setup_session(&t.app).await;
+
+    // 单文件上限为 0 表示不限制：未超过配置上限的大文件也应上传成功。
+    let payload = vec![b'x'; 16 * 1024];
+    let (status, meta) = upload(&t.app, &sid, "large.txt", Some("text/plain"), &payload).await;
+    assert_eq!(status, StatusCode::CREATED, "meta={meta}");
+    assert_eq!(meta["size_bytes"], payload.len() as i64);
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/attachments"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+}

@@ -7,8 +7,9 @@ use crate::agents;
 use crate::mock;
 use crate::models::{EngineEvent, Message, Task, UpdateTask};
 use crate::repo::{self, new_id, now_iso};
+use crate::text::truncate_chars;
 
-use super::{RunContext, TextBackend, clip_text};
+use super::{RunContext, TextBackend};
 
 impl RunContext {
     /// 模拟工具调用：每条先广播 running，等待片刻后再广播 done，并同步写入消息的 tools 字段。
@@ -314,7 +315,7 @@ impl RunContext {
         agent_tools::ToolResult {
             ok: true,
             events: vec![],
-            output: clip_text(&outcome, 4000),
+            output: truncate_chars(&outcome, 4000, true),
         }
     }
 

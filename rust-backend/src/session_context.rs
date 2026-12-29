@@ -14,6 +14,7 @@ use sqlx::SqlitePool;
 
 use crate::models::SessionSummary;
 use crate::repo;
+use crate::text::truncate_trimmed;
 
 /// 摘要生成模型的单次调用超时（20 秒）。
 pub const SUMMARY_LLM_TIMEOUT: Duration = Duration::from_secs(20);
@@ -43,20 +44,6 @@ pub struct GeneratedSummary {
     pub source: SummarySource,
 }
 
-/// 按字符上限截断并追加省略号；未超限时仅去除首尾空白。
-pub fn clip_chars(text: &str, max: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= max {
-        return trimmed.to_string();
-    }
-    if max == 0 {
-        return String::new();
-    }
-    let mut out: String = trimmed.chars().take(max - 1).collect();
-    out.push('…');
-    out
-}
-
 /// 确定性本地摘要：保留旧摘要（最多约 1/3 预算）并拼接新增记录的最新若干条，总长不超过 `max_chars`。
 pub fn local_summary(old_summary: &str, new_entries: &[String], max_chars: usize) -> String {
     if max_chars == 0 {
@@ -64,12 +51,12 @@ pub fn local_summary(old_summary: &str, new_entries: &[String], max_chars: usize
     }
     let old = old_summary.trim();
     if new_entries.is_empty() {
-        return clip_chars(old, max_chars);
+        return truncate_trimmed(old, max_chars);
     }
     let mut out = String::new();
     if !old.is_empty() {
         let old_budget = (max_chars / 3).clamp(1, max_chars);
-        out.push_str(&clip_chars(old, old_budget));
+        out.push_str(&truncate_trimmed(old, old_budget));
         if out.chars().count() < max_chars {
             out.push('；');
         }
@@ -85,11 +72,11 @@ pub fn local_summary(old_summary: &str, new_entries: &[String], max_chars: usize
             break;
         }
         let line_budget = remaining.min(160);
-        let clipped = clip_chars(entry, line_budget);
+        let clipped = truncate_trimmed(entry, line_budget);
         let cost = clipped.chars().count() + usize::from(!selected.is_empty());
         if cost > remaining {
             if selected.is_empty() && remaining > 0 {
-                selected.push(clip_chars(entry, remaining));
+                selected.push(truncate_trimmed(entry, remaining));
             }
             break;
         }
@@ -101,7 +88,7 @@ pub fn local_summary(old_summary: &str, new_entries: &[String], max_chars: usize
         out.push_str(&selected.join("；"));
     }
     if out.chars().count() > max_chars {
-        clip_chars(&out, max_chars)
+        truncate_trimmed(&out, max_chars)
     } else {
         out.trim().to_string()
     }
@@ -116,7 +103,7 @@ pub fn build_summary_prompt(old_summary: &str, new_entries: &[String], max_chars
     };
     let new_text = new_entries
         .iter()
-        .map(|e| clip_chars(e, 600))
+        .map(|e| truncate_trimmed(e, 600))
         .filter(|e| !e.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
@@ -141,14 +128,14 @@ where
     let max_chars = max_chars.max(1);
     if new_entries.is_empty() {
         return GeneratedSummary {
-            summary: clip_chars(old_summary, max_chars),
+            summary: truncate_trimmed(old_summary, max_chars),
             source: SummarySource::Local,
         };
     }
     let prompt = build_summary_prompt(old_summary, new_entries, max_chars);
     match generate(prompt).await {
         Ok(raw) => {
-            let cleaned = clip_chars(&raw, max_chars);
+            let cleaned = truncate_trimmed(&raw, max_chars);
             if cleaned.is_empty() {
                 GeneratedSummary {
                     summary: local_summary(old_summary, new_entries, max_chars),

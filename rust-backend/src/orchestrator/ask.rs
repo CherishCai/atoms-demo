@@ -16,9 +16,10 @@ use crate::models::{EngineEvent, Message};
 use crate::planner;
 use crate::questions::{self, Answer, AnswerKind};
 use crate::repo::{self, new_id};
+use crate::text::truncate_chars;
 
 use super::hub::wait_cancel;
-use super::{QuestionOutcome, RunContext, clip_text};
+use super::{QuestionOutcome, RunContext};
 
 impl RunContext {
     /// 发布一张提问卡片并等待用户作答（最长等待 60 秒，超时按默认选项继续）。
@@ -399,8 +400,8 @@ impl RunContext {
         let user = format!(
             "用户需求：{}\n\n评审结论：\n{}\n\n前序产出摘要：\n{}",
             self.prompt_with_attachments(),
-            clip_text(review_result, 1200),
-            clip_text(review_context, 800)
+            truncate_chars(review_result, 1200, true),
+            truncate_chars(review_context, 800, true)
         );
         self.asks.store(0, Ordering::SeqCst);
         // 评审后决策循环最多只允许 1 次提问。

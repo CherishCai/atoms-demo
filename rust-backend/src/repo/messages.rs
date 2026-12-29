@@ -21,6 +21,34 @@ pub async fn list_messages(pool: &SqlitePool, session_id: &str) -> Result<Vec<Me
     Ok(rows)
 }
 
+/// 会话是否已存在用户消息（`EXISTS` 查询避免全量加载消息与附件）。
+pub async fn session_has_user_message(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<bool, AppError> {
+    let found: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ? AND role = 'user')",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(found != 0)
+}
+
+/// 读取会话最早一条用户消息正文（`LIMIT 1` 避免加载全部消息与附件）。
+pub async fn first_user_message_content(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<Option<String>, AppError> {
+    let content: Option<String> = sqlx::query_scalar(
+        "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY seq ASC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(content)
+}
+
 pub async fn get_message(pool: &SqlitePool, id: &str) -> Result<Message, AppError> {
     let mut message = sqlx::query_as::<_, Message>(
         "SELECT id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, segments, parent_ref, created_at \
@@ -292,4 +320,83 @@ pub async fn finish_message(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    async fn test_pool() -> SqlitePool {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .expect("valid sqlite url")
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("connect in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+        sqlx::query(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES ('prj_q', 'q', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert project");
+        sqlx::query(
+            "INSERT INTO sessions (id, project_id, title, status, created_at, updated_at) VALUES ('ses_q', 'prj_q', 'q', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert session");
+        pool
+    }
+
+    async fn insert_msg(pool: &SqlitePool, id: &str, seq: i64, role: &str, content: &str) {
+        sqlx::query(
+            "INSERT INTO messages (id, session_id, seq, role, agent_id, content, status, created_at) VALUES (?, 'ses_q', ?, ?, NULL, ?, 'done', '2026-01-01T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(seq)
+        .bind(role)
+        .bind(content)
+        .execute(pool)
+        .await
+        .expect("insert message");
+    }
+
+    #[tokio::test]
+    async fn session_helpers_answer_user_presence_and_first_user_content() {
+        let pool = test_pool().await;
+        assert!(!session_has_user_message(&pool, "ses_q").await.unwrap());
+        assert_eq!(
+            first_user_message_content(&pool, "ses_q").await.unwrap(),
+            None
+        );
+
+        insert_msg(&pool, "msg_agent", 1, "agent", "assistant first").await;
+        assert!(
+            !session_has_user_message(&pool, "ses_q").await.unwrap(),
+            "agent messages must not count as user messages"
+        );
+
+        insert_msg(&pool, "msg_user_1", 2, "user", "第一个用户问题").await;
+        insert_msg(&pool, "msg_user_2", 3, "user", "第二个用户问题").await;
+        assert!(session_has_user_message(&pool, "ses_q").await.unwrap());
+        assert_eq!(
+            first_user_message_content(&pool, "ses_q").await.unwrap(),
+            Some("第一个用户问题".to_string()),
+            "first user message is ordered by seq ASC"
+        );
+        assert!(
+            !session_has_user_message(&pool, "ses_missing")
+                .await
+                .unwrap()
+        );
+    }
 }

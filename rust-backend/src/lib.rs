@@ -29,6 +29,7 @@ pub mod safe_fs;
 pub mod sandbox;
 pub mod session_context;
 pub mod state;
+pub mod text;
 pub mod title;
 
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};

@@ -55,14 +55,8 @@ pub fn cancel(approval_id: &str) -> bool {
     map.remove(approval_id).is_some()
 }
 
-/// 当前进程内等待决定的审批数量（供指标 / 测试断言无泄漏）。
-pub fn pending_count() -> usize {
-    let map = registry().lock().unwrap_or_else(|e| e.into_inner());
-    map.len()
-}
-
 /// 挂起审批的 Drop 守卫：等待 future 被取消 / panic 时自动移除注册项，
-/// 避免 `is_pending` / `pending_count` 残留永久挂起。
+/// 避免 `is_pending` 残留永久挂起。
 pub struct PendingGuard {
     approval_id: String,
 }

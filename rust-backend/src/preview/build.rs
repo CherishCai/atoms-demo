@@ -10,8 +10,8 @@ use crate::sandbox::{self, Runtime};
 
 use super::plan::{PreviewPlan, choose_plan, write_react_project};
 use super::{
-    BUILD_TIMEOUT, META_FILE, PreviewStatus, finish, persist_status_async, preview_root,
-    react_app_dir, react_dist_dir, runtime_label, session_root, static_dir,
+    BUILD_TIMEOUT, META_FILE, PreviewStatus, persist_status_async, preview_root, react_app_dir,
+    react_dist_dir, runtime_label, session_root, static_dir,
 };
 
 // ===================== 构建流程 =====================
@@ -186,10 +186,6 @@ fn clean_old_outputs(config: &Config, session_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 /// 把会话文件按原始相对路径写入 `.preview/app`（项目模式使用会话自带的工程文件）。
 pub(super) fn write_project_files(
     config: &Config,
@@ -321,23 +317,15 @@ async fn build_preview_inner(
             .unwrap_or_else(|err| Err(format!("清理旧预览产物任务失败：{err}")))
     };
     if let Err(err) = clean {
-        return finish(
-            config,
-            session_id,
-            PreviewStatus::failed(session_id, rt, err, String::new()),
-        );
+        return PreviewStatus::failed(session_id, rt, err, String::new());
     }
     let Some(plan) = choose_plan(files) else {
-        return finish(
-            config,
-            session_id,
-            PreviewStatus::failed(
+        return PreviewStatus::failed(
                 session_id,
                 rt,
                 "未找到可预览的前端产物：需要带 build 脚本的 package.json 项目、.tsx / .jsx 组件或 .html 页面".to_string(),
                 String::new(),
-            ),
-        );
+            );
     };
 
     match plan {
@@ -375,31 +363,19 @@ async fn build_preview_inner(
                 .unwrap_or_else(|err| Err(format!("写入静态预览文件任务失败：{err}")))
             };
             match result {
-                Ok(log) => finish(
-                    config,
-                    session_id,
-                    PreviewStatus::ready(session_id, rt, "static", &entry, log),
-                ),
-                Err(err) => finish(
-                    config,
-                    session_id,
-                    PreviewStatus::failed(session_id, rt, err, String::new()),
-                ),
+                Ok(log) => PreviewStatus::ready(session_id, rt, "static", &entry, log),
+                Err(err) => PreviewStatus::failed(session_id, rt, err, String::new()),
             }
         }
         PreviewPlan::Project { root, package_path } => {
             if runtime == Runtime::Simulated {
-                return finish(
-                    config,
+                return PreviewStatus::failed(
                     session_id,
-                    PreviewStatus::failed(
-                        session_id,
-                        rt,
-                        format!(
-                            "检测到前端项目 `{package_path}`，但当前为模拟沙箱运行时，无法执行 npm install / npm run build；请启用 Podman / Docker（或提供静态 .html 产物）"
-                        ),
-                        String::new(),
+                    rt,
+                    format!(
+                        "检测到前端项目 `{package_path}`，但当前为模拟沙箱运行时，无法执行 npm install / npm run build；请启用 Podman / Docker（或提供静态 .html 产物）"
                     ),
+                    String::new(),
                 );
             }
             let write_result = {
@@ -413,11 +389,7 @@ async fn build_preview_inner(
                 .unwrap_or_else(|err| Err(format!("写入项目预览文件任务失败：{err}")))
             };
             if let Err(err) = write_result {
-                return finish(
-                    config,
-                    session_id,
-                    PreviewStatus::failed(session_id, rt, err, String::new()),
-                );
+                return PreviewStatus::failed(session_id, rt, err, String::new());
             }
             let container_dir = if root.is_empty() {
                 "/workspace/.preview/app".to_string()
@@ -427,7 +399,7 @@ async fn build_preview_inner(
             let install_flags = npm_install_flags(config);
             let command = format!(
                 "cd {} && npm install {install_flags} && npm run build",
-                shell_quote(&container_dir)
+                sandbox::shell_single_quote(&container_dir)
             );
             let (mut log, mut exit_code) = match build_in_preview_container(
                 config, runtime, session_id, files, image, &command,
@@ -436,18 +408,14 @@ async fn build_preview_inner(
             {
                 Ok(value) => value,
                 Err(err) => {
-                    return finish(
-                        config,
-                        session_id,
-                        PreviewStatus::failed(session_id, rt, err, String::new()),
-                    );
+                    return PreviewStatus::failed(session_id, rt, err, String::new());
                 }
             };
             // 生成项目的 build 脚本常包含 tsc --noEmit；类型检查失败但 Vite 可正常打包时回退到直接 vite build。
             if exit_code != 0 && is_vite_project(files, &root, &package_path) {
                 let retry = format!(
                     "cd {} && ./node_modules/.bin/vite build",
-                    shell_quote(&container_dir)
+                    sandbox::shell_single_quote(&container_dir)
                 );
                 match build_in_preview_container(config, runtime, session_id, files, image, &retry)
                     .await
@@ -466,11 +434,7 @@ async fn build_preview_inner(
             let log = truncate_log(&log);
             if exit_code != 0 {
                 let error = format!("预览构建失败（退出码 {exit_code}）");
-                return finish(
-                    config,
-                    session_id,
-                    PreviewStatus::failed(session_id, rt, error, log),
-                );
+                return PreviewStatus::failed(session_id, rt, error, log);
             }
             let project_root = if root.is_empty() {
                 react_app_dir(config, session_id)
@@ -478,15 +442,11 @@ async fn build_preview_inner(
                 react_app_dir(config, session_id).join(&root)
             };
             let Some(out_dir_abs) = detect_project_output(&project_root).await else {
-                return finish(
-                    config,
+                return PreviewStatus::failed(
                     session_id,
-                    PreviewStatus::failed(
-                        session_id,
-                        rt,
-                        "构建完成但未生成 dist/index.html（已检查 dist / build / out）".to_string(),
-                        log,
-                    ),
+                    rt,
+                    "构建完成但未生成 dist/index.html（已检查 dist / build / out）".to_string(),
+                    log,
                 );
             };
             let preview_root_path = preview_root(config, session_id);
@@ -497,24 +457,20 @@ async fn build_preview_inner(
             let log = format!("[preview] React 项目 `{package_path}` 构建完成\n{log}");
             let mut status = PreviewStatus::ready(session_id, rt, "react", "index.html", log);
             status.out_dir = Some(out_dir);
-            finish(config, session_id, status)
+            status
         }
         PreviewPlan::React {
             source_path,
             source_content,
         } => {
             if runtime == Runtime::Simulated {
-                return finish(
-                    config,
+                return PreviewStatus::failed(
                     session_id,
-                    PreviewStatus::failed(
-                        session_id,
-                        rt,
-                        format!(
-                            "检测到 React 组件 `{source_path}`，但当前为模拟沙箱运行时，无法执行 npm install / vite build；请启用 Podman / Docker（或提供静态 .html 产物）"
-                        ),
-                        String::new(),
+                    rt,
+                    format!(
+                        "检测到 React 组件 `{source_path}`，但当前为模拟沙箱运行时，无法执行 npm install / vite build；请启用 Podman / Docker（或提供静态 .html 产物）"
                     ),
+                    String::new(),
                 );
             }
             let write_result = {
@@ -528,11 +484,7 @@ async fn build_preview_inner(
                 .unwrap_or_else(|err| Err(format!("写入 React 模板任务失败：{err}")))
             };
             if let Err(err) = write_result {
-                return finish(
-                    config,
-                    session_id,
-                    PreviewStatus::failed(session_id, rt, err, String::new()),
-                );
+                return PreviewStatus::failed(session_id, rt, err, String::new());
             }
             // 容器内 NPM_CONFIG_CACHE 指向会话级缓存挂载 /npm-cache；prefer-offline 优先命中缓存，减少重复下载。
             let install_flags = npm_install_flags(config);
@@ -546,40 +498,28 @@ async fn build_preview_inner(
             {
                 Ok(value) => value,
                 Err(err) => {
-                    return finish(
-                        config,
-                        session_id,
-                        PreviewStatus::failed(session_id, rt, err, String::new()),
-                    );
+                    return PreviewStatus::failed(session_id, rt, err, String::new());
                 }
             };
             let log = truncate_log(&log);
             if exit_code != 0 {
                 let error = format!("预览构建失败（退出码 {exit_code}）");
-                return finish(
-                    config,
-                    session_id,
-                    PreviewStatus::failed(session_id, rt, error, log),
-                );
+                return PreviewStatus::failed(session_id, rt, error, log);
             }
             let dist = react_dist_dir(config, session_id);
             if !is_regular_file_async(&dist.join("index.html")).await {
-                return finish(
-                    config,
+                return PreviewStatus::failed(
                     session_id,
-                    PreviewStatus::failed(
-                        session_id,
-                        rt,
-                        "构建完成但未生成 dist/index.html".to_string(),
-                        log,
-                    ),
+                    rt,
+                    "构建完成但未生成 dist/index.html".to_string(),
+                    log,
                 );
             }
             let entry = "index.html";
             let log = format!("[preview] {source_path} → React 模板（vite build 完成）\n{log}");
             let mut status = PreviewStatus::ready(session_id, rt, "react", entry, log);
             status.out_dir = Some("app/dist".to_string());
-            finish(config, session_id, status)
+            status
         }
     }
 }

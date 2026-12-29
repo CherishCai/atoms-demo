@@ -129,7 +129,10 @@ fn password_char_classes(password: &str) -> usize {
             symbol = true;
         }
     }
-    [lower, upper, digit, symbol].into_iter().filter(|v| *v).count()
+    [lower, upper, digit, symbol]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
 }
 
 /// 校验管理员明文密码强度：至少 12 个字符、非纯空白 / 无控制字符、不等于用户名，
@@ -156,9 +159,7 @@ pub fn validate_admin_password(password: &str, username: &str) -> Result<(), Str
         return Err("ADMIN_PASSWORD 不能与用户名相同".to_string());
     }
     if password_char_classes(password) < 3 {
-        return Err(
-            "ADMIN_PASSWORD 需至少包含小写字母、大写字母、数字、符号中的 3 类".to_string(),
-        );
+        return Err("ADMIN_PASSWORD 需至少包含小写字母、大写字母、数字、符号中的 3 类".to_string());
     }
     Ok(())
 }
@@ -174,7 +175,10 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
             "ADMIN_USERNAME 长度需为 1..={MAX_USERNAME_CHARS} 个字符"
         ));
     }
-    if username.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if username
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return Err("ADMIN_USERNAME 不能包含空白或控制字符".to_string());
     }
     if let Some(hash) = config.admin_password_hash.as_deref() {
@@ -188,9 +192,9 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
     }
     match config.admin_password.as_deref() {
         Some(password) => validate_admin_password(password, username),
-        None => Err(
-            "AUTH_ENABLED=true 时必须配置 ADMIN_PASSWORD 或 ADMIN_PASSWORD_HASH".to_string(),
-        ),
+        None => {
+            Err("AUTH_ENABLED=true 时必须配置 ADMIN_PASSWORD 或 ADMIN_PASSWORD_HASH".to_string())
+        }
     }
 }
 
@@ -221,8 +225,12 @@ pub struct AuthRuntime {
 
 impl AuthRuntime {
     pub fn from_config(config: &Config, pool: SqlitePool) -> Self {
-        let session_ttl =
-            Duration::from_secs(config.auth_session_ttl_hours.clamp(1, 168).saturating_mul(3600));
+        let session_ttl = Duration::from_secs(
+            config
+                .auth_session_ttl_hours
+                .clamp(1, 168)
+                .saturating_mul(3600),
+        );
         if !config.auth_enabled {
             return Self {
                 pool,
@@ -391,7 +399,11 @@ impl RateLimiter {
 }
 
 /// `/api/*` 统一守卫：先按客户端 IP 限流（`OPTIONS` 预检除外），再校验访问令牌 / 管理员会话。
-pub async fn api_guard(State(guard): State<ApiGuardState>, mut req: Request, next: Next) -> Response {
+pub async fn api_guard(
+    State(guard): State<ApiGuardState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     // 只守卫 `/api` 前缀（含 `/api`、`/api/` 与未知 `/api/*`）；其余路径（静态资源等）直接放行。
     let path = request_path(&req).to_string();
     if !is_api_path(&path) {
@@ -695,18 +707,21 @@ fn is_https_request(req: &Request) -> bool {
         return true;
     }
     // 仅用于决定是否附加 Secure 属性（只会更严格，不能作为认证边界）。
-    req.headers().get_all("x-forwarded-proto").iter().any(|value| {
-        value
-            .to_str()
-            .map(|text| {
-                text.split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("https")
-            })
-            .unwrap_or(false)
-    })
+    req.headers()
+        .get_all("x-forwarded-proto")
+        .iter()
+        .any(|value| {
+            value
+                .to_str()
+                .map(|text| {
+                    text.split(',')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case("https")
+                })
+                .unwrap_or(false)
+        })
 }
 
 fn session_cookie_header(token: &str, secure: bool, max_age_secs: u64) -> String {
@@ -828,8 +843,10 @@ pub async fn auth_login(State(st): State<AppState>, req: Request) -> Response {
     let verify_admin = admin.clone();
     let submitted_username = username.clone();
     let verified = match tokio::task::spawn_blocking(move || {
-        let username_ok =
-            constant_time_eq(submitted_username.as_bytes(), verify_admin.username.as_bytes());
+        let username_ok = constant_time_eq(
+            submitted_username.as_bytes(),
+            verify_admin.username.as_bytes(),
+        );
         let password_ok = verify_password_hash(&password, &verify_admin.password_hash);
         username_ok && password_ok
     })
@@ -856,18 +873,17 @@ pub async fn auth_login(State(st): State<AppState>, req: Request) -> Response {
         );
     }
 
-    let (token, csrf_token) =
-        match create_session(&st.auth, &admin, &ip, &user_agent).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::error!("创建登录会话失败：{err}");
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "服务器内部错误",
-                );
-            }
-        };
+    let (token, csrf_token) = match create_session(&st.auth, &admin, &ip, &user_agent).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!("创建登录会话失败：{err}");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "服务器内部错误",
+            );
+        }
+    };
     tracing::info!("管理员登录成功 username={} ip={ip}", admin.username);
     let cookie = session_cookie_header(&token, secure, st.auth.session_ttl.as_secs());
     let mut response = (
@@ -1269,7 +1285,10 @@ mod tests {
             COOKIE,
             HeaderValue::from_static("foo=bar; atoms_session=abc123; other=x"),
         );
-        assert_eq!(cookie_value(&headers, SESSION_COOKIE_NAME).as_deref(), Some("abc123"));
+        assert_eq!(
+            cookie_value(&headers, SESSION_COOKIE_NAME).as_deref(),
+            Some("abc123")
+        );
         headers.insert(COOKIE, HeaderValue::from_static("atoms_session=; foo=bar"));
         assert_eq!(cookie_value(&headers, SESSION_COOKIE_NAME), None);
         headers.insert(COOKIE, HeaderValue::from_static("atoms_session=bad,value"));
@@ -1298,7 +1317,10 @@ mod tests {
         assert!(hash.starts_with("$argon2id$"));
         assert!(verify_password_hash("Correct-Horse-Battery-9!", &hash));
         assert!(!verify_password_hash("wrong-password", &hash));
-        assert!(!verify_password_hash("Correct-Horse-Battery-9!", "not-a-hash"));
+        assert!(!verify_password_hash(
+            "Correct-Horse-Battery-9!",
+            "not-a-hash"
+        ));
     }
 
     #[test]

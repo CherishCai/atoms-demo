@@ -116,9 +116,12 @@ pub async fn update_session(
     })
 }
 
-pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
-    let _ = get_session(pool, id).await?;
-    let mut tx = pool.begin().await?;
+/// 删除会话关联的数据行（附件、文件、步骤、任务、消息）；供删除会话与删除项目复用。
+/// 调用方负责外层事务与会话行本身的删除（其余表通过外键级联清理）。
+pub(super) async fn delete_session_rows(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+) -> Result<(), AppError> {
     for table in [
         "attachments",
         "file_artifacts",
@@ -129,10 +132,17 @@ pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), AppError>
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE session_id = ?"
         )))
-        .bind(id)
-        .execute(&mut *tx)
+        .bind(session_id)
+        .execute(&mut *conn)
         .await?;
     }
+    Ok(())
+}
+
+pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
+    let _ = get_session(pool, id).await?;
+    let mut tx = pool.begin().await?;
+    delete_session_rows(&mut tx, id).await?;
     sqlx::query("DELETE FROM sessions WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)

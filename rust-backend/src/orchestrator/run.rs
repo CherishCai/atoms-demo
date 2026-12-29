@@ -19,8 +19,8 @@ use crate::repo::{self, new_id};
 use crate::sandbox::Runtime;
 
 use super::hub::{
-    ActiveRun, EventHub, active_runs, is_active_run, is_shutting_down, subscribe_hub,
-    unregister_active_run,
+    ActiveRun, EventHub, acquire_session_op_lock, active_runs, is_active_run, is_shutting_down,
+    subscribe_hub, unregister_active_run,
 };
 use super::{RunStartError, TextBackend, execute_run, to_sse};
 
@@ -377,7 +377,7 @@ impl Drop for WorkerExitGuard {
 ///
 /// - `llm = None`：内置演示编排；`llm = Some(client)`：真实模型（adk-rust OpenAI 兼容客户端）。
 /// - HTTP/SSE 连接断开只结束当前订阅，不会取消后台运行；刷新页面后可通过
-///   `attach_session_events` 重放当前运行历史并继续监听，只有显式中断接口才取消运行。
+///   `attach_session_events_with_warmup` 重放当前运行历史并继续监听，只有显式中断接口才取消运行。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_events(
     pool: SqlitePool,
@@ -430,6 +430,9 @@ pub async fn run_session_events_with_attachments(
     let cancelled = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = watch::channel(false);
     let hub = EventHub::new();
+    // 与快照恢复共享会话操作锁：先持锁再登记 active run，保证恢复重新检查 has_active_run 到
+    // 落库恢复之间不会插入新运行，也避免运行登记与恢复交错执行。
+    let session_op_guard = acquire_session_op_lock(&session_id).await;
     // 已取消的旧运行必须真正退出后才允许新运行接管；最多等待 5 秒，超时返回 409 让客户端稍后重试。
     let takeover_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -498,6 +501,8 @@ pub async fn run_session_events_with_attachments(
             }
         }
     }
+    // 登记已完成：释放会话操作锁，恢复请求此后会通过 has_active_run 看到本次运行并拒绝恢复。
+    drop(session_op_guard);
 
     let worker_session = session_id.clone();
     let worker_token = run_token.clone();

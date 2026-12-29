@@ -12,6 +12,7 @@ use crate::models::{EngineEvent, FileArtifact};
 use crate::planner;
 use crate::repo;
 use crate::sandbox::{self, Runtime};
+use crate::text::truncate_chars;
 
 /// 单次对话中模型可发起的工具调用轮数上限（每轮一次模型回复）。
 pub const MAX_TOOL_ROUNDS: usize = 256;
@@ -212,7 +213,7 @@ pub fn target_for(name: &str, args: &Value) -> String {
         "search_files" => args
             .get("query")
             .and_then(Value::as_str)
-            .map(clip_text)
+            .map(|text| truncate_chars(text, QUERY_CLIP_CHARS, true))
             .unwrap_or_else(|| "(empty)".to_string()),
         "read_file" | "write_file" | "edit_file" => args
             .get("path")
@@ -222,7 +223,7 @@ pub fn target_for(name: &str, args: &Value) -> String {
         "run_command" => args
             .get("command")
             .and_then(Value::as_str)
-            .map(clip_text)
+            .map(|text| truncate_chars(text, QUERY_CLIP_CHARS, true))
             .unwrap_or_else(|| "(empty)".to_string()),
         "dispatch_agent" => format!(
             "{} · {}",
@@ -257,14 +258,17 @@ pub fn input_preview(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(str::to_string)
     {
-        obj.insert("content".to_string(), json!(clip_chars(&content, 600)));
+        obj.insert(
+            "content".to_string(),
+            json!(truncate_chars(&content, 600, true)),
+        );
     }
     if name == "edit_file"
         && let Some(obj) = shown.as_object_mut()
     {
         for key in ["old_string", "new_string"] {
             if let Some(text) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
-                obj.insert(key.to_string(), json!(clip_chars(&text, 600)));
+                obj.insert(key.to_string(), json!(truncate_chars(&text, 600, true)));
             }
         }
     }
@@ -277,25 +281,13 @@ pub fn input_preview(name: &str, args: &Value) -> String {
     {
         obj.insert(
             "description".to_string(),
-            json!(clip_chars(&description, 200)),
+            json!(truncate_chars(&description, 200, true)),
         );
     }
     serde_json::to_string_pretty(&shown).unwrap_or_else(|_| "{}".to_string())
 }
 
-fn clip_text(text: &str) -> String {
-    clip_chars(text, 80)
-}
-
-fn clip_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let mut clipped: String = text.chars().take(max).collect();
-        clipped.push('…');
-        clipped
-    }
-}
+const QUERY_CLIP_CHARS: usize = 80;
 
 /// 工具执行结果：`ok` 表示成功与否，`output` 回传模型并展示在工具卡片「结果」中。
 pub struct ToolResult {
@@ -428,14 +420,17 @@ async fn search_files(pool: &SqlitePool, session_id: &str, args: &Value) -> Tool
                         "{}:{}: {}",
                         file.path,
                         line_no + 1,
-                        clip_chars(line.trim(), 160)
+                        truncate_chars(line.trim(), 160, true)
                     ));
                 }
             }
         }
     }
     if results.is_empty() {
-        return ToolResult::ok(format!("未找到包含「{}」的内容", clip_text(&query)));
+        return ToolResult::ok(format!(
+            "未找到包含「{}」的内容",
+            truncate_chars(&query, QUERY_CLIP_CHARS, true)
+        ));
     }
     ToolResult::ok(format!(
         "在 {} 个文件中找到 {} 处匹配（显示前 {} 条）：\n{}",
@@ -465,7 +460,7 @@ async fn read_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolRes
         .find(|f| f.path == path)
         .or_else(|| files.iter().find(|f| f.name == raw_path || f.name == path));
     match hit {
-        Some(file) => ToolResult::ok(clip_chars(&file.content, MAX_OUTPUT_CHARS)),
+        Some(file) => ToolResult::ok(truncate_chars(&file.content, MAX_OUTPUT_CHARS, true)),
         None => {
             let available: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
             ToolResult::err(format!(
@@ -901,15 +896,22 @@ async fn run_command(
                 return ToolResult::err("沙箱后台任务数已达上限，请稍后重试");
             }
         };
-    let files = match repo::list_files(pool, session_id).await {
-        Ok(files) => files,
-        Err(err) => {
-            tracing::error!("工具 run_command 查询会话 {session_id} 文件列表失败：{err}");
-            return ToolResult::err("读取工作区文件失败，请稍后重试");
-        }
+    // 模拟运行时不启动容器，无需加载全部文件正文与会话镜像；仅在真实运行时准备挂载文件。
+    let (mounted, image) = if runtime == Runtime::Simulated {
+        (Vec::new(), String::new())
+    } else {
+        let files = match repo::list_files(pool, session_id).await {
+            Ok(files) => files,
+            Err(err) => {
+                tracing::error!("工具 run_command 查询会话 {session_id} 文件列表失败：{err}");
+                return ToolResult::err("读取工作区文件失败，请稍后重试");
+            }
+        };
+        let mounted: Vec<(String, String)> =
+            files.into_iter().map(|f| (f.path, f.content)).collect();
+        let image = sandbox::resolve_session_image(pool, config, session_id).await;
+        (mounted, image)
     };
-    let mounted: Vec<(String, String)> = files.into_iter().map(|f| (f.path, f.content)).collect();
-    let image = sandbox::resolve_session_image(pool, config, session_id).await;
     // 与运行 / 终端 / 预览共享同会话容器锁，避免并发重建容器。
     let _session_guard = if runtime == Runtime::Simulated {
         None
@@ -924,7 +926,7 @@ async fn run_command(
                 tracing::warn!("工具 run_command 启动沙箱容器失败：{err}");
                 let mut output = format!("$ {command}\n[沙箱容器启动失败] {err}\n[exit code: 1]");
                 if output.chars().count() > MAX_OUTPUT_CHARS {
-                    output = clip_chars(&output, MAX_OUTPUT_CHARS);
+                    output = truncate_chars(&output, MAX_OUTPUT_CHARS, true);
                 }
                 return ToolResult {
                     ok: false,
@@ -952,7 +954,7 @@ async fn run_command(
     .await;
     let mut output = format!("$ {command}\n{raw_output}\n[exit code: {code}]");
     if output.chars().count() > MAX_OUTPUT_CHARS {
-        output = clip_chars(&output, MAX_OUTPUT_CHARS);
+        output = truncate_chars(&output, MAX_OUTPUT_CHARS, true);
     }
     ToolResult {
         ok: code == 0,

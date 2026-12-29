@@ -178,15 +178,6 @@ pub fn limit_title(text: &str) -> String {
     limit_with(text, MAX_TITLE_WORDS, MAX_TITLE_CHARS)
 }
 
-fn truncate_chars(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
-        text.to_string()
-    } else {
-        chars[..max].iter().collect::<String>().trim().to_string()
-    }
-}
-
 fn strip_leading_filler(text: &str) -> String {
     let mut current = normalize_prompt(text);
     loop {
@@ -294,7 +285,7 @@ pub fn local_title(prompt: &str) -> String {
     let full = join_tokens(&tokens);
     let limited = limit_title(&full);
     if limited.is_empty() {
-        let fallback = truncate_chars(&normalized, MAX_TITLE_CHARS);
+        let fallback = crate::text::truncate_without_ellipsis(&normalized, MAX_TITLE_CHARS);
         return if fallback.is_empty() {
             TITLE_PLACEHOLDER.to_string()
         } else {
@@ -314,7 +305,7 @@ pub fn provisional_title(prompt: &str) -> String {
     if count_words(&normalized) <= MAX_DIRECT_WORDS {
         return normalized;
     }
-    truncate_chars(&normalized, MAX_TITLE_CHARS)
+    crate::text::truncate_without_ellipsis(&normalized, MAX_TITLE_CHARS)
 }
 
 /// 首条用户消息是否需要调用模型总结。

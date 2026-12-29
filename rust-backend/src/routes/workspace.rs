@@ -72,6 +72,9 @@ pub(super) async fn restore_checkpoint(
     payload: Option<Json<RestoreCheckpointRequest>>,
 ) -> Result<Json<RestoreCheckpointResponse>, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
+    // 与运行启动共享会话操作锁：持锁后重新检查活动运行并完成恢复，消除「检查时无运行、
+    // 恢复途中新运行启动」的 TOCTOU 竞态。
+    let _session_op_guard = orchestrator::acquire_session_op_lock(&id).await;
     if orchestrator::has_active_run(&id) {
         return Err(AppError::Conflict(
             "会话正在运行，无法恢复工作区快照".into(),

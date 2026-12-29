@@ -19,9 +19,9 @@ use hub::EventHub;
 #[cfg(test)]
 use hub::{MAX_HUB_EVENTS, subscribe_hub, subscribe_hub_with_warmup};
 pub use hub::{
-    RunAlreadyActive, RunStartError, active_run_count, attach_session_events,
-    attach_session_events_with_warmup, cancel_all_active_runs, has_active_run, is_shutting_down,
-    request_cancel, wait_for_all_active_runs, wait_for_run_exit,
+    RunStartError, acquire_session_op_lock, active_run_count, attach_session_events_with_warmup,
+    cancel_all_active_runs, has_active_run, is_shutting_down, request_cancel,
+    wait_for_all_active_runs, wait_for_run_exit,
 };
 pub use run::{
     recover_after_failure, recover_stale_running_sessions, run_session_events,
@@ -151,16 +151,6 @@ fn step_defs(run_id: &str, session_id: &str) -> Vec<ProcessStep> {
             updated_at: now.clone(),
         })
         .collect()
-}
-
-fn clip_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        let mut clipped: String = text.chars().take(max_chars).collect();
-        clipped.push('…');
-        clipped
-    }
 }
 
 /// 文本来源：内置演示文案，或 adk-rust OpenAI 兼容客户端。

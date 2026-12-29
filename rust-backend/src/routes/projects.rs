@@ -218,11 +218,8 @@ pub(super) async fn generate_session_title(
         .filter(|p| !p.is_empty())
     {
         Some(prompt) => prompt.to_string(),
-        None => repo::list_messages(&st.pool, &id)
+        None => repo::first_user_message_content(&st.pool, &id)
             .await?
-            .into_iter()
-            .find(|m| m.role == "user")
-            .map(|m| m.content)
             .unwrap_or_default(),
     };
     if prompt.is_empty() {

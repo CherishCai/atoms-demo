@@ -104,15 +104,10 @@ pub async fn resolve_session_image(
     config: &Config,
     session_id: &str,
 ) -> String {
-    let prompt = crate::repo::list_messages(pool, session_id)
+    let prompt = crate::repo::first_user_message_content(pool, session_id)
         .await
         .ok()
-        .and_then(|messages| {
-            messages
-                .into_iter()
-                .find(|message| message.role == "user")
-                .map(|message| message.content)
-        })
+        .flatten()
         .unwrap_or_default();
     image_for_prompt(config, &prompt).to_string()
 }

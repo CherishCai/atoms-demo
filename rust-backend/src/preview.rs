@@ -174,10 +174,6 @@ pub async fn persist_status_async(config: &Config, session_id: &str, status: &Pr
     }
 }
 
-fn finish(_config: &Config, _session_id: &str, status: PreviewStatus) -> PreviewStatus {
-    status
-}
-
 mod assets;
 mod build;
 mod plan;

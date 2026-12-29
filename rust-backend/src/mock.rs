@@ -5,6 +5,8 @@
 
 use serde_json::{Value, json};
 
+use crate::text::truncate_collapsed;
+
 #[derive(Debug, Clone)]
 pub struct Deliverable {
     pub name: String,
@@ -29,20 +31,8 @@ impl TaskPlan {
     }
 }
 
-/// 把空白折叠后截断到 `max` 个字符，超出部分以省略号结尾。
-pub fn truncate_chars(text: &str, max: usize) -> String {
-    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.chars().count() > max {
-        let mut s: String = clean.chars().take(max).collect();
-        s.push('…');
-        s
-    } else {
-        clean
-    }
-}
-
 fn topic(prompt: &str) -> String {
-    truncate_chars(prompt, 28)
+    truncate_collapsed(prompt, 28)
 }
 
 fn excerpt(prompt: &str, max: usize) -> String {
@@ -308,7 +298,7 @@ pub fn stage_text(role_id: &str, stage: &str, prompt: &str, context: &str) -> St
 /// 主控在生成草案前的提问卡片内容（`kind=question` 消息的 `question` 字段）。
 pub fn build_question(prompt: &str, auto_continue_at: &str) -> Value {
     json!({
-        "prompt": format!("在生成草案前，还有一个关键点需要与你确认：围绕「{}」，初版希望优先交付什么？", truncate_chars(prompt, 26)),
+        "prompt": format!("在生成草案前，还有一个关键点需要与你确认：围绕「{}」，初版希望优先交付什么？", truncate_collapsed(prompt, 26)),
         "options": [
             { "id": "opt_runnable", "label": "先做可运行版本 + 设计文档" },
             { "id": "opt_prototype", "label": "前端原型 + 后端代码" },
@@ -372,7 +362,7 @@ fn tool(
 
 /// 各阶段伴随的工具调用（与前端 `demoEngine.ts` 中的工具节奏保持一致）。
 pub fn tools_for_stage(stage: &str, prompt: &str) -> Vec<ToolSpec> {
-    let topic = truncate_chars(prompt, 40);
+    let topic = truncate_collapsed(prompt, 40);
     match stage {
         "research" => vec![
             tool(
@@ -533,21 +523,6 @@ pub fn route_follow_up(prompt: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn truncate_chars_collapses_whitespace_and_adds_ellipsis() {
-        assert_eq!(truncate_chars("  a   b\n c  ", 10), "a b c");
-        assert_eq!(truncate_chars("abcdef", 4), "abcd…");
-        assert_eq!(truncate_chars("abcd", 4), "abcd");
-        assert_eq!(truncate_chars("", 4), "");
-    }
-
-    #[test]
-    fn truncate_chars_counts_unicode_scalars() {
-        let text = "多智能体协作工作台";
-        assert_eq!(truncate_chars(text, 4), "多智能体…");
-        assert_eq!(truncate_chars(text, 100), text);
-    }
 
     #[test]
     fn plan_from_prompt_always_returns_four_tasks_in_order() {

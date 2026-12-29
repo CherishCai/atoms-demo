@@ -525,7 +525,7 @@ pub fn sandbox_rel_path(path: &str) -> String {
 }
 
 /// 单引号 shell 转义：把内部 `'` 写成 `'\''`，避免路径中的引号截断命令。
-fn shell_single_quote(value: &str) -> String {
+pub(crate) fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

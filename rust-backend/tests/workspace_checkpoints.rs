@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use axum::http::{Method, StatusCode};
 use common::*;
 use multiagent_backend::repo;
@@ -392,4 +394,40 @@ async fn checkpoint_handles_duplicate_file_paths_without_primary_key_failure() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["content"], "new\n");
     assert_eq!(files[0]["file_id"], second);
+}
+
+#[tokio::test]
+async fn restore_checkpoint_waits_for_session_op_lock_before_restoring() {
+    let t = new_app().await;
+    let sid = setup_session(&t.app).await;
+    create_file(&t.app, &sid, "scripts/a.py", "print('v1')\n").await;
+    let cp = create_checkpoint(&t.app, &sid, "持锁恢复测试").await;
+    let cp_id = str_field(&cp, "id");
+
+    // 持有会话操作锁（模拟运行启动登记期间）：恢复请求必须等待锁释放后才能执行。
+    let guard = multiagent_backend::orchestrator::acquire_session_op_lock(&sid).await;
+    let app = t.app.clone();
+    let sid2 = sid.clone();
+    let cp2 = cp_id.clone();
+    let restore_task = tokio::spawn(async move {
+        send(
+            &app,
+            req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid2}/checkpoints/{cp2}/restore"),
+                &json!({}),
+            ),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !restore_task.is_finished(),
+        "restore must wait while the session op lock is held"
+    );
+    drop(guard);
+    let (status, _, body) = restore_task.await.expect("restore task");
+    assert_eq!(status, StatusCode::OK, "restore failed: {body:?}");
+    let restored = parse_json(&body);
+    assert_eq!(restored["unchanged"], json!(["scripts/a.py"]));
 }
