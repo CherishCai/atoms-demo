@@ -692,6 +692,16 @@ export function listWriteApprovals(
   );
 }
 
+export function listAllWriteApprovals(
+  status?: string,
+  limit = 50,
+): Promise<WriteApproval[]> {
+  const params = new URLSearchParams();
+  if (status) params.set('status', status);
+  params.set('limit', String(limit));
+  return request<WriteApproval[]>(`/approvals?${params.toString()}`);
+}
+
 export function getWriteApproval(approvalId: string): Promise<WriteApproval> {
   return request<WriteApproval>(`/approvals/${encodeURIComponent(approvalId)}`);
 }

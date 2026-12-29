@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
 import { AgentPromptsSection } from '@/components/settings/AgentPromptsSection';
+import { ApprovalAuditSection } from '@/components/settings/ApprovalAuditSection';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -579,6 +580,9 @@ export default function SettingsPage() {
             </div>
           </div>
         </section>
+
+        {/* 写文件审批审计 */}
+        <ApprovalAuditSection />
 
         {/* Agent 系统提示词 */}
         <AgentPromptsSection />
