@@ -13,6 +13,7 @@ export const project: Project = {
   id: 'prj_demo',
   name: 'AI 多智能体工程',
   description: '主控 Agent 调度子 Agent 的协作工作台初版：网页端 + Rust(adk-rust/axum) 后端。',
+  instructions: '优先保证多智能体协作链路可完整走通；新增功能需补充单元测试与集成测试。',
   created_at: iso(180),
   updated_at: iso(30),
 };

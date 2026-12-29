@@ -13,6 +13,7 @@ import { MarkdownPreview } from './code/MarkdownPreview';
 import { CodeEditor } from './code/CodeEditor';
 import { DiffView } from './code/DiffView';
 import { FileHistoryPanel } from './code/FileHistoryPanel';
+import { DeleteFileDialog, NewFileDialog, RenameFileDialog } from './code/FileDialogs';
 import { useFileHistory } from './code/useFileHistory';
 import type { CodePanelProps } from './code/types';
 
@@ -86,8 +87,18 @@ export function CodePanel({
   onRollbackVersion,
   onSaveContent,
   onLoadContent,
+  onCreateFile,
+  onRenameFile,
+  onDeleteFile,
 }: CodePanelProps) {
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
+  /** 文件管理弹窗：新建 / 重命名 / 删除（同一时刻最多一个）。 */
+  const [fileDialog, setFileDialog] = useState<
+    | { kind: 'new' }
+    | { kind: 'rename'; file: FileTreeItem }
+    | { kind: 'delete'; file: FileTreeItem }
+    | null
+  >(null);
   const [view, setView] = useState<'source' | 'preview'>('source');
   const [formatted, setFormatted] = useState(false);
   const [wrap, setWrap] = useState(false);
@@ -456,6 +467,36 @@ export function CodePanel({
     clearEditState();
   };
 
+  /** 文件管理操作前保护未保存草稿：有草稿时先确认放弃，取消则中止操作。 */
+  const confirmDraftForFileAction = (): boolean => {
+    if (!hasUnsavedDraft) return true;
+    if (!confirmDiscard('当前文件有未保存的修改，确定放弃并继续文件操作？')) return false;
+    discardEdit();
+    return true;
+  };
+
+  const openNewFileDialog = () => {
+    if (!onCreateFile) return;
+    if (!confirmDraftForFileAction()) return;
+    setFileDialog({ kind: 'new' });
+  };
+
+  const openRenameFileDialog = (fileId: string) => {
+    if (!onRenameFile) return;
+    const file = treeFiles.find((f) => f.id === fileId);
+    if (!file || file.streaming) return;
+    if (!confirmDraftForFileAction()) return;
+    setFileDialog({ kind: 'rename', file });
+  };
+
+  const openDeleteFileDialog = (fileId: string) => {
+    if (!onDeleteFile) return;
+    const file = treeFiles.find((f) => f.id === fileId);
+    if (!file || file.streaming) return;
+    if (!confirmDraftForFileAction()) return;
+    setFileDialog({ kind: 'delete', file });
+  };
+
   const handleClosePanel = () => {
     if (hasUnsavedDraft && !confirmDiscard('当前文件有未保存的修改，确定放弃并关闭？')) return;
     if (hasUnsavedDraft) discardEdit();
@@ -588,7 +629,14 @@ export function CodePanel({
 
       <div className="flex min-h-0 flex-1">
         {(!history.historyOpen || fullscreen) && (
-          <FileTree files={treeFiles} activeId={activeFileId} onOpen={handleTreeOpen} />
+          <FileTree
+            files={treeFiles}
+            activeId={activeFileId}
+            onOpen={handleTreeOpen}
+            onCreate={onCreateFile ? openNewFileDialog : undefined}
+            onRename={onRenameFile ? openRenameFileDialog : undefined}
+            onDelete={onDeleteFile ? openDeleteFileDialog : undefined}
+          />
         )}
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -736,6 +784,38 @@ export function CodePanel({
           />
         )}
       </div>
+      {fileDialog?.kind === 'new' && (
+        <NewFileDialog
+          onClose={() => setFileDialog(null)}
+          onCreate={async (input) => {
+            if (!onCreateFile) return;
+            const created = await onCreateFile(input);
+            if (created && 'id' in created) {
+              if (onOpenFile) onOpenFile(created.id);
+              else onSelect(created.id);
+            }
+          }}
+        />
+      )}
+      {fileDialog?.kind === 'rename' && (
+        <RenameFileDialog
+          currentPath={fileDialog.file.path}
+          onClose={() => setFileDialog(null)}
+          onRename={async (input) => {
+            if (onRenameFile) await onRenameFile(fileDialog.file.id, input);
+          }}
+        />
+      )}
+      {fileDialog?.kind === 'delete' && (
+        <DeleteFileDialog
+          path={fileDialog.file.path}
+          onClose={() => setFileDialog(null)}
+          onDelete={async () => {
+            if (onDeleteFile) await onDeleteFile(fileDialog.file.id);
+            if (editingFileId === fileDialog.file.id) discardEdit();
+          }}
+        />
+      )}
     </div>
   );
 }

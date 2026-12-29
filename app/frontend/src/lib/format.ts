@@ -44,6 +44,20 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/** 模型 token 数量缩写：1234 → 1.2k，1500000 → 1.5M。 */
+export function formatTokens(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0';
+  if (count < 1000) return String(Math.round(count));
+  if (count < 1_000_000) return `${(count / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+}
+
+/** 模型调用费用估算展示（美元，保留 4 位小数；非正数显示 $0.0000）。 */
+export function formatCost(cost: number): string {
+  const safe = Number.isFinite(cost) && cost > 0 ? cost : 0;
+  return `$${safe.toFixed(4)}`;
+}
+
 export function fileLanguage(name: string): string {
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
   const map: Record<string, string> = {

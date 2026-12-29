@@ -15,6 +15,7 @@ const project: Project = {
   id: 'prj_remote',
   name: '远端项目',
   description: '',
+  instructions: '',
   created_at: ts,
   updated_at: ts,
 };
@@ -63,6 +64,7 @@ function json(body: unknown, status = 200): Response {
 
 interface MockState {
   policy: 'auto' | 'ask';
+  execPolicy: 'auto' | 'ask';
   approvals: WriteApproval[];
   checkpoints: WorkspaceCheckpoint[];
 }
@@ -70,6 +72,7 @@ interface MockState {
 function mockBackend(initial: Partial<MockState> = {}) {
   const state: MockState = {
     policy: initial.policy ?? 'auto',
+    execPolicy: initial.execPolicy ?? 'auto',
     approvals: initial.approvals?.map((a) => ({ ...a })) ?? [],
     checkpoints: initial.checkpoints?.map((c) => ({ ...c })) ?? [],
   };
@@ -108,6 +111,13 @@ function mockBackend(initial: Partial<MockState> = {}) {
     if (path.endsWith('/write-policy') && method === 'PUT') {
       state.policy = (body as { policy: 'auto' | 'ask' }).policy;
       return json({ session_id: path.split('/')[3], policy: state.policy });
+    }
+    if (path.endsWith('/exec-policy') && method === 'GET') {
+      return json({ session_id: path.split('/')[3], policy: state.execPolicy });
+    }
+    if (path.endsWith('/exec-policy') && method === 'PUT') {
+      state.execPolicy = (body as { policy: 'auto' | 'ask' }).policy;
+      return json({ session_id: path.split('/')[3], policy: state.execPolicy });
     }
     if (path === '/api/sessions/ses_remote/approvals' && method === 'GET') {
       return json(state.approvals);
@@ -277,5 +287,57 @@ describe('SessionPage write approval policy and checkpoints entry', () => {
         backend.calls.filter((c) => c.method === 'POST' && c.path === '/api/sessions'),
       ).toHaveLength(1);
     });
+  });
+
+  it('loads and switches session command execution policy via the composer', async () => {
+    const backend = mockBackend({ execPolicy: 'auto' });
+    renderSession();
+    expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
+
+    const select = await screen.findByLabelText('命令执行审批策略');
+    await waitFor(() => expect(select).toHaveValue('auto'));
+    fireEvent.change(select, { target: { value: 'ask' } });
+    await waitFor(() => expect(select).toHaveValue('ask'));
+    expect(backend.state.execPolicy).toBe('ask');
+    expect(
+      backend.calls.some(
+        (c) =>
+          c.method === 'PUT' &&
+          c.path === '/api/sessions/ses_remote/exec-policy' &&
+          (c.body as { policy?: string })?.policy === 'ask',
+      ),
+    ).toBe(true);
+
+    fireEvent.change(select, { target: { value: 'auto' } });
+    await waitFor(() => expect(select).toHaveValue('auto'));
+    expect(backend.state.execPolicy).toBe('auto');
+  });
+
+  it('restores a pending command approval and approves command execution', async () => {
+    const commandApproval: WriteApproval = {
+      ...approval,
+      id: 'appr_command',
+      tool_name: 'run_command',
+      agent_id: 'coder',
+      path: 'command',
+      change_type: 'command',
+      old_content: '',
+      new_content: 'pytest -q',
+      diff: '执行命令：pytest -q',
+    };
+    const backend = mockBackend({ execPolicy: 'ask', approvals: [commandApproval] });
+    renderSession();
+    expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
+
+    const dialog = await screen.findByTestId('write-approval-dialog');
+    expect(dialog).toHaveAttribute('data-status', 'pending');
+    expect(screen.getByRole('heading', { name: '命令执行审批' })).toBeInTheDocument();
+    expect(screen.getByTestId('approval-command')).toHaveTextContent('pytest -q');
+    expect(screen.queryByTestId('approval-diff')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '批准执行' }));
+    await waitFor(() => expect(screen.getByTestId('approval-status-badge')).toHaveTextContent('已批准'));
+    expect(backend.state.approvals[0]?.status).toBe('approved');
+    expect(screen.getByTestId('approval-result')).toHaveTextContent('已批准并执行该命令');
   });
 });

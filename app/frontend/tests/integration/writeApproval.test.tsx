@@ -215,4 +215,50 @@ describe('write approval events', () => {
     );
     expect(replayedState.write_approvals?.find((a) => a.id === 'appr_1')?.status).toBe('approved');
   });
+
+  it('renders command execution approvals with the command block instead of a file diff', async () => {
+    const commandApproval: WriteApproval = {
+      ...baseApproval,
+      id: 'appr_cmd',
+      tool_name: 'run_command',
+      agent_id: 'coder',
+      path: 'command',
+      change_type: 'command',
+      old_content: '',
+      new_content: 'rm -rf build && pytest -q',
+      diff: '执行命令：rm -rf build && pytest -q',
+    };
+    const onApprove = vi.fn().mockResolvedValue(undefined);
+    const onReject = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <WriteApprovalDialog approval={commandApproval} onApprove={onApprove} onReject={onReject} />,
+    );
+
+    expect(screen.getByRole('dialog', { name: '命令执行审批' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '命令执行审批' })).toBeInTheDocument();
+    expect(screen.getByText('执行命令')).toBeInTheDocument();
+    expect(screen.getByTestId('approval-command')).toHaveTextContent('rm -rf build && pytest -q');
+    // 命令审批不渲染文件 Diff。
+    expect(screen.queryByTestId('approval-diff')).not.toBeInTheDocument();
+    expect(screen.getByText(/批准后将在会话沙箱中执行该命令/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '拒绝执行' }));
+    await waitFor(() => expect(onReject).toHaveBeenCalledWith(''));
+    const approveButton = screen.getByRole('button', { name: '批准执行' });
+    await waitFor(() => expect(approveButton).not.toBeDisabled());
+    fireEvent.click(approveButton);
+    await waitFor(() => expect(onApprove).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <WriteApprovalDialog
+        approval={{ ...commandApproval, status: 'rejected', decided_by: 'user', decided_at: '2026-01-01T00:01:00.000Z' }}
+        onApprove={onApprove}
+        onReject={onReject}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('approval-status-badge')).toHaveTextContent('已拒绝');
+    expect(screen.getByTestId('approval-result')).toHaveTextContent('已拒绝，本次不会执行该命令');
+    expect(screen.queryByRole('button', { name: '批准执行' })).not.toBeInTheDocument();
+  });
 });

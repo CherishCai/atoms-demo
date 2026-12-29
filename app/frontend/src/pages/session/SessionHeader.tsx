@@ -1,5 +1,6 @@
 import { memo, type Ref } from 'react';
 import {
+  Activity,
   ArrowLeft,
   Camera,
   ChevronDown,
@@ -8,12 +9,15 @@ import {
   FileJson,
   FileText,
   FolderKanban,
+  GitBranch,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
+  Play,
   SquareTerminal,
 } from 'lucide-react';
-import type { ProcessStep, Project, Session } from '@/lib/types';
+import type { ProcessStep, Project, Session, SessionUsage } from '@/lib/types';
+import { formatCost, formatTokens } from '@/lib/format';
 import type { SessionExportFormat } from '@/lib/sessionExport';
 import type { DockTab } from '@/components/panel/SandboxDock';
 import type { PanelTab } from '@/components/panel/InfoPanel';
@@ -50,6 +54,14 @@ interface SessionHeaderProps {
   /** 远端模式：显示工作区快照入口。 */
   workspaceToolsEnabled?: boolean;
   onOpenCheckpoints: () => void;
+  /** 当前会话的模型用量（远端模式加载，失败静默）。 */
+  usage?: SessionUsage | null;
+  /** 分叉会话入口。 */
+  onFork?: () => void;
+  forking?: boolean;
+  /** 存在未完成任务 / 未完成步骤且非运行中时提供「继续协作」入口。 */
+  canContinue?: boolean;
+  onContinue?: () => void;
 }
 
 /** Session header: title / status, sandbox / export / panel controls and the narrow-view switcher. */
@@ -76,6 +88,11 @@ export const SessionHeader = memo(function SessionHeader({
   fileCount,
   workspaceToolsEnabled = false,
   onOpenCheckpoints,
+  usage = null,
+  onFork,
+  forking = false,
+  canContinue = false,
+  onContinue,
 }: SessionHeaderProps) {
   return (
     <header className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-4 py-3 sm:px-6">
@@ -105,13 +122,47 @@ export const SessionHeader = memo(function SessionHeader({
             </span>
           )}
         </div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-ink-muted">
+        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] text-ink-muted">
           <FolderKanban className="h-3.5 w-3.5" aria-hidden />
           <span className="truncate">{project?.name ?? '未归属项目'}</span>
+          {usage && usage.calls > 0 && (
+            <span
+              data-testid="session-usage-chip"
+              title={`${usage.total_tokens} tokens · ${usage.calls} 次模型调用 · ${formatCost(usage.cost)}`}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-ink-muted"
+            >
+              <Activity className="h-3 w-3" aria-hidden />
+              用量 {formatTokens(usage.total_tokens)} tokens · {formatCost(usage.cost)}
+            </span>
+          )}
         </div>
       </div>
 
       <div className="flex items-center gap-1.5">
+        {canContinue && onContinue && (
+          <button
+            type="button"
+            onClick={onContinue}
+            aria-label="继续协作"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-ink px-2.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" aria-hidden />
+            <span className="hidden sm:inline">继续协作</span>
+          </button>
+        )}
+        {onFork && (
+          <button
+            type="button"
+            onClick={onFork}
+            disabled={forking}
+            aria-label="分叉会话"
+            title="从当前会话分叉出一个新副本"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12.5px] font-medium text-ink-muted transition-colors hover:text-ink disabled:opacity-50"
+          >
+            <GitBranch className="h-3.5 w-3.5" aria-hidden />
+            <span className="hidden sm:inline">{forking ? '分叉中…' : '分叉'}</span>
+          </button>
+        )}
         {workspaceToolsEnabled && (
           <>
             <button

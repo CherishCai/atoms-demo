@@ -36,6 +36,7 @@ function project(id: string): Project {
     id,
     name: `项目 ${id}`,
     description: '',
+    instructions: '',
     created_at: ts,
     updated_at: ts,
   };

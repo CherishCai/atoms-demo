@@ -41,4 +41,10 @@ export interface CodePanelProps {
   onSaveContent?: (fileId: string, content: string) => Promise<FileVersionMeta | void>;
   /** Loads a file artifact's full content on demand when meta hydration returned an empty body. */
   onLoadContent?: (fileId: string) => Promise<FileArtifact | void>;
+  /** 新建文件（返回新文件对象以自动打开；返回值需含 id）。 */
+  onCreateFile?: (input: { path: string; content?: string }) => Promise<{ id: string } | void>;
+  /** 重命名文件（仅提供 name 时保留原目录，提供 path 时按完整相对路径更新）。 */
+  onRenameFile?: (fileId: string, input: { name?: string; path?: string }) => Promise<unknown>;
+  /** 删除文件。 */
+  onDeleteFile?: (fileId: string) => Promise<void>;
 }

@@ -7,7 +7,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import type { PendingAttachment, WriteApprovalPolicy } from '@/lib/types';
+import type { ExecPolicy, PendingAttachment, WriteApprovalPolicy } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { PendingAttachmentChip } from './AttachmentChips';
 import {
@@ -40,11 +40,14 @@ interface ComposerProps {
   onSingleAgent?: () => void;
   /** Optional persistence key; when set, the draft survives reloads in localStorage. */
   draftKey?: string;
-  /** 远端会话：在输入框操作栏内显示写文件审批策略选择。 */
+  /** 远端会话：在输入框操作栏内显示写文件 / 命令执行审批策略选择。 */
   workspaceToolsEnabled?: boolean;
   writePolicy?: WriteApprovalPolicy;
   writePolicySaving?: boolean;
   onChangeWritePolicy?: (policy: WriteApprovalPolicy) => void;
+  execPolicy?: ExecPolicy;
+  execPolicySaving?: boolean;
+  onChangeExecPolicy?: (policy: ExecPolicy) => void;
 }
 
 /**
@@ -72,6 +75,9 @@ export function Composer({
   writePolicy = 'auto',
   writePolicySaving = false,
   onChangeWritePolicy,
+  execPolicy = 'auto',
+  execPolicySaving = false,
+  onChangeExecPolicy,
 }: ComposerProps) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -209,6 +215,23 @@ export function Composer({
               >
                 <option value="auto">自动应用</option>
                 <option value="ask">写前审批</option>
+              </select>
+            </label>
+          )}
+          {workspaceToolsEnabled && onChangeExecPolicy && (
+            <label className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line px-2.5 text-[12.5px] font-medium text-ink-muted">
+              <span className="hidden sm:inline">命令执行审批</span>
+              <select
+                aria-label="命令执行审批策略"
+                value={execPolicy}
+                disabled={execPolicySaving}
+                onChange={(e) =>
+                  onChangeExecPolicy(e.target.value === 'ask' ? 'ask' : 'auto')
+                }
+                className="rounded bg-transparent text-[12.5px] font-semibold text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink/30 disabled:opacity-60"
+              >
+                <option value="auto">自动执行</option>
+                <option value="ask">执行前审批</option>
               </select>
             </label>
           )}

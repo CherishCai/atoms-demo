@@ -181,6 +181,7 @@ const project: Project = {
   id: 'prj_remote',
   name: '远端项目',
   description: '',
+  instructions: '',
   created_at: ts,
   updated_at: ts,
 };

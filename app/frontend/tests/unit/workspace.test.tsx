@@ -1285,6 +1285,7 @@ describe('workspace remote write recovery and conflicts', () => {
     id: 'prj_unit_remote',
     name: '远端项目',
     description: '',
+    instructions: '',
     created_at: ts,
     updated_at: ts,
   };
@@ -1334,6 +1335,7 @@ describe('workspace remote write recovery and conflicts', () => {
           id: (body?.id as string) ?? 'prj_created',
           name: body?.name as string,
           description: (body?.description as string) ?? '',
+          instructions: '',
           created_at: ts,
           updated_at: ts,
         };

@@ -243,6 +243,85 @@ export interface FileVersion extends FileVersionMeta {
 /** 会话级写文件审批策略：auto（自动应用，默认）| ask（写前审批）。 */
 export type WriteApprovalPolicy = 'auto' | 'ask';
 
+/** 会话级命令执行审批策略：auto（自动执行，默认）| ask（执行前审批）。 */
+export type ExecPolicy = 'auto' | 'ask';
+
+/** 会话命令执行审批策略响应。 */
+export interface ExecPolicyResponse {
+  session_id: string;
+  policy: ExecPolicy;
+}
+
+/** 按角色 / 模型分组的模型用量汇总。 */
+export interface UsageByRole {
+  role: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost: number;
+  calls: number;
+}
+
+/** 单个会话的模型用量汇总（总计 + 按角色 / 模型明细）。 */
+export interface SessionUsage {
+  session_id: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost: number;
+  calls: number;
+  by_role: UsageByRole[];
+}
+
+/** 全局用量汇总中的单个会话条目。 */
+export interface SessionUsageSummary {
+  session_id: string;
+  title: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost: number;
+  calls: number;
+}
+
+/** 全局模型用量汇总（总计 + 按角色明细 + 会话 Top 列表）。 */
+export interface GlobalUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost: number;
+  calls: number;
+  by_role: UsageByRole[];
+  sessions: SessionUsageSummary[];
+}
+
+/** 跨会话搜索命中的消息条目。 */
+export interface SearchMessageHit {
+  session_id: string;
+  session_title: string;
+  message_id: string;
+  role: string;
+  snippet: string;
+  created_at: string;
+}
+
+/** 跨会话搜索命中的文件条目。 */
+export interface SearchFileHit {
+  session_id: string;
+  session_title: string;
+  file_id: string;
+  path: string;
+  snippet: string;
+}
+
+/** 跨会话搜索结果。 */
+export interface SearchResponse {
+  query: string;
+  messages: SearchMessageHit[];
+  files: SearchFileHit[];
+}
+
 /** 写文件审批状态：pending → approved / rejected / expired / cancelled。 */
 export type WriteApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
 
@@ -255,7 +334,7 @@ export interface WriteApproval {
   tool_name: string;
   agent_id: string;
   path: string;
-  /** create | update */
+  /** create | update | command（命令执行审批） */
   change_type: string;
   old_content: string;
   new_content: string;
@@ -387,6 +466,8 @@ export interface Project {
   id: string;
   name: string;
   description: string;
+  /** 项目规范 / 协作约定（可选，最多 8000 字符）。 */
+  instructions: string;
   created_at: string;
   updated_at: string;
   /** 本地来源标记（不发给后端）：用于连接远端时保留本地演示数据、清理已从远端删除的旧数据。 */

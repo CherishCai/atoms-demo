@@ -39,7 +39,9 @@ describe('ApprovalAuditSection', () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', '');
     render(<ApprovalAuditSection />);
     expect(screen.getByText(/连接后端后/)).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '写文件审批记录' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: '写文件 / 命令执行审批记录' }),
+    ).toBeInTheDocument();
   });
 
   it('loads the audit list, filters by status and renders decision metadata', async () => {
@@ -110,5 +112,33 @@ describe('ApprovalAuditSection', () => {
     fireEvent.click(screen.getByRole('button', { name: '查看审批记录' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('无权限访问');
     expect(screen.queryByText('暂无审批记录。')).not.toBeInTheDocument();
+  });
+
+  it('labels command approvals in the audit list', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    const commandApproval = approval({
+      id: 'appr_command',
+      tool_name: 'run_command',
+      agent_id: 'coder',
+      path: 'command',
+      change_type: 'command',
+      new_content: 'pytest -q',
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/approvals') {
+        return new Response(JSON.stringify([commandApproval]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    render(<ApprovalAuditSection />);
+    fireEvent.click(screen.getByRole('button', { name: '查看审批记录' }));
+    const row = await screen.findByTestId('approval-audit-appr_command');
+    expect(row).toHaveTextContent('命令执行');
+    expect(row).toHaveTextContent('coder · 命令执行');
+    expect(row).toHaveTextContent('command');
   });
 });

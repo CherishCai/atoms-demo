@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, FolderKanban, FolderPlus, MessagesSquare, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
 import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
+import type { Project } from '@/lib/types';
 import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -12,6 +13,7 @@ import {
   CreateProjectDialog,
   DeleteProjectDialog,
   DeleteSessionDialog,
+  EditProjectDialog,
 } from './projects/ProjectDialogs';
 
 export default function ProjectsPage() {
@@ -20,6 +22,7 @@ export default function ProjectsPage() {
   const state = useWorkspaceState();
   const {
     createProject,
+    updateProject,
     deleteProject,
     setActiveProject,
     createSession,
@@ -31,6 +34,12 @@ export default function ProjectsPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [instructions, setInstructions] = useState('');
+  /** 正在编辑的项目及其表单草稿。 */
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editInstructions, setEditInstructions] = useState('');
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   /** 会话搜索词（按标题 / 会话 ID 过滤当前项目的会话记录）。 */
   const [sessionQuery, setSessionQuery] = useState('');
@@ -143,11 +152,35 @@ export default function ProjectsPage() {
       toast('请填写项目名称');
       return;
     }
-    createProject(clean, description);
+    createProject(clean, description, instructions);
     setName('');
     setDescription('');
+    setInstructions('');
     setDialogOpen(false);
     toast('项目已创建', { description: clean });
+  };
+
+  const startEditProject = (project: Project) => {
+    setEditingProjectId(project.id);
+    setEditName(project.name);
+    setEditDescription(project.description);
+    setEditInstructions(project.instructions ?? '');
+  };
+
+  const handleSaveProject = () => {
+    if (!editingProjectId) return;
+    const clean = editName.trim();
+    if (!clean) {
+      toast('请填写项目名称');
+      return;
+    }
+    updateProject(editingProjectId, {
+      name: clean,
+      description: editDescription.trim(),
+      instructions: editInstructions.trim(),
+    });
+    setEditingProjectId(null);
+    toast('项目信息已更新', { description: clean });
   };
 
   const handleDelete = () => {
@@ -283,14 +316,26 @@ export default function ProjectsPage() {
                       {activeProject.description || '暂无项目说明。'}
                     </p>
                   </div>
-                  <Button
-                    type="button"
-                    onClick={() => handleNewSession(activeProject.id)}
-                    className="h-9 rounded-full bg-ink px-4 text-[13px] font-semibold text-white hover:bg-brand"
-                  >
-                    <Plus className="h-4 w-4" aria-hidden />
-                    新建协作会话
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => startEditProject(activeProject)}
+                      aria-label="编辑项目说明与规范"
+                      className="h-9 rounded-full border-line !bg-transparent px-4 text-[13px] font-semibold text-ink hover:!bg-secondary"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden />
+                      编辑项目
+                    </Button>
+                    <Button
+                      type="button"
+                      onClick={() => handleNewSession(activeProject.id)}
+                      className="h-9 rounded-full bg-ink px-4 text-[13px] font-semibold text-white hover:bg-brand"
+                    >
+                      <Plus className="h-4 w-4" aria-hidden />
+                      新建协作会话
+                    </Button>
+                  </div>
                 </div>
 
                 <div className="mt-5 grid grid-cols-3 gap-3">
@@ -304,6 +349,31 @@ export default function ProjectsPage() {
                       <div className="mt-0.5 text-[12px] text-ink-muted">{stat.label}</div>
                     </div>
                   ))}
+                </div>
+
+                <div
+                  data-testid="project-instructions"
+                  className="mt-4 rounded-xl border border-line bg-canvas px-3.5 py-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-[12px] font-semibold text-ink-muted">项目规范</h3>
+                    <button
+                      type="button"
+                      onClick={() => startEditProject(activeProject)}
+                      className="text-[11.5px] font-semibold text-brand transition-colors hover:underline"
+                    >
+                      编辑规范
+                    </button>
+                  </div>
+                  {activeProject.instructions?.trim() ? (
+                    <p className="mt-1.5 whitespace-pre-wrap text-[12.5px] leading-relaxed text-ink line-clamp-4">
+                      {activeProject.instructions}
+                    </p>
+                  ) : (
+                    <p className="mt-1.5 text-[12.5px] text-ink-muted">
+                      暂无项目规范，点击「编辑规范」补充协作约定与交付要求。
+                    </p>
+                  )}
                 </div>
 
                 <div className="mt-5">
@@ -504,7 +574,20 @@ export default function ProjectsPage() {
         onNameChange={setName}
         description={description}
         onDescriptionChange={setDescription}
+        instructions={instructions}
+        onInstructionsChange={setInstructions}
         onCreate={handleCreate}
+      />
+      <EditProjectDialog
+        open={editingProjectId !== null}
+        onOpenChange={(open) => !open && setEditingProjectId(null)}
+        name={editName}
+        onNameChange={setEditName}
+        description={editDescription}
+        onDescriptionChange={setEditDescription}
+        instructions={editInstructions}
+        onInstructionsChange={setEditInstructions}
+        onSave={handleSaveProject}
       />
       <DeleteProjectDialog
         open={pendingDelete !== null}

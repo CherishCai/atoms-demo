@@ -6,7 +6,11 @@ import {
   deleteProject,
   deleteSession,
   fetchSessionData,
+  forkSession,
+  getExecPolicy,
   getFile,
+  getGlobalUsage,
+  getSessionUsage,
   interruptSessionRemote,
   isFileContentPending,
   isRemoteConflict,
@@ -28,7 +32,10 @@ import {
   RemoteError,
   REQUEST_TIMEOUT_MS,
   resetAgentPrompt,
+  renameFile,
   resetRemoteState,
+  searchWorkspace,
+  setExecPolicy,
   updateAgentPrompt,
   updateProject,
   updateSession,
@@ -52,6 +59,7 @@ function project(overrides: Partial<Project> = {}): Project {
     id: 'prj_remote',
     name: '远端项目',
     description: '来自后端',
+    instructions: '',
     created_at: ts,
     updated_at: ts,
     ...overrides,
@@ -569,5 +577,170 @@ describe('remoteData REST mapping', () => {
     expect(isRemotePermanentClientError(new RemoteError('unauthorized', 401))).toBe(false);
     expect(isRemotePermanentClientError(new RemoteError('limited', 429))).toBe(false);
     expect(isRemotePermanentClientError(new Error('network'))).toBe(false);
+  });
+});
+
+describe('remoteData Task 6 endpoints', () => {
+  const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
+  const ts = '2026-01-01T00:00:00.000Z';
+
+  beforeEach(() => {
+    resetRemoteState();
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetRemoteState();
+  });
+
+  it('sends instructions when creating / updating projects', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(project({ instructions: '规范' }), 201))
+      .mockResolvedValueOnce(jsonResponse(project({ instructions: '新规范' })));
+
+    await createProject({ name: '项目', description: '说明', instructions: '规范' });
+    await updateProject('prj_remote', { instructions: '新规范' });
+
+    const calls = fetchCalls(fetchSpy);
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({
+      name: '项目',
+      description: '说明',
+      instructions: '规范',
+    });
+    expect(calls[1].url).toBe(`${BASE}/api/projects/prj_remote`);
+    expect(calls[1].init?.method).toBe('PATCH');
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ instructions: '新规范' });
+  });
+
+  it('renames files via POST /api/files/{id}/rename', async () => {
+    const renamed = {
+      id: 'fil_1',
+      session_id: 'ses_remote',
+      name: 'b.md',
+      path: 'docs/b.md',
+      language: 'markdown',
+      size_bytes: 3,
+      summary: '',
+      content: '# b',
+      created_at: ts,
+    };
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(renamed));
+
+    const result = await renameFile('fil_1', { path: 'docs/b.md' });
+    expect(result.path).toBe('docs/b.md');
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/files/fil_1/rename`);
+    expect(calls[0].init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ path: 'docs/b.md' });
+  });
+
+  it('forks a session with optional cutoff / checkpoint options', async () => {
+    const forked = session({ id: 'ses_fork', title: '副本' });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(forked, 201))
+      .mockResolvedValueOnce(jsonResponse(forked, 201));
+
+    const byMessage = await forkSession('ses_remote', { up_to_message_id: 'msg_1' });
+    expect(byMessage.id).toBe('ses_fork');
+    await forkSession('ses_remote');
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/sessions/ses_remote/fork`);
+    expect(calls[0].init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ up_to_message_id: 'msg_1' });
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({});
+  });
+
+  it('reads exec policy and updates it with PUT', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse({ session_id: 'ses_remote', policy: 'auto' }))
+      .mockResolvedValueOnce(jsonResponse({ session_id: 'ses_remote', policy: 'ask' }));
+
+    await expect(getExecPolicy('ses_remote')).resolves.toEqual({
+      session_id: 'ses_remote',
+      policy: 'auto',
+    });
+    await expect(setExecPolicy('ses_remote', 'ask')).resolves.toEqual({
+      session_id: 'ses_remote',
+      policy: 'ask',
+    });
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/sessions/ses_remote/exec-policy`);
+    expect(calls[1].init?.method).toBe('PUT');
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ policy: 'ask' });
+  });
+
+  it('loads session and global usage summaries', async () => {
+    const usage = {
+      session_id: 'ses_remote',
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      total_tokens: 150,
+      cost: 0.0123,
+      calls: 3,
+      by_role: [
+        {
+          role: 'lead',
+          model: 'm',
+          prompt_tokens: 100,
+          completion_tokens: 50,
+          total_tokens: 150,
+          cost: 0.0123,
+          calls: 3,
+        },
+      ],
+    };
+    const global = {
+      prompt_tokens: 200,
+      completion_tokens: 100,
+      total_tokens: 300,
+      cost: 0.0246,
+      calls: 5,
+      by_role: usage.by_role,
+      sessions: [
+        {
+          session_id: 'ses_remote',
+          title: '远端会话',
+          prompt_tokens: 100,
+          completion_tokens: 50,
+          total_tokens: 150,
+          cost: 0.0123,
+          calls: 3,
+        },
+      ],
+    };
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(usage))
+      .mockResolvedValueOnce(jsonResponse(global));
+
+    expect((await getSessionUsage('ses_remote')).total_tokens).toBe(150);
+    expect((await getGlobalUsage()).sessions).toHaveLength(1);
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/sessions/ses_remote/usage`);
+    expect(calls[1].url).toBe(`${BASE}/api/usage`);
+  });
+
+  it('searches workspace with encoded query and optional limit', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        jsonResponse({
+          query: 'a b',
+          messages: [],
+          files: [],
+        }),
+      );
+
+    const result = await searchWorkspace('a b', 15);
+    expect(result.query).toBe('a b');
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].url).toBe(`${BASE}/api/search?q=a+b&limit=15`);
   });
 });

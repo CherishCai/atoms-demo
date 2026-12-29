@@ -69,6 +69,19 @@ export type Action =
   | { type: 'engine_event'; event: EngineEvent; recordVersions?: boolean }
   | { type: 'apply_file_rollback'; file: FileArtifact; version?: FileVersion }
   | { type: 'apply_file_save'; file: FileArtifact; version?: FileVersion }
+  | { type: 'create_file'; file: FileArtifact; version?: FileVersion }
+  | { type: 'sync_file'; file: FileArtifact }
+  | { type: 'rename_file'; fileId: string; name: string; path: string; language: string }
+  | { type: 'delete_file'; fileId: string }
+  | {
+      type: 'fork_local_session';
+      session: Session;
+      messages: Message[];
+      tasks: Task[];
+      files: FileArtifact[];
+      versions?: FileVersion[];
+      steps: ProcessStep[];
+    }
   | { type: 'hydrate_file_content'; file: FileArtifact }
   | { type: 'upsert_approval'; approval: WriteApproval }
   | { type: 'settle_local_approval'; id: string; status: WriteApproval['status']; reason?: string }
@@ -384,6 +397,74 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         file_versions: nextVersions,
       };
     }
+    case 'create_file': {
+      const versions = state.file_versions ?? [];
+      const nextVersions =
+        action.version && !versions.some((v) => v.id === action.version!.id)
+          ? capFileVersions([...versions, action.version], action.version.file_id)
+          : versions;
+      return {
+        ...state,
+        files: upsertFile(state.files, action.file),
+        file_versions: nextVersions,
+      };
+    }
+    case 'sync_file': {
+      const existing = state.files.find((f) => f.id === action.file.id);
+      // 元数据形式返回（正文为空且大小未变）时保留本地已加载正文，避免重命名等操作清空内容。
+      const merged =
+        existing &&
+        action.file.content === '' &&
+        existing.content !== '' &&
+        action.file.size_bytes === existing.size_bytes
+          ? { ...action.file, content: existing.content }
+          : action.file;
+      return { ...state, files: upsertFile(state.files, merged) };
+    }
+    case 'rename_file':
+      return {
+        ...state,
+        files: state.files.map((f) =>
+          f.id === action.fileId
+            ? { ...f, name: action.name, path: action.path, language: action.language }
+            : f,
+        ),
+      };
+    case 'delete_file': {
+      const file = state.files.find((f) => f.id === action.fileId);
+      if (!file) return state;
+      let editor = state.editor;
+      if (editor) {
+        const removedIdx = editor.tabs.indexOf(action.fileId);
+        const tabs = editor.tabs.filter((id) => id !== action.fileId);
+        if (tabs.length === 0) {
+          editor = null;
+        } else {
+          const active =
+            editor.active_file_id === action.fileId
+              ? tabs[Math.min(Math.max(removedIdx, 0), tabs.length - 1)]
+              : editor.active_file_id;
+          editor = { ...editor, tabs, active_file_id: active };
+        }
+      }
+      return {
+        ...state,
+        files: state.files.filter((f) => f.id !== action.fileId),
+        file_versions: (state.file_versions ?? []).filter((v) => v.file_id !== action.fileId),
+        editor,
+      };
+    }
+    case 'fork_local_session':
+      return {
+        ...state,
+        sessions: [action.session, ...state.sessions],
+        messages: [...state.messages, ...action.messages],
+        tasks: [...state.tasks, ...action.tasks],
+        files: [...state.files, ...action.files],
+        file_versions: [...(state.file_versions ?? []), ...(action.versions ?? [])],
+        steps: [...state.steps, ...action.steps],
+        active_session_id: action.session.id,
+      };
     case 'upsert_approval':
       return {
         ...state,

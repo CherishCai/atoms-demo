@@ -11,16 +11,21 @@
  */
 import type {
   CheckpointDetail,
+  ExecPolicy,
+  ExecPolicyResponse,
   FileArtifact,
   FileVersion,
   FileVersionMeta,
+  GlobalUsage,
   Message,
   ProcessStep,
   Project,
   QuestionAnswer,
   RestoreCheckpointResponse,
   RunRecord,
+  SearchResponse,
   Session,
+  SessionUsage,
   Task,
   WorkspaceCheckpoint,
   WriteApproval,
@@ -355,6 +360,8 @@ export interface CreateProjectInput {
   id?: string;
   name: string;
   description?: string;
+  /** 项目规范（最多 8000 字符）。 */
+  instructions?: string;
 }
 
 export function listProjects(): Promise<Project[]> {
@@ -368,13 +375,14 @@ export function createProject(input: CreateProjectInput): Promise<Project> {
       ...(input.id ? { id: input.id } : {}),
       name: input.name,
       description: input.description ?? '',
+      ...(input.instructions !== undefined ? { instructions: input.instructions } : {}),
     }),
   });
 }
 
 export function updateProject(
   id: string,
-  patch: Partial<Pick<Project, 'name' | 'description'>>,
+  patch: Partial<Pick<Project, 'name' | 'description' | 'instructions'>>,
 ): Promise<Project> {
   return request<Project>(`/projects/${encodeURIComponent(id)}`, {
     method: 'PATCH',
@@ -423,6 +431,24 @@ export function updateSession(
 
 export function deleteSession(id: string): Promise<void> {
   return request<void>(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export interface ForkSessionOptions {
+  /** 仅复制到指定消息（含）为止。 */
+  up_to_message_id?: string;
+  /** 用该快照文件生成目标会话工作区文件（忽略当前文件）。 */
+  from_checkpoint_id?: string;
+}
+
+/** 分叉会话：成功后返回新建的 idle 会话（标题追加「 (副本)」）。 */
+export function forkSession(
+  sessionId: string,
+  options?: ForkSessionOptions,
+): Promise<Session> {
+  return request<Session>(`/sessions/${encodeURIComponent(sessionId)}/fork`, {
+    method: 'POST',
+    body: JSON.stringify(options ?? {}),
+  });
 }
 
 // ===================== Messages =====================
@@ -542,6 +568,22 @@ export function createFile(
   });
 }
 
+export interface RenameFileInput {
+  name?: string;
+  path?: string;
+}
+
+/** 重命名文件（仅更新 name / path / language，不改正文与版本）。 */
+export function renameFile(
+  fileId: string,
+  input: RenameFileInput,
+): Promise<FileArtifact> {
+  return request<FileArtifact>(`/files/${encodeURIComponent(fileId)}/rename`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 export function deleteFile(id: string): Promise<void> {
   return request<void>(`/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
@@ -646,6 +688,22 @@ export function setWritePolicy(
   });
 }
 
+// ===================== 会话命令执行审批策略 =====================
+
+export function getExecPolicy(sessionId: string): Promise<ExecPolicyResponse> {
+  return request<ExecPolicyResponse>(`/sessions/${encodeURIComponent(sessionId)}/exec-policy`);
+}
+
+export function setExecPolicy(
+  sessionId: string,
+  policy: ExecPolicy,
+): Promise<ExecPolicyResponse> {
+  return request<ExecPolicyResponse>(`/sessions/${encodeURIComponent(sessionId)}/exec-policy`, {
+    method: 'PUT',
+    body: JSON.stringify({ policy }),
+  });
+}
+
 export function listWriteApprovals(
   sessionId: string,
   status?: string,
@@ -679,6 +737,28 @@ export function decideWriteApproval(
     method: 'POST',
     body: JSON.stringify({ decision, ...(reason ? { reason } : {}) }),
   });
+}
+
+// ===================== 模型用量统计 =====================
+
+/** 读取单个会话的模型用量汇总（总计 + 按角色 / 模型明细）。 */
+export function getSessionUsage(sessionId: string): Promise<SessionUsage> {
+  return request<SessionUsage>(`/sessions/${encodeURIComponent(sessionId)}/usage`);
+}
+
+/** 读取全局模型用量汇总（总计 + 按角色明细 + 会话 Top 列表）。 */
+export function getGlobalUsage(): Promise<GlobalUsage> {
+  return request<GlobalUsage>('/usage');
+}
+
+// ===================== 跨会话搜索 =====================
+
+/** 跨会话搜索消息与工作区文件正文；`q` 为空由后端返回 400。 */
+export function searchWorkspace(q: string, limit?: number): Promise<SearchResponse> {
+  const params = new URLSearchParams();
+  params.set('q', q);
+  if (limit !== undefined) params.set('limit', String(limit));
+  return request<SearchResponse>(`/search?${params.toString()}`);
 }
 
 // ===================== Process steps =====================

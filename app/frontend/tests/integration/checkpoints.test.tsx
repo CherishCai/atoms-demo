@@ -303,6 +303,7 @@ describe('restoreCheckpoint action refreshes session files', () => {
     id: 'prj_remote',
     name: '远端项目',
     description: '',
+    instructions: '',
     created_at: ts,
     updated_at: ts,
   };
@@ -447,5 +448,40 @@ describe('restoreCheckpoint action refreshes session files', () => {
       expect(remoteFiles[0]?.path).toBe('scripts/a.py');
       expect(remoteFiles[0]?.content).toBe("print('restored')\n");
     });
+  });
+
+  it('forks a session from a specific checkpoint', async () => {
+    const onList = vi.fn().mockResolvedValue([manualCp, autoCp]);
+    const onFork = vi.fn().mockResolvedValue(undefined);
+    const { unmount } = render(
+      <CheckpointDrawer
+        sessionId="ses_1"
+        onClose={vi.fn()}
+        onList={onList}
+        onCreate={vi.fn()}
+        onGet={vi.fn()}
+        onRestore={vi.fn()}
+        onDelete={vi.fn()}
+        onFork={onFork}
+      />,
+    );
+    const forkButton = await screen.findByRole('button', { name: '从快照分叉 发布前' });
+    fireEvent.click(forkButton);
+    await waitFor(() => expect(onFork).toHaveBeenCalledWith('ses_1', 'ckpt_manual'));
+    // 未提供 onFork 时不渲染分叉按钮。
+    unmount();
+    render(
+      <CheckpointDrawer
+        sessionId="ses_1"
+        onClose={vi.fn()}
+        onList={onList}
+        onCreate={vi.fn()}
+        onGet={vi.fn()}
+        onRestore={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+    await screen.findByTestId('checkpoint-item-ckpt_manual');
+    expect(screen.queryByRole('button', { name: /从快照分叉/ })).not.toBeInTheDocument();
   });
 });

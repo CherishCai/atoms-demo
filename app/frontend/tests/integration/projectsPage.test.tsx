@@ -124,4 +124,51 @@ describe('ProjectsPage session management', () => {
     expect(main.queryByText('多智能体协作初版方案')).not.toBeInTheDocument();
     expect(main.getByText('这个项目还没有会话')).toBeInTheDocument();
   });
+
+  it('creates a project with instructions and shows the instructions summary', () => {
+    const main = renderProjects();
+    fireEvent.click(main.getByRole('button', { name: '新建项目' }));
+    fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: '规范项目' } });
+    fireEvent.change(screen.getByLabelText('项目说明（可选）'), {
+      target: { value: '带规范的项目说明' },
+    });
+    fireEvent.change(screen.getByLabelText('项目规范（可选）'), {
+      target: { value: '所有代码改动需通过单元测试与 lint。' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建项目' }));
+
+    expect(main.getByRole('heading', { name: '规范项目' })).toBeInTheDocument();
+    const summary = main.getByTestId('project-instructions');
+    expect(summary).toHaveTextContent('所有代码改动需通过单元测试与 lint。');
+
+    // 新建弹窗再次打开时规范输入已清空。
+    fireEvent.click(main.getByRole('button', { name: '新建项目' }));
+    expect(screen.getByLabelText('项目规范（可选）')).toHaveValue('');
+  });
+
+  it('edits project name, description and instructions and updates the summary', () => {
+    const main = renderProjects();
+    fireEvent.click(main.getByRole('button', { name: '编辑项目说明与规范' }));
+    expect(screen.getByRole('heading', { name: '编辑项目' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: '改名后的项目' } });
+    fireEvent.change(screen.getByLabelText('项目说明（可选）'), { target: { value: '新的说明' } });
+    fireEvent.change(screen.getByLabelText('项目规范（可选）'), {
+      target: { value: '新的项目规范：交付前必须评审。' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
+
+    expect(main.getByRole('heading', { name: '改名后的项目' })).toBeInTheDocument();
+    expect(main.getAllByText('新的说明').length).toBeGreaterThan(0);
+    expect(main.getByTestId('project-instructions')).toHaveTextContent(
+      '新的项目规范：交付前必须评审。',
+    );
+
+    // 取消编辑不修改项目信息。
+    fireEvent.click(main.getByRole('button', { name: '编辑项目说明与规范' }));
+    fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: '不会保存的名称' } });
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(main.getByRole('heading', { name: '改名后的项目' })).toBeInTheDocument();
+    expect(main.queryByRole('heading', { name: '不会保存的名称' })).not.toBeInTheDocument();
+  });
 });

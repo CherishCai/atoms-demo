@@ -1,5 +1,10 @@
 import { Play } from 'lucide-react';
-import type { PendingAttachment, QueuedMessage, WriteApprovalPolicy } from '@/lib/types';
+import type {
+  ExecPolicy,
+  PendingAttachment,
+  QueuedMessage,
+  WriteApprovalPolicy,
+} from '@/lib/types';
 import { Composer } from '@/components/chat/Composer';
 import { QueueBar } from '@/components/chat/QueueBar';
 import { aguiSource } from '@/lib/aguiClient';
@@ -28,11 +33,14 @@ interface SessionComposerProps {
   remoteFallback: string | null;
   remoteFallbackTitle?: string | null;
   activeRunMode: 'remote' | 'mock' | null;
-  /** 远端模式：在输入框下方显示写文件审批策略选择。 */
+  /** 远端模式：在输入框下方显示写文件 / 命令执行审批策略选择。 */
   workspaceToolsEnabled?: boolean;
   writePolicy: WriteApprovalPolicy;
   writePolicySaving?: boolean;
   onChangeWritePolicy: (policy: WriteApprovalPolicy) => void;
+  execPolicy: ExecPolicy;
+  execPolicySaving?: boolean;
+  onChangeExecPolicy: (policy: ExecPolicy) => void;
 }
 
 /** Bottom composer area: queue bar, interrupted-run banner, composer and shortcut hint. */
@@ -63,6 +71,9 @@ export function SessionComposer({
   writePolicy,
   writePolicySaving = false,
   onChangeWritePolicy,
+  execPolicy,
+  execPolicySaving = false,
+  onChangeExecPolicy,
 }: SessionComposerProps) {
   // 按实际数据源展示文案（mock 回退后不误显示为远端后端）。
   const runMode = activeRunMode ?? aguiSource();
@@ -106,6 +117,9 @@ export function SessionComposer({
           writePolicy={writePolicy}
           writePolicySaving={writePolicySaving}
           onChangeWritePolicy={onChangeWritePolicy}
+          execPolicy={execPolicy}
+          execPolicySaving={execPolicySaving}
+          onChangeExecPolicy={onChangeExecPolicy}
         />
         <p className="mt-2 text-center text-[11.5px] text-ink-muted">
           {`${running ? '' : 'Enter 发送 · Shift + Enter 换行 · '}${

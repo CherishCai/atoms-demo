@@ -1,6 +1,7 @@
 import { useCallback, type Dispatch } from 'react';
 import type {
   CheckpointDetail,
+  ExecPolicy,
   RestoreCheckpointResponse,
   WorkspaceCheckpoint,
   WriteApproval,
@@ -11,6 +12,7 @@ import {
   decideWriteApproval as decideWriteApprovalRemote,
   deleteCheckpoint as deleteCheckpointRemote,
   getCheckpoint as getCheckpointRemote,
+  getExecPolicy as getExecPolicyRemote,
   getWriteApproval as getWriteApprovalRemote,
   getWritePolicy as getWritePolicyRemote,
   isRemoteDataEnabled,
@@ -25,6 +27,7 @@ import {
   remoteOperational,
   remoteRejectedTitle,
   restoreCheckpoint as restoreCheckpointRemote,
+  setExecPolicy as setExecPolicyRemote,
   setWritePolicy as setWritePolicyRemote,
 } from '../remoteData';
 import type { Action } from './reducer';
@@ -185,6 +188,45 @@ export function useWorkspaceExtras({
     [handleRemoteFailure, notifyRemoteFallback, requireRemote],
   );
 
+  const getExecPolicy = useCallback(
+    async (sessionId: string): Promise<ExecPolicy> => {
+      if (!isRemoteDataEnabled() || !remoteOperational()) return 'auto';
+      try {
+        return (await getExecPolicyRemote(sessionId)).policy;
+      } catch (err) {
+        if (isRemoteNotFound(err)) return 'auto';
+        // 429 / 503 业务拒绝：保持默认 auto，不标记降级也不回退 mock 数据。
+        const status = remoteErrorStatus(err);
+        if (status !== 429 && status !== 503) handleRemoteFailure(err);
+        return 'auto';
+      }
+    },
+    [handleRemoteFailure],
+  );
+
+  const setExecPolicy = useCallback(
+    async (sessionId: string, policy: ExecPolicy): Promise<ExecPolicy> => {
+      requireRemote();
+      try {
+        return (await setExecPolicyRemote(sessionId, policy)).policy;
+      } catch (err) {
+        if (isRemoteUnauthorized(err)) {
+          handleRemoteFailure(err);
+        } else {
+          const status = remoteErrorStatus(err);
+          // 429 / 503 属于业务拒绝：只抛错供 UI 提示，不标记降级。
+          if (status === undefined || (status >= 500 && status !== 503)) {
+            const reason = remoteErrorMessage(err);
+            markBackendDegraded(reason);
+            notifyRemoteFallback(reason);
+          }
+        }
+        throw err;
+      }
+    },
+    [handleRemoteFailure, notifyRemoteFallback, requireRemote],
+  );
+
   const respondWriteApproval = useCallback(
     async (
       approvalId: string,
@@ -254,6 +296,8 @@ export function useWorkspaceExtras({
     deleteCheckpoint,
     getWritePolicy,
     setWritePolicy,
+    getExecPolicy,
+    setExecPolicy,
     respondWriteApproval,
     refreshApprovals,
   };

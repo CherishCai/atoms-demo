@@ -4,7 +4,9 @@ import {
   copyText,
   fileLanguage,
   formatBytes,
+  formatCost,
   formatTime,
+  formatTokens,
   relativeTime,
   truncate,
   uid,
@@ -56,6 +58,16 @@ describe('format', () => {
     expect(fileLanguage('run.bash')).toBe('shell');
     expect(fileLanguage('notes.txt')).toBe('text');
     expect(fileLanguage('README')).toBe('text');
+  });
+
+  it('formats token counts and costs compactly', () => {
+    expect(formatTokens(0)).toBe('0');
+    expect(formatTokens(999)).toBe('999');
+    expect(formatTokens(1234)).toBe('1.2k');
+    expect(formatTokens(1500)).toBe('1.5k');
+    expect(formatTokens(2_000_000)).toBe('2M');
+    expect(formatCost(0)).toBe('$0.0000');
+    expect(formatCost(0.01234)).toBe('$0.0123');
   });
 
   it('byteLength counts UTF-8 bytes', () => {

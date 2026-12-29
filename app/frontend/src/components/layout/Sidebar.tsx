@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Bell,
@@ -10,6 +10,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Search,
   Settings,
   X,
 } from 'lucide-react';
@@ -18,7 +19,9 @@ import { cn } from '@/lib/utils';
 import { useWorkspaceActions, useWorkspaceProjectsSessions } from '@/lib/workspace';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
 import { relativeTime } from '@/lib/format';
+import { isRemoteDataEnabled } from '@/lib/remoteData';
 import { useComingSoon } from '@/components/common/ComingSoon';
+import { SearchDialog } from '@/components/layout/SearchDialog';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   WORKSPACE_AVATAR_TEXT,
@@ -62,6 +65,8 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
   const { openComingSoon } = useComingSoon();
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchOpen, setSearchOpen] = useState(false);
+  const globalSearchEnabled = isRemoteDataEnabled();
 
   useEffect(() => {
     onCloseMobile();
@@ -138,6 +143,17 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
     }
     if (!confirmEditorLeave()) return;
     setActiveSession(id);
+    navigate(targetPath);
+  };
+
+  const openSearchResult = (sessionId: string) => {
+    const targetPath = `/sessions/${sessionId}`;
+    // 目标即当前会话时不触发离开守卫。
+    if (location.pathname !== targetPath && !confirmEditorLeave()) return;
+    const target = sessions.find((s) => s.id === sessionId);
+    if (target) setActiveProject(target.project_id);
+    setActiveSession(sessionId);
+    setSearchOpen(false);
     navigate(targetPath);
   };
 
@@ -250,6 +266,25 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
             </svg>
           </button>
         </div>
+
+        {/* 全局搜索入口（仅远端模式提供；本地 mock 无后端搜索能力） */}
+        {globalSearchEnabled && (
+          <div className={cn('px-3 pb-2', collapsed && 'lg:px-2')}>
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              aria-label="全局搜索"
+              title="全局搜索消息与文件"
+              className={cn(
+                'flex w-full items-center gap-2 rounded-xl border border-line bg-surface px-2.5 py-1.5 text-left text-[12.5px] text-ink-muted transition-colors hover:border-ink/20 hover:text-ink',
+                collapsed && 'lg:justify-center lg:px-0',
+              )}
+            >
+              <Search className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span className={cn('truncate', collapsed && 'lg:hidden')}>搜索消息与文件…</span>
+            </button>
+          </div>
+        )}
 
         {/* Nav */}
         <nav className={cn('space-y-0.5 px-3', collapsed && 'lg:px-2')} aria-label="主导航">
@@ -428,6 +463,9 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
           </div>
         </div>
       </aside>
+      {globalSearchEnabled && searchOpen && (
+        <SearchDialog onClose={() => setSearchOpen(false)} onSelectSession={openSearchResult} />
+      )}
     </>
   );
 }

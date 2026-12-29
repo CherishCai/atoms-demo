@@ -1129,4 +1129,133 @@ describe('CodePanel large-file protection', () => {
     expect(wrapper).toHaveAttribute('data-highlighting', 'off');
     expect(viewForElement(body).state.doc.length).toBe(500_001);
   });
+
+  it('creates, renames and deletes files through the file management dialogs', async () => {
+    const onCreateFile = vi.fn().mockResolvedValue({ id: 'fil_new' });
+    const onOpenFile = vi.fn();
+    const onRenameFile = vi.fn().mockResolvedValue(undefined);
+    const onDeleteFile = vi.fn().mockResolvedValue(undefined);
+    setup({ onCreateFile, onOpenFile, onRenameFile, onDeleteFile });
+
+    // 新建文件：输入路径与初始内容，成功后自动打开新文件。
+    fireEvent.click(screen.getByRole('button', { name: '新建文件' }));
+    expect(screen.getByRole('heading', { name: '新建文件' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('文件路径'), {
+      target: { value: 'notes/todo.md' },
+    });
+    fireEvent.change(screen.getByLabelText('初始内容（可选）'), {
+      target: { value: '# Todo' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建文件' }));
+    await waitFor(() =>
+      expect(onCreateFile).toHaveBeenCalledWith({ path: 'notes/todo.md', content: '# Todo' }),
+    );
+    await waitFor(() => expect(onOpenFile).toHaveBeenCalledWith('fil_new'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('new-file-dialog')).not.toBeInTheDocument(),
+    );
+
+    // 重命名：不含斜杠按 name 提交（保留原目录）。
+    fireEvent.click(screen.getByRole('button', { name: '重命名文件 调研报告.md' }));
+    fireEvent.change(screen.getByLabelText('新路径或文件名'), {
+      target: { value: 'renamed.md' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '确认重命名' }));
+    await waitFor(() =>
+      expect(onRenameFile).toHaveBeenCalledWith('fil_1', { name: 'renamed.md' }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId('rename-file-dialog')).not.toBeInTheDocument(),
+    );
+
+    // 含斜杠按完整 path 提交。
+    fireEvent.click(screen.getByRole('button', { name: '重命名文件 调研报告.md' }));
+    fireEvent.change(screen.getByLabelText('新路径或文件名'), {
+      target: { value: 'docs/moved.md' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '确认重命名' }));
+    await waitFor(() =>
+      expect(onRenameFile).toHaveBeenLastCalledWith('fil_1', { path: 'docs/moved.md' }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId('rename-file-dialog')).not.toBeInTheDocument(),
+    );
+
+    // 删除需确认。
+    fireEvent.click(screen.getByRole('button', { name: '删除文件 调研报告.md' }));
+    expect(screen.getByRole('heading', { name: '删除文件？' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(onDeleteFile).toHaveBeenCalledWith('fil_1'));
+  });
+
+  it('blocks closing the file dialog while an operation is pending', async () => {
+    let resolveCreate!: (value: { id: string }) => void;
+    const onCreateFile = vi.fn(
+      (_input: { path: string; content?: string }) =>
+        new Promise<{ id: string }>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    setup({ onCreateFile });
+    fireEvent.click(screen.getByRole('button', { name: '新建文件' }));
+    fireEvent.change(screen.getByLabelText('文件路径'), {
+      target: { value: 'docs/busy.md' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建文件' }));
+    expect(screen.getByTestId('new-file-dialog')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByTestId('new-file-dialog')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '关闭文件操作弹窗' })).toBeDisabled();
+    await act(async () => {
+      resolveCreate({ id: 'fil_busy' });
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId('new-file-dialog')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('shows dialog errors and keeps the dialog open when file operations fail', async () => {
+    const onCreateFile = vi.fn().mockRejectedValue(new Error('文件路径已存在'));
+    setup({ onCreateFile });
+    fireEvent.click(screen.getByRole('button', { name: '新建文件' }));
+    fireEvent.change(screen.getByLabelText('文件路径'), { target: { value: 'docs/a.md' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建文件' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('文件路径已存在');
+    expect(screen.getByTestId('new-file-dialog')).toBeInTheDocument();
+  });
+
+  it('confirms before discarding an unsaved draft on file actions and disables streaming actions', async () => {
+    const onCreateFile = vi.fn().mockResolvedValue({ id: 'fil_new' });
+    const onRenameFile = vi.fn().mockResolvedValue(undefined);
+    const onDeleteFile = vi.fn().mockResolvedValue(undefined);
+    const onSaveContent = vi.fn();
+    setup({ onCreateFile, onRenameFile, onDeleteFile, onSaveContent });
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑文件' }));
+    setEditorText(screen.getByLabelText('编辑文件内容'), 'draft change');
+
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    fireEvent.click(screen.getByRole('button', { name: '新建文件' }));
+    expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining('未保存'));
+    expect(screen.queryByTestId('new-file-dialog')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '删除文件 调研报告.md' }));
+    expect(screen.queryByTestId('delete-file-dialog')).not.toBeInTheDocument();
+
+    confirmSpy.mockReturnValue(true);
+    fireEvent.click(screen.getByRole('button', { name: '新建文件' }));
+    expect(screen.getByTestId('new-file-dialog')).toBeInTheDocument();
+  });
+
+  it('disables rename and delete for a streaming file', () => {
+    const streamingTab: CodeTab = { ...tabs[0], streaming: true };
+    setup({
+      tabs: [streamingTab],
+      activeId: 'fil_1',
+      onRenameFile: vi.fn(),
+      onDeleteFile: vi.fn(),
+    });
+    expect(screen.getByRole('button', { name: '重命名文件 调研报告.md' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '删除文件 调研报告.md' })).toBeDisabled();
+  });
 });

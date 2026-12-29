@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, Clock, Files, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
+import { Camera, Clock, Files, GitBranch, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import type {
   CheckpointDetail,
   RestoreCheckpointResponse,
@@ -106,6 +106,8 @@ interface CheckpointDrawerProps {
     options?: { prune_extra?: boolean },
   ) => Promise<RestoreCheckpointResponse>;
   onDelete: (sessionId: string, checkpointId: string) => Promise<void>;
+  /** 从指定快照分叉新会话；提供时在每个快照上显示「分叉」按钮。 */
+  onFork?: (sessionId: string, checkpointId: string) => Promise<unknown>;
 }
 
 /**
@@ -119,6 +121,7 @@ export function CheckpointDrawer({
   onGet,
   onRestore,
   onDelete,
+  onFork,
 }: CheckpointDrawerProps) {
   const [checkpoints, setCheckpoints] = useState<WorkspaceCheckpoint[]>([]);
   const [loading, setLoading] = useState(true);
@@ -132,6 +135,7 @@ export function CheckpointDrawer({
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [forkingId, setForkingId] = useState<string | null>(null);
   const [compareId, setCompareId] = useState('');
   const [compareDetail, setCompareDetail] = useState<CheckpointDetail | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
@@ -255,6 +259,21 @@ export function CheckpointDrawer({
       setError(err instanceof Error && err.message ? err.message : '恢复快照失败');
     } finally {
       setRestoringId(null);
+    }
+  };
+
+  const handleFork = async (cp: WorkspaceCheckpoint) => {
+    if (!onFork || forkingId) return;
+    // 分叉后会跳转到新会话：有未保存草稿时先走现有离开守卫确认。
+    if (hasEditorUnsavedDraft() && !confirmEditorLeave()) return;
+    setForkingId(cp.id);
+    setError(null);
+    try {
+      await onFork(sessionId, cp.id);
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : '分叉会话失败');
+    } finally {
+      setForkingId(null);
     }
   };
 
@@ -414,6 +433,23 @@ export function CheckpointDrawer({
                         <RotateCcw className="h-3 w-3" aria-hidden />
                         恢复
                       </button>
+                      {onFork && (
+                        <button
+                          type="button"
+                          onClick={() => void handleFork(cp)}
+                          disabled={forkingId !== null}
+                          aria-label={`从快照分叉 ${cp.reason || cp.id}`}
+                          title="以此快照的文件状态分叉出一个新会话"
+                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface px-2 text-[11.5px] font-medium text-ink-muted transition-colors hover:text-ink disabled:opacity-50"
+                        >
+                          {forkingId === cp.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                          ) : (
+                            <GitBranch className="h-3 w-3" aria-hidden />
+                          )}
+                          分叉
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(deleting ? null : cp.id)}

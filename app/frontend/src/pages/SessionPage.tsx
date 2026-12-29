@@ -15,9 +15,11 @@ import {
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
 import type {
   AttachmentMeta,
+  ExecPolicy,
   FileArtifact,
   PendingAttachment,
   RunRecord,
+  SessionUsage,
   WriteApprovalPolicy,
 } from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
@@ -39,9 +41,10 @@ import { useSessionRun } from './session/useSessionRun';
 import { readStoredDraft, sessionDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
 import { useSandboxActions } from './session/useSandboxActions';
 import { useCodePanelTabs } from './session/useCodePanelTabs';
+import { buildContinuePrompt } from './session/continuePrompt';
 import { CheckpointDrawer } from '@/components/panel/CheckpointDrawer';
 import { WriteApprovalDialog } from '@/components/chat/WriteApprovalDialog';
-import { isRemoteDataEnabled } from '@/lib/remoteData';
+import { getSessionUsage, isRemoteDataEnabled } from '@/lib/remoteData';
 import {
   attachmentErrorMessage,
   deleteAttachmentRemote,
@@ -86,6 +89,12 @@ export default function SessionPage() {
     deleteCheckpoint,
     getWritePolicy,
     setWritePolicy,
+    getExecPolicy,
+    setExecPolicy,
+    createFile,
+    renameFile,
+    deleteFile,
+    forkSession,
     respondWriteApproval,
     refreshApprovals,
   } = useWorkspaceActions();
@@ -124,6 +133,12 @@ export default function SessionPage() {
   const [writePolicy, setWritePolicyState] = useState<WriteApprovalPolicy>('auto');
   const [writePolicySaving, setWritePolicySaving] = useState(false);
   const policySeqRef = useRef(0);
+  const [execPolicy, setExecPolicyState] = useState<ExecPolicy>('auto');
+  const [execPolicySaving, setExecPolicySaving] = useState(false);
+  const execPolicySeqRef = useRef(0);
+  /** 当前会话模型用量（远端模式加载，失败静默）。 */
+  const [sessionUsage, setSessionUsage] = useState<SessionUsage | null>(null);
+  const [forking, setForking] = useState(false);
   const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const pendingControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -376,11 +391,14 @@ export default function SessionPage() {
     setSelectedApprovalId(null);
     if (!workspaceToolsEnabled) {
       setWritePolicyState('auto');
+      setExecPolicyState('auto');
       return;
     }
     let cancelled = false;
     const seq = ++policySeqRef.current;
+    const execSeq = ++execPolicySeqRef.current;
     setWritePolicySaving(false);
+    setExecPolicySaving(false);
     void (async () => {
       // 新会话从首页创建时会排队「创建会话 + 初始写策略」，等待队列落库后再读取避免读到默认 auto。
       await waitForRemoteWrites();
@@ -392,12 +410,51 @@ export default function SessionPage() {
         if (!cancelled && policySeqRef.current === seq) setWritePolicyState('auto');
       }
     })();
+    void (async () => {
+      await waitForRemoteWrites();
+      if (cancelled || execPolicySeqRef.current !== execSeq) return;
+      try {
+        const policy = await getExecPolicy(sessionId);
+        if (!cancelled && execPolicySeqRef.current === execSeq) setExecPolicyState(policy);
+      } catch {
+        if (!cancelled && execPolicySeqRef.current === execSeq) setExecPolicyState('auto');
+      }
+    })();
     void refreshApprovals(sessionId);
     return () => {
       cancelled = true;
       policySeqRef.current += 1;
+      execPolicySeqRef.current += 1;
     };
-  }, [sessionId, workspaceToolsEnabled, getWritePolicy, refreshApprovals, waitForRemoteWrites]);
+  }, [
+    sessionId,
+    workspaceToolsEnabled,
+    getWritePolicy,
+    getExecPolicy,
+    refreshApprovals,
+    waitForRemoteWrites,
+  ]);
+
+  // 远端模式：加载当前会话的模型用量（失败静默，不影响会话其它内容）。
+  useEffect(() => {
+    setSessionUsage(null);
+    if (!isRemoteDataEnabled()) return;
+    let cancelled = false;
+    void (async () => {
+      // 与写策略 / 命令策略一致：新建远端会话时等待排队写入落库后再读取，避免首屏 404 静默。
+      await waitForRemoteWrites();
+      if (cancelled) return;
+      try {
+        const usage = await getSessionUsage(sessionId);
+        if (!cancelled) setSessionUsage(usage);
+      } catch {
+        // 失败静默：不展示用量 chip。
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, session?.status, waitForRemoteWrites]);
 
   // 有新待审批时自动聚焦该审批；保留用户正在查看的非 pending 审批记录。
   useEffect(() => {
@@ -458,6 +515,17 @@ export default function SessionPage() {
     () => hasUnfinishedSteps(steps, messages, running),
     [steps, messages, running],
   );
+
+  /** 未完成任务（pending / in_progress）：用于「继续协作」入口与提示词。 */
+  const unfinishedTasks = useMemo(
+    () => tasks.filter((t) => t.status !== 'done'),
+    [tasks],
+  );
+
+  const handleContinue = useCallback(() => {
+    if (running || waitingQuestion) return;
+    sendPrompt(buildContinuePrompt(unfinishedTasks));
+  }, [running, waitingQuestion, unfinishedTasks, sendPrompt]);
 
   const {
     runs,
@@ -756,6 +824,68 @@ export default function SessionPage() {
     },
     [sessionId, writePolicy, writePolicySaving, setWritePolicy],
   );
+  const handleChangeExecPolicy = useCallback(
+    (next: ExecPolicy) => {
+      if (next === execPolicy || execPolicySaving) return;
+      const seq = ++execPolicySeqRef.current;
+      const previous = execPolicy;
+      setExecPolicySaving(true);
+      setExecPolicyState(next);
+      void setExecPolicy(sessionId, next)
+        .then((saved) => {
+          if (execPolicySeqRef.current !== seq) return;
+          setExecPolicySaving(false);
+          setExecPolicyState(saved);
+          toast(`命令执行审批策略已切换为${saved === 'ask' ? '执行前审批' : '自动执行'}`, {
+            description:
+              saved === 'ask'
+                ? 'Agent 通过 run_command 执行命令前会请求你的批准。'
+                : 'Agent 在沙箱中执行命令将自动放行。',
+          });
+        })
+        .catch((err) => {
+          if (execPolicySeqRef.current !== seq) return;
+          setExecPolicySaving(false);
+          setExecPolicyState(previous);
+          toast('切换命令执行审批策略失败', {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        });
+    },
+    [sessionId, execPolicy, execPolicySaving, setExecPolicy],
+  );
+
+  const handleFork = useCallback(async () => {
+    if (forking) return;
+    if (!confirmEditorLeave()) return;
+    setForking(true);
+    try {
+      const forked = await forkSession(sessionId);
+      toast('会话已分叉', { description: forked.title });
+      navigate(`/sessions/${forked.id}`);
+    } catch (err) {
+      toast('分叉会话失败', {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setForking(false);
+    }
+  }, [forking, forkSession, sessionId, navigate]);
+
+  const onFork = useCallback(() => {
+    void handleFork();
+  }, [handleFork]);
+
+  const handleForkFromCheckpoint = useCallback(
+    async (srcSessionId: string, checkpointId: string) => {
+      // 草稿保护已在 CheckpointDrawer 触发分叉前确认。
+      const forked = await forkSession(srcSessionId, { from_checkpoint_id: checkpointId });
+      setCheckpointOpen(false);
+      toast('已从快照分叉会话', { description: forked.title });
+      navigate(`/sessions/${forked.id}`);
+    },
+    [forkSession, navigate],
+  );
 
   const codePanelFiles = useMemo(
     () =>
@@ -834,6 +964,11 @@ export default function SessionPage() {
               fileCount={files.length}
               workspaceToolsEnabled={workspaceToolsEnabled}
               onOpenCheckpoints={openCheckpoints}
+              usage={sessionUsage}
+              onFork={onFork}
+              forking={forking}
+              canContinue={!running && !waitingQuestion && (unfinishedTasks.length > 0 || unfinishedSteps)}
+              onContinue={handleContinue}
             />
 
             <div className={cn('min-h-0 flex-1', dockTab && 'hidden', mobilePanel && 'max-xl:hidden')}>
@@ -914,6 +1049,9 @@ export default function SessionPage() {
               writePolicy={writePolicy}
               writePolicySaving={writePolicySaving}
               onChangeWritePolicy={handleChangePolicy}
+              execPolicy={execPolicy}
+              execPolicySaving={execPolicySaving}
+              onChangeExecPolicy={handleChangeExecPolicy}
             />
           </section>
 
@@ -962,6 +1100,9 @@ export default function SessionPage() {
                 onRollbackVersion={rollbackFileVersion}
                 onSaveContent={saveFileContent}
                 onLoadContent={loadFileContent}
+                onCreateFile={async (input) => createFile(sessionId, input)}
+                onRenameFile={(fileId, input) => renameFile(fileId, input)}
+                onDeleteFile={(fileId) => deleteFile(fileId)}
               />
             </aside>
           )}
@@ -976,6 +1117,7 @@ export default function SessionPage() {
           onGet={getCheckpoint}
           onRestore={restoreCheckpoint}
           onDelete={deleteCheckpoint}
+          onFork={handleForkFromCheckpoint}
         />
       )}
       {focusedApproval && (

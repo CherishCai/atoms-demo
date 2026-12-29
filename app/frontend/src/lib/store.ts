@@ -68,6 +68,11 @@ function normalize(state: WorkspaceState): WorkspaceState {
     s.status === 'in_progress' ? { ...s, status: 'pending' as const } : s,
   );
   const queued = Array.isArray(state.queued) ? state.queued : [];
+  // 旧版本快照中的项目可能缺少 instructions 字段：归一化为空串，避免表单/展示读取 undefined。
+  const projects = state.projects.map((p) => ({
+    ...p,
+    instructions: typeof p.instructions === 'string' ? p.instructions : '',
+  }));
   const files = state.files.map((f) =>
     f.status === 'streaming' ? { ...f, status: 'done' as const } : f,
   );
@@ -87,6 +92,7 @@ function normalize(state: WorkspaceState): WorkspaceState {
   );
   return {
     ...state,
+    projects,
     messages,
     sessions,
     tasks,

@@ -30,7 +30,7 @@ const STATUS_META: Record<WriteApprovalStatus, { label: string; className: strin
   expired: { label: '已超时', className: 'bg-secondary text-ink-muted' },
 };
 
-/** 设置页写文件审批审计面板：跨会话查看最近的审批记录并按状态筛选（仅远端模式可用）。 */
+/** 设置页写文件 / 命令执行审批审计面板：跨会话查看最近的审批记录并按状态筛选（仅远端模式可用）。 */
 export function ApprovalAuditSection() {
   const remoteEnabled = isRemoteDataEnabled();
   const apiBase = remoteApiBase();
@@ -84,7 +84,7 @@ export function ApprovalAuditSection() {
       <div className="flex flex-wrap items-center gap-2">
         <ShieldAlert className="h-4 w-4 text-brand" aria-hidden />
         <h2 id="approval-audit-heading" className="text-[16px] font-bold text-ink">
-          写文件审批记录
+          写文件 / 命令执行审批记录
         </h2>
         {remoteEnabled && apiBase && (
           <button
@@ -100,11 +100,11 @@ export function ApprovalAuditSection() {
       </div>
       {!remoteEnabled || !apiBase ? (
         <p className="mt-3 text-[12.5px] leading-relaxed text-ink-muted">
-          连接后端后，可在此查看跨会话的 Agent 写文件审批记录（待审批 / 已批准 / 已拒绝 / 已取消 / 超时）。
+          连接后端后，可在此查看跨会话的 Agent 写文件与命令执行审批记录（待审批 / 已批准 / 已拒绝 / 已取消 / 超时）。
         </p>
       ) : !expanded ? (
         <p className="mt-3 text-[12.5px] leading-relaxed text-ink-muted">
-          按需展开查看最近 50 条 Agent 写文件审批记录（可按状态筛选）。
+          按需展开查看最近 50 条 Agent 写文件与命令执行审批记录（可按状态筛选）。
         </p>
       ) : (
         <>
@@ -182,7 +182,13 @@ export function ApprovalAuditSection() {
                     </div>
                     <p className="mt-1 text-[11.5px] leading-relaxed text-ink-muted">
                       会话 {item.session_id} · {item.agent_id} ·{' '}
-                      {item.change_type === 'create' ? '新建' : '更新'}
+                      {item.change_type === 'create'
+                        ? '新建'
+                        : item.change_type === 'update'
+                          ? '更新'
+                          : item.change_type === 'command'
+                            ? '命令执行'
+                            : item.change_type}
                       {item.decided_at
                         ? ` · ${item.decided_by || 'system'} 于 ${formatTime(item.decided_at)}`
                         : ''}

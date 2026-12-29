@@ -9,7 +9,10 @@ import {
   Folder,
   FolderOpen,
   Loader2,
+  Pencil,
+  Plus,
   Search,
+  Trash2,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import {
@@ -24,6 +27,10 @@ interface FileTreeProps {
   activeId: string | null;
   /** Opens (or focuses) the file in the code panel tabs. */
   onOpen: (id: string) => void;
+  /** 文件管理操作（不提供时隐藏对应按钮）。 */
+  onCreate?: () => void;
+  onRename?: (fileId: string) => void;
+  onDelete?: (fileId: string) => void;
 }
 
 function FileTypeIcon({ language }: { language: string }) {
@@ -41,10 +48,12 @@ function FileTypeIcon({ language }: { language: string }) {
  * Dark file explorer shown in the code panel's left rail: folder / file tree built from artifact
  * paths, collapsible folders, search filter and a blue selection highlight for the active file.
  */
-export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
+export function FileTree({ files, activeId, onOpen, onCreate, onRename, onDelete }: FileTreeProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [query, setQuery] = useState('');
   const [focusedPath, setFocusedPath] = useState('');
+  const activeFile = files.find((file) => file.id === activeId) ?? null;
+  const hasActions = Boolean(onCreate || onRename || onDelete);
 
   const tree = useMemo(() => buildFileTree(files), [files]);
   const visible = useMemo(() => filterFileTree(tree, query), [tree, query]);
@@ -181,6 +190,48 @@ export function FileTree({ files, activeId, onOpen }: FileTreeProps) {
           className="w-full min-w-0 bg-transparent text-[12px] text-[#e0e0e0] outline-hidden placeholder:text-[#7a7a7a]"
         />
       </div>
+      {hasActions && (
+        <div className="flex shrink-0 items-center gap-1 border-b border-black/40 px-2 py-1.5">
+          {onCreate && (
+            <button
+              type="button"
+              onClick={onCreate}
+              aria-label="新建文件"
+              title="新建文件"
+              className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <Plus className="h-3 w-3" aria-hidden />
+              新建
+            </button>
+          )}
+          {onRename && activeFile && (
+            <button
+              type="button"
+              onClick={() => onRename(activeFile.id)}
+              disabled={activeFile.streaming}
+              aria-label={`重命名文件 ${activeFile.name}`}
+              title={activeFile.streaming ? '文件正在写入，暂不可重命名' : '重命名当前文件'}
+              className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Pencil className="h-3 w-3" aria-hidden />
+              重命名
+            </button>
+          )}
+          {onDelete && activeFile && (
+            <button
+              type="button"
+              onClick={() => onDelete(activeFile.id)}
+              disabled={activeFile.streaming}
+              aria-label={`删除文件 ${activeFile.name}`}
+              title={activeFile.streaming ? '文件正在写入，暂不可删除' : '删除当前文件'}
+              className="ml-auto inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium text-[#c5c5c5] transition-colors hover:bg-destructive/20 hover:text-[#f48771] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Trash2 className="h-3 w-3" aria-hidden />
+              删除
+            </button>
+          )}
+        </div>
+      )}
       <div className="scroll-dark min-h-0 flex-1 overflow-auto py-1">
         {visible.length === 0 ? (
           <p className="px-3 py-4 text-center text-[12px] text-[#8a8a8a]">没有匹配的文件</p>

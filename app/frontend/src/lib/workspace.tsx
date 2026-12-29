@@ -12,6 +12,7 @@ import {
 import type {
   AttachmentMeta,
   EngineEvent,
+  ExecPolicy,
   FileArtifact,
   FileVersion,
   FileVersionMeta,
@@ -69,6 +70,8 @@ import {
 } from './remoteData';
 import { reducer, type Action } from './workspace/reducer';
 import { useFileVersionActions } from './workspace/fileVersions';
+import { useFileActions } from './workspace/fileActions';
+import { useSessionFork } from './workspace/fork';
 import { useWorkspaceExtras } from './workspace/checkpoints';
 import { useRemoteSync, type NotifyRemoteFallbackOptions } from './workspace/remoteSync';
 import type { AgUiSource } from './aguiClient';
@@ -80,7 +83,7 @@ export const STORAGE_WARN_INTERVAL_MS = 15000;
 
 /** 稳定动作集合：不包含任何 state，引用不随流式状态更新变化。 */
 export interface WorkspaceActions {
-  createProject: (name: string, description: string) => Project;
+  createProject: (name: string, description: string, instructions?: string) => Project;
   updateProject: (id: string, patch: Partial<Project>) => void;
   deleteProject: (id: string) => void;
   setActiveProject: (id: string | null) => void;
@@ -148,6 +151,24 @@ export interface WorkspaceActions {
   /** 读取 / 更新会话写文件审批策略。 */
   getWritePolicy: (sessionId: string) => Promise<WriteApprovalPolicy>;
   setWritePolicy: (sessionId: string, policy: WriteApprovalPolicy) => Promise<WriteApprovalPolicy>;
+  /** 读取 / 更新会话命令执行审批策略。 */
+  getExecPolicy: (sessionId: string) => Promise<ExecPolicy>;
+  setExecPolicy: (sessionId: string, policy: ExecPolicy) => Promise<ExecPolicy>;
+  /** 代码面板文件管理：新建 / 重命名 / 删除文件（本地与远端双路径）。 */
+  createFile: (
+    sessionId: string,
+    input: { path: string; content?: string },
+  ) => Promise<FileArtifact>;
+  renameFile: (
+    fileId: string,
+    input: { name?: string; path?: string },
+  ) => Promise<FileArtifact>;
+  deleteFile: (fileId: string) => Promise<void>;
+  /** 分叉会话：远端成功后加入 sessions 并切换 active；本地演示模式在本地复制会话数据。 */
+  forkSession: (
+    sessionId: string,
+    options?: { up_to_message_id?: string; from_checkpoint_id?: string },
+  ) => Promise<Session>;
   /** 提交写文件审批决定（approve / reject，可带拒绝原因）并更新本地审批记录。 */
   respondWriteApproval: (
     approvalId: string,
@@ -272,12 +293,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     deleteCheckpoint,
     getWritePolicy,
     setWritePolicy,
+    getExecPolicy,
+    setExecPolicy,
     respondWriteApproval,
     refreshApprovals,
   } = useWorkspaceExtras({
     dispatch,
     notifyRemoteFallback,
     refreshSession,
+  });
+  const { createFile, renameFile, deleteFile } = useFileActions({
+    stateRef,
+    dispatch,
+    notifyRemoteFallback,
+  });
+  const { forkSession } = useSessionFork({
+    stateRef,
+    dispatch,
+    notifyRemoteFallback,
   });
 
   /** 同一文件的正文加载去重：进行中的请求复用同一个 Promise。 */
@@ -603,12 +636,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
   }, [persist]);
 
-  const createProject = useCallback((name: string, description: string) => {
+  const createProject = useCallback((name: string, description: string, instructions = '') => {
     const ts = nowIso();
     const project: Project = {
       id: uid('prj'),
       name: name.trim() || '未命名项目',
       description: description.trim(),
+      instructions: instructions.trim(),
       created_at: ts,
       updated_at: ts,
       origin: isRemoteDataEnabled() ? 'remote' : 'local',
@@ -620,6 +654,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           id: project.id,
           name: project.name,
           description: project.description,
+          instructions: project.instructions,
         });
         dispatch({ type: 'sync_project', project: saved });
       },
@@ -630,9 +665,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const updateProject = useCallback((id: string, patch: Partial<Project>) => {
     dispatch({ type: 'update_project', id, patch });
-    const remotePatch: Partial<Pick<Project, 'name' | 'description'>> = {};
+    const remotePatch: Partial<Pick<Project, 'name' | 'description' | 'instructions'>> = {};
     if (patch.name !== undefined) remotePatch.name = patch.name;
     if (patch.description !== undefined) remotePatch.description = patch.description;
+    if (patch.instructions !== undefined) remotePatch.instructions = patch.instructions;
     if (Object.keys(remotePatch).length > 0) {
       runRemoteWrite(
         async () => {
@@ -870,6 +906,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       deleteCheckpoint,
       getWritePolicy,
       setWritePolicy,
+      getExecPolicy,
+      setExecPolicy,
+      createFile,
+      renameFile,
+      deleteFile,
+      forkSession,
       respondWriteApproval,
       refreshApprovals,
     }),
@@ -909,6 +951,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       deleteCheckpoint,
       getWritePolicy,
       setWritePolicy,
+      getExecPolicy,
+      setExecPolicy,
+      createFile,
+      renameFile,
+      deleteFile,
+      forkSession,
       respondWriteApproval,
       refreshApprovals,
     ],

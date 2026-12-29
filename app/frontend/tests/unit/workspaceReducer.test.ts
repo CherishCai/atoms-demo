@@ -40,6 +40,7 @@ function project(id: string, overrides: Partial<Project> = {}): Project {
     id,
     name: `项目 ${id}`,
     description: '',
+    instructions: '',
     created_at: ts,
     updated_at: ts,
     ...overrides,

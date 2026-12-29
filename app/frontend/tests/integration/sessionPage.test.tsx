@@ -522,6 +522,7 @@ describe('SessionPage export with pending remote file content', () => {
     id: 'prj_remote_export',
     name: '远端导出项目',
     description: '',
+    instructions: '',
     created_at: ts,
     updated_at: ts,
   };

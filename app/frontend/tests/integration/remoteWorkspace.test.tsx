@@ -24,6 +24,7 @@ const project: Project = {
   id: 'prj_remote',
   name: '远端项目',
   description: '来自后端',
+  instructions: '',
   created_at: ts,
   updated_at: ts,
 };
@@ -161,6 +162,7 @@ function mockBackend(initial: Partial<BackendState> = {}) {
         id: (body?.id as string) ?? 'prj_generated',
         name: body?.name as string,
         description: (body?.description as string) ?? '',
+        instructions: '',
         created_at: ts,
         updated_at: ts,
       };
