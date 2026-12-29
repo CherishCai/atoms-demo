@@ -801,3 +801,64 @@ async fn failed_decision_does_not_overwrite_another_request_or_settle_pending_to
     assert_eq!(status, StatusCode::OK);
     assert_eq!(parse_json(&body)["status"], "pending");
 }
+
+#[tokio::test]
+async fn global_approval_audit_lists_filters_and_limits() {
+    let t = new_app().await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+    let make = |id: &str, status: &str, requested_at: &str| WriteApproval {
+        id: id.to_string(),
+        session_id: sid.clone(),
+        message_id: None,
+        tool_id: None,
+        tool_name: "write_file".to_string(),
+        agent_id: "lead".to_string(),
+        path: format!("scripts/{id}.py"),
+        change_type: "create".to_string(),
+        old_content: String::new(),
+        new_content: "print('x')\n".to_string(),
+        diff: String::new(),
+        status: status.to_string(),
+        reason: String::new(),
+        requested_at: requested_at.to_string(),
+        decided_at: None,
+        decided_by: String::new(),
+    };
+    for approval in [
+        make("appr_old", "approved", "2026-01-01T00:00:00.000Z"),
+        make("appr_pending", "pending", "2026-01-01T00:01:00.000Z"),
+        make("appr_rejected", "rejected", "2026-01-01T00:02:00.000Z"),
+    ] {
+        repo::insert_write_approval(&t.pool, &approval)
+            .await
+            .expect("insert approval");
+    }
+
+    let (status, _, body) = send(&t.app, req_get("/api/approvals")).await;
+    assert_eq!(status, StatusCode::OK);
+    let all = parse_json(&body);
+    let ids: Vec<&str> = all
+        .as_array()
+        .expect("audit list")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["appr_rejected", "appr_pending", "appr_old"]);
+
+    let (status, _, body) = send(&t.app, req_get("/api/approvals?status=pending")).await;
+    assert_eq!(status, StatusCode::OK);
+    let pending = parse_json(&body);
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    assert_eq!(pending[0]["id"], "appr_pending");
+
+    let (status, _, body) = send(&t.app, req_get("/api/approvals?limit=1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let limited = parse_json(&body);
+    assert_eq!(limited.as_array().unwrap().len(), 1);
+    assert_eq!(limited[0]["id"], "appr_rejected");
+
+    // limit 越界时收敛到合法范围（0 -> 1，999 -> 200），而不是返回错误或全量。
+    let (status, _, body) = send(&t.app, req_get("/api/approvals?limit=0")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+}

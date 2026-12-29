@@ -121,6 +121,37 @@ pub async fn list_write_approvals(
     Ok(rows)
 }
 
+/// 跨会话列出审批记录（设置页审计面板用）；`status` 可选过滤，`limit` 限制条数（1..=200）。
+pub async fn list_all_write_approvals(
+    pool: &SqlitePool,
+    status: Option<&str>,
+    limit: i64,
+) -> Result<Vec<WriteApproval>, AppError> {
+    let limit = limit.clamp(1, 200);
+    let rows = match status.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(status) => {
+            sqlx::query_as::<_, WriteApproval>(
+                "SELECT id, session_id, message_id, tool_id, tool_name, agent_id, path, change_type, old_content, new_content, diff, status, reason, requested_at, decided_at, decided_by \
+                 FROM write_approvals WHERE status = ? ORDER BY requested_at DESC, rowid DESC LIMIT ?",
+            )
+            .bind(status)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as::<_, WriteApproval>(
+                "SELECT id, session_id, message_id, tool_id, tool_name, agent_id, path, change_type, old_content, new_content, diff, status, reason, requested_at, decided_at, decided_by \
+                 FROM write_approvals ORDER BY requested_at DESC, rowid DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    Ok(rows)
+}
+
 /// 更新审批记录终态（仅当当前仍为 pending 时生效，避免覆盖已决记录）；返回是否更新成功。
 pub async fn settle_write_approval(
     pool: &SqlitePool,

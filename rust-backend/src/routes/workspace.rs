@@ -118,6 +118,23 @@ pub(super) struct ApprovalListQuery {
     status: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ApprovalAuditQuery {
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+/// `GET /api/approvals?status=pending&limit=50`：跨会话列出审批记录（设置页审计面板）。
+pub(super) async fn list_all_write_approvals(
+    State(st): State<AppState>,
+    Query(q): Query<ApprovalAuditQuery>,
+) -> Result<Json<Vec<WriteApproval>>, AppError> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    Ok(Json(
+        repo::list_all_write_approvals(&st.pool, q.status.as_deref(), limit).await?,
+    ))
+}
+
 /// `GET /api/sessions/{id}/approvals?status=pending`：列出会话审批记录（审计 / 刷新恢复）。
 pub(super) async fn list_write_approvals(
     State(st): State<AppState>,

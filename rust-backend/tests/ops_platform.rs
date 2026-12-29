@@ -115,6 +115,10 @@ async fn metrics_reports_service_version_limits_and_live_counts() {
     assert_eq!(metrics["max_concurrent_sandbox_tasks"], 3);
     assert_eq!(metrics["llm_mode"], "mock");
     assert_eq!(metrics["sandbox_runtime"], "simulated");
+    assert_eq!(metrics["projects_total"], 0);
+    assert_eq!(metrics["sessions_total"], 0);
+    assert_eq!(metrics["messages_total"], 0);
+    assert_eq!(metrics["files_total"], 0);
 
     // 持有后台任务守卫后计数实时反映在 metrics 中。
     let guard = sandbox::track_background_task_with_limit(0).expect("track background task");

@@ -41,8 +41,8 @@ use self::runtime::{
 use self::settings::{list_agent_prompts, reset_agent_prompt, update_agent_prompt};
 use self::workspace::{
     create_checkpoint, decide_write_approval, delete_checkpoint, get_checkpoint,
-    get_write_approval, get_write_policy, list_checkpoints, list_write_approvals,
-    restore_checkpoint, update_write_policy,
+    get_write_approval, get_write_policy, list_all_write_approvals, list_checkpoints,
+    list_write_approvals, restore_checkpoint, update_write_policy,
 };
 
 /// `/api` 下的全部路由。`config` 用于按 `ATTACHMENT_MAX_BYTES` 设置上传请求体上限。
@@ -171,6 +171,7 @@ pub fn api_router(config: &Config) -> Router<AppState> {
             get(get_write_policy).put(update_write_policy),
         )
         // Write approvals: audit list / single record / submit decision
+        .route("/approvals", get(list_all_write_approvals))
         .route("/sessions/{id}/approvals", get(list_write_approvals))
         .route(
             "/approvals/{id}",
