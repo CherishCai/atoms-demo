@@ -5,6 +5,7 @@
 //! 由现有安全物化流程通过 `safe_fs::write_file_under` 写入宿主机挂载目录。
 
 use std::collections::HashSet;
+use std::io::{Cursor, Read};
 
 use crate::models::AttachmentMeta;
 
@@ -121,6 +122,7 @@ pub fn mime_from_filename(filename: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "zip" => "application/zip",
         "wasm" => "application/wasm",
         _ => "application/octet-stream",
@@ -272,6 +274,205 @@ pub fn text_content_for_workspace(bytes: &[u8], mime: &str, filename: &str) -> O
         return None;
     }
     Some(text.to_string())
+}
+
+// ===================== 文档文本抽取（DOCX / PDF） =====================
+
+/// DOCX `word/document.xml` 最多读取的字节数（防止超大/压缩炸弹占用内存）。
+const MAX_DOCX_XML_BYTES: u64 = 8 * 1024 * 1024;
+/// DOCX 标准 MIME。
+const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+fn file_extension_lower(filename: &str) -> String {
+    filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// 按字符数截断文本（超出时保留前 `max_chars` 个字符）。
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+/// XML 1.0 合法字符：拒绝 `\0` 与其他 C0 控制字符（保留 `\t` / `\n` / `\r`）。
+fn is_xml_legal_char(ch: char) -> bool {
+    ch >= ' ' || matches!(ch, '\t' | '\n' | '\r')
+}
+
+/// 解码常见 XML 实体（`&amp;` / `&lt;` / `&gt;` / `&quot;` / `&apos;` 与十进制 / 十六进制数字实体）。
+/// 单次扫描避免二次解码（如 `&amp;lt;` 只解为 `&lt;`）。
+///
+/// 分号最多向后续查看 13 个字符，避免大量 `&` 且无 `;` 时 `find(';')` 扫描到字符串末尾
+/// 造成的 O(n²) 拒绝服务；数字实体解码出 XML 1.0 非法控制字符（如 `&#0;`）时直接丢弃该实体。
+fn decode_xml_entities(input: &str) -> String {
+    // 实体名最长约 `#x10FFFF`（8 字符），13 个字符足以覆盖并留有余量。
+    const MAX_ENTITY_LOOKAHEAD_CHARS: usize = 13;
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        // 仅在有限窗口内寻找分号：避免把普通文本中远处的 `;` 误当实体结尾，也保证线性复杂度。
+        let semi = after
+            .char_indices()
+            .take(MAX_ENTITY_LOOKAHEAD_CHARS)
+            .find_map(|(idx, c)| (c == ';').then_some(idx));
+        let Some(semi) = semi else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        let named = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => None,
+        };
+        if let Some(ch) = named {
+            out.push(ch);
+            rest = &after[semi + 1..];
+            continue;
+        }
+        let numeric = if let Some(hex) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else if let Some(dec) = entity.strip_prefix('#') {
+            dec.parse::<u32>().ok()
+        } else {
+            None
+        };
+        match numeric.and_then(char::from_u32) {
+            Some(ch) => {
+                // 合法数字实体整体消费；非法控制字符（如 `&#0;`）直接剔除，不输出也不保留字面量。
+                if is_xml_legal_char(ch) {
+                    out.push(ch);
+                }
+                rest = &after[semi + 1..];
+            }
+            None => {
+                // 未知或无法解析的实体保持原样（仅输出已见到的 `&`，后续文本在下一轮处理）。
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 判断标签是否为真正的 `w:br` 换行元素：允许自闭合 `<w:br/>`、无属性 `<w:br>`，
+/// 以及带属性的 `<w:br w:type="page"/>`；本地名必须精确为 `w:br`，避免误匹配前缀相同元素。
+fn is_docx_break_tag(tag: &str) -> bool {
+    let head = tag.strip_suffix('/').unwrap_or(tag);
+    head.split_whitespace().next() == Some("w:br")
+}
+
+/// 判断标签是否为真正的 run 制表符元素 `<w:tab/>` / `<w:tab>`。
+/// 仅接受精确本地名且不带属性：`<w:tabs>` 容器与 `<w:tab w:val="left" w:pos="..."/>`
+/// 制表位定义都不是制表符，不能输出 `\t`。
+fn is_docx_tab_tag(tag: &str) -> bool {
+    let head = tag.strip_suffix('/').unwrap_or(tag).trim_end();
+    head == "w:tab"
+}
+
+/// 把 DOCX `word/document.xml` 转为纯文本：剥离所有 XML 标签，精确匹配的 `</w:p>` / `</w:tr>`
+/// 与 `<w:br/>` 转换行、`<w:tab/>` 转制表符，标签之间的文本解码 XML 实体。
+fn docx_xml_to_text(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len() / 2);
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        if lt > 0 {
+            out.push_str(&decode_xml_entities(&rest[..lt]));
+        }
+        rest = &rest[lt..];
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag = rest[1..gt].trim();
+        // 段落 / 表格行结束标签按完整本地名精确匹配，避免把 `</w:pPr>` / `</w:trPr>` 误判为换行。
+        if tag == "/w:p" || tag == "/w:tr" || is_docx_break_tag(tag) {
+            out.push('\n');
+        } else if is_docx_tab_tag(tag) {
+            out.push('\t');
+        }
+        rest = &rest[gt + 1..];
+    }
+    if !rest.is_empty() {
+        out.push_str(&decode_xml_entities(rest));
+    }
+    out
+}
+
+/// 从 DOCX 字节抽取 `word/document.xml` 文本；不是合法 zip、缺少正文或解析异常时返回空串。
+fn extract_docx_text(bytes: &[u8]) -> String {
+    let run = || -> Option<String> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+        let mut doc = archive.by_name("word/document.xml").ok()?;
+        let mut raw = Vec::new();
+        doc.by_ref()
+            .take(MAX_DOCX_XML_BYTES)
+            .read_to_end(&mut raw)
+            .ok()?;
+        let xml = String::from_utf8_lossy(&raw);
+        Some(docx_xml_to_text(&xml))
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Some(text)) => text,
+        Ok(None) => String::new(),
+        Err(_) => {
+            tracing::warn!("DOCX 文本抽取异常，按二进制附件处理");
+            String::new()
+        }
+    }
+}
+
+/// 从 PDF 字节抽取文本；解析失败或 panic 只记录告警并返回空串（不阻塞上传）。
+fn extract_pdf_text(bytes: &[u8]) -> String {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(bytes)
+    })) {
+        Ok(Ok(text)) => text,
+        Ok(Err(err)) => {
+            tracing::warn!("PDF 文本抽取失败，按二进制附件处理：{err}");
+            String::new()
+        }
+        Err(_) => {
+            tracing::warn!("PDF 文本抽取异常，按二进制附件处理");
+            String::new()
+        }
+    }
+}
+
+/// 从 DOCX / PDF 附件字节抽取可读文本，供物化到会话工作区。
+///
+/// - DOCX（`.docx` 或 DOCX MIME）：用 zip 读取 `word/document.xml`，剥离标签并解码 XML 实体；
+/// - PDF（`.pdf` 或 `application/pdf`）：用 `pdf-extract` 抽取文本，失败告警返回 `None`；
+/// - 其他格式、空结果或解析失败返回 `None`；输出截断到 `MATERIALIZE_MAX_CHARS`。
+pub fn extract_text_from_attachment(filename: &str, mime: &str, bytes: &[u8]) -> Option<String> {
+    let ext = file_extension_lower(filename);
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    let text = if ext == "docx" || mime_lower == DOCX_MIME {
+        extract_docx_text(bytes)
+    } else if ext == "pdf" || mime_lower == "application/pdf" {
+        extract_pdf_text(bytes)
+    } else {
+        return None;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(trimmed, MATERIALIZE_MAX_CHARS))
 }
 
 /// 基于会话现有工作区路径为附件生成不重名的 `uploads/<name>` 路径（重名时追加 `-2`、`-3`…）。
@@ -467,6 +668,157 @@ mod tests {
             ascii,
             "attachment; filename=\"a.txt\"; filename*=UTF-8''a.txt"
         );
+    }
+
+    fn docx_fixture(document_xml: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file("word/document.xml", options)
+                .expect("start document.xml");
+            writer
+                .write_all(document_xml.as_bytes())
+                .expect("write document.xml");
+            writer.finish().expect("finish docx zip");
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn docx_extraction_strips_tags_converts_paragraphs_and_decodes_entities() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello &amp; welcome</w:t></w:r></w:p><w:p><w:r><w:t>Second &lt;tag&gt; &quot;quoted&quot; &#x4E2D;&#25991; &apos;ok&apos;</w:t></w:r><w:r><w:tab/><w:t>tail</w:t></w:r></w:p></w:body></w:document>"#;
+        let bytes = docx_fixture(xml);
+        let text = extract_text_from_attachment("report.docx", "application/octet-stream", &bytes)
+            .expect("docx text extracted");
+        assert_eq!(
+            text,
+            "Hello & welcome\nSecond <tag> \"quoted\" 中文 'ok'\ttail"
+        );
+        // 仅按 DOCX MIME、无扩展名时同样可抽取。
+        assert!(
+            extract_text_from_attachment("upload", DOCX_MIME, &bytes)
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Hello & welcome"))
+        );
+    }
+
+    #[test]
+    fn docx_extraction_matches_exact_tags_for_breaks_and_tabs() {
+        // `</w:pPr>` / `</w:trPr>` 是属性结束标签，不应额外插入换行；
+        // `<w:tabs>` 容器与 `<w:tab w:val="left" w:pos="720"/>` 制表位定义不应输出制表符；
+        // 真正的 `<w:tab/>` 输出 `\t`，`<w:br/>` 与带属性的 `<w:br w:type="page"/>` 输出换行。
+        let xml = r#"<w:document><w:body><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Styled</w:t><w:tab/><w:t>tabbed</w:t></w:r></w:p><w:p><w:r><w:t>First</w:t><w:br/><w:t>Second</w:t><w:br w:type="page"/><w:t>Third</w:t></w:r></w:p><w:tbl><w:tr><w:trPr><w:trHeight w:val="400"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="100"/></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#;
+        let text = docx_xml_to_text(xml);
+        assert_eq!(text.trim(), "Styled\ttabbed\nFirst\nSecond\nThird\nCell");
+    }
+
+    #[test]
+    fn xml_entity_decode_is_linear_and_filters_illegal_control_chars() {
+        // 大量 `&` 且无 `;`：分号只在 13 字符窗口内查找，线性完成而非 O(n²) 扫描。
+        let many_amps = "&".repeat(200_000);
+        let start = std::time::Instant::now();
+        let decoded = decode_xml_entities(&many_amps);
+        let elapsed = start.elapsed();
+        assert_eq!(decoded, many_amps);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "entity decode took {elapsed:?}, expected linear time"
+        );
+
+        // `&#0;` / 其他 C0 控制字符被剔除；合法空白 `\t` / `\n` / `\r` 保留。
+        assert_eq!(
+            decode_xml_entities("a&#0;b&#x0;c&#1;d&#x1F;e&#9;f&#xA;g"),
+            "abcde\tf\ng"
+        );
+        // 单次扫描防二次解码；未知实体与超出窗口的 `;` 保持字面量。
+        assert_eq!(decode_xml_entities("&amp;lt;"), "&lt;");
+        assert_eq!(
+            decode_xml_entities("&unknown; &abcdefghijklmno;"),
+            "&unknown; &abcdefghijklmno;"
+        );
+    }
+
+    #[test]
+    fn docx_extraction_truncates_to_materialize_max_chars() {
+        let long = "a".repeat(MATERIALIZE_MAX_CHARS + 128);
+        let xml = format!("<w:document><w:body><w:p><w:t>{long}</w:t></w:p></w:body></w:document>");
+        let bytes = docx_fixture(&xml);
+        let text = extract_text_from_attachment("long.docx", DOCX_MIME, &bytes).expect("extract");
+        assert_eq!(text.chars().count(), MATERIALIZE_MAX_CHARS);
+        assert!(text.chars().all(|c| c == 'a'));
+    }
+
+    #[test]
+    fn extraction_failures_return_none_without_panicking() {
+        // 非法 DOCX / 缺少 word/document.xml 的 zip / 非法 PDF / 不支持的扩展名均返回 None。
+        assert!(extract_text_from_attachment("bad.docx", DOCX_MIME, b"not a zip").is_none());
+        assert!(extract_text_from_attachment("gone.docx", DOCX_MIME, b"PK\x03\x04").is_none());
+        assert!(
+            extract_text_from_attachment("broken.pdf", "application/pdf", b"not a pdf").is_none()
+        );
+        assert!(extract_text_from_attachment("empty.pdf", "application/pdf", b"").is_none());
+        assert!(extract_text_from_attachment("notes.txt", "text/plain", b"plain").is_none());
+        // DOCX 正文为空（无文本）也不物化。
+        let empty = docx_fixture("<w:document><w:body><w:p/></w:body></w:document>");
+        assert!(extract_text_from_attachment("empty.docx", DOCX_MIME, &empty).is_none());
+    }
+
+    /// 构造包含单页 Helvetica 文本的最小 PDF（xref 偏移精确计算）。
+    fn minimal_pdf_fixture(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 100 Td ({text}) Tj ET\n");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream}endstream",
+                stream.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_string(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn pdf_extraction_reads_text_and_truncates_long_output() {
+        let pdf = minimal_pdf_fixture("Hello PDF 123");
+        let text = extract_text_from_attachment("report.pdf", "application/pdf", &pdf)
+            .expect("pdf text extracted");
+        assert!(text.contains("Hello PDF 123"), "text={text}");
+        // 仅提供 PDF MIME、无扩展名时也能抽取。
+        let by_mime = extract_text_from_attachment("upload", "application/pdf", &pdf);
+        assert!(by_mime.is_some(), "by_mime={by_mime:?}");
+
+        // 超长 PDF 文本截断到 MATERIALIZE_MAX_CHARS。
+        let long_text = "x".repeat(MATERIALIZE_MAX_CHARS + 64);
+        let long_pdf = minimal_pdf_fixture(&long_text);
+        let truncated = extract_text_from_attachment("long.pdf", "application/pdf", &long_pdf)
+            .expect("long pdf extracted");
+        assert_eq!(truncated.chars().count(), MATERIALIZE_MAX_CHARS);
     }
 
     #[test]

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::error::AppError;
 use crate::models::{
-    AgentRole, CreateProject, CreateSession, Project, Session, TitleRequest, UpdateProject,
-    UpdateSession,
+    AgentRole, CreateProject, CreateSession, ForkSessionRequest, Project, Session, TitleRequest,
+    UpdateProject, UpdateSession,
 };
 use crate::orchestrator;
 use crate::repo;
@@ -155,6 +155,17 @@ pub(super) async fn update_session(
     Json(body): Json<UpdateSession>,
 ) -> Result<Json<Session>, AppError> {
     Ok(Json(repo::update_session(&st.pool, &id, body).await?))
+}
+
+/// `POST /api/sessions/{id}/fork`：分叉会话（可选按消息截断 / 按快照文件恢复）→ 201 新 Session。
+pub(super) async fn fork_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    payload: Option<Json<ForkSessionRequest>>,
+) -> Result<(axum::http::StatusCode, Json<Session>), AppError> {
+    let input = payload.map(|Json(body)| body).unwrap_or_default();
+    let session = repo::fork_session(&st.pool, &id, input).await?;
+    Ok((axum::http::StatusCode::CREATED, Json(session)))
 }
 
 pub(super) async fn delete_session(

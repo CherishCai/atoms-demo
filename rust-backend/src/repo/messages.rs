@@ -70,7 +70,7 @@ fn json_text(value: Option<&serde_json::Value>, field: &str) -> Result<Option<St
         .map_err(|e| AppError::internal(format!("serialize {field}: {e}")))
 }
 
-async fn insert_message_on(
+pub(super) async fn insert_message_on(
     conn: &mut sqlx::SqliteConnection,
     message: &Message,
 ) -> Result<(), AppError> {

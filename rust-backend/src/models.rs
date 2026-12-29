@@ -438,6 +438,16 @@ pub struct UpdateSession {
     pub status: Option<String>,
 }
 
+/// 会话分叉请求体（可选）：`up_to_message_id` 仅复制到指定消息（含）为止；
+/// `from_checkpoint_id` 用该快照文件生成目标会话的工作区文件（忽略当前文件）。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ForkSessionRequest {
+    #[serde(default)]
+    pub up_to_message_id: Option<String>,
+    #[serde(default)]
+    pub from_checkpoint_id: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct CreateMessage {
     pub role: String,
@@ -750,4 +760,35 @@ pub struct GlobalUsage {
     pub calls: i64,
     pub by_role: Vec<UsageByRole>,
     pub sessions: Vec<SessionUsageSummary>,
+}
+
+// ===== 跨会话搜索 =====
+
+/// 跨会话搜索命中的消息条目（`snippet` 为命中上下文片段）。
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchMessageHit {
+    pub session_id: String,
+    pub session_title: String,
+    pub message_id: String,
+    pub role: String,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+/// 跨会话搜索命中的工作区文件条目（忽略已软删除文件）。
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchFileHit {
+    pub session_id: String,
+    pub session_title: String,
+    pub file_id: String,
+    pub path: String,
+    pub snippet: String,
+}
+
+/// 跨会话搜索结果：查询词 + 消息命中列表 + 文件命中列表。
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResponse {
+    pub query: String,
+    pub messages: Vec<SearchMessageHit>,
+    pub files: Vec<SearchFileHit>,
 }

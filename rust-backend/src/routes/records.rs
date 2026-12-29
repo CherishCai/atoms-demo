@@ -5,8 +5,8 @@ use serde::Deserialize;
 use crate::error::AppError;
 use crate::models::{
     CreateFile, CreateMessage, CreateTask, FileArtifact, FileVersion, FileVersionMeta, Message,
-    ProcessStep, RenameFileRequest, RollbackFileRequest, RollbackFileResponse, Task,
-    UpdateFileRequest, UpdateFileResponse, UpdateMessage, UpdateTask,
+    ProcessStep, RenameFileRequest, RollbackFileRequest, RollbackFileResponse, SearchResponse,
+    Task, UpdateFileRequest, UpdateFileResponse, UpdateMessage, UpdateTask,
 };
 use crate::repo;
 use crate::state::AppState;
@@ -206,4 +206,32 @@ pub(super) async fn delete_step(
 ) -> Result<axum::http::StatusCode, AppError> {
     repo::delete_step(&st.pool, &id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// ===================== 跨会话搜索 =====================
+
+/// `GET /api/search?q=<keyword>&limit=<1..=50>` 查询参数。
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    #[serde(default)]
+    q: Option<String>,
+    /// 兼容数字或字符串形式的 limit；缺失 / 非数字按默认 10 处理。
+    #[serde(default)]
+    limit: Option<String>,
+}
+
+/// `GET /api/search`：跨会话搜索消息与工作区文件正文；`q` 去空白为空返回 400，
+/// `limit` 默认 10 并 clamp 到 1..=50。受鉴权保护（不在公开白名单）。
+pub(super) async fn search(
+    State(st): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<SearchResponse>, AppError> {
+    let keyword = query.q.unwrap_or_default();
+    let limit = query
+        .limit
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .unwrap_or(10)
+        .clamp(1, 50);
+    Ok(Json(repo::search_all(&st.pool, &keyword, limit).await?))
 }

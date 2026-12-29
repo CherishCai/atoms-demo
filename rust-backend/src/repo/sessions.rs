@@ -1,10 +1,17 @@
+use std::collections::HashMap;
+
 use sqlx::SqlitePool;
 
 use crate::error::AppError;
-use crate::models::{CreateSession, Session, UpdateSession};
+use crate::models::{
+    CheckpointFile, CreateSession, FileArtifact, ForkSessionRequest, Message, ProcessStep, Session,
+    Task, UpdateSession,
+};
 
+use super::files::{append_file_version_on, insert_file_on, language_from_name};
+use super::messages::insert_message_on;
 use super::projects::get_project;
-use super::{new_id, now_iso, validate_custom_id};
+use super::{byte_len, new_id, now_iso, validate_custom_id};
 
 // ===================== Sessions =====================
 
@@ -183,4 +190,309 @@ pub async fn set_session_title(
         },
     )
     .await
+}
+
+/// 分叉会话标题后缀与最大字符数（原标题 + 后缀超过上限时截断原标题）。
+const FORK_TITLE_SUFFIX: &str = " (副本)";
+const MAX_SESSION_TITLE_CHARS: usize = 200;
+
+/// 生成分叉会话标题：`{原标题} (副本)`，总长不超过 200 字符。
+fn fork_title(source_title: &str) -> String {
+    let suffix_chars = FORK_TITLE_SUFFIX.chars().count();
+    let budget = MAX_SESSION_TITLE_CHARS.saturating_sub(suffix_chars);
+    let base: String = source_title.chars().take(budget).collect();
+    let base = base.trim_end();
+    let base = if base.is_empty() {
+        "新的协作会话"
+    } else {
+        base
+    };
+    format!("{base}{FORK_TITLE_SUFFIX}")
+}
+
+/// 在单个写事务内分叉会话：新建同项目的 `idle` 会话（标题追加 ` (副本)`），复制消息（可按
+/// `up_to_message_id` 截断）、任务、步骤与活跃文件（或 `from_checkpoint_id` 快照文件），
+/// 重建各实体 id 并映射 `parent_ref` / `task_ref` / 文件 `task_id`，为每个文件追加 `fork` 初始版本。
+/// 附件关联、运行记录与会话摘要不复制。源会话 / 快照不属于源会话返回 404，消息不属于源会话返回 400。
+pub async fn fork_session(
+    pool: &SqlitePool,
+    source_id: &str,
+    input: ForkSessionRequest,
+) -> Result<Session, AppError> {
+    let up_to_message_id = input
+        .up_to_message_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    let from_checkpoint_id = input
+        .from_checkpoint_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let source: Session = sqlx::query_as(
+        "SELECT id, project_id, title, status, created_at, updated_at FROM sessions WHERE id = ?",
+    )
+    .bind(source_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("session {source_id} not found")))?;
+
+    // up_to_message_id 必须属于源会话；取其 seq 作为消息截断游标。
+    let cutoff_seq = match &up_to_message_id {
+        Some(message_id) => {
+            let seq: Option<i64> =
+                sqlx::query_scalar("SELECT seq FROM messages WHERE id = ? AND session_id = ?")
+                    .bind(message_id)
+                    .bind(source_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            Some(seq.ok_or_else(|| {
+                AppError::BadRequest(format!("up_to_message_id 不属于源会话：{message_id}"))
+            })?)
+        }
+        None => None,
+    };
+
+    // from_checkpoint_id 必须属于源会话；先校验再加载快照文件。
+    let snapshot_files: Option<Vec<CheckpointFile>> = match &from_checkpoint_id {
+        Some(checkpoint_id) => {
+            let exists: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM workspace_checkpoints WHERE id = ? AND session_id = ?",
+            )
+            .bind(checkpoint_id)
+            .bind(source_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if exists.is_none() {
+                return Err(AppError::NotFound(format!(
+                    "checkpoint {checkpoint_id} not found"
+                )));
+            }
+            let files: Vec<CheckpointFile> = sqlx::query_as(
+                "SELECT checkpoint_id, file_id, path, name, language, summary, size_bytes, content, agent_id, task_id, status, created_at \
+                 FROM checkpoint_files WHERE checkpoint_id = ? ORDER BY path ASC",
+            )
+            .bind(checkpoint_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            Some(files)
+        }
+        None => None,
+    };
+
+    let now = now_iso();
+    let new_session = Session {
+        id: new_id("ses"),
+        project_id: source.project_id.clone(),
+        title: fork_title(&source.title),
+        status: "idle".to_string(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    sqlx::query(
+        "INSERT INTO sessions (id, project_id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&new_session.id)
+    .bind(&new_session.project_id)
+    .bind(&new_session.title)
+    .bind(&new_session.status)
+    .bind(&new_session.created_at)
+    .bind(&new_session.updated_at)
+    .execute(&mut *tx)
+    .await?;
+
+    // 1. 复制任务并建立旧任务 id → 新任务 id 映射（供消息 task_ref 与文件 task_id 映射）。
+    let old_tasks: Vec<Task> = sqlx::query_as(
+        "SELECT id, session_id, seq, title, description, assignee_agent_id, status, result, created_at, updated_at \
+         FROM tasks WHERE session_id = ? ORDER BY seq ASC, rowid ASC",
+    )
+    .bind(source_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut task_id_map: HashMap<String, String> = HashMap::with_capacity(old_tasks.len());
+    for task in &old_tasks {
+        let new_task_id = new_id("tsk");
+        task_id_map.insert(task.id.clone(), new_task_id.clone());
+        sqlx::query(
+            "INSERT INTO tasks (id, session_id, seq, title, description, assignee_agent_id, status, result, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&new_task_id)
+        .bind(&new_session.id)
+        .bind(task.seq)
+        .bind(&task.title)
+        .bind(&task.description)
+        .bind(&task.assignee_agent_id)
+        .bind(&task.status)
+        .bind(&task.result)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 2. 复制消息：按 up_to_message_id 截断，重建 id 并映射 parent_ref / task_ref。
+    let old_messages: Vec<Message> = sqlx::query_as(
+        "SELECT id, session_id, seq, role, agent_id, content, status, kind, task_ref, run_ref, question, assignment, tools, segments, parent_ref, created_at \
+         FROM messages WHERE session_id = ? ORDER BY seq ASC",
+    )
+    .bind(source_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let selected: Vec<Message> = old_messages
+        .into_iter()
+        .filter(|m| cutoff_seq.is_none_or(|cutoff| m.seq <= cutoff))
+        .collect();
+    let message_id_map: HashMap<String, String> = selected
+        .iter()
+        .map(|m| (m.id.clone(), new_id("msg")))
+        .collect();
+    for old in &selected {
+        let new_message = Message {
+            id: message_id_map[&old.id].clone(),
+            session_id: new_session.id.clone(),
+            seq: old.seq,
+            role: old.role.clone(),
+            agent_id: old.agent_id.clone(),
+            content: old.content.clone(),
+            status: old.status.clone(),
+            kind: old.kind.clone(),
+            task_ref: old
+                .task_ref
+                .as_ref()
+                .and_then(|task_id| task_id_map.get(task_id).cloned()),
+            run_ref: old.run_ref.clone(),
+            question: old.question.clone(),
+            assignment: old.assignment.clone(),
+            tools: old.tools.clone(),
+            segments: old.segments.clone(),
+            parent_ref: old
+                .parent_ref
+                .as_ref()
+                .and_then(|parent_id| message_id_map.get(parent_id).cloned()),
+            created_at: old.created_at.clone(),
+            attachments: Vec::new(),
+        };
+        insert_message_on(&mut tx, &new_message).await?;
+    }
+
+    // 3. 复制过程步骤（重建 id，保留顺序与状态）。
+    let old_steps: Vec<ProcessStep> = sqlx::query_as(
+        "SELECT id, session_id, seq, key, title, detail, agent_id, status, created_at, updated_at \
+         FROM process_steps WHERE session_id = ? ORDER BY seq ASC, rowid ASC",
+    )
+    .bind(source_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for step in &old_steps {
+        sqlx::query(
+            "INSERT INTO process_steps (id, session_id, seq, key, title, detail, agent_id, status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_id("stp"))
+        .bind(&new_session.id)
+        .bind(step.seq)
+        .bind(&step.key)
+        .bind(&step.title)
+        .bind(&step.detail)
+        .bind(&step.agent_id)
+        .bind(&step.status)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 4. 复制文件：优先使用快照文件（忽略当前文件）；否则复制活跃文件。
+    //    每个文件追加一条 `fork` 初始版本记录，便于后续 diff / 回滚。
+    let copy_and_version_file = async |tx: &mut sqlx::SqliteConnection,
+                                       file: FileArtifact,
+                                       version_summary: &str|
+           -> Result<(), AppError> {
+        insert_file_on(&mut *tx, &file).await?;
+        append_file_version_on(
+            &mut *tx,
+            &file.id,
+            &file.session_id,
+            &file.content,
+            file.size_bytes,
+            "fork",
+            version_summary,
+        )
+        .await?;
+        Ok(())
+    };
+
+    if let Some(snapshot_files) = snapshot_files {
+        let checkpoint_label = from_checkpoint_id.as_deref().unwrap_or_default();
+        let version_summary = format!("分叉自快照（checkpoint {checkpoint_label}）");
+        for cp in snapshot_files {
+            let size_bytes = byte_len(&cp.content);
+            let language = if cp.language.is_empty() {
+                language_from_name(&cp.path)
+            } else {
+                cp.language.clone()
+            };
+            let status = if cp.status == "streaming" {
+                "done".to_string()
+            } else {
+                cp.status.clone()
+            };
+            let file = FileArtifact {
+                id: new_id("fil"),
+                session_id: new_session.id.clone(),
+                task_id: cp
+                    .task_id
+                    .as_ref()
+                    .and_then(|task_id| task_id_map.get(task_id).cloned()),
+                agent_id: cp.agent_id,
+                name: cp.name,
+                path: cp.path,
+                language,
+                size_bytes,
+                summary: cp.summary,
+                content: cp.content,
+                status,
+                created_at: now.clone(),
+            };
+            copy_and_version_file(&mut tx, file, &version_summary).await?;
+        }
+    } else {
+        let old_files: Vec<FileArtifact> = sqlx::query_as(
+            "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
+             FROM file_artifacts WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(source_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for old in old_files {
+            let size_bytes = byte_len(&old.content);
+            let status = if old.status == "streaming" {
+                "done".to_string()
+            } else {
+                old.status
+            };
+            let file = FileArtifact {
+                id: new_id("fil"),
+                session_id: new_session.id.clone(),
+                task_id: old
+                    .task_id
+                    .as_ref()
+                    .and_then(|task_id| task_id_map.get(task_id).cloned()),
+                agent_id: old.agent_id,
+                name: old.name,
+                path: old.path,
+                language: old.language,
+                size_bytes,
+                summary: old.summary,
+                content: old.content,
+                status,
+                created_at: now.clone(),
+            };
+            copy_and_version_file(&mut tx, file, "分叉创建初始版本").await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(new_session)
 }

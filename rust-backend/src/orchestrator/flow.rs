@@ -553,6 +553,20 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
         sections.push(block);
     }
 
+    // 续跑上下文：明确列出未完成任务并提示模型优先继续完成，避免追问时忽略遗留任务。
+    let unfinished: Vec<&crate::models::Task> =
+        tasks.iter().filter(|task| task.status != "done").collect();
+    if !unfinished.is_empty() {
+        let lines: Vec<String> = unfinished
+            .iter()
+            .map(|task| format!("- {}（{}）", task.title, task.status))
+            .collect();
+        sections.push(format!(
+            "【未完成任务】\n以下任务尚未完成，请优先继续完成这些任务（若无法继续，请说明阻塞原因）：\n{}",
+            lines.join("\n")
+        ));
+    }
+
     let history = sections.join("\n\n");
     format!("{history}\n\n【用户最新消息】\n{}", ctx.prompt)
 }

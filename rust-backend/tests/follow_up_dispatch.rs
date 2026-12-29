@@ -1093,3 +1093,92 @@ async fn follow_up_dispatch_orders_messages_chronologically() {
         "seq order must be working({working_seq}) < assignment({assignment_seq}) < sub({sub_seq}) < summary({summary_seq})"
     );
 }
+
+#[tokio::test]
+async fn follow_up_history_lists_unfinished_tasks_and_prompts_to_continue() {
+    let (t, llm) = new_scripted_app(Box::new(|_req| {
+        vec![text_response("收到。我会继续完成未完成任务。")]
+    }))
+    .await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+
+    // 一个未完成任务（in_progress）+ 一个已完成任务：未完成清单只列前者。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/tasks"),
+            &json!({ "title": "补齐接口文档", "assignee_agent_id": "writer" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pending_id = str_field(&parse_json(&body), "id");
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/tasks/{pending_id}"),
+            &json!({ "status": "in_progress" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/tasks"),
+            &json!({ "title": "初始化项目结构", "assignee_agent_id": "coder" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let done_id = str_field(&parse_json(&body), "id");
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::PATCH,
+            &format!("/api/tasks/{done_id}"),
+            &json!({ "status": "done" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let frames = stream_follow_up(&t.app, &sid, "继续吧").await;
+    assert_eq!(
+        event_names(&frames).last().map(String::as_str),
+        Some("session_done")
+    );
+
+    let requests = llm.requests();
+    let lead = requests
+        .iter()
+        .find(|r| r.system.contains("主控调度"))
+        .expect("lead request captured");
+    assert!(
+        lead.user.contains("【未完成任务】"),
+        "follow-up history must list unfinished tasks: {}",
+        lead.user
+    );
+    let unfinished_section = lead
+        .user
+        .split("【未完成任务】")
+        .nth(1)
+        .expect("unfinished tasks section");
+    assert!(
+        unfinished_section.contains("- 补齐接口文档（in_progress）"),
+        "unfinished section: {unfinished_section}"
+    );
+    assert!(
+        !unfinished_section.contains("初始化项目结构"),
+        "done tasks must not be listed as unfinished: {unfinished_section}"
+    );
+    assert!(
+        lead.user.contains("优先继续完成"),
+        "should prompt model to continue unfinished work: {}",
+        lead.user
+    );
+}

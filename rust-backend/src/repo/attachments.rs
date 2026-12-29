@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use sqlx::SqlitePool;
 
 use crate::attachments::{
-    mime_from_filename, sanitize_filename, sanitize_mime, text_content_for_workspace,
-    unique_upload_path,
+    extract_text_from_attachment, mime_from_filename, sanitize_filename, sanitize_mime,
+    text_content_for_workspace, unique_upload_path,
 };
 use crate::config::Config;
 use crate::error::AppError;
@@ -21,6 +21,21 @@ use super::{byte_len, new_id, now_iso};
 
 fn file_language(name: &str) -> String {
     language_from_name(name)
+}
+
+/// 附件可物化到工作区的文本与目标上传文件名：
+/// 普通文本附件直接解码并保留原名；PDF / DOCX 抽取文本成功时使用 `<原名>.extracted.txt`。
+/// 两者均不适用或抽取失败时返回 `None`（保持仅二进制存储）。
+fn workspace_text_for_attachment(
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Option<(String, String)> {
+    if let Some(text) = text_content_for_workspace(bytes, mime, filename) {
+        return Some((text, filename.to_string()));
+    }
+    extract_text_from_attachment(filename, mime, bytes)
+        .map(|text| (text, format!("{filename}.extracted.txt")))
 }
 
 /// 上传附件的输入（由 multipart 提取并清洗后传入）。
@@ -56,7 +71,7 @@ pub async fn create_attachment(
             config.attachment_max_bytes, size
         )));
     }
-    let materialized_text = text_content_for_workspace(&input.content, &mime, &filename);
+    let materialized_text = workspace_text_for_attachment(&filename, &mime, &input.content);
 
     let mut tx = pool.begin().await?;
     // 先对会话行做一次无变化 UPDATE 以取得 SQLite 写锁，串行化同库并发上传，避免数量 / 总量检查竞态。
@@ -94,7 +109,7 @@ pub async fn create_attachment(
 
     let created_at = now_iso();
     let attachment_id = new_id("att");
-    let materialized_path = if let Some(text) = materialized_text {
+    let materialized_path = if let Some((text, upload_name)) = materialized_text {
         let existing_paths: HashSet<String> = sqlx::query_scalar::<_, String>(
             "SELECT path FROM file_artifacts WHERE session_id = ? AND deleted_at IS NULL",
         )
@@ -103,8 +118,13 @@ pub async fn create_attachment(
         .await?
         .into_iter()
         .collect();
-        let (unique_name, path) = unique_upload_path(&existing_paths, &filename);
-        let summary = format!("上传附件：{filename}");
+        let extracted = upload_name != filename;
+        let (unique_name, path) = unique_upload_path(&existing_paths, &upload_name);
+        let summary = if extracted {
+            format!("上传附件文本抽取：{filename}")
+        } else {
+            format!("上传附件：{filename}")
+        };
         let language = file_language(&unique_name);
         let size_bytes = byte_len(&text);
         let file = FileArtifact {
@@ -129,7 +149,11 @@ pub async fn create_attachment(
             &file.content,
             file.size_bytes,
             "upload",
-            "上传附件物化到工作区",
+            if extracted {
+                "上传附件文本抽取物化到工作区"
+            } else {
+                "上传附件物化到工作区"
+            },
         )
         .await?;
         Some(path)
@@ -246,7 +270,7 @@ pub async fn delete_attachment(
     if let Some(path) = meta.materialized_path.as_deref() {
         // 仅删除仍保持上传原样（版本 1 且 source=upload、正文与附件物化文本一致）的物化文件；
         // 被 Agent 重命名或原位编辑过的工作区文件不受影响。
-        let expected = text_content_for_workspace(&full.content, &full.mime, &full.filename);
+        let expected = workspace_text_for_attachment(&full.filename, &full.mime, &full.content);
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT id, content FROM file_artifacts WHERE session_id = ? AND path = ? AND deleted_at IS NULL",
         )
@@ -261,7 +285,9 @@ pub async fn delete_attachment(
             .bind(&file_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let untouched = expected.as_deref() == Some(content.as_str())
+            let untouched = expected
+                .as_ref()
+                .is_some_and(|(expected_text, _)| expected_text == &content)
                 && matches!(latest, Some((1, ref source)) if source == "upload");
             if untouched {
                 sqlx::query("DELETE FROM file_artifacts WHERE id = ?")

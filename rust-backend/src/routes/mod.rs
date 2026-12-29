@@ -27,14 +27,15 @@ use self::collab::{
 use self::metrics::metrics;
 use self::preview::{delete_preview, get_preview, preview_file, preview_index, start_preview};
 use self::projects::{
-    create_project, create_session, delete_project, delete_session, generate_session_title,
-    get_project, get_session, list_agents, list_project_sessions, list_projects, list_sessions,
-    update_project, update_session,
+    create_project, create_session, delete_project, delete_session, fork_session,
+    generate_session_title, get_project, get_session, list_agents, list_project_sessions,
+    list_projects, list_sessions, update_project, update_session,
 };
 use self::records::{
     create_file, create_message, create_task, delete_file, delete_message, delete_step,
     delete_task, get_file, get_file_version, list_file_versions, list_files, list_messages,
-    list_steps, list_tasks, rename_file, rollback_file, update_file, update_message, update_task,
+    list_steps, list_tasks, rename_file, rollback_file, search, update_file, update_message,
+    update_task,
 };
 use self::runtime::{
     health, health_live, list_runs, run_session_artifact, runtime_config, terminal_command,
@@ -58,6 +59,8 @@ pub fn api_router(config: &Config) -> Router<AppState> {
         .route("/health/live", get(health_live))
         // 运行指标（受鉴权保护，不加入公开白名单）
         .route("/metrics", get(metrics))
+        // 跨会话搜索（受鉴权保护，不加入公开白名单）
+        .route("/search", get(search))
         .route("/agents", get(list_agents))
         // 运行时配置：前端启动时读取（AGUI_ENDPOINT 留空表示使用本地 mock 数据源）
         .route("/config", get(runtime_config))
@@ -93,6 +96,8 @@ pub fn api_router(config: &Config) -> Router<AppState> {
         )
         // 会话标题生成（首条用户消息：≤10 词直接取消息，>10 词调用模型总结，失败回退本地规则）
         .route("/sessions/{id}/title", post(generate_session_title))
+        // 会话分叉（可选按消息截断 / 按快照文件恢复），返回新会话
+        .route("/sessions/{id}/fork", post(fork_session))
         // Session attachments: upload (multipart/form-data, field `file`) / list / download / delete
         .route(
             "/sessions/{id}/attachments",

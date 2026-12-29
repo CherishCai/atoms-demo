@@ -43,6 +43,10 @@ dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# 文档文本抽取：DOCX 用 zip 读取 word/document.xml；PDF 用纯 Rust 的 pdf-extract。
+zip = { version = "2", default-features = false, features = ["deflate"] }
+pdf-extract = "0.12"
+
 [profile.release]
 opt-level = 2
 lto = "thin"
