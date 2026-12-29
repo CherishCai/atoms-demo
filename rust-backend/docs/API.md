@@ -63,7 +63,7 @@
 
 | 实体 | 字段 |
 |------|------|
-| `Project` | `id, name, description, created_at, updated_at` |
+| `Project` | `id, name, description, instructions, created_at, updated_at`（`instructions` 为项目规范文本，默认空串，保存时 trim 且最多 8000 字符） |
 | `Session` | `id, project_id, title, status(idle\|running\|done), created_at, updated_at` |
 | `Message` | `id, session_id, seq, role(user\|agent\|system), agent_id?, content, status(streaming\|done\|error), kind?(normal\|summary\|dispatch\|activity\|question\|assignment), task_ref?, run_ref?, question?, assignment?, tools?, parent_ref?, created_at` |
 | `Task` | `id, session_id, seq, title, description, assignee_agent_id, status(pending\|in_progress\|done), result?, created_at, updated_at`（追问分派被取消时任务回落 `pending` 且 `result` 记为「已取消」，不新增任务状态） |
@@ -143,7 +143,11 @@
 - `parent_ref` 指向父消息 id：子 Agent 的执行消息嵌套在对应的指派卡片下，前端据此缩进显示并标注「子任务回复」。
 - 队列（`QueuedMessage`）是前端的会话内状态（`localStorage` 持久化），后端不单独建表。
 
-**附件（`AttachmentMeta`）**：`{id, session_id, message_id?, filename, mime, size_bytes, materialized_path?, created_at}`；`message_id` 在发送前为 `null`，运行启动时绑定到对应用户消息；`GET /api/sessions/{id}/messages` 的每条消息内嵌 `attachments`（无附件时省略）。完整字节仅存于 `attachments.content`，不通过列表接口返回。详见「会话附件 Attachments」小节。
+**附件（`AttachmentMeta`）**：`{id, session_id, message_id?, filename, mime, size_bytes, materialized_path?, created_at}`；`message_id` 在发送前为 `null`，运行启动时绑定到对应用户消息；`GET /api/sessions/{id}/messages` 的每条消息内嵌 `attachments`（无附件时省略）。`materialized_path` 为文本附件（或 DOCX / PDF 抽取文本）物化到会话工作区的相对路径；完整字节仅存于 `attachments.content`，不通过列表接口返回。详见「会话附件 Attachments」小节。
+
+**模型用量与搜索响应**：
+- `SessionUsage`：`{session_id, prompt_tokens, completion_tokens, total_tokens, cost, calls, by_role}`；`GlobalUsage`：`{prompt_tokens, completion_tokens, total_tokens, cost, calls, by_role, sessions}`；`UsageByRole`：`{role, model, prompt_tokens, completion_tokens, total_tokens, cost, calls}`；`SessionUsageSummary`：`{session_id, title, prompt_tokens, completion_tokens, total_tokens, cost, calls}`（全局汇总取用量最高的前 20 个会话）。无记录时计数与 `cost` 均为 0。
+- `SearchResponse`：`{query, messages:[SearchMessageHit], files:[SearchFileHit]}`；`SearchMessageHit`：`{session_id, session_title, message_id, role, snippet, created_at}`；`SearchFileHit`：`{session_id, session_title, file_id, path, snippet}`。`snippet` 为命中词前后各最多 60 个字符的上下文（换行 / 制表符折叠为空格，截断处加 `…`）。
 
 ## 2. 接口清单
 
@@ -173,11 +177,13 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/projects` | 项目列表（按 updated_at 倒序） |
-| POST | `/api/projects` | 新建项目 `{name, description?, id?}` → 201（`id` 可选：调用方预先分配时沿用该 id，已存在返回 `409`；缺省由后端生成 `prj_*`） |
+| POST | `/api/projects` | 新建项目 `{name, description?, instructions?, id?}` → 201（`id` 可选：调用方预先分配时沿用该 id，已存在返回 `409`；缺省由后端生成 `prj_*`；`instructions` 缺省为空串，保存时 trim，超过 8000 个 Unicode 字符返回 `400`） |
 | GET | `/api/projects/{id}` | 项目详情 |
-| PATCH | `/api/projects/{id}` | 更新 `{name?, description?}` |
+| PATCH | `/api/projects/{id}` | 更新 `{name?, description?, instructions?}`；`instructions` 缺省（省略字段或 `null`）保持原值不变，传空串表示清空，保存时 trim 且最多 8000 字符（超限 `400`） |
 | DELETE | `/api/projects/{id}` | 删除项目并级联删除其会话及子表 → 204 |
 | GET | `/api/projects/{id}/sessions` | 项目下的会话列表 |
+
+**项目规范（`instructions`）**：每个项目可保存一段纯文本协作规范 / 交付约定，持久化在 SQLite `projects.instructions`（迁移 `0017`，存量项目默认空串）。真实模型编排在读取各角色系统提示词后（规划前澄清、任务规划、首轮各角色阶段与交付文件生成、修复复检、复检、追问主控与分派子 Agent 等），若项目规范 trim 后非空则追加 `\n\n【项目规范】\n{instructions}` 注入模型请求；演示模式不调用模型，仅保存 / 展示该字段。
 
 ### 会话 Sessions
 
@@ -190,6 +196,24 @@
 | POST | `/api/sessions/{id}/interrupt` | 取消该会话正在进行的协作并立即回收状态（streaming 消息 `error`、等待提问 `skipped`（多问题卡片 `answers = []`）、未完成指派卡片 `cancelled`、任务 / 步骤回落 `pending`（追问分派任务 `result = "已取消"`）、会话 `idle`）→ 204；会话不存在返回 404 |
 | DELETE | `/api/sessions/{id}` | 删除会话及消息/任务/文件/步骤 → 204 |
 | POST | `/api/sessions/{id}/title` | 按首条用户消息生成并持久化会话标题：请求体 `{"prompt?":"..."}`（省略时取会话第一条 `user` 消息），响应 `{"session_id","title","source"}`；无可用消息返回 `400` |
+| POST | `/api/sessions/{id}/fork` | 分叉会话：请求体可选 `{"up_to_message_id?":"msg_...","from_checkpoint_id?":"cp_..."}`（可省略请求体）→ `201` 新建的 `Session`（同项目、`status="idle"`、标题追加 ` (副本)`，超过 200 字符截断）；详见下方「分叉会话」 |
+| GET | `/api/sessions/{id}/exec-policy` | 读取会话级命令执行审批策略 → `{"session_id","policy":"auto"\|"ask"}`；未配置默认 `auto`；会话不存在 404 |
+| PUT | `/api/sessions/{id}/exec-policy` | 更新命令执行审批策略 `{"policy":"auto"\|"ask"}`（trim 后校验）→ 返回更新后的 `{"session_id","policy"}`；非法值 400，会话不存在 404；其它会话保持独立 |
+| GET | `/api/sessions/{id}/usage` | 会话级模型用量汇总（`SessionUsage`）；会话不存在 404 |
+| GET | `/api/usage` | 全局模型用量汇总（`GlobalUsage`，会话 Top 最多 20 条） |
+
+**分叉会话（`POST /api/sessions/{id}/fork`）**：
+
+- 在单个写事务内新建副本会话并复制：任务（按 `seq`）、消息（按 `seq`，可用 `up_to_message_id` 截断到该消息 `seq` 含为止）、过程步骤（按 `seq`）、文件与文件版本；所有实体重建 `id` 并重映射 `messages.parent_ref` / `messages.task_ref` / `files.task_id`。
+- 文件来源：默认复制源会话当前未软删除的活跃文件；提供 `from_checkpoint_id` 时改用该快照的 `checkpoint_files` 并忽略当前文件（`streaming` 状态的快照 / 当前文件在副本中归一为 `done`）。每个复制出的文件追加一条 `source="fork"` 的初始版本记录（来源说明为「分叉创建初始版本」或「分叉自快照（checkpoint <id>）」）。
+- 校验与错误：源会话不存在返回 404；`up_to_message_id` 不属于源会话返回 400；`from_checkpoint_id` 不存在或不属于源会话返回 404。
+- 不复制：附件绑定、运行记录 `run_records`、会话摘要 `session_summaries`、工作区快照 `workspace_checkpoints`、预览状态、写文件 / 命令审批策略（副本使用默认策略）与审批记录；分叉后的会话可正常继续追问 / 运行。
+
+**模型用量统计**：
+
+- 落库：仅在真实模型调用返回 `usage_metadata` 时记录一条 `llm_usage`（迁移 `0018`）：`id / session_id / role / model / prompt_tokens / candidates_tokens / total_tokens / cost / created_at`；记录失败仅告警不影响编排。流式调用取最后一条非空 `usage_metadata`（逐次模型调用 / 工具循环每轮分别记录）；`total_tokens_count` 缺失或 <=0 时按 `prompt + candidates` 计算，负数字段按 0；`cost` 仅当供应商返回时记录。
+- 角色口径：`role` 为实际调用的角色 id（`lead` / `research` / `writer` / `coder` / `reviewer`），以及内部阶段 `planner`（任务规划）、`title`（标题总结）、`summary`（滚动上下文摘要）；`model` 为该次请求实际使用的模型名（可因按角色模型路由而不同）。
+- 汇总：`GET /api/sessions/{id}/usage` 与 `GET /api/usage` 返回 `prompt_tokens / completion_tokens / total_tokens / cost / calls`（数据库列 `candidates_tokens` 在接口中映射为 `completion_tokens`）与按 `role, model` 分组的 `by_role`（按总 token 降序，其次调用次数、角色、模型）；全局汇总额外返回按总 token 降序的会话 Top 列表 `sessions`（`title` 取会话当前标题，会话缺失时为空串）。`llm_usage` 随会话删除级联清理；接口受 `/api/*` 鉴权保护。
 
 **会话标题规则**：
 
@@ -243,10 +267,22 @@
 | GET | `/api/files/{id}/versions` | 文件版本列表（`FileVersionMeta[]`，按版本号倒序，不含正文） |
 | GET | `/api/files/{id}/versions/{version}` | 指定版本完整内容（`FileVersion`，含 content；版本号不存在 404，`<=0` 返回 400） |
 | POST | `/api/files/{id}/rollback` | 回滚到指定版本，请求体 `{"version": N}` → 返回 `{file, version}`（更新后的文件与新建的 rollback 版本记录） |
+| POST | `/api/files/{id}/rename` | 重命名 / 移动工作区文件，请求体 `{"name?":"...","path?":"..."}`（至少提供一个非空值）→ 返回更新后的 `FileArtifact`；仅改 `name` / `path` / `language`，不改正文、`size_bytes` 与版本历史；详见下方说明 |
+
+- **重命名规则**：`name` 与 `path` 去首尾空白后至少一个非空，否则 400；仅提供 `name` 时保持原目录，仅提供 `path` 时 `name` 取路径末段，两者都提供时分别按各自规则校验并落库。路径与文件名经清洗校验（相对路径，拒绝空串 / 控制字符 / 绝对路径 / `..` 段 / Windows 盘符 / 路径分隔符出现在 name 中，`.` 与空段被去除）；`language` 按新文件名重新推断。同会话其它未删除文件占用新路径返回 `409`（`文件路径已存在：<path>`）；文件不存在或已软删除返回 `404`。重命名不追加新版本记录，既有版本历史保持原样。
 
 - **元数据模式（懒加载）**：前端远端会话水合使用 `GET /api/sessions/{id}/files?meta=1` 仅拉取文件元数据（不读取正文），打开文件或导出前再调用 `GET /api/files/{id}` 获取完整正文。
 - **版本记录**：文件创建（`source=api`）、模型生成完成（`model`）、`write_file` / `edit_file` 工具更新或创建（`tool`）、代码面板手动编辑保存（`user`）、中断回收（`recovery`）与回滚（`rollback`）时自动追加版本快照；流式增量（`streaming`）不逐块记录。回滚为非破坏性：恢复目标版本正文并追加新版本，历史版本保留。Diff 由前端基于两个版本正文计算（不提供独立 diff 接口）。删除文件/会话/项目时版本记录级联清理；旧库升级迁移 `0009_file_versions.sql` 会为既有非空文件补一条 `initial` 快照。
 - **快照恢复版本**：恢复 checkpoint 也会追加 `source=restore` 的文件版本（记录 restore 来源与快照 id）；快照之后新增的文件被软删除时追加一条 `restore` 版本后写入 `deleted_at`，不物理删除文件行与历史版本（`GET /api/files/{id}/versions` 仍可查询）。
+
+### 跨会话搜索 Search
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/search?q=<关键词>&limit=<N>` | 跨会话搜索消息正文与未删除文件正文，返回 `SearchResponse`；`q` trim 后为空返回 400；`limit` 默认 10 并收敛到 `1..=50`（兼容数字或字符串形式，缺失 / 非数字按默认 10 处理）；受 `/api/*` 鉴权保护 |
+
+- **匹配语义**：`q` 去除首尾空白后在消息 `content` 与 `file_artifacts.content`（`deleted_at IS NULL`）中做参数化 `LIKE '%q%' ESCAPE '\'` 匹配，`%` / `_` / `\` 按字面量转义；SQLite `LIKE` 默认对 ASCII 大小写不敏感（非 ASCII 字符按原样比较）。消息命中按 `m.created_at DESC, m.seq DESC` 取前 `limit` 条，文件命中按 `f.created_at DESC, f.rowid DESC` 各取前 `limit` 条（消息与文件分别受 `limit` 限制）。
+- **命中片段**：`snippet` 保留命中词原始大小写，取命中位置前后各最多 60 个字符，换行 / 回车 / 制表符折叠为空格并在截断处追加 `…`；返回项内含所属会话 `session_id` 与 `session_title`。
 
 ### 会话附件 Attachments（会话级）
 
@@ -257,7 +293,9 @@
 | GET | `/api/sessions/{id}/attachments/{aid}/download` | 下载附件原始字节：`Content-Type` 为存储 MIME（危险 MIME 降级 `application/octet-stream`），`Content-Disposition: attachment; filename="<ASCII 回退>"; filename*=UTF-8''<编码>`，附 `Content-Security-Policy: sandbox; default-src 'none'`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store` |
 | DELETE | `/api/sessions/{id}/attachments/{aid}` | 删除附件记录；仅当工作区物化文件仍是上传原样（版本 1 且 `source=upload`、正文一致）时一并移除，已被编辑的文件与版本历史保留 → 204 |
 
-- **存储与物化**：字节存 SQLite `attachments.content`（BLOB，迁移 `0013_attachments.sql`），不按用户文件名落宿主机路径；文件名经清洗（剥离 `/`、`\`、`..` 与目录段、控制字符 / 危险字符替换 `_`、裁剪到 80 字符并保留扩展名）。文本类附件（文本 MIME 或常见文本扩展名、合法 UTF-8、无 NUL、≤500000 字符）在同一数据库事务内物化为工作区文件 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，写入 `file_artifacts` 与 `source=upload` 版本快照，可由 `list_files` / `read_file` / `run_command`、代码面板与沙箱 `/workspace` 使用）；二进制 / 图片仅保存附件与下载能力，`materialized_path` 为 `null`。
+- **存储与物化**：字节存 SQLite `attachments.content`（BLOB，迁移 `0013_attachments.sql`），不按用户文件名落宿主机路径；文件名经清洗（剥离 `/`、`\`、`..` 与目录段、控制字符 / 危险字符替换 `_`、裁剪到 80 字符并保留扩展名）。文本类附件（文本 MIME 或常见文本扩展名、合法 UTF-8、无 NUL、≤500000 字符）在同一数据库事务内物化为工作区文件 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，写入 `file_artifacts` 与 `source=upload` 版本快照，可由 `list_files` / `read_file` / `run_command`、代码面板与沙箱 `/workspace` 使用）。
+- **DOCX / PDF 文本抽取**：非文本类附件中，`.docx`（或 DOCX MIME）读取 `word/document.xml` 剥离标签、段落 / 表格行换行并解码 XML 实体（读取上限 8 MiB）；`.pdf`（或 `application/pdf`）用 `pdf-extract` 抽取文本层。抽取结果 trim 后非空且不超过 500000 字符时（超长截断到 500000 字符），以工作区文件 `uploads/<原附件名>.extracted.txt` 物化（重名同样追加 `-2`、`-3`；摘要为「上传附件文本抽取：<原文件名>」，版本来源仍为 `upload`），`materialized_path` 指向该路径；解析失败或 panic 仅记录告警并按二进制附件处理（不阻塞上传）。扫描版 / 纯图片 PDF 没有文本层，抽取为空，保持仅二进制存储。
+- **删除回收**：删除附件时仅移除仍保持上传原样（版本 1 且 `source=upload`、正文与物化 / 抽取文本一致）的工作区文件（含 `.extracted.txt`）；已被模型 / 用户重命名或原位编辑的文件及其版本历史保留。二进制 / 图片仅保存附件与下载能力，`materialized_path` 为 `null`。
 - **限制与错误码**：空文件 400 `bad_request`；单文件超过 `ATTACHMENT_MAX_BYTES`（默认 10 MiB）或会话总大小超过 `ATTACHMENT_MAX_TOTAL_BYTES`（默认 50 MiB）返回 413 `payload_too_large`；会话附件数量达到 `ATTACHMENT_MAX_PER_SESSION`（默认 20）返回 400 `attachment_limit_exceeded`；缺少文件字段 400；会话 / 附件不存在或跨会话访问返回 404；校验失败不残留附件记录 / 工作区文件；所有接口受 `API_TOKEN` 鉴权保护（下载不在公开白名单）。上传与删除按数据库写锁串行化，避免并发超卖。
 - **消息关联与运行上下文**：发送消息时把附件 id 随运行提交——AG-UI `RunAgentInput.forwardedProps.attachmentIds`（兼容 `attachment_ids` / `attachments: [{id}]`）或旧版 `POST /api/sessions/{id}/stream` 的 `{"prompt":"...","attachment_ids":["att_..."]}`。运行启动时校验附件属于该会话且尚未绑定（否则以 `error` 事件收尾，不创建用户消息），随后绑定到本轮新建的 `user` 消息并内嵌到 `GET /api/sessions/{id}/messages` 的 `message.attachments` 数组；同一附件不可重复绑定到其它消息。真实模型首轮（任务规划 / 澄清 / 规划前与阶段生成 / 交付文件）与多轮追问的提示词都会注入 `【用户上传的附件】` 清单（文件名、MIME、字节数、工作区路径；二进制标记“仅作为附件存储”），追问历史中的用户消息也会附上各轮附件文件名。
 - **危险 MIME**：HTML / SVG / XML / JS 等仍可上传保存为数据，但下载强制 `application/octet-stream` + `attachment` + CSP `sandbox`，浏览器不会内联渲染或执行。
@@ -276,19 +314,21 @@
 
 **自动快照与上限**：每轮协作 `execute_run` 开始前自动创建 `kind=auto`、`reason="协作开始前自动快照"` 的快照；每个会话最多保留最近 20 个自动快照（超出淘汰最旧自动），快照总数最多 50 个（超出按最旧优先淘汰）。创建 / 恢复 / 删除均受 `/api` 统一鉴权、限流与状态隔离约束。
 
-### Agent 写文件前审批（会话级策略）
+### Agent 写文件前审批与命令执行审批（会话级策略）
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/sessions/{id}/write-policy` | 读取会话写文件审批策略 → `{"session_id","policy":"auto"\|"ask"}`；未配置默认 `auto` |
 | PUT | `/api/sessions/{id}/write-policy` | 更新策略 `{"policy":"auto"\|"ask"}`；非法值 400；其它会话保持独立 |
-| GET | `/api/approvals?status=&limit=` | 跨会话审批审计记录（`limit` 默认 50，收敛到 1..=200；可按 `status=pending\|approved\|rejected\|expired\|cancelled` 过滤；供设置页「写文件审批记录」面板使用） |
+| GET/PUT | `/api/sessions/{id}/exec-policy` | 会话命令执行审批策略（`auto`\|`ask`，默认 `auto`，迁移 `0019`）；读写契约见上方「会话 Sessions」表 |
+| GET | `/api/approvals?status=&limit=` | 跨会话审批审计记录（`limit` 默认 50，收敛到 1..=200；可按 `status=pending\|approved\|rejected\|expired\|cancelled` 过滤；供设置页「写文件 / 命令执行审批记录」面板使用；包含写文件与命令执行记录） |
 | GET | `/api/sessions/{id}/approvals?status=` | 会话审批记录（最新在前，可按 `status=pending\|approved\|rejected\|expired\|cancelled` 过滤；用于审计与刷新恢复） |
 | GET | `/api/approvals/{id}` | 单条审批记录 |
 | POST | `/api/approvals/{id}` | 提交决定 `{"decision":"approve"\|"reject","reason"?}`（也接受 `approved`/`rejected`）→ 返回更新后的 `WriteApproval`；记录非 `pending`、重复提交或等待已失效返回 409；非法 decision 400；不存在 404 |
 
-- **策略语义**：`auto`（默认，保持历史行为）写文件直接应用；`ask` 下模型通过 `write_file` / `edit_file` 写文件前，编排器校验入参并计算新内容，生成 old/new 统一 diff（`--- a/path` / `+++ b/path` + hunk），先落库 `status=pending` 的审批记录（`message_id` / `tool_id` / `tool_name` / `agent_id` / `path` / `change_type=create|update` / `old_content` / `new_content` / `diff` / `requested_at`），把工具卡片状态置为 `awaiting_approval` 并携带 `approval_id`，广播 `write_approval_update` 后挂起工具执行；覆盖首轮角色工具循环、修复复检轮、多轮追问主控与 `dispatch_agent` 分派子 Agent 的全部写文件调用。
-- **决定与收束**：批准后真正落库并追加 `tool` 版本，继续 Agent 循环；拒绝不写文件，返回 `ok=false` 与拒绝原因给模型继续；等待超过 `WRITE_APPROVAL_TIMEOUT_MS`（默认 300000）自动置 `expired` 并跳过写入；会话中断 / 服务关闭 / 启动恢复会把挂起审批收束为 `cancelled` 并清理进程内等待注册表（无残留等待项）。每次状态变化广播 `write_approval_update`（`approval` 为完整记录），断线重连重放事件不会重复执行写操作。审批记录记录 `decided_by`（用户提交为 `user`，超时 / 取消 / 恢复清理为 `system`）与 `decided_at` 供审计。
+- **写文件策略语义**：`auto`（默认，保持历史行为）写文件直接应用；`ask` 下模型通过 `write_file` / `edit_file` 写文件前，编排器校验入参并计算新内容，生成 old/new 统一 diff（`--- a/path` / `+++ b/path` + hunk），先落库 `status=pending` 的审批记录（`message_id` / `tool_id` / `tool_name` / `agent_id` / `path` / `change_type=create|update` / `old_content` / `new_content` / `diff` / `requested_at`），把工具卡片状态置为 `awaiting_approval` 并携带 `approval_id`，广播 `write_approval_update` 后挂起工具执行；覆盖首轮角色工具循环、修复复检轮、多轮追问主控与 `dispatch_agent` 分派子 Agent 的全部写文件调用。
+- **命令执行策略语义**：`auto`（默认）下 `run_command` 直接按原有沙箱流程执行且不产生审批记录；`ask` 下模型调用 `run_command` 前先按终端白名单校验命令（非法命令直接返回 `ok=false`「命令被拒绝：…」，不产生审批请求），再落库 `status=pending` 的审批记录并挂起：`tool_name="run_command"`、`path="command"`、`change_type="command"`、`old_content=""`、`new_content=<规范化命令>`、`diff="执行命令：<command>"`，工具卡片同样置为 `awaiting_approval` 并携带 `approval_id`（复用 `write_approval_update` 事件与审批决定接口）。覆盖首轮角色工具循环、修复复检轮、多轮追问主控与 `dispatch_agent` 分派子 Agent 的全部 `run_command` 调用；用户主动发起的 `/run`、`/terminal` 接口不受该策略影响。审批记录 `WriteApproval.change_type` 因此取值为 `create | update | command`。
+- **决定与收束**：写文件批准后真正落库并追加 `tool` 版本；命令批准后调用原有 `run_command` 分发（保留白名单、后台任务闸门、沙箱与模拟运行行为），继续 Agent 循环。拒绝写文件不写文件 / 拒绝命令不执行命令，返回 `ok=false` 与拒绝原因给模型继续；等待超过 `WRITE_APPROVAL_TIMEOUT_MS`（默认 300000）自动置 `expired` 并跳过写入 / 执行，返回超时原因给模型；会话中断 / 服务关闭 / 启动恢复会把挂起审批收束为 `cancelled` 并清理进程内等待注册表（无残留等待项）；取消时命令审批同样结束工具循环。每次状态变化广播 `write_approval_update`（`approval` 为完整记录），断线重连重放事件不会重复执行写操作 / 命令。审批记录记录 `decided_by`（用户提交为 `user`，超时 / 取消 / 恢复清理为 `system`）与 `decided_at` 供审计。
 - **限制**：ask 拦截工具写文件路径；模型未调用工具时由 `ensure_planned_deliverables` 触发的单文件生成回退（`stream_file`）在 ask 模式下会被跳过并发出 warning，不绕过审批落库；演示编排内置文件生成不经过审批。软删除文件对单文件读取 / 保存 / 回滚返回 404，历史版本接口仍保留查询。
 
 ### 过程步骤 Steps
@@ -355,7 +395,7 @@
 | 模式 | 触发条件 | 文本来源 |
 |------|----------|----------|
 | 演示编排（默认） | `LLM_ENABLED=false`，或为 `true` 但缺少 `LLM_API_KEY` / 客户端构建失败 | `src/mock.rs` 按用户输入动态生成各阶段文案（不发起外部请求） |
-| 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions`；任务计划（4 个任务及交付文件路径，如按需求生成 `.py` / `.rs` 等）与各产物文件正文也由模型生成（`src/planner.rs`），计划解析失败回退演示计划、单个文件生成失败回退占位内容并发送 `warning` |
+| 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_MODEL_LEAD` / `LLM_MODEL_RESEARCH` / `LLM_MODEL_WRITER` / `LLM_MODEL_CODER` / `LLM_MODEL_REVIEWER` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions`；任务计划（4 个任务及交付文件路径，如按需求生成 `.py` / `.rs` 等）与各产物文件正文也由模型生成（`src/planner.rs`），计划解析失败回退演示计划、单个文件生成失败回退占位内容并发送 `warning`；各角色模型名按 `LLM_MODEL_<ROLE>` 覆盖，留空 / 未设置回退 `LLM_MODEL`（任务规划与会话标题使用 `LLM_MODEL`；澄清 / 评审后决策 / 汇总 / 追问主控 / 对话摘要使用 `LLM_MODEL_LEAD`；首轮各阶段、交付文件生成、修复复检与角色历史摘要使用对应角色模型）；启用项目规范时各角色系统提示词追加 `【项目规范】` 段；真实模型调用返回 `usage_metadata` 时记录用量（见「模型用量统计」） |
 
 交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；演示模式保留首轮与评审后两张固定单问题模板卡片（第一张方向写入规划提示词，第二张选择 `opt_note` / `opt_ship` 时跳过修复复检轮）。真实模型模式改用主控按需调用 `AskUserQuestion`（1–4 题多问题卡片，支持多选与自定义；规划前澄清与评审后决策工具循环只声明 `AskUserQuestion`，每次工具循环最多 2 次、评审后决策循环最多 1 次，信息明确时不提问、不产生卡片），评审后在内部工具循环中解析 `{"action":"fix"|"skip","note":"..."}` 决策 JSON 决定是否修复复检（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON 或调用失败发 `warning` 并按 `fix` 默认继续）。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话（含提问卡片问答摘要）、已产出文件与任务上下文回复（不重跑提问 / 拆解），真实模型模式可调用 6 个会话工具 + `dispatch_agent`（每次追问最多 3 次分派）+ `AskUserQuestion`（每次工具循环最多 2 次），演示模式按关键词路由（`coder → reviewer → research → writer`）命中时走任务 + 指派卡片 + 子 Agent 嵌套消息 + 主控汇总流程，未命中直接回复。
 
@@ -610,6 +650,7 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 | `assignment_update` | — | `assignment_update`：`{messageId, assignment}`（完整 Assignment） | 状态：pending → accepted → done；追问分派被取消时标记为 `cancelled` |
 | `tool_update`（running） | `TOOL_CALL_START`（`toolCallId`,`toolCallName`,`parentMessageId`）→ `TOOL_CALL_ARGS`（`delta`=入参 JSON） | `tool_update`：`{messageId, tool}`（完整 ToolCall） | 工具调用前先关闭已打开的文本消息（AG-UI 顺序要求）；`parentMessageId` 为所属 Agent 消息 id |
 | `tool_update`（done / error） | `TOOL_CALL_END` → `TOOL_CALL_RESULT`（`messageId`=`{toolId}_result`,`content`=输出） | `tool_update`：`{messageId, tool}` | `CUSTOM` 先于标准事件下发，携带 `status`/`action`/`target`/`note`/`input`/`output` |
+| `write_approval_update` | — | `write_approval_update`：`{approval}`（完整 `WriteApproval`） | 写文件审批（`change_type=create\|update`）与命令执行审批（`change_type=command`）创建 / 决定 / 超时 / 取消时下发；工具卡片状态同步为 `awaiting_approval`（带 `approval_id`） |
 | `step_update`（`in_progress`） | `STEP_STARTED`（`stepName`=`<key>:<title>`） | `step_update`：`{step}`（完整 ProcessStep） | 步骤进行中 |
 | `step_update`（`done`） | `STEP_FINISHED`（`stepName`） | `step_update`：`{step}` | 步骤完成 |
 | `step_update`（`pending`） | — | `step_update`：`{step}` | 仅下发初始化状态 |
