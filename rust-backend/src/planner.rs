@@ -283,8 +283,9 @@ pub fn parse_plans(raw: &str, fallback: Vec<TaskPlan>) -> Result<Vec<TaskPlan>, 
 async fn collect_text(
     client: &Arc<dyn Llm>,
     request: LlmRequest,
+    usage: Option<crate::agents::UsageContext<'_>>,
 ) -> Result<crate::agents::CollectedText, String> {
-    crate::agents::collect_text_with_retry(client, request).await
+    crate::agents::collect_text_with_retry_and_usage(client, request, usage).await
 }
 
 /// 纯前端（尤其 React）需求：确保 coder 交付单文件 React 组件（`src/App.tsx`），避免误用 `.rs` / `.py` 路径导致无法直接预览。
@@ -383,6 +384,7 @@ pub async fn plan_with_llm(
     prompt: &str,
     direction: &str,
     fallback: Vec<TaskPlan>,
+    usage: Option<crate::agents::UsageContext<'_>>,
 ) -> Result<Vec<TaskPlan>, String> {
     let system = format!(
         "{}\n\n【任务规划】请根据用户需求规划 4 个任务，分别由 research（调研）、\
@@ -413,7 +415,7 @@ writer（写作）、coder（编码）、reviewer（评审）各负责一个，�
             Content::new("user").with_text(user),
         ],
     );
-    let collected = collect_text(client, request).await?;
+    let collected = collect_text(client, request, usage).await?;
     if let Some(reason) = collected.truncation_reason() {
         return Err(reason);
     }
@@ -454,6 +456,7 @@ pub async fn generate_deliverable_content(
     deliverable: &Deliverable,
     context: &str,
     agent_history: &str,
+    usage: Option<crate::agents::UsageContext<'_>>,
 ) -> Result<String, String> {
     let language = language_from_name(&deliverable.path);
     let is_markdown = matches!(language.as_str(), "markdown" | "text");
@@ -495,7 +498,7 @@ pub async fn generate_deliverable_content(
             Content::new("user").with_text(user),
         ],
     );
-    let collected = collect_text(client, request).await?;
+    let collected = collect_text(client, request, usage).await?;
     if let Some(reason) = collected.truncation_reason() {
         return Err(reason);
     }

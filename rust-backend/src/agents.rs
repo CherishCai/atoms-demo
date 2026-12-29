@@ -3,8 +3,52 @@ use std::time::Duration;
 
 use adk_rust::prelude::*;
 use futures_util::StreamExt;
+use sqlx::SqlitePool;
 
-use crate::models::AgentRole;
+use crate::models::{AgentRole, LlmUsage};
+use crate::repo;
+
+/// 非流式模型调用完成后落库用量所需的上下文（模型名取自 `LlmRequest.model`）。
+#[derive(Debug, Clone, Copy)]
+pub struct UsageContext<'a> {
+    pub pool: &'a SqlitePool,
+    pub session_id: &'a str,
+    pub role: &'a str,
+}
+
+/// 模型调用用量收集器：一次流式调用可能收到多条 `LlmResponse`，
+/// 取最后一次非 `None` 的 `usage_metadata`（部分服务只在末尾汇总块返回用量）。
+#[derive(Debug, Default, Clone)]
+pub struct UsageTracker {
+    last: Option<LlmUsage>,
+}
+
+impl UsageTracker {
+    /// 观察一条响应携带的用量元数据；负数字段按 0 处理，total 缺失时由 prompt + candidates 计算。
+    pub fn observe(&mut self, metadata: Option<&adk_rust::UsageMetadata>) {
+        let Some(meta) = metadata else {
+            return;
+        };
+        let prompt = meta.prompt_token_count.max(0);
+        let candidates = meta.candidates_token_count.max(0);
+        let total = if meta.total_token_count > 0 {
+            meta.total_token_count
+        } else {
+            prompt.saturating_add(candidates)
+        };
+        self.last = Some(LlmUsage {
+            prompt_tokens: i64::from(prompt),
+            candidates_tokens: i64::from(candidates),
+            total_tokens: i64::from(total),
+            cost: meta.cost,
+        });
+    }
+
+    /// 取出最后观察到的用量（无任何 `usage_metadata` 时返回 `None`）。
+    pub fn take(&mut self) -> Option<LlmUsage> {
+        self.last.take()
+    }
+}
 
 /// 单次模型调用超时（含流式读取总时长）；超时后按阶段回退或重试，避免上游挂起长期占用运行。
 pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -18,13 +62,15 @@ fn timeout_message(timeout: Duration) -> String {
 }
 
 /// 非流式模型调用的结果：区分完整输出与中途失败后保留下来的部分内容。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CollectedText {
     pub text: String,
     /// 模型调用在输出完成前超时 / 中断，`text` 只是已生成的部分内容。
     pub truncated: bool,
     /// 截断原因（仅 `truncated` 为 `true` 时有值）。
     pub error: Option<String>,
+    /// 本次模型调用返回的用量元数据（模型未提供时为 `None`，不落库）。
+    pub usage: Option<LlmUsage>,
 }
 
 impl CollectedText {
@@ -45,7 +91,16 @@ pub async fn collect_text_with_retry(
     client: &Arc<dyn Llm>,
     request: LlmRequest,
 ) -> std::result::Result<CollectedText, String> {
-    collect_text_with_options(client, request, LLM_REQUEST_TIMEOUT, 2).await
+    collect_text_with_retry_and_usage(client, request, None).await
+}
+
+/// 与 [`collect_text_with_retry`] 相同，并在提供用量上下文时尽力落库每次尝试的用量。
+pub async fn collect_text_with_retry_and_usage(
+    client: &Arc<dyn Llm>,
+    request: LlmRequest,
+    usage_ctx: Option<UsageContext<'_>>,
+) -> std::result::Result<CollectedText, String> {
+    collect_text_with_options_and_usage(client, request, LLM_REQUEST_TIMEOUT, 2, usage_ctx).await
 }
 
 /// 可指定单次超时与最多尝试次数的非流式模型调用（`max_attempts = 1` 表示失败不重试）。
@@ -58,12 +113,25 @@ pub async fn collect_text_with_options(
     timeout: Duration,
     max_attempts: usize,
 ) -> std::result::Result<CollectedText, String> {
+    collect_text_with_options_and_usage(client, request, timeout, max_attempts, None).await
+}
+
+/// 与 [`collect_text_with_options`] 相同，并在提供用量上下文时尽力落库每次尝试的用量
+/// （模型未返回 `usage_metadata` 时不记录；落库失败仅 warn）。
+pub async fn collect_text_with_options_and_usage(
+    client: &Arc<dyn Llm>,
+    request: LlmRequest,
+    timeout: Duration,
+    max_attempts: usize,
+    usage_ctx: Option<UsageContext<'_>>,
+) -> std::result::Result<CollectedText, String> {
     let attempts = max_attempts.max(1);
     let mut last_err = String::new();
     for attempt in 0..attempts {
         // 单次尝试的总截止时间覆盖「发起请求 + 读完整个流」；流中途超时也会保留已生成内容，与流式路径一致。
         let deadline = tokio::time::Instant::now() + timeout;
         let mut acc = String::new();
+        let mut tracker = UsageTracker::default();
         let mut failed = false;
         match tokio::time::timeout_at(deadline, client.generate_content(request.clone(), false))
             .await
@@ -71,6 +139,7 @@ pub async fn collect_text_with_options(
             Ok(Ok(mut stream)) => loop {
                 match tokio::time::timeout_at(deadline, stream.next()).await {
                     Ok(Some(Ok(response))) => {
+                        tracker.observe(response.usage_metadata.as_ref());
                         if let Some(content) = response.content {
                             for part in content.parts.iter() {
                                 if let Some(text) = part.text() {
@@ -101,11 +170,17 @@ pub async fn collect_text_with_options(
                 failed = true;
             }
         }
+        let usage = tracker.take();
+        if let (Some(ctx), Some(captured)) = (usage_ctx, usage.as_ref()) {
+            repo::record_llm_usage(ctx.pool, ctx.session_id, ctx.role, &request.model, captured)
+                .await;
+        }
         if !failed {
             return Ok(CollectedText {
                 text: acc,
                 truncated: false,
                 error: None,
+                usage,
             });
         }
         if !acc.trim().is_empty() {
@@ -114,6 +189,7 @@ pub async fn collect_text_with_options(
                 text: acc,
                 truncated: true,
                 error: Some(last_err),
+                usage,
             });
         }
         if attempt + 1 < attempts {

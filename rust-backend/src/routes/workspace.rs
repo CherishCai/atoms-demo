@@ -8,9 +8,9 @@ use serde::Deserialize;
 use crate::approvals::{self, ApprovalOutcome};
 use crate::error::AppError;
 use crate::models::{
-    CheckpointDetail, CreateCheckpointRequest, RestoreCheckpointRequest, RestoreCheckpointResponse,
-    UpdateWritePolicyRequest, WorkspaceCheckpoint, WriteApproval, WriteApprovalDecisionRequest,
-    WriteApprovalPolicy,
+    CheckpointDetail, CreateCheckpointRequest, ExecPolicy, RestoreCheckpointRequest,
+    RestoreCheckpointResponse, UpdateExecPolicyRequest, UpdateWritePolicyRequest,
+    WorkspaceCheckpoint, WriteApproval, WriteApprovalDecisionRequest, WriteApprovalPolicy,
 };
 use crate::orchestrator;
 use crate::repo;
@@ -109,6 +109,35 @@ pub(super) async fn update_write_policy(
     let _ = repo::get_session(&st.pool, &id).await?;
     let policy = repo::set_write_policy(&st.pool, &id, &body.policy).await?;
     Ok(Json(WriteApprovalPolicy {
+        session_id: id,
+        policy,
+    }))
+}
+
+// ===================== 命令执行前审批策略 =====================
+
+/// `GET /api/sessions/{id}/exec-policy`：读取会话命令执行审批策略（默认 auto）。
+pub(super) async fn get_exec_policy(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ExecPolicy>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    let policy = repo::get_exec_policy(&st.pool, &id).await?;
+    Ok(Json(ExecPolicy {
+        session_id: id,
+        policy,
+    }))
+}
+
+/// `PUT /api/sessions/{id}/exec-policy`：更新会话命令执行审批策略，请求体 `{ "policy": "auto"|"ask" }`。
+pub(super) async fn update_exec_policy(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateExecPolicyRequest>,
+) -> Result<Json<ExecPolicy>, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    let policy = repo::set_exec_policy(&st.pool, &id, &body.policy).await?;
+    Ok(Json(ExecPolicy {
         session_id: id,
         policy,
     }))

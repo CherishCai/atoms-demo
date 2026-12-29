@@ -421,59 +421,69 @@ impl RunContext {
                 if self.is_cancelled() {
                     return Err("已取消".to_string());
                 }
-                let mut request = LlmRequest::new(model.to_string(), contents.clone());
-                request.tools = tools.clone();
-                let deadline = tokio::time::Instant::now() + agents::LLM_REQUEST_TIMEOUT;
-                let mut cancel = self.cancel.clone();
-                let generated = tokio::select! {
-                    res = tokio::time::timeout_at(deadline, client.generate_content(request, true)) => match res {
-                        Ok(Ok(stream)) => Ok(stream),
-                        Ok(Err(err)) => Err(err.to_string()),
-                        Err(_) => Err(agents::llm_timeout_message()),
-                    },
-                    _ = wait_cancel(&mut cancel) => return Err("已取消".to_string()),
-                };
-                let mut stream = generated?;
-                let mut content_parts: Vec<Part> = Vec::new();
-                let mut calls: Vec<(String, String, serde_json::Value)> = Vec::new();
-                loop {
-                    if self.is_cancelled() {
-                        return Err("已取消".to_string());
-                    }
-                    let next = tokio::select! {
-                        res = tokio::time::timeout_at(deadline, stream.next()) => Some(res),
-                        _ = wait_cancel(&mut cancel) => None,
+                let mut usage_tracker = agents::UsageTracker::default();
+                let round = async {
+                    let mut request = LlmRequest::new(model.to_string(), contents.clone());
+                    request.tools = tools.clone();
+                    let deadline = tokio::time::Instant::now() + agents::LLM_REQUEST_TIMEOUT;
+                    let mut cancel = self.cancel.clone();
+                    let generated = tokio::select! {
+                        res = tokio::time::timeout_at(deadline, client.generate_content(request, true)) => match res {
+                            Ok(Ok(stream)) => Ok(stream),
+                            Ok(Err(err)) => Err(err.to_string()),
+                            Err(_) => Err(agents::llm_timeout_message()),
+                        },
+                        _ = wait_cancel(&mut cancel) => return Err("已取消".to_string()),
                     };
-                    let Some(next) = next else {
-                        return Err("已取消".to_string());
-                    };
-                    let item = match next {
-                        Ok(Some(item)) => item,
-                        Ok(None) => break,
-                        Err(_) => return Err(agents::llm_timeout_message()),
-                    };
-                    let response = item.map_err(|e| e.to_string())?;
-                    let Some(content) = response.content else {
-                        continue;
-                    };
-                    for part in content.parts {
-                        match &part {
-                            Part::Text { text } => {
-                                if text.is_empty() {
-                                    continue;
+                    let mut stream = generated?;
+                    let mut content_parts: Vec<Part> = Vec::new();
+                    let mut calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+                    loop {
+                        if self.is_cancelled() {
+                            return Err("已取消".to_string());
+                        }
+                        let next = tokio::select! {
+                            res = tokio::time::timeout_at(deadline, stream.next()) => Some(res),
+                            _ = wait_cancel(&mut cancel) => None,
+                        };
+                        let Some(next) = next else {
+                            return Err("已取消".to_string());
+                        };
+                        let item = match next {
+                            Ok(Some(item)) => item,
+                            Ok(None) => break,
+                            Err(_) => return Err(agents::llm_timeout_message()),
+                        };
+                        let response = item.map_err(|e| e.to_string())?;
+                        usage_tracker.observe(response.usage_metadata.as_ref());
+                        let Some(content) = response.content else {
+                            continue;
+                        };
+                        for part in content.parts {
+                            match &part {
+                                Part::Text { text } => {
+                                    if text.is_empty() {
+                                        continue;
+                                    }
+                                    text_acc.push_str(text);
+                                    content_parts.push(part);
                                 }
-                                text_acc.push_str(text);
-                                content_parts.push(part);
+                                Part::FunctionCall { name, args, id, .. } => {
+                                    let call_id = id.clone().unwrap_or_else(|| new_id("call"));
+                                    calls.push((call_id, name.clone(), args.clone()));
+                                    content_parts.push(part);
+                                }
+                                _ => {}
                             }
-                            Part::FunctionCall { name, args, id, .. } => {
-                                let call_id = id.clone().unwrap_or_else(|| new_id("call"));
-                                calls.push((call_id, name.clone(), args.clone()));
-                                content_parts.push(part);
-                            }
-                            _ => {}
                         }
                     }
+                    Ok::<_, String>((content_parts, calls))
                 }
+                .await;
+                // 每轮模型调用结束后尽力落库用量（流结束、超时或中断早退均记录已观察到的用量）。
+                self.record_usage("lead", model, usage_tracker.take())
+                    .await;
+                let (content_parts, calls) = round?;
                 if calls.is_empty() {
                     return Ok(text_acc);
                 }

@@ -52,6 +52,7 @@ mod session_summaries;
 mod sessions;
 mod steps;
 mod tasks;
+mod usage;
 
 pub use agent_prompts::*;
 pub use approvals::*;
@@ -65,3 +66,4 @@ pub use session_summaries::*;
 pub use sessions::*;
 pub use steps::*;
 pub use tasks::*;
+pub use usage::*;

@@ -218,6 +218,33 @@ impl RunContext {
             TextBackend::Mock => TextBackend::Mock,
         }
     }
+
+    /// 尽力落库一次真实模型调用的用量：模型未返回 `usage_metadata` 时不记录，落库失败仅 warn。
+    pub(super) async fn record_usage(
+        &self,
+        role: &str,
+        model: &str,
+        usage: Option<crate::models::LlmUsage>,
+    ) {
+        let Some(usage) = usage else {
+            return;
+        };
+        crate::repo::record_llm_usage(&self.pool, &self.session_id, role, model, &usage).await;
+    }
+
+    /// 读取会话命令执行审批策略；读取失败按默认 `auto` 处理并记录 warn，不阻塞工具执行。
+    pub(super) async fn exec_policy(&self) -> String {
+        match crate::repo::get_exec_policy(&self.pool, &self.session_id).await {
+            Ok(policy) => policy,
+            Err(err) => {
+                tracing::warn!(
+                    "读取会话 {} 命令执行审批策略失败，按 auto 处理：{err}",
+                    self.session_id
+                );
+                crate::repo::DEFAULT_EXEC_POLICY.to_string()
+            }
+        }
+    }
 }
 
 /// 提问卡片的最终结果（用于编排上下文与展示）。

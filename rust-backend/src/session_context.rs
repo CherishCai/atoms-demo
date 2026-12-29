@@ -167,16 +167,19 @@ pub async fn summarize_with_llm(
         prompt,
         SUMMARY_LLM_TIMEOUT,
         SUMMARY_LLM_ATTEMPTS,
+        None,
     )
     .await
 }
 
+/// 生成摘要并（可选）落库本次模型调用用量。
 async fn summarize_with_llm_with_options(
     client: &Arc<dyn Llm>,
     model: &str,
     prompt: &str,
     timeout: Duration,
     max_attempts: usize,
+    usage: Option<crate::agents::UsageContext<'_>>,
 ) -> Result<String, String> {
     let system = "你是会话上下文摘要生成器。根据既有摘要与新增历史记录生成简洁中文摘要，\
 保留用户目标、关键决策、文件与待办，只返回摘要正文，不要解释或 Markdown 标题。";
@@ -187,8 +190,14 @@ async fn summarize_with_llm_with_options(
             Content::new("user").with_text(prompt),
         ],
     );
-    let collected =
-        crate::agents::collect_text_with_options(client, request, timeout, max_attempts).await?;
+    let collected = crate::agents::collect_text_with_options_and_usage(
+        client,
+        request,
+        timeout,
+        max_attempts,
+        usage,
+    )
+    .await?;
     if let Some(reason) = collected.truncation_reason() {
         return Err(format!("摘要生成被截断：{reason}"));
     }
@@ -256,11 +265,26 @@ pub async fn apply_rolling_summary(
         Some((client, model)) => {
             let client = client.clone();
             let model = model.to_string();
+            let usage = Some(crate::agents::UsageContext {
+                pool,
+                session_id,
+                role: "summary",
+            });
             let result =
                 generate_summary_with(old_summary, &uncovered_entries, max_chars, move |prompt| {
                     let client = client.clone();
                     let model = model.clone();
-                    async move { summarize_with_llm(&client, &model, &prompt).await }
+                    async move {
+                        summarize_with_llm_with_options(
+                            &client,
+                            &model,
+                            &prompt,
+                            SUMMARY_LLM_TIMEOUT,
+                            SUMMARY_LLM_ATTEMPTS,
+                            usage,
+                        )
+                        .await
+                    }
                 })
                 .await;
             if result.source == SummarySource::Local {

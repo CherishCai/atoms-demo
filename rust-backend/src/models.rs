@@ -677,3 +677,77 @@ pub struct WriteApprovalDecisionRequest {
     #[serde(default)]
     pub reason: Option<String>,
 }
+
+// ===== 命令执行前审批策略 =====
+
+/// 会话级命令执行审批策略：auto（默认，直接执行）| ask（执行前审批）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecPolicy {
+    pub session_id: String,
+    pub policy: String,
+}
+
+/// 更新会话命令执行审批策略请求体。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpdateExecPolicyRequest {
+    pub policy: String,
+}
+
+// ===== 模型用量统计 =====
+
+/// 单次真实模型调用的用量（token 计数与可选费用估算），由 adk-rust `UsageMetadata` 转换而来。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LlmUsage {
+    pub prompt_tokens: i64,
+    pub candidates_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: Option<f64>,
+}
+
+/// 按角色 / 模型分组的用量汇总（接口字段 `candidates_tokens` 映射为 `completion_tokens`）。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct UsageByRole {
+    pub role: String,
+    pub model: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: f64,
+    pub calls: i64,
+}
+
+/// 单个会话的用量汇总：总计 + 按角色 / 模型明细。
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionUsage {
+    pub session_id: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: f64,
+    pub calls: i64,
+    pub by_role: Vec<UsageByRole>,
+}
+
+/// 全局用量汇总中的会话 Top 条目（设置页展示各会话用量）。
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct SessionUsageSummary {
+    pub session_id: String,
+    pub title: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: f64,
+    pub calls: i64,
+}
+
+/// 全局用量汇总：总计 + 按角色 / 模型明细 + 会话 Top 列表。
+#[derive(Debug, Clone, Serialize)]
+pub struct GlobalUsage {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: f64,
+    pub calls: i64,
+    pub by_role: Vec<UsageByRole>,
+    pub sessions: Vec<SessionUsageSummary>,
+}

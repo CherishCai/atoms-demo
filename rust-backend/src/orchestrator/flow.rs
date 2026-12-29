@@ -16,6 +16,7 @@ use sqlx::SqlitePool;
 use tokio::sync::watch;
 
 use crate::agent_tools;
+use crate::agents::UsageContext;
 use crate::config::Config;
 use crate::error::AppError;
 use crate::mock;
@@ -192,6 +193,11 @@ impl RunContext {
                         deliverable,
                         context,
                         &history,
+                        Some(UsageContext {
+                            pool: &self.pool,
+                            session_id: &self.session_id,
+                            role: role_id,
+                        }),
                     ) => res,
                     _ = wait_cancel(&mut cancel) => Err("cancelled".to_string()),
                 };
@@ -1108,7 +1114,7 @@ pub(super) async fn execute_run(
             TextBackend::Llm { client, model } => {
                 let mut cancel = ctx.cancel.clone();
                 tokio::select! {
-                    res = crate::title::generate_title(&prompt, Some(client), model) => res,
+                    res = crate::title::generate_title_with_usage(&prompt, Some(client), model, Some(UsageContext { pool: &ctx.pool, session_id: &ctx.session_id, role: "title" })) => res,
                     _ = wait_cancel(&mut cancel) => return Ok(()),
                 }
             }
@@ -1204,7 +1210,7 @@ pub(super) async fn execute_run(
             let mut cancel = ctx.cancel.clone();
             let prompt_for_model = ctx.prompt_with_attachments();
             let plan_result = tokio::select! {
-                res = planner::plan_with_llm(client, model, &lead_prompt, &prompt_for_model, &confirmed, fallback) => res,
+                res = planner::plan_with_llm(client, model, &lead_prompt, &prompt_for_model, &confirmed, fallback, Some(UsageContext { pool: &ctx.pool, session_id: &ctx.session_id, role: "planner" })) => res,
                 _ = wait_cancel(&mut cancel) => return Ok(()),
             };
             match plan_result {

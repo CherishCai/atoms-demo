@@ -6,6 +6,7 @@ mod projects;
 mod records;
 mod runtime;
 mod settings;
+mod usage;
 mod workspace;
 
 use axum::Router;
@@ -39,10 +40,11 @@ use self::runtime::{
     health, health_live, list_runs, run_session_artifact, runtime_config, terminal_command,
 };
 use self::settings::{list_agent_prompts, reset_agent_prompt, update_agent_prompt};
+use self::usage::{get_global_usage, get_session_usage};
 use self::workspace::{
-    create_checkpoint, decide_write_approval, delete_checkpoint, get_checkpoint,
+    create_checkpoint, decide_write_approval, delete_checkpoint, get_checkpoint, get_exec_policy,
     get_write_approval, get_write_policy, list_all_write_approvals, list_checkpoints,
-    list_write_approvals, restore_checkpoint, update_write_policy,
+    list_write_approvals, restore_checkpoint, update_exec_policy, update_write_policy,
 };
 
 /// `/api` 下的全部路由。`config` 用于按 `ATTACHMENT_MAX_BYTES` 设置上传请求体上限。
@@ -178,6 +180,14 @@ pub fn api_router(config: &Config) -> Router<AppState> {
             "/approvals/{id}",
             get(get_write_approval).post(decide_write_approval),
         )
+        // Session command-execution approval policy: auto (default) | ask
+        .route(
+            "/sessions/{id}/exec-policy",
+            get(get_exec_policy).put(update_exec_policy),
+        )
+        // Model usage statistics: per-session summary / global summary
+        .route("/sessions/{id}/usage", get(get_session_usage))
+        .route("/usage", get(get_global_usage))
         // Process steps
         .route("/sessions/{id}/steps", get(list_steps))
         .route("/steps/{id}", axum::routing::delete(delete_step))

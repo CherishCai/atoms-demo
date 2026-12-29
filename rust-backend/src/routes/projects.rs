@@ -227,7 +227,17 @@ pub(super) async fn generate_session_title(
             "prompt is required (or add a user message first)".into(),
         ));
     }
-    let result = crate::title::generate_title(&prompt, st.llm.as_ref(), &st.config.llm_model).await;
+    let result = crate::title::generate_title_with_usage(
+        &prompt,
+        st.llm.as_ref(),
+        &st.config.llm_model,
+        Some(crate::agents::UsageContext {
+            pool: &st.pool,
+            session_id: &session.id,
+            role: "title",
+        }),
+    )
+    .await;
     let updated = repo::set_session_title(&st.pool, &session.id, &result.title).await?;
     tracing::info!(
         "会话标题接口：session={} source={} title={}",

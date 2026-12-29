@@ -189,7 +189,7 @@ impl RunContext {
                 history_block
             )
         };
-        self.stream_llm_request(client, model, msg, &system, &user_prompt, kind)
+        self.stream_llm_request(client, model, msg, role_id, &system, &user_prompt, kind)
             .await
     }
 
@@ -202,12 +202,14 @@ impl RunContext {
         .await;
     }
 
-    /// 把一条系统提示词 + 用户提示词发给模型，流式推送增量并落库。
+    /// 把一条系统提示词 + 用户提示词发给模型，流式推送增量并落库；`role_id` 用于用量统计归属。
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn stream_llm_request(
         &self,
         client: &Arc<dyn Llm>,
         model: &str,
         msg: &Message,
+        role_id: &str,
         system: &str,
         user_prompt: &str,
         kind: Option<&str>,
@@ -216,6 +218,7 @@ impl RunContext {
             client,
             model,
             msg,
+            role_id,
             system,
             user_prompt,
             kind,
@@ -231,6 +234,7 @@ impl RunContext {
         client: &Arc<dyn Llm>,
         model: &str,
         msg: &Message,
+        role_id: &str,
         system: &str,
         user_prompt: &str,
         kind: Option<&str>,
@@ -281,6 +285,7 @@ impl RunContext {
         let mut acc = String::new();
         let mut chunk_step = 0usize;
         let mut tracker = ProgressTracker::default();
+        let mut usage_tracker = agents::UsageTracker::default();
         loop {
             let next = tokio::select! {
                 res = tokio::time::timeout_at(deadline, stream.next()) => Some(res),
@@ -333,6 +338,7 @@ impl RunContext {
                     break;
                 }
             };
+            usage_tracker.observe(response.usage_metadata.as_ref());
             let Some(content) = response.content else {
                 continue;
             };
@@ -380,6 +386,8 @@ impl RunContext {
             }
         }
         self.persist_message_progress(&msg.id, &acc).await;
+        self.record_usage(role_id, model, usage_tracker.take())
+            .await;
         if acc.trim().is_empty() {
             return Err("模型返回了空内容".to_string());
         }
@@ -496,6 +504,7 @@ impl RunContext {
                     }
                 };
                 let mut content_parts: Vec<Part> = Vec::new();
+                let mut usage_tracker = agents::UsageTracker::default();
                 let mut calls: Vec<(String, String, serde_json::Value, Option<String>)> =
                     Vec::new();
                 let mut pending_text = String::new();
@@ -634,6 +643,7 @@ impl RunContext {
                             break;
                         }
                     };
+                    usage_tracker.observe(response.usage_metadata.as_ref());
                     let Some(content) = response.content else {
                         continue;
                     };
@@ -718,6 +728,9 @@ impl RunContext {
                         }
                     }
                 }
+                // 本轮模型调用已读完流：尽力落库最后一次非 None 的用量（无 usage_metadata 时不记录）。
+                self.record_usage(agent_id, model, usage_tracker.take())
+                    .await;
                 if calls.is_empty() {
                     if split_after_dispatch {
                         let dispatched = self.dispatches.load(Ordering::SeqCst) > 0;
@@ -904,12 +917,40 @@ impl RunContext {
                                     repo::DEFAULT_WRITE_POLICY.to_string()
                                 }
                             };
+                        // 命令执行审批策略只在真正调用 run_command 时读取，auto 模式保持原有直接执行行为。
+                        let exec_policy = if name == "run_command" {
+                            self.exec_policy().await
+                        } else {
+                            String::new()
+                        };
                         if policy == "ask" && agent_tools::is_write_tool(&name) {
                             match self
                                 .execute_write_tool_with_approval(
                                     agent_id,
                                     task_id,
                                     &name,
+                                    &args,
+                                    &mut tool,
+                                    has_card,
+                                    &mut active_msg,
+                                    msg,
+                                    kind,
+                                    &mut tools_list,
+                                )
+                                .await
+                            {
+                                Some(res) => res,
+                                None => {
+                                    self.flush_active_progress(&active_msg, &acc, &mut trackers)
+                                        .await;
+                                    return Ok(acc);
+                                }
+                            }
+                        } else if name == "run_command" && exec_policy == "ask" {
+                            match self
+                                .execute_command_with_approval(
+                                    agent_id,
+                                    task_id,
                                     &args,
                                     &mut tool,
                                     has_card,
@@ -1501,6 +1542,7 @@ mod tests {
                 &client,
                 "fake-model",
                 &msg,
+                "lead",
                 "system",
                 "user",
                 Some("normal"),
@@ -1541,6 +1583,7 @@ mod tests {
                 &client,
                 "fake-model",
                 &msg,
+                "lead",
                 "system",
                 "user",
                 Some("normal"),
@@ -1577,6 +1620,7 @@ mod tests {
                 &client,
                 "fake-model",
                 &msg,
+                "lead",
                 "system",
                 "user",
                 Some("normal"),
@@ -1737,6 +1781,7 @@ mod tests {
                 &client,
                 "fake-model",
                 &msg,
+                "lead",
                 "system",
                 "user",
                 Some("normal"),
@@ -1753,5 +1798,83 @@ mod tests {
             2,
             "first attempt should fail then retry exactly once"
         );
+    }
+
+    /// 返回带 usage_metadata 响应的假模型，用于验证阶段流式调用落库。
+    struct UsageStreamLlm {
+        usage: adk_rust::UsageMetadata,
+    }
+
+    #[adk_rust::async_trait]
+    impl Llm for UsageStreamLlm {
+        fn name(&self) -> &str {
+            "usage-stream-llm"
+        }
+
+        async fn generate_content(
+            &self,
+            _req: LlmRequest,
+            _stream: bool,
+        ) -> adk_rust::Result<LlmResponseStream> {
+            let stream: LlmResponseStream = Box::pin(futures_util::stream::iter(vec![
+                Ok(LlmResponse {
+                    content: Some(Content::new("model").with_text("阶段输出")),
+                    partial: false,
+                    turn_complete: true,
+                    usage_metadata: Some(self.usage.clone()),
+                    ..Default::default()
+                }),
+                // 末尾无用量分块：不得覆盖此前已记录的用量。
+                Ok(LlmResponse {
+                    partial: true,
+                    turn_complete: true,
+                    ..Default::default()
+                }),
+            ]));
+            Ok(stream)
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_llm_request_records_last_usage_metadata_for_role() {
+        let pool = stream_test_pool().await;
+        let (_tx, rx) = watch::channel(false);
+        let ctx = test_context(pool.clone(), rx);
+        let msg = start_test_message(&ctx).await;
+        let client: Arc<dyn Llm> = Arc::new(UsageStreamLlm {
+            usage: adk_rust::UsageMetadata {
+                prompt_token_count: 7,
+                candidates_token_count: 3,
+                total_token_count: 10,
+                cost: Some(0.25),
+                ..Default::default()
+            },
+        });
+
+        let text = ctx
+            .stream_llm_request(
+                &client,
+                "fake-model",
+                &msg,
+                "research",
+                "system",
+                "user",
+                Some("normal"),
+            )
+            .await
+            .expect("stream request should succeed");
+        assert_eq!(text, "阶段输出");
+
+        let usage = crate::repo::summarize_session_usage(&pool, "ses_t")
+            .await
+            .expect("usage summary");
+        assert_eq!(usage.calls, 1);
+        assert_eq!(usage.prompt_tokens, 7);
+        assert_eq!(usage.completion_tokens, 3);
+        assert_eq!(usage.total_tokens, 10);
+        assert!((usage.cost - 0.25).abs() < 1e-9);
+        assert_eq!(usage.by_role.len(), 1);
+        assert_eq!(usage.by_role[0].role, "research");
+        assert_eq!(usage.by_role[0].model, "fake-model");
     }
 }

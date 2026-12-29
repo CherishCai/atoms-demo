@@ -93,6 +93,25 @@ fn text_response(text: &str) -> LlmResponse {
     }
 }
 
+fn text_response_with_usage(
+    text: &str,
+    prompt: i32,
+    candidates: i32,
+    total: i32,
+    cost: Option<f64>,
+) -> LlmResponse {
+    LlmResponse {
+        usage_metadata: Some(adk_rust::UsageMetadata {
+            prompt_token_count: prompt,
+            candidates_token_count: candidates,
+            total_token_count: total,
+            cost,
+            ..Default::default()
+        }),
+        ..text_response(text)
+    }
+}
+
 fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmResponse {
     let parts = calls
         .into_iter()
@@ -1724,6 +1743,86 @@ async fn review_decision_request_declares_only_ask_user_question_and_defaults_to
         !streamed_text.contains("\"action\""),
         "raw review decision JSON must not be streamed: {streamed_text}"
     );
+}
+
+#[tokio::test]
+async fn review_decision_records_lead_usage() {
+    let (t, llm) = new_scripted_app(Box::new(|req| {
+        let system = request_text(req, "system");
+        if system.contains("会话标题生成器") {
+            return vec![text_response("评审决策用量测试")];
+        }
+        if system.contains("【需求澄清阶段】") {
+            return vec![text_response("可以开始拆解。")];
+        }
+        if system.contains("【评审后的修复决策】") {
+            return vec![
+                text_response_with_usage(
+                    r#"{"action":"skip","note":"暂不修复"}"#,
+                    40,
+                    20,
+                    60,
+                    Some(0.04),
+                ),
+                // 末尾无内容 / 无用量的分块：取最后一次非 None 的 usage_metadata。
+                LlmResponse {
+                    partial: true,
+                    turn_complete: true,
+                    ..Default::default()
+                },
+            ];
+        }
+        if system.contains("只输出一个 JSON 对象") {
+            return vec![text_response(&fake_plan_json())];
+        }
+        if system.contains("你当前负责产出文件") {
+            let path = first_backtick_path(&system).unwrap_or_default();
+            if path.ends_with(".py") {
+                return vec![text_response(FAKE_PYTHON)];
+            }
+            if path.ends_with(".rs") {
+                return vec![text_response("// ScriptedLlm 生成的 Rust 占位源码\n")];
+            }
+            return vec![text_response(&format!(
+                "# {path}\n\n由 ScriptedLlm 生成的文档内容。\n"
+            ))];
+        }
+        vec![text_response("（ScriptedLlm）阶段输出完成。")]
+    }))
+    .await;
+    let sid = setup_session(&t.app).await;
+    let frames = run_prompt(&t.app, &sid, "请用 Python 写一个待办事项管理器").await;
+    let names = event_names(&frames);
+    assert_eq!(names.last().map(String::as_str), Some("session_done"));
+    assert!(!contains(&names, "error"), "unexpected error: {names:?}");
+    assert!(
+        llm.requests()
+            .iter()
+            .any(|r| r.system.contains("【评审后的修复决策】")),
+        "review decision request should be sent"
+    );
+
+    // 评审后修复决策的模型调用按 lead 角色落库用量。
+    let (status, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/usage"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let usage = parse_json(&body);
+    assert_eq!(usage["calls"], 1, "{usage}");
+    assert_eq!(usage["prompt_tokens"], 40, "{usage}");
+    assert_eq!(usage["completion_tokens"], 20, "{usage}");
+    assert_eq!(usage["total_tokens"], 60, "{usage}");
+    assert!(
+        (usage["cost"].as_f64().unwrap() - 0.04).abs() < 1e-9,
+        "{usage}"
+    );
+    let by_role = usage["by_role"].as_array().expect("by_role array");
+    assert_eq!(by_role.len(), 1, "{usage}");
+    assert_eq!(by_role[0]["role"], "lead");
+    assert_eq!(by_role[0]["model"], "scripted-model");
+    assert_eq!(by_role[0]["prompt_tokens"], 40);
+    assert_eq!(by_role[0]["completion_tokens"], 20);
+    assert_eq!(by_role[0]["total_tokens"], 60);
+    assert_eq!(by_role[0]["calls"], 1);
+    assert!((by_role[0]["cost"].as_f64().unwrap() - 0.04).abs() < 1e-9);
 }
 
 #[tokio::test]

@@ -7,6 +7,8 @@ use super::now_iso;
 
 /// 默认写文件审批策略：自动应用（保持历史行为）。
 pub const DEFAULT_WRITE_POLICY: &str = "auto";
+/// 默认命令执行审批策略：直接执行（保持历史行为）。
+pub const DEFAULT_EXEC_POLICY: &str = "auto";
 
 fn validate_policy(policy: &str) -> Result<&str, AppError> {
     match policy {
@@ -46,6 +48,39 @@ pub async fn set_write_policy(
     .bind(&updated_at)
     .execute(pool)
     .await?;
+    Ok(policy.to_string())
+}
+
+/// 读取会话级命令执行审批策略；未配置时返回默认 `auto`（存储于 `sessions.exec_policy`）。
+pub async fn get_exec_policy(pool: &SqlitePool, session_id: &str) -> Result<String, AppError> {
+    let row: Option<(String,)> = sqlx::query_as("SELECT exec_policy FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row
+        .map(|(p,)| p)
+        .unwrap_or_else(|| DEFAULT_EXEC_POLICY.to_string()))
+}
+
+/// 更新会话级命令执行审批策略（auto | ask）。
+pub async fn set_exec_policy(
+    pool: &SqlitePool,
+    session_id: &str,
+    policy: &str,
+) -> Result<String, AppError> {
+    let policy = validate_policy(policy.trim())?;
+    let updated_at = now_iso();
+    let updated = sqlx::query("UPDATE sessions SET exec_policy = ?, updated_at = ? WHERE id = ?")
+        .bind(policy)
+        .bind(&updated_at)
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!(
+            "session {session_id} not found"
+        )));
+    }
     Ok(policy.to_string())
 }
 

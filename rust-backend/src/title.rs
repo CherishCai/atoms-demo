@@ -358,17 +358,26 @@ pub async fn summarize_with_llm(
     model: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    summarize_with_llm_with_options(client, model, prompt, TITLE_LLM_TIMEOUT, TITLE_LLM_ATTEMPTS)
-        .await
+    summarize_with_llm_with_options(
+        client,
+        model,
+        prompt,
+        TITLE_LLM_TIMEOUT,
+        TITLE_LLM_ATTEMPTS,
+        None,
+    )
+    .await
 }
 
-/// 可指定超时与尝试次数的标题总结实现（供测试短超时回退路径复用）。
+/// 可指定超时与尝试次数的标题总结实现（供测试短超时回退路径复用）；
+/// 提供用量上下文时尽力落库标题生成调用的 token 用量。
 async fn summarize_with_llm_with_options(
     client: &Arc<dyn Llm>,
     model: &str,
     prompt: &str,
     timeout: Duration,
     max_attempts: usize,
+    usage: Option<crate::agents::UsageContext<'_>>,
 ) -> Result<String, String> {
     let system = "你是会话标题生成器。根据用户的第一条需求总结一个少于 10 个词的中文会话标题。\
                   只返回标题文本本身，不要引号、书名号、序号、解释或标点。";
@@ -380,8 +389,14 @@ async fn summarize_with_llm_with_options(
             Content::new("user").with_text(user),
         ],
     );
-    let collected =
-        crate::agents::collect_text_with_options(client, request, timeout, max_attempts).await?;
+    let collected = crate::agents::collect_text_with_options_and_usage(
+        client,
+        request,
+        timeout,
+        max_attempts,
+        usage,
+    )
+    .await?;
     if let Some(reason) = collected.truncation_reason() {
         // 标题总结被截断时回退本地规则，避免把半截标题展示给用户。
         return Err(reason);
@@ -395,12 +410,30 @@ async fn summarize_with_llm_with_options(
 
 /// 生成会话标题：`llm = None` 或调用失败时回退本地规则，并在日志中体现来源。
 pub async fn generate_title(prompt: &str, llm: Option<&Arc<dyn Llm>>, model: &str) -> TitleResult {
+    generate_title_with_usage(prompt, llm, model, None).await
+}
+
+/// 与 [`generate_title`] 相同，并在提供用量上下文时记录标题生成调用用量（role 建议为 `title`）。
+pub async fn generate_title_with_usage(
+    prompt: &str,
+    llm: Option<&Arc<dyn Llm>>,
+    model: &str,
+    usage: Option<crate::agents::UsageContext<'_>>,
+) -> TitleResult {
     match llm {
         Some(client) => {
             let client = client.clone();
             let model = model.to_string();
             let result = generate_title_with(prompt, move |p| async move {
-                summarize_with_llm(&client, &model, &p).await
+                summarize_with_llm_with_options(
+                    &client,
+                    &model,
+                    &p,
+                    TITLE_LLM_TIMEOUT,
+                    TITLE_LLM_ATTEMPTS,
+                    usage,
+                )
+                .await
             })
             .await;
             if result.source == SOURCE_FALLBACK {
@@ -563,6 +596,7 @@ mod tests {
                     &p,
                     Duration::from_millis(40),
                     TITLE_LLM_ATTEMPTS,
+                    None,
                 )
                 .await
             }
