@@ -276,3 +276,90 @@ export function settleRunningRuns(runs: RunRecord[] | undefined, sessionId: stri
   });
   return changed ? next : runs;
 }
+
+export interface SettleSessionEntitiesOptions {
+  /** 目标会话；缺省表示收尾全部会话（兼容不带 session_id 的旧 error 事件）。 */
+  sessionId?: string;
+  messageStatus: 'done' | 'error';
+  /** 是否把等待作答的提问卡片置为 skipped（中断 / 出错时）。 */
+  skipWaitingQuestions: boolean;
+  /** 是否把进行中的任务与步骤回落为 pending（中断 / 出错时）。 */
+  settleTasksAndSteps: boolean;
+  /** pending 审批被收束为 cancelled 时的默认原因。 */
+  approvalReason: string;
+}
+
+/**
+ * 统一的会话收尾实体归约：流式文件归位、流式消息与工具收尾、运行记录失败收尾、
+ * pending 审批取消、可选的任务 / 步骤回落与等待提问跳过。
+ */
+export function settleSessionEntities(
+  state: WorkspaceState,
+  at: string,
+  options: SettleSessionEntitiesOptions,
+): Pick<WorkspaceState, 'files' | 'messages' | 'runs' | 'write_approvals' | 'tasks' | 'steps'> {
+  const sessionId = options.sessionId;
+  const global = sessionId === undefined;
+  const affects = (id: string) => global || id === sessionId;
+  const runs =
+    sessionId === undefined
+      ? state.runs?.map((run) =>
+          run.status === 'running'
+            ? { ...run, status: 'failed' as const, finished_at: run.finished_at ?? at }
+            : run,
+        )
+      : settleRunningRuns(state.runs, sessionId, at);
+  let writeApprovals = state.write_approvals;
+  if (writeApprovals) {
+    let changed = false;
+    const next = writeApprovals.map((a) => {
+      if (!(affects(a.session_id) && a.status === 'pending')) return a;
+      changed = true;
+      return {
+        ...a,
+        status: 'cancelled' as const,
+        reason: a.reason || options.approvalReason,
+        decided_at: a.decided_at ?? at,
+        decided_by: a.decided_by || 'system',
+      };
+    });
+    if (changed) writeApprovals = next;
+  }
+  return {
+    files: state.files.map((f) =>
+      affects(f.session_id) && f.status === 'streaming'
+        ? { ...f, status: 'done' as const }
+        : f,
+    ),
+    messages: state.messages.map((m) => {
+      if (!affects(m.session_id)) return m;
+      let next = settleMessageTools(m, at);
+      // 缺少 message_end 的流式消息随会话结束收尾，避免永久显示“输出中”。
+      if (next.status === 'streaming') next = { ...next, status: options.messageStatus };
+      if (
+        options.skipWaitingQuestions &&
+        next.kind === 'question' &&
+        next.question?.status === 'waiting'
+      ) {
+        next = { ...next, question: { ...next.question, status: 'skipped' as const } };
+      }
+      return next;
+    }),
+    runs,
+    write_approvals: writeApprovals,
+    tasks: options.settleTasksAndSteps
+      ? state.tasks.map((t) =>
+          affects(t.session_id) && t.status === 'in_progress'
+            ? { ...t, status: 'pending', updated_at: at }
+            : t,
+        )
+      : state.tasks,
+    steps: options.settleTasksAndSteps
+      ? state.steps.map((s) =>
+          affects(s.session_id) && s.status === 'in_progress'
+            ? { ...s, status: 'pending', updated_at: at }
+            : s,
+        )
+      : state.steps,
+  };
+}

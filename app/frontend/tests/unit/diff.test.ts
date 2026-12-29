@@ -28,6 +28,12 @@ describe('diffLines', () => {
     expect(diffStats(lines)).toEqual({ additions: 2, deletions: 1 });
   });
 
+  it('treats CRLF and LF line endings as equivalent', () => {
+    const lines = diffLines('a\r\nb\r\nc\r\n', 'a\nb\nc\n');
+    expect(diffStats(lines)).toEqual({ additions: 0, deletions: 0 });
+    expect(lines.map((l) => l.kind)).toEqual(['same', 'same', 'same', 'same']);
+  });
+
   it('handles empty sides and pure insertions/deletions', () => {
     expect(diffLines('', 'a\nb')).toEqual([
       { kind: 'add', text: 'a', oldLine: null, newLine: 1 },

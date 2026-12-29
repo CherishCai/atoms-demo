@@ -16,8 +16,7 @@ import {
   makeLocalFileVersion,
   nextLocalFileVersion,
   openEditorTab,
-  settleMessageTools,
-  settleRunningRuns,
+  settleSessionEntities,
   upsertBySeq,
   upsertFile,
   upsertRun,
@@ -35,19 +34,6 @@ export function upsertApproval(list: WriteApproval[], approval: WriteApproval): 
   const next = list.slice();
   next[idx] = approval;
   return next;
-}
-
-function settlePendingApprovals(list: WriteApproval[] | undefined, sessionId: string, at: string): WriteApproval[] | undefined {
-  if (!list) return list;
-  let changed = false;
-  const next = list.map((a) => {
-    if (a.session_id === sessionId && a.status === 'pending') {
-      changed = true;
-      return { ...a, status: 'cancelled' as const, reason: a.reason || '运行已结束', decided_at: a.decided_at ?? at, decided_by: a.decided_by || 'system' };
-    }
-    return a;
-  });
-  return changed ? next : list;
 }
 
 export function applyEngineEvent(
@@ -311,22 +297,16 @@ export function applyEngineEvent(
       const now = nowIso();
       return {
         ...state,
-        files: state.files.map((f) =>
-          f.session_id === event.session_id && f.status === 'streaming'
-            ? { ...f, status: 'done' as const }
-            : f,
-        ),
-        messages: state.messages.map((m) => {
-          if (m.session_id !== event.session_id) return m;
-          const settled = settleMessageTools(m, now);
-          // 缺少 message_end 的流式消息随会话结束收尾，避免永久显示“输出中”。
-          return settled.status === 'streaming' ? { ...settled, status: 'done' as const } : settled;
+        ...settleSessionEntities(state, now, {
+          sessionId: event.session_id,
+          messageStatus: 'done',
+          skipWaitingQuestions: false,
+          settleTasksAndSteps: false,
+          approvalReason: '运行已结束',
         }),
-        runs: settleRunningRuns(state.runs, event.session_id, now),
         sessions: state.sessions.map((s) =>
           s.id === event.session_id ? { ...s, status: 'done', updated_at: now } : s,
         ),
-        write_approvals: settlePendingApprovals(state.write_approvals, event.session_id, now),
         terminal: closeOpenTerminalLines(state.terminal ?? [], event.session_id),
       };
     }
@@ -338,54 +318,19 @@ export function applyEngineEvent(
       const target = event.session_id;
       const affects = (sessionId: string) => !target || sessionId === target;
       const now = nowIso();
-      const runs = state.runs
-        ? state.runs.map((run) =>
-            affects(run.session_id) && run.status === 'running'
-              ? { ...run, status: 'failed' as const, finished_at: run.finished_at ?? now }
-              : run,
-          )
-        : state.runs;
       return {
         ...state,
-        files: state.files.map((f) =>
-          affects(f.session_id) && f.status === 'streaming' ? { ...f, status: 'done' as const } : f,
-        ),
-        messages: state.messages.map((m) => {
-          if (!affects(m.session_id)) return m;
-          let next = settleMessageTools(m, now);
-          if (next.status === 'streaming') next = { ...next, status: 'error' as const };
-          if (next.kind === 'question' && next.question?.status === 'waiting') {
-            next = { ...next, question: { ...next.question, status: 'skipped' as const } };
-          }
-          return next;
+        ...settleSessionEntities(state, now, {
+          // 保持旧行为：缺省或空串 session_id 的 error 事件按全局收尾处理。
+          sessionId: target || undefined,
+          messageStatus: 'error',
+          skipWaitingQuestions: true,
+          settleTasksAndSteps: true,
+          approvalReason: '运行异常结束',
         }),
-        runs,
         sessions: state.sessions.map((s) =>
           affects(s.id) && s.status === 'running' ? { ...s, status: 'done', updated_at: now } : s,
         ),
-        tasks: state.tasks.map((t) =>
-          affects(t.session_id) && t.status === 'in_progress'
-            ? { ...t, status: 'pending', updated_at: now }
-            : t,
-        ),
-        steps: state.steps.map((s) =>
-          affects(s.session_id) && s.status === 'in_progress'
-            ? { ...s, status: 'pending', updated_at: now }
-            : s,
-        ),
-        write_approvals: state.write_approvals
-          ? state.write_approvals.map((a) =>
-              affects(a.session_id) && a.status === 'pending'
-                ? {
-                    ...a,
-                    status: 'cancelled' as const,
-                    reason: a.reason || '运行异常结束',
-                    decided_at: a.decided_at ?? now,
-                    decided_by: a.decided_by || 'system',
-                  }
-                : a,
-            )
-          : state.write_approvals,
         terminal: closeOpenTerminalLines(state.terminal ?? [], target),
       };
     }

@@ -348,11 +348,15 @@ export default function SessionPage() {
     [messages],
   );
 
+  const sessionProjectId = session?.project_id;
+
   useEffect(() => {
     setActiveSession(sessionId);
-    if (session) setActiveProject(session.project_id);
-    // oxlint-disable-next-line react/exhaustive-deps
-  }, [sessionId]);
+  }, [sessionId, setActiveSession]);
+
+  useEffect(() => {
+    if (sessionProjectId) setActiveProject(sessionProjectId);
+  }, [sessionProjectId, setActiveProject]);
 
   // 远端模式：读取会话写文件审批策略并恢复审批记录（刷新 / 重连后未决审批可继续处理）。
   useEffect(() => {

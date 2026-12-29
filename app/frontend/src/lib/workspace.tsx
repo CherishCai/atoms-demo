@@ -227,6 +227,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [rawDispatch],
   );
   const stateRef = useRef(state);
+  // 同一 tick 连续本地插入消息时 stateRef 尚未同步，用该表保证 seq 单调且不重复。
+  const lastAssignedSeqRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
   const idbHydrationDoneRef = useRef(!isIndexedDbAvailable());
   const idbWriteBrokenRef = useRef(false);
@@ -711,7 +713,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const current = stateRef.current;
       const existing = current.messages.filter((m) => m.session_id === sessionId);
       const isFirstUserMessage = !existing.some((m) => m.role === 'user');
-      const seq = existing.reduce((max, m) => Math.max(max, m.seq), 0) + 1;
+      const highestExistingSeq = existing.reduce((max, m) => Math.max(max, m.seq), 0);
+      const seq = Math.max(highestExistingSeq, lastAssignedSeqRef.current.get(sessionId) ?? 0) + 1;
+      lastAssignedSeqRef.current.set(sessionId, seq);
       const message: Message = {
         id: uid('msg'),
         session_id: sessionId,

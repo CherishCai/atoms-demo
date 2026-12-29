@@ -22,8 +22,7 @@ import {
   mergeMessages,
   mergeRuns,
   openEditorTab,
-  settleMessageTools,
-  settleRunningRuns,
+  settleSessionEntities,
   sortProjects,
   upsertBySeq,
   upsertFile,
@@ -512,44 +511,15 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       const now = nowIso();
       return {
         ...state,
-        files: state.files.map((f) =>
-          f.session_id === action.sessionId && f.status === 'streaming'
-            ? { ...f, status: 'done' as const }
-            : f,
-        ),
+        ...settleSessionEntities(state, now, {
+          sessionId: action.sessionId,
+          messageStatus: 'done',
+          skipWaitingQuestions: true,
+          settleTasksAndSteps: true,
+          approvalReason: '运行已中断',
+        }),
         sessions: state.sessions.map((s) =>
           s.id === action.sessionId ? { ...s, status: 'done', updated_at: now } : s,
-        ),
-        messages: state.messages.map((m) => {
-          if (m.session_id !== action.sessionId) return m;
-          let next = settleMessageTools(m, now);
-          if (next.status === 'streaming') next = { ...next, status: 'done' as const };
-          if (next.kind === 'question' && next.question?.status === 'waiting') {
-            next = { ...next, question: { ...next.question, status: 'skipped' as const } };
-          }
-          return next;
-        }),
-        runs: settleRunningRuns(state.runs, action.sessionId, now),
-        tasks: state.tasks.map((t) =>
-          t.session_id === action.sessionId && t.status === 'in_progress'
-            ? { ...t, status: 'pending', updated_at: now }
-            : t,
-        ),
-        steps: state.steps.map((s) =>
-          s.session_id === action.sessionId && s.status === 'in_progress'
-            ? { ...s, status: 'pending', updated_at: now }
-            : s,
-        ),
-        write_approvals: state.write_approvals?.map((a) =>
-          a.session_id === action.sessionId && a.status === 'pending'
-            ? {
-                ...a,
-                status: 'cancelled' as const,
-                reason: a.reason || '运行已中断',
-                decided_at: a.decided_at ?? now,
-                decided_by: a.decided_by || 'system',
-              }
-            : a,
         ),
       };
     }

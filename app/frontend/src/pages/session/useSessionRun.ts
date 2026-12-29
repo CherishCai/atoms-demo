@@ -443,12 +443,24 @@ export function useSessionRun({
             afterRunId: cursor?.runId,
             emit: (event) => {
               if (event.type === 'stream_cursor') {
+                // 只有游标真正前进或切换到新 run 才算连接取得进展，避免每次重放从头游标导致无限重连。
+                const advanced =
+                  !cursor || event.index > cursor.index || event.run_id !== cursor.runId;
                 cursor = { index: event.index, runId: event.run_id };
+                if (advanced) {
+                  attempt = 0;
+                  warned = false;
+                }
                 return;
               }
               if (event.type === 'replay_complete') {
                 replaying = false;
                 return;
+              }
+              // 仅实时事件代表连接持续恢复；重放阶段的重复事件不重置退避计数。
+              if (!replaying) {
+                attempt = 0;
+                warned = false;
               }
               applyEngineEvent(event, { silent: replaying, source: 'remote' });
             },

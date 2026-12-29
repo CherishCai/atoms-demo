@@ -150,6 +150,12 @@ export const ChatTimeline = memo(function ChatTimeline({
     return { start: first, end: last };
   }, [virtualized, visibleMessages.length, viewport.height, viewport.top, totalHeight, offsets]);
 
+  // 仅当可见消息成员变化（增删/替换）时重建观察器；内容流式增量只改同一条消息，不触发重绑。
+  const visibleIdKey = useMemo(
+    () => visibleMessages.map((m) => m.id).join('\u0000'),
+    [visibleMessages],
+  );
+
   // 实测当前渲染项的 DOM 高度，修正窗口边界与占位高度；仅在高度变化时触发重渲染。
   // 同时监听容器与消息项尺寸变化（窗口缩放、卡片折叠/展开），避免高度缓存过期。
   useLayoutEffect(() => {
@@ -192,7 +198,9 @@ export const ChatTimeline = memo(function ChatTimeline({
       if (frame !== null) window.cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [virtualized, visibleMessages, start, end]);
+    // 内容流式增长由 ResizeObserver 触发重测；仅在窗口边界或可见成员变化时重建观察器。
+    // oxlint-disable-next-line react/exhaustive-deps
+  }, [virtualized, visibleIdKey, start, end]);
 
   useLayoutEffect(() => {
     if (!virtualized) return;

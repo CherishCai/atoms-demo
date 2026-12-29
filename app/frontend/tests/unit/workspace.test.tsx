@@ -533,6 +533,25 @@ describe('workspace applyEngineEvent', () => {
     expect(result.current.state.sessions.find((s) => s.id === sessionId)?.title).toBe('做一个工作台');
   });
 
+  it('assigns unique monotonic seq when consecutive user messages are added in the same tick', () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let sessionId = '';
+    let firstSeq = 0;
+    let secondSeq = 0;
+    act(() => {
+      const project = result.current.createProject('seq 项目', '');
+      const session = result.current.createSession(project.id, 'seq 测试', 'idle');
+      sessionId = session.id;
+      firstSeq = result.current.addUserMessage(session.id, '第一条').seq;
+      secondSeq = result.current.addUserMessage(session.id, '第二条').seq;
+    });
+    expect(secondSeq).toBe(firstSeq + 1);
+    const seqs = result.current.state.messages
+      .filter((m) => m.session_id === sessionId)
+      .map((m) => m.seq);
+    expect(new Set(seqs).size).toBe(seqs.length);
+  });
+
   it('creates a provisional title for long first messages until the summary arrives', () => {
     const { result } = renderHook(() => useWorkspace(), { wrapper });
     let sessionId = '';

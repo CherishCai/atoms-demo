@@ -10,7 +10,9 @@ export interface DiffLine {
 const MAX_LCS_CELLS = 1_000_000;
 
 function splitLines(text: string): string[] {
-  return text === '' ? [] : text.split('\n');
+  if (text === '') return [];
+  // 统一 CRLF，避免仅换行符差异导致整文件误报为修改。
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
 }
 
 /**
