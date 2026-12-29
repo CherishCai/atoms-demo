@@ -29,6 +29,8 @@ pub struct AgUiMapper {
     started: bool,
     open_messages: HashSet<String>,
     messages: HashMap<String, MessageState>,
+    /// 卡片消息（question / assignment / activity）不映射标准文本事件，仅需下发 CUSTOM message_end。
+    card_messages: HashSet<String>,
     open_tool_calls: HashSet<String>,
     open_steps: HashSet<String>,
     /// 是否已发出终止事件（`RUN_FINISHED` / `RUN_ERROR`）；终止后不再映射任何事件。
@@ -43,6 +45,7 @@ impl AgUiMapper {
             started: false,
             open_messages: HashSet::new(),
             messages: HashMap::new(),
+            card_messages: HashSet::new(),
             open_tool_calls: HashSet::new(),
             open_steps: HashSet::new(),
             terminated: false,
@@ -183,6 +186,13 @@ impl AgUiMapper {
                 json!({ "index": index, "runId": run_id }),
             )),
             EngineEvent::MessageEnd { message_id, kind } => {
+                if self.card_messages.remove(message_id) {
+                    out.push(Event::custom(
+                        CUSTOM_MESSAGE_END,
+                        json!({ "messageId": message_id, "kind": kind }),
+                    ));
+                    return out;
+                }
                 let Some(state) = self.messages.get(message_id) else {
                     return out;
                 };
@@ -313,6 +323,7 @@ impl AgUiMapper {
             Some("question" | "assignment" | "activity")
         );
         if is_card {
+            self.card_messages.insert(message.id.clone());
             return;
         }
         let role = if message.role == "user" {

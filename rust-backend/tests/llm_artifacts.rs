@@ -2125,7 +2125,7 @@ async fn first_round_tools_write_multiple_deliverables_and_validate() {
         "expected py_compile run_command tool card: {names:?}"
     );
 
-    // 首轮角色请求声明全部 5 个会话工具，并列出该角色的多个交付文件。
+    // 首轮角色请求声明全部 6 个会话工具，并列出该角色的多个交付文件。
     let requests = llm.requests();
     let coder_req = requests
         .iter()

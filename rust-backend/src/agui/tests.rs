@@ -296,12 +296,12 @@ fn empty_streaming_message_still_emits_paired_start_and_end() {
     mapper.map(&EngineEvent::MessageStart {
         message: msg("msg_e", "agent", Some("lead"), Some("activity"), "", "done"),
     });
-    // activity 卡片不建立文本消息，MessageEnd 对其为空操作。
+    // activity 卡片不建立标准文本消息，但会下发 CUSTOM message_end 供前端收尾卡片。
     let end = mapper.map(&EngineEvent::MessageEnd {
         message_id: "msg_e".into(),
         kind: Some("activity".into()),
     });
-    assert!(end.is_empty());
+    assert!(same_types(&end, &[custom()]));
 
     mapper.map(&EngineEvent::MessageStart {
         message: msg("msg_s2", "agent", Some("lead"), None, "", "streaming"),

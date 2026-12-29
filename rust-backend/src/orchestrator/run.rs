@@ -255,6 +255,14 @@ impl WorkerExitGuard {
         self.recovery_mode = mode;
     }
 
+    /// 主流程是否已经成功把会话置为 done（用于避免取消覆盖完成态）。
+    async fn session_is_done(&self) -> bool {
+        repo::get_session(&self.pool, &self.session_id)
+            .await
+            .map(|session| session.status == "done")
+            .unwrap_or(false)
+    }
+
     /// 按需执行会话恢复；内部捕获回收过程中的 panic，避免阻断后续收尾。
     /// 仅在恢复实际完成后才标记 `recovery_attempted`，避免任务被 abort 时漏掉恢复。
     async fn run_recovery(&mut self) {
@@ -530,7 +538,10 @@ pub async fn run_session_events_with_attachments(
         };
         if *worker_cancel.borrow() {
             tracing::info!("会话 {worker_session} 已被中断，取消后台运行");
-            guard.require_recovery(RecoveryMode::IfActive);
+            // 主流程可能已写入 done / SessionDone 后才收到取消：此时不能回收为 idle。
+            if !guard.session_is_done().await {
+                guard.require_recovery(RecoveryMode::IfActive);
+            }
             guard.finish().await;
             return;
         }

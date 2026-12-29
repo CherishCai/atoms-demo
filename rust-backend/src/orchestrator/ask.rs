@@ -44,9 +44,11 @@ impl RunContext {
                 "done",
             )
             .await?;
+        // 先注册等待通道再广播 MessageEnd，避免客户端秒答命中 404。
+        let pending = (self.delay_ms != 0).then(|| questions::register(&msg.id));
         self.end_message(&msg, "question").await;
         let outcome = self
-            .wait_for_question_answer(&msg, &question, default_option_id)
+            .wait_for_question_answer(&msg, &question, default_option_id, pending)
             .await;
         Ok((msg, outcome))
     }
@@ -56,6 +58,7 @@ impl RunContext {
         msg: &Message,
         question: &serde_json::Value,
         default_option_id: &str,
+        pending: Option<tokio::sync::oneshot::Receiver<Answer>>,
     ) -> QuestionOutcome {
         // 多问题卡片以 `questions` 数组为准，旧单问题卡片使用顶层 `options`。
         let is_multi = question.get("questions").is_some();
@@ -100,7 +103,11 @@ impl RunContext {
                 }
             }
         } else {
-            let rx = questions::register(&msg.id);
+            let rx = match pending {
+                Some(rx) => rx,
+                None => questions::register(&msg.id),
+            };
+            let _pending_guard = PendingQuestionGuard(&msg.id);
             let mut cancel = self.cancel.clone();
             let answer = tokio::select! {
                 res = tokio::time::timeout(Duration::from_secs(60), rx) => match res {
@@ -109,7 +116,6 @@ impl RunContext {
                 },
                 _ = wait_cancel(&mut cancel) => Answer { kind: AnswerKind::Skip },
             };
-            questions::cancel(&msg.id);
             match answer.kind {
                 AnswerKind::Option(_) if is_multi => {
                     // 旧应答类型对多问题卡片非法：路由已按结构校验，这里兜底按跳过处理。
@@ -281,8 +287,12 @@ impl RunContext {
                 };
             }
         };
+        // 先注册等待通道再广播 MessageEnd，避免客户端秒答命中 404。
+        let pending = (self.delay_ms != 0).then(|| questions::register(&msg.id));
         self.end_message(&msg, "question").await;
-        let outcome = self.wait_for_question_answer(&msg, &payload, "").await;
+        let outcome = self
+            .wait_for_question_answer(&msg, &payload, "", pending)
+            .await;
         let output =
             crate::ask_user::format_answers_for_model(&payload, &outcome.answers, &outcome.status);
         // 成功提问的格式化答案汇总到 asked_outputs，供首轮澄清生成确认方向。
@@ -544,6 +554,15 @@ impl RunContext {
                 false
             }
         }
+    }
+}
+
+/// 等待期间注册表项的清理守卫：future 被 drop / panic 时也会撤销注册。
+struct PendingQuestionGuard<'a>(&'a str);
+
+impl Drop for PendingQuestionGuard<'_> {
+    fn drop(&mut self) {
+        questions::cancel(self.0);
     }
 }
 

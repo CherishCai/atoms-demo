@@ -86,7 +86,7 @@ impl RunContext {
     }
 
     /// 执行主控发起的 `dispatch_agent`：建任务 → 发指派卡片 → 创建子 Agent 嵌套消息 →
-    /// 以 4 个会话工具调用子 Agent 处理追加任务 → 收尾并把结果返回给主控。
+    /// 以 6 个会话工具调用子 Agent 处理追加任务 → 收尾并把结果返回给主控。
     pub(super) async fn dispatch_follow_up_agent(
         &self,
         args: &serde_json::Value,
@@ -125,21 +125,20 @@ impl RunContext {
                 output: "缺少 title 或 description 参数".into(),
             };
         }
-        let n = self.dispatches.fetch_add(1, Ordering::SeqCst) + 1;
-        if n > agent_tools::MAX_DISPATCHES {
+        let Some(n) = try_reserve_dispatch(&self.dispatches) else {
             return agent_tools::ToolResult {
                 ok: false,
                 events: vec![],
                 output: format!("已达到追问分派上限（{} 次）", agent_tools::MAX_DISPATCHES),
             };
-        }
+        };
         // 1) 建任务（in_progress）
         let seq = repo::next_task_seq(&self.pool, &self.session_id)
             .await
             .unwrap_or(1);
         let now = now_iso();
         let task = Task {
-            id: format!("tsk_{}_fu{}", self.run_id, n),
+            id: format!("tsk_{}_fu{}_{}", self.run_id, n, new_id("d")),
             session_id: self.session_id.clone(),
             seq,
             title: title.clone(),
@@ -151,6 +150,7 @@ impl RunContext {
             updated_at: now,
         };
         if let Err(err) = repo::insert_task(&self.pool, &task).await {
+            release_dispatch(&self.dispatches);
             return agent_tools::ToolResult {
                 ok: false,
                 events: vec![],
@@ -166,6 +166,9 @@ impl RunContext {
         {
             Ok(m) => m,
             Err(err) => {
+                release_dispatch(&self.dispatches);
+                self.fail_dispatched_task(&task, None, &format!("发指派卡片失败：{err}"))
+                    .await;
                 return agent_tools::ToolResult {
                     ok: false,
                     events: vec![],
@@ -191,6 +194,13 @@ impl RunContext {
         {
             Ok(m) => m,
             Err(err) => {
+                release_dispatch(&self.dispatches);
+                self.fail_dispatched_task(
+                    &task,
+                    Some(&assign),
+                    &format!("创建子 Agent 消息失败：{err}"),
+                )
+                .await;
                 return agent_tools::ToolResult {
                     ok: false,
                     events: vec![],
@@ -198,10 +208,10 @@ impl RunContext {
                 };
             }
         };
-        // 4-6) 组装提示词并调用子 Agent（仅 4 个会话工具）
+        // 4-6) 组装提示词并调用子 Agent（仅 6 个会话工具）
         let history = self.agent_history(&role).await;
         let system = format!(
-            "{}\n\n你现在被主控在追问阶段分派处理一项追加任务。你可以使用工具：list_files / read_file 查看工作区文件，write_file 创建或修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证。不要再次分派；如果缺少关键信息，把疑问写进结果由主控决定是否询问用户。",
+            "{}\n\n你现在被主控在追问阶段分派处理一项追加任务。你可以使用工具：list_files / search_files 查看或检索工作区文件，read_file 读取文件，write_file 创建或修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证。不要再次分派；如果缺少关键信息，把疑问写进结果由主控决定是否询问用户。",
             agents::resolve_instruction(&self.pool, &role).await
         );
         let history_block = if history.trim().is_empty() {
@@ -244,18 +254,22 @@ impl RunContext {
                             };
                         }
                         tracing::warn!("追问分派子 Agent 失败，回退演示文案：{err}");
-                        self.emit(EngineEvent::Warning {
-                            message: format!("子 Agent「{title}」处理失败，已回退演示文案：{err}"),
-                        })
-                        .await;
                         let stage = match role.as_str() {
                             "research" => "research",
                             "writer" => "writer",
                             "coder" => "coder",
                             _ => "review",
                         };
-                        let fallback = mock::stage_text(&role, stage, &self.prompt, &detail);
-                        self.stream_text(&msg, &fallback, Some("normal")).await
+                        self.fallback_stage_text(
+                            &msg,
+                            &role,
+                            stage,
+                            Some("normal"),
+                            &detail,
+                            format!("子 Agent「{title}」处理失败，已回退演示文案：{err}"),
+                            true,
+                        )
+                        .await
                     }
                 }
             }
@@ -346,6 +360,55 @@ impl RunContext {
             .await;
         }
     }
+
+    /// 分派前置步骤失败时的状态回收：任务回落为 pending 并记录失败原因，已创建的指派卡片标记为 cancelled。
+    async fn fail_dispatched_task(&self, task: &Task, assign: Option<&Message>, reason: &str) {
+        if let Some(assign) = assign
+            && let Some(mut assignment) = assign.assignment.clone()
+        {
+            assignment["status"] = serde_json::json!("cancelled");
+            let _ = repo::save_message_assignment(&self.pool, &assign.id, &assignment).await;
+            self.emit(EngineEvent::AssignmentUpdate {
+                message_id: assign.id.clone(),
+                assignment,
+            })
+            .await;
+        }
+        if let Ok(updated) = repo::update_task(
+            &self.pool,
+            &task.id,
+            UpdateTask {
+                title: None,
+                description: None,
+                assignee_agent_id: None,
+                status: Some("pending".into()),
+                result: Some(format!("分派失败：{reason}")),
+            },
+        )
+        .await
+        {
+            self.emit(EngineEvent::TaskUpdate { task: updated }).await;
+        }
+    }
+}
+
+/// 原子占用一次追问分派名额；达到上限时返回 None（不增加计数，失败时需调用 `release_dispatch` 归还）。
+fn try_reserve_dispatch(dispatches: &std::sync::atomic::AtomicUsize) -> Option<usize> {
+    let mut current = dispatches.load(Ordering::SeqCst);
+    loop {
+        if current >= agent_tools::MAX_DISPATCHES {
+            return None;
+        }
+        match dispatches.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => return Some(current + 1),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn release_dispatch(dispatches: &std::sync::atomic::AtomicUsize) {
+    dispatches.fetch_sub(1, Ordering::SeqCst);
 }
 
 fn substitute_placeholders(text: &str, replacements: &[(String, String)]) -> String {

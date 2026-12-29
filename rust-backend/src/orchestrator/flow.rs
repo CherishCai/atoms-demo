@@ -250,7 +250,7 @@ impl RunContext {
         context: &str,
     ) -> Result<String, String> {
         let system = format!(
-            "{}\n\n你在首轮协作中负责「{}」阶段。请使用工具完成工作：list_files / read_file 查看工作区文件，\
+            "{}\n\n你在首轮协作中负责「{}」阶段。请使用工具完成工作：list_files / search_files 查看或检索工作区文件，read_file 读取文件，\
 write_file 创建或覆盖文件，edit_file 修改已有文件，run_command 在会话沙箱容器中执行命令验证（受终端白名单限制）。\
 必须用 write_file 把所有指定交付文件写入工作区，路径必须与计划一致；可按需创建额外支撑文件。\
 完成后用简洁中文总结产出与验证结果。",
@@ -301,6 +301,20 @@ write_file 创建或覆盖文件，edit_file 修改已有文件，run_command �
         .await
     }
 
+    /// 写前审批模式下，回退生成同样不能绕过审批直接落库；提示模型改用 write_file 工具。
+    async fn skip_unapproved_fallback(&self, path: &str) {
+        tracing::info!(
+            "ask 模式跳过未审批的交付文件回退生成：{path}（session={}）",
+            self.session_id
+        );
+        self.emit(EngineEvent::Warning {
+            message: format!(
+                "写前审批已开启，模型未通过 write_file 写入 {path}，已跳过自动回退写入；请重新发起或切换为自动应用"
+            ),
+        })
+        .await;
+    }
+
     /// 补全计划中尚未落库的交付文件：模型已通过工具写入的跳过，缺失的走单文件生成回退。
     pub(super) async fn ensure_planned_deliverables(
         &self,
@@ -323,19 +337,7 @@ write_file 创建或覆盖文件，edit_file 修改已有文件，run_command �
                 continue;
             }
             if ask_policy {
-                // 写前审批模式下，回退生成同样不能绕过审批直接落库；提示模型改用 write_file 工具。
-                tracing::info!(
-                    "ask 模式跳过未审批的交付文件回退生成：{}（session={}）",
-                    deliverable.path,
-                    self.session_id
-                );
-                self.emit(EngineEvent::Warning {
-                    message: format!(
-                        "写前审批已开启，模型未通过 write_file 写入 {}，已跳过自动回退写入；请重新发起或切换为自动应用",
-                        deliverable.path
-                    ),
-                })
-                .await;
+                self.skip_unapproved_fallback(&deliverable.path).await;
                 continue;
             }
             let resolved = self
@@ -724,19 +726,16 @@ impl RunContext {
                             return Ok(StageTaskOutcome::Cancelled);
                         }
                         tracing::warn!("真实模型首轮阶段 {} 失败，回退演示文案：{err}", task.stage);
-                        let fallback = mock::stage_text(
+                        self.fallback_stage_text(
+                            &task.msg,
                             &task.role_id,
                             task.stage,
-                            &self.prompt,
+                            Some("normal"),
                             &task.task_context,
-                        );
-                        let text = self.stream_text(&task.msg, &fallback, Some("normal")).await;
-                        let _ = self
-                            .emit(EngineEvent::Warning {
-                                message: format!("模型调用失败，已回退到演示文案：{err}"),
-                            })
-                            .await;
-                        text
+                            format!("模型调用失败，已回退到演示文案：{err}"),
+                            false,
+                        )
+                        .await
                     }
                 }
             }
@@ -795,18 +794,7 @@ impl RunContext {
                     continue;
                 }
                 if ask_policy {
-                    tracing::info!(
-                        "ask 模式跳过未审批的交付文件回退生成：{}（session={}）",
-                        deliverable.path,
-                        self.session_id
-                    );
-                    self.emit(EngineEvent::Warning {
-                        message: format!(
-                            "写前审批已开启，模型未通过 write_file 写入 {}，已跳过自动回退写入；请重新发起或切换为自动应用",
-                            deliverable.path
-                        ),
-                    })
-                    .await;
+                    self.skip_unapproved_fallback(&deliverable.path).await;
                     continue;
                 }
                 // 计划内 / 组内同一路径只由首个任务负责，避免并行覆盖竞态。
@@ -1497,17 +1485,16 @@ pub(super) async fn execute_run(
                         return Ok(());
                     }
                     tracing::warn!("真实模型评审阶段失败，回退演示文案：{err}");
-                    let fallback =
-                        mock::stage_text("reviewer", "review", &ctx.prompt, &review_context);
-                    let text = ctx
-                        .stream_text(&review_msg, &fallback, Some("normal"))
-                        .await;
-                    let _ = ctx
-                        .emit(EngineEvent::Warning {
-                            message: format!("模型调用失败，已回退到演示文案：{err}"),
-                        })
-                        .await;
-                    text
+                    ctx.fallback_stage_text(
+                        &review_msg,
+                        "reviewer",
+                        "review",
+                        Some("normal"),
+                        &review_context,
+                        format!("模型调用失败，已回退到演示文案：{err}"),
+                        false,
+                    )
+                    .await
                 }
             }
         }
@@ -1629,7 +1616,7 @@ pub(super) async fn execute_run(
         match fix_backend {
             TextBackend::Llm { client, model } => {
                 let system = format!(
-                    "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / read_file 查看工作区文件，edit_file 对已有交付文件做精确修改（优先），write_file 覆盖或新增文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修复结果必须写回会话产物文件（修改会立即持久化并记录版本），不要只在回复文字里描述改法；修改文件后请用 run_command 验证，并用简洁中文说明修改了哪些文件与验证结果。",
+                    "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / search_files 查看或检索工作区文件，read_file 读取文件，edit_file 对已有交付文件做精确修改（优先），write_file 覆盖或新增文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修复结果必须写回会话产物文件（修改会立即持久化并记录版本），不要只在回复文字里描述改法；修改文件后请用 run_command 验证，并用简洁中文说明修改了哪些文件与验证结果。",
                     agents::resolve_instruction(&ctx.pool, "coder").await
                 );
                 // 编码修复阶段注入 coder 自身的历史工作轨迹。
@@ -1678,14 +1665,17 @@ pub(super) async fn execute_run(
                             return Ok(());
                         } else {
                             tracing::warn!("真实模型修复阶段失败，回退演示文案：{err}");
-                            let _ = ctx
-                                .emit(EngineEvent::Warning {
-                                    message: format!("模型修复阶段失败，已回退演示文案：{err}"),
-                                })
+                            fix_result = ctx
+                                .fallback_stage_text(
+                                    &fix_msg,
+                                    "coder",
+                                    "fix",
+                                    Some("normal"),
+                                    &review_context,
+                                    format!("模型修复阶段失败，已回退演示文案：{err}"),
+                                    true,
+                                )
                                 .await;
-                            let fallback =
-                                mock::stage_text("coder", "fix", &ctx.prompt, &review_context);
-                            fix_result = ctx.stream_text(&fix_msg, &fallback, Some("normal")).await;
                         }
                     }
                 }
@@ -1735,7 +1725,7 @@ pub(super) async fn execute_run(
         recheck_result = match ctx.backend.clone() {
             TextBackend::Llm { client, model } => {
                 let system = format!(
-                    "{}\n\n你现在作为评审 Agent 复检编码 Agent 的修复结果。你可以使用工具：list_files / read_file 查看最新工作区文件内容，run_command 执行验证命令（受终端白名单限制）；如复检发现仍有关键问题，可用 write_file / edit_file 更新评审报告文件。请用简洁中文给出复检结论（已修复项与遗留问题）。",
+                    "{}\n\n你现在作为评审 Agent 复检编码 Agent 的修复结果。你可以使用工具：list_files / search_files 查看或检索最新工作区文件内容，read_file 读取文件，run_command 执行验证命令（受终端白名单限制）；如复检发现仍有关键问题，可用 write_file / edit_file 更新评审报告文件。请用简洁中文给出复检结论（已修复项与遗留问题）。",
                     agents::resolve_instruction(&ctx.pool, "reviewer").await
                 );
                 let history = ctx.agent_history("reviewer").await;
@@ -1771,15 +1761,16 @@ pub(super) async fn execute_run(
                             return Ok(());
                         }
                         tracing::warn!("真实模型复检阶段失败，回退演示文案：{err}");
-                        let _ = ctx
-                            .emit(EngineEvent::Warning {
-                                message: format!("模型复检阶段失败，已回退演示文案：{err}"),
-                            })
-                            .await;
-                        let fallback =
-                            mock::stage_text("reviewer", "recheck", &ctx.prompt, &fix_result);
-                        ctx.stream_text(&recheck_msg, &fallback, Some("normal"))
-                            .await
+                        ctx.fallback_stage_text(
+                            &recheck_msg,
+                            "reviewer",
+                            "recheck",
+                            Some("normal"),
+                            &fix_result,
+                            format!("模型复检阶段失败，已回退演示文案：{err}"),
+                            true,
+                        )
+                        .await
                     }
                 }
             }

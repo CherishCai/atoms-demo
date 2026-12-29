@@ -1,7 +1,7 @@
 //! 追问阶段主控通过 `dispatch_agent` 按需分派子 Agent 的集成测试。
 //!
 //! 覆盖：
-//! - 主控请求声明 `dispatch_agent` / `AskUserQuestion`，子 Agent 请求仅 4 个会话工具；
+//! - 主控请求声明 `dispatch_agent` / `AskUserQuestion`，子 Agent 请求仅 6 个会话工具；
 //! - 分派会创建任务、指派卡片、嵌套子 Agent 消息并执行工具，结果回传主控；
 //! - 非法角色与超出分派上限时返回 `ok:false` 给模型且不新建任务；
 //! - 分派只有一层：子 Agent 调用 `dispatch_agent` 只收到错误结果，不递归建任务；
@@ -359,7 +359,7 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
                 && f.data["file"]["path"] == "scripts/todo.py")
     );
 
-    // 模型请求断言：主控声明 dispatch_agent；子 Agent 请求恰好 5 个会话工具。
+    // 模型请求断言：主控声明 dispatch_agent；子 Agent 请求恰好 6 个会话工具。
     let requests = llm.requests();
     let lead_reqs: Vec<&CapturedRequest> = requests
         .iter()
@@ -388,6 +388,7 @@ async fn follow_up_lead_dispatches_coder_and_reads_back_result() {
         "list_files",
         "read_file",
         "run_command",
+        "search_files",
         "write_file",
     ];
     expected_sub_tools.sort();

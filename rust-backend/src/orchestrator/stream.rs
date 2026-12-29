@@ -411,7 +411,7 @@ impl RunContext {
             let mut truncation_warned_before_finish = false;
             // 工具执行受本次请求声明的工具集约束：只有声明过的工具才允许真正执行。
             // - 分派只有一层：仅当本次请求的工具集包含 `dispatch_agent`（主控追问）时才允许执行分派。
-            //   子 Agent 的请求只声明 4 个会话工具，即使模型幻觉 / 被文件内容注入出同名 FunctionCall，
+            //   子 Agent 的请求只声明 6 个会话工具，即使模型幻觉 / 被文件内容注入出同名 FunctionCall，
             //   也只能收到错误结果而不会递归分派。
             // - `AskUserQuestion` 同样只允许声明了该工具的主控请求调用。
             // - 其余会话工具（list_files / read_file / write_file / run_command）只允许声明过它们的请求执行；
@@ -1160,6 +1160,34 @@ impl RunContext {
         )
     }
 
+    /// 阶段级 LLM 失败后的统一回退：输出该阶段演示文案并发送非终止 warning。
+    /// `warning_first=true` 时先发 warning 再流式输出（修复 / 复检 / 追问分派路径保持原事件顺序）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn fallback_stage_text(
+        &self,
+        msg: &Message,
+        role_id: &str,
+        stage: &str,
+        kind: Option<&str>,
+        extra_context: &str,
+        warning: String,
+        warning_first: bool,
+    ) -> String {
+        if warning_first {
+            let _ = self
+                .emit(EngineEvent::Warning {
+                    message: warning.clone(),
+                })
+                .await;
+        }
+        let fallback = mock::stage_text(role_id, stage, &self.prompt, extra_context);
+        let text = self.stream_text(msg, &fallback, kind).await;
+        if !warning_first {
+            let _ = self.emit(EngineEvent::Warning { message: warning }).await;
+        }
+        text
+    }
+
     /// 生成并流式输出一个阶段的文本，返回最终完整内容（用于任务结果与汇总）。
     pub(super) async fn stream_stage(
         &self,
@@ -1181,13 +1209,17 @@ impl RunContext {
                     }
                     tracing::warn!("真实模型调用失败（阶段 {stage}），回退到演示文案：{err}");
                     // 阶段级失败不是致命错误：发出非终止的 warning，并继续输出演示文案完成本轮。
-                    let _ = self
-                        .emit(EngineEvent::Warning {
-                            message: format!("模型调用失败，已回退到演示文案：{err}"),
-                        })
+                    return self
+                        .fallback_stage_text(
+                            msg,
+                            role_id,
+                            stage,
+                            kind,
+                            extra_context,
+                            format!("模型调用失败，已回退到演示文案：{err}"),
+                            true,
+                        )
                         .await;
-                    let fallback = mock::stage_text(role_id, stage, &self.prompt, extra_context);
-                    return self.stream_text(msg, &fallback, kind).await;
                 }
             }
         }

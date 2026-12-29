@@ -53,6 +53,21 @@ pub fn declarations() -> ToolDeclarations {
         }),
     );
     tools.insert(
+        "search_files".to_string(),
+        json!({
+            "name": "search_files",
+            "description": "在工作区全部文件内容中检索关键字（大小写不敏感的普通子串），返回匹配的 path:行号:内容；适合在读取整文件前定位相关代码或文档。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "要搜索的关键字或词" },
+                    "max_results": { "type": "integer", "description": "可选：最多返回的匹配行数（默认 20，范围 1-50）" }
+                },
+                "required": ["query"]
+            }
+        }),
+    );
+    tools.insert(
         "write_file".to_string(),
         json!({
             "name": "write_file",
@@ -102,7 +117,7 @@ pub fn declarations() -> ToolDeclarations {
     tools
 }
 
-/// 主控在追问分派阶段可用的工具声明：4 个会话工具 + `dispatch_agent` + `AskUserQuestion`。
+/// 主控在追问分派阶段可用的工具声明：6 个会话工具 + `dispatch_agent` + `AskUserQuestion`。
 pub fn follow_up_lead_declarations() -> ToolDeclarations {
     let mut tools = declarations();
     tools.insert("dispatch_agent".into(), dispatch_tool());
@@ -179,6 +194,7 @@ pub fn ask_user_tool() -> serde_json::Value {
 pub fn action_label(name: &str) -> &'static str {
     match name {
         "list_files" => "列出文件",
+        "search_files" => "搜索文件",
         "read_file" => "读取文件",
         "write_file" => "写入文件",
         "edit_file" => "编辑文件",
@@ -193,6 +209,11 @@ pub fn action_label(name: &str) -> &'static str {
 pub fn target_for(name: &str, args: &Value) -> String {
     match name {
         "list_files" => "workspace".to_string(),
+        "search_files" => args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(clip_text)
+            .unwrap_or_else(|| "(empty)".to_string()),
         "read_file" | "write_file" | "edit_file" => args
             .get("path")
             .and_then(Value::as_str)
@@ -324,12 +345,13 @@ pub async fn execute(
 ) -> ToolResult {
     match name {
         "list_files" => list_files(pool, session_id).await,
+        "search_files" => search_files(pool, session_id, args).await,
         "read_file" => read_file(pool, session_id, args).await,
         "write_file" => write_file(pool, session_id, agent_id, task_id, args).await,
         "edit_file" => edit_file(pool, session_id, args).await,
         "run_command" => run_command(pool, config, runtime, session_id, args).await,
         other => ToolResult::err(format!(
-            "未知工具：{other}（可用：list_files / read_file / write_file / edit_file / run_command）"
+            "未知工具：{other}（可用：list_files / search_files / read_file / write_file / edit_file / run_command）"
         )),
     }
 }
@@ -361,6 +383,67 @@ async fn list_files(pool: &SqlitePool, session_id: &str) -> ToolResult {
             ToolResult::err("列出文件失败，请稍后重试")
         }
     }
+}
+
+async fn search_files(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolResult {
+    let Some(query) = string_arg(args, "query") else {
+        return ToolResult::err("缺少参数 query");
+    };
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(1, 50) as usize)
+        .unwrap_or(20);
+    let files = match repo::list_files(pool, session_id).await {
+        Ok(files) => files,
+        Err(err) => {
+            tracing::error!("工具 search_files 查询会话 {session_id} 文件列表失败：{err}");
+            return ToolResult::err("搜索文件失败，请稍后重试");
+        }
+    };
+    if files.is_empty() {
+        return ToolResult::ok("（工作区暂无文件）");
+    }
+    let needle = query.to_lowercase();
+    let mut order: Vec<usize> = crate::context_retrieval::rank_files(&query, &files, files.len());
+    for idx in 0..files.len() {
+        if !order.contains(&idx) {
+            order.push(idx);
+        }
+    }
+    let mut results: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let mut matched_files = std::collections::HashSet::new();
+    for idx in order {
+        let file = &files[idx];
+        if file.content.is_empty() {
+            continue;
+        }
+        for (line_no, line) in file.content.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                total += 1;
+                matched_files.insert(file.path.clone());
+                if results.len() < max_results {
+                    results.push(format!(
+                        "{}:{}: {}",
+                        file.path,
+                        line_no + 1,
+                        clip_chars(line.trim(), 160)
+                    ));
+                }
+            }
+        }
+    }
+    if results.is_empty() {
+        return ToolResult::ok(format!("未找到包含「{}」的内容", clip_text(&query)));
+    }
+    ToolResult::ok(format!(
+        "在 {} 个文件中找到 {} 处匹配（显示前 {} 条）：\n{}",
+        matched_files.len(),
+        total,
+        results.len(),
+        results.join("\n")
+    ))
 }
 
 async fn read_file(pool: &SqlitePool, session_id: &str, args: &Value) -> ToolResult {
@@ -885,10 +968,17 @@ mod tests {
     #[test]
     fn tool_sets_are_scoped_by_role_and_stage() {
         let session = declarations();
-        assert_eq!(session.len(), 5);
+        assert_eq!(session.len(), 6);
         assert!(session.contains_key("edit_file"));
+        assert!(session.contains_key("search_files"));
         assert_eq!(action_label("edit_file"), "编辑文件");
+        assert_eq!(action_label("search_files"), "搜索文件");
+        assert_eq!(
+            target_for("search_files", &json!({"query": "todo"})),
+            "todo"
+        );
         let lead = follow_up_lead_declarations();
+        assert_eq!(lead.len(), 8);
         assert!(lead.contains_key("dispatch_agent"));
         assert!(lead.contains_key("AskUserQuestion"));
         let clarify = clarify_lead_declarations();
@@ -896,6 +986,86 @@ mod tests {
         assert!(clarify.contains_key("AskUserQuestion"));
         assert_eq!(action_label("dispatch_agent"), "分派任务");
         assert_eq!(action_label("AskUserQuestion"), "询问用户");
+    }
+
+    #[tokio::test]
+    async fn search_files_returns_ranked_line_matches_with_limit() {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("connect");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrate");
+        sqlx::query(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES ('prj_search', 's', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert project");
+        sqlx::query(
+            "INSERT INTO sessions (id, project_id, title, status, created_at, updated_at) VALUES ('ses_search', 'prj_search', 's', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert session");
+        for (id, name, path, content) in [
+            (
+                "fil_a",
+                "a.py",
+                "scripts/a.py",
+                "alpha\nNEEDLE line\nneedle again\n",
+            ),
+            ("fil_b", "b.md", "docs/b.md", "intro\nneedle in docs\n"),
+        ] {
+            sqlx::query(
+                "INSERT INTO file_artifacts (id, session_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at) VALUES (?, 'ses_search', 'coder', ?, ?, 'text', ?, '', ?, 'done', '2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(path)
+            .bind(content.len() as i64)
+            .bind(content)
+            .execute(&pool)
+            .await
+            .expect("insert file");
+        }
+
+        let result = search_files(
+            &pool,
+            "ses_search",
+            &json!({ "query": "NEEDLE", "max_results": 2 }),
+        )
+        .await;
+        assert!(result.ok, "search should succeed: {}", result.output);
+        assert!(
+            result.output.contains("在 2 个文件中找到 3 处匹配"),
+            "{}",
+            result.output
+        );
+        assert!(result.output.contains("显示前 2 条"), "{}", result.output);
+        assert_eq!(
+            result
+                .output
+                .lines()
+                .filter(|line| line.contains("needle") || line.contains("NEEDLE"))
+                .count(),
+            2,
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("scripts/a.py:2: NEEDLE line")
+                || result.output.contains("docs/b.md:2: needle in docs"),
+            "{}",
+            result.output
+        );
+
+        let missing = search_files(&pool, "ses_search", &json!({})).await;
+        assert!(!missing.ok);
+        let none = search_files(&pool, "ses_search", &json!({ "query": "zzz" })).await;
+        assert!(none.ok);
+        assert!(none.output.contains("未找到"));
     }
 
     #[test]

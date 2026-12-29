@@ -972,7 +972,7 @@ async fn ask_user_question_is_gated_to_requests_declaring_the_tool() {
                 }),
             )])];
         }
-        // 子 Agent（仅 4 个会话工具，未声明 AskUserQuestion）却尝试调用提问工具。
+        // 子 Agent（仅 6 个会话工具，未声明 AskUserQuestion）却尝试调用提问工具。
         if has_function_response(req) {
             return vec![text_response("子 Agent 已完成任务。")];
         }
