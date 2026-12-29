@@ -1,5 +1,3 @@
-export const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+export { apiBaseFromEndpoint, backendRootFromEndpoint } from './async';
 
-export function apiBaseFromEndpoint(endpoint: string): string {
-  return endpoint.replace(/\/ag-ui\/?$/, '');
-}
+export const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));

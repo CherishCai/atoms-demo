@@ -213,6 +213,40 @@ describe('remoteData REST mapping', () => {
     expect(calls[1].url).toBe(`${BASE}/api/sessions?project_id=prj_remote`);
   });
 
+  it('sets JSON Content-Type only when the request carries a body', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse([]))
+      .mockResolvedValueOnce(jsonResponse(project({ id: 'prj_body' }), 201))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await listProjects();
+    await createProject({ id: 'prj_body', name: '带请求体' });
+    await deleteProject('prj_body');
+
+    const calls = fetchCalls(fetchSpy);
+    expect(calls[0].init?.headers).not.toHaveProperty('Content-Type');
+    expect(calls[1].init?.headers).toMatchObject({ 'Content-Type': 'application/json' });
+    expect(calls[2].init?.headers).not.toHaveProperty('Content-Type');
+  });
+
+  it('wraps invalid JSON responses in a readable non-retryable RemoteError', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('<html>oops</html>', { status: 200 }));
+    let caught: unknown;
+    try {
+      await listProjects();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(RemoteError);
+    expect(caught).toMatchObject({
+      name: 'RemoteError',
+      message: '响应内容不是合法 JSON',
+    });
+    expect(isRemoteRetryableError(caught)).toBe(false);
+    expect(isRemotePermanentClientError(caught)).toBe(false);
+  });
+
   it('creates projects and sessions carrying the caller-generated id', async () => {
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')

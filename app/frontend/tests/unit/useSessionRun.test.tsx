@@ -360,6 +360,103 @@ describe('useSessionRun actual source and run cleanup', () => {
     second.unmount();
   });
 
+  it('starts ?new=1 again after switching to another session in the same hook instance', async () => {
+    window.localStorage.clear();
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+    });
+    const navigate = vi.fn();
+    const firstUser: Message = {
+      id: 'msg_user_new_a',
+      session_id: 'ses_1',
+      seq: 1,
+      role: 'user',
+      content: '第一个会话需求',
+      status: 'done',
+      created_at: ts,
+    };
+    const secondUser: Message = {
+      id: 'msg_user_new_b',
+      session_id: 'ses_2',
+      seq: 1,
+      role: 'user',
+      content: '第二个会话需求',
+      status: 'done',
+      created_at: ts,
+    };
+    const props = makeProps({
+      locationSearch: '?new=1',
+      session: { ...session, status: 'running' },
+      messages: [firstUser],
+      navigate: navigate as unknown as UseSessionRunOptions['navigate'],
+    });
+    const { rerender, unmount } = renderHook(
+      (current: UseSessionRunOptions) => useSessionRun(current),
+      { initialProps: props },
+    );
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1));
+    expect(mocks.runAgUiSession.mock.calls[0][0].prompt).toBe('第一个会话需求');
+
+    rerender({
+      ...props,
+      sessionId: 'ses_2',
+      session: { ...session, id: 'ses_2', title: '会话 2', status: 'running' },
+      messages: [secondUser],
+    });
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(2));
+    expect(mocks.runAgUiSession.mock.calls[1][0].prompt).toBe('第二个会话需求');
+    expect(navigate).toHaveBeenCalledWith('/sessions/ses_2', { replace: true });
+    unmount();
+  });
+
+  it('starts ?new=1 again when the search returns to ?new=1 with a new pending message', async () => {
+    window.localStorage.clear();
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+    });
+    const navigate = vi.fn();
+    const firstUser: Message = {
+      id: 'msg_user_reentry_1',
+      session_id: 'ses_1',
+      seq: 1,
+      role: 'user',
+      content: '首次新建需求',
+      status: 'done',
+      created_at: ts,
+    };
+    const secondUser: Message = {
+      id: 'msg_user_reentry_2',
+      session_id: 'ses_1',
+      seq: 2,
+      role: 'user',
+      content: '再次新建需求',
+      status: 'done',
+      created_at: ts,
+    };
+    const props = makeProps({
+      locationSearch: '?new=1',
+      session: { ...session, status: 'running' },
+      messages: [firstUser],
+      navigate: navigate as unknown as UseSessionRunOptions['navigate'],
+    });
+    const { rerender, unmount } = renderHook(
+      (current: UseSessionRunOptions) => useSessionRun(current),
+      { initialProps: props },
+    );
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1));
+
+    // URL 归一后（不再含 new=1）清除本会话的已处理标记。
+    rerender({ ...props, locationSearch: '' });
+    rerender({
+      ...props,
+      locationSearch: '?new=1',
+      messages: [firstUser, secondUser],
+    });
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(2));
+    expect(mocks.runAgUiSession.mock.calls[1][0].prompt).toBe('再次新建需求');
+    unmount();
+  });
+
   it('does not restart ?new=1 when the pending user message already has a reply', async () => {
     window.localStorage.clear();
     const userMessage: Message = {

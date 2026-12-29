@@ -724,3 +724,153 @@ describe('reducer parallel streaming events', () => {
   });
 
 });
+
+describe('reducer delete_project cleanup', () => {
+  it('removes the project and every entity owned by its sessions', () => {
+    const state = baseState({
+      projects: [project('prj_1'), project('prj_2')],
+      sessions: [session('ses_1', 'prj_1'), session('ses_2', 'prj_2')],
+      messages: [message('msg_1', 'ses_1', 1), message('msg_other', 'ses_2', 1)],
+      tasks: [task('tsk_1', 'ses_1', 1, ts), task('tsk_other', 'ses_2', 1, ts)],
+      files: [file('fil_1', 'ses_1'), file('fil_other', 'ses_2')],
+      file_versions: [
+        {
+          id: 'filv_1',
+          file_id: 'fil_1',
+          session_id: 'ses_1',
+          version: 1,
+          content: 'v',
+          size_bytes: 1,
+          source: 'model',
+          summary: '',
+          created_at: ts,
+        },
+        {
+          id: 'filv_other',
+          file_id: 'fil_other',
+          session_id: 'ses_2',
+          version: 1,
+          content: 'v',
+          size_bytes: 1,
+          source: 'model',
+          summary: '',
+          created_at: ts,
+        },
+      ],
+      write_approvals: [
+        {
+          id: 'appr_1',
+          session_id: 'ses_1',
+          message_id: 'msg_1',
+          tool_id: 'tool_1',
+          tool_name: 'edit_file',
+          agent_id: 'coder',
+          path: 'a.py',
+          change_type: 'update',
+          old_content: '',
+          new_content: '',
+          diff: '',
+          status: 'pending',
+          reason: '',
+          requested_at: ts,
+          decided_at: null,
+          decided_by: '',
+        },
+        {
+          id: 'appr_other',
+          session_id: 'ses_2',
+          message_id: 'msg_other',
+          tool_id: 'tool_2',
+          tool_name: 'edit_file',
+          agent_id: 'coder',
+          path: 'b.py',
+          change_type: 'update',
+          old_content: '',
+          new_content: '',
+          diff: '',
+          status: 'pending',
+          reason: '',
+          requested_at: ts,
+          decided_at: null,
+          decided_by: '',
+        },
+      ],
+      steps: [step('stp_1', 'ses_1', 1, ts), step('stp_other', 'ses_2', 1, ts)],
+      queued: [
+        { id: 'que_1', session_id: 'ses_1', content: 'a', created_at: ts },
+        { id: 'que_other', session_id: 'ses_2', content: 'b', created_at: ts },
+      ],
+      runs: [run('run_1', 'ses_1'), run('run_other', 'ses_2')],
+      terminal: [
+        { id: 'term_1', session_id: 'ses_1', stream: 'stdout', text: 'a', open: false },
+        { id: 'term_2', session_id: 'ses_2', stream: 'stdout', text: 'b', open: false },
+        { id: 'term_legacy', stream: 'stdout', text: 'legacy', open: false },
+      ],
+      editor: { session_id: 'ses_1', active_file_id: 'fil_1', tabs: ['fil_1'] },
+      active_project_id: 'prj_1',
+      active_session_id: 'ses_1',
+    });
+
+    const next = reducer(state, { type: 'delete_project', id: 'prj_1' });
+
+    expect(next.projects.map((p) => p.id)).toEqual(['prj_2']);
+    expect(next.sessions.map((s) => s.id)).toEqual(['ses_2']);
+    expect(next.messages.map((m) => m.id)).toEqual(['msg_other']);
+    expect(next.tasks.map((t) => t.id)).toEqual(['tsk_other']);
+    expect(next.files.map((f) => f.id)).toEqual(['fil_other']);
+    expect(next.file_versions?.map((v) => v.id)).toEqual(['filv_other']);
+    expect(next.write_approvals?.map((a) => a.id)).toEqual(['appr_other']);
+    expect(next.steps.map((s) => s.id)).toEqual(['stp_other']);
+    expect(next.queued.map((q) => q.id)).toEqual(['que_other']);
+    expect(next.runs?.map((r) => r.id)).toEqual(['run_other']);
+    // 无归属的旧终端行保留，仅清理被删会话的行。
+    expect(next.terminal?.map((line) => line.id)).toEqual(['term_2', 'term_legacy']);
+    expect(next.editor).toBeNull();
+    expect(next.active_project_id).toBe('prj_2');
+    expect(next.active_session_id).toBeNull();
+  });
+});
+
+describe('reducer hydrate_remote session pruning', () => {
+  it('drops entities of remote sessions that disappeared while keeping local sessions intact', () => {
+    const state = baseState({
+      projects: [project('prj_remote', { origin: 'remote' })],
+      sessions: [
+        session('ses_gone', 'prj_remote', { origin: 'remote' }),
+        session('ses_keep', 'prj_remote', { origin: 'remote' }),
+        session('ses_local', 'prj_remote', { origin: 'local' }),
+      ],
+      messages: [
+        message('msg_gone', 'ses_gone', 1),
+        message('msg_keep', 'ses_keep', 1),
+        message('msg_local', 'ses_local', 1),
+      ],
+      tasks: [task('tsk_gone', 'ses_gone', 1, ts), task('tsk_local', 'ses_local', 1, ts)],
+      files: [file('fil_gone', 'ses_gone'), file('fil_local', 'ses_local')],
+      steps: [step('stp_gone', 'ses_gone', 1, ts), step('stp_local', 'ses_local', 1, ts)],
+      runs: [run('run_gone', 'ses_gone'), run('run_local', 'ses_local')],
+      active_session_id: 'ses_gone',
+    });
+
+    const next = reducer(state, {
+      type: 'hydrate_remote',
+      projects: [project('prj_remote', { origin: 'remote' })],
+      sessions: [session('ses_keep', 'prj_remote', { origin: 'remote' })],
+    });
+
+    expect(next.sessions.map((s) => s.id)).toEqual(
+      expect.arrayContaining(['ses_keep', 'ses_local']),
+    );
+    expect(next.sessions.some((s) => s.id === 'ses_gone')).toBe(false);
+    expect(next.messages.map((m) => m.id)).toEqual(
+      expect.arrayContaining(['msg_keep', 'msg_local']),
+    );
+    expect(next.messages.some((m) => m.id === 'msg_gone')).toBe(false);
+    expect(next.tasks.map((t) => t.id)).toEqual(['tsk_local']);
+    expect(next.files.map((f) => f.id)).toEqual(['fil_local']);
+    expect(next.steps.map((s) => s.id)).toEqual(['stp_local']);
+    expect(next.runs?.map((r) => r.id)).toEqual(['run_local']);
+    // 被移除的会话不再是当前活动会话。
+    expect(next.active_session_id).toBeNull();
+  });
+});

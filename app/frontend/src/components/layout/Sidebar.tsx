@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/lib/authContext';
 import { cn } from '@/lib/utils';
-import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
+import { useWorkspaceActions, useWorkspaceProjectsSessions } from '@/lib/workspace';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
 import { relativeTime } from '@/lib/format';
 import { useComingSoon } from '@/components/common/ComingSoon';
@@ -56,7 +56,7 @@ const NAV_ITEMS = [
 ];
 
 export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobile }: SidebarProps) {
-  const state = useWorkspaceState();
+  const { projects, sessions, active_project_id } = useWorkspaceProjectsSessions();
   const { setActiveSession, setActiveProject } = useWorkspaceActions();
   const { authEnabled, username, logout } = useAuth();
   const { openComingSoon } = useComingSoon();
@@ -108,21 +108,21 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
     };
   }, [mobileOpen, onCloseMobile]);
 
-  const activeProject = state.projects.find((p) => p.id === state.active_project_id) ?? state.projects[0];
+  const activeProject = projects.find((p) => p.id === active_project_id) ?? projects[0];
   const projectSessionCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const s of state.sessions) {
+    for (const s of sessions) {
       counts.set(s.project_id, (counts.get(s.project_id) ?? 0) + 1);
     }
     return counts;
-  }, [state.sessions]);
+  }, [sessions]);
   const projectSessions = useMemo(
-    () => (activeProject ? state.sessions.filter((s) => s.project_id === activeProject.id) : []),
-    [state.sessions, activeProject],
+    () => (activeProject ? sessions.filter((s) => s.project_id === activeProject.id) : []),
+    [sessions, activeProject],
   );
   const recentSessions = useMemo(
-    () => [...state.sessions].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1)).slice(0, 6),
-    [state.sessions],
+    () => [...sessions].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1)).slice(0, 6),
+    [sessions],
   );
 
   const go = (path: string) => {
@@ -297,11 +297,11 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
                 <Plus className="h-3.5 w-3.5" aria-hidden />
               </button>
             </div>
-            {state.projects.length === 0 ? (
+            {projects.length === 0 ? (
               <p className="px-2.5 py-1 text-[12.5px] text-ink-muted">尚无项目</p>
             ) : (
               <ul className="space-y-0.5">
-                {state.projects.map((p) => {
+                {projects.map((p) => {
                   const isActive = p.id === activeProject?.id;
                   return (
                     <li key={p.id}>

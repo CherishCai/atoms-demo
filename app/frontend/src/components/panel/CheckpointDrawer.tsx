@@ -10,6 +10,7 @@ import { confirmEditorLeave, hasEditorUnsavedDraft } from '@/lib/editorLeaveGuar
 import { diffLines, diffStats, type DiffLine } from '@/lib/diff';
 import { toast } from '@/components/ui/sonner';
 import { cn } from '@/lib/utils';
+import { useModalFocus } from '@/hooks/useModalFocus';
 
 interface CheckpointDiffEntry {
   path: string;
@@ -136,6 +137,7 @@ export function CheckpointDrawer({
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
   const compareGenRef = useRef(0);
+  const drawerRef = useModalFocus<HTMLDivElement>({ open: true, onClose });
 
   // 组件卸载时让在途对比请求失效，避免卸载后写入状态。
   useEffect(
@@ -282,6 +284,8 @@ export function CheckpointDrawer({
 
   return (
     <div
+      ref={drawerRef}
+      tabIndex={-1}
       className="fixed inset-0 z-[65] flex justify-end bg-black/40"
       role="dialog"
       aria-modal="true"

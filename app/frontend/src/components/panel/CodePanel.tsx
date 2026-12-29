@@ -106,7 +106,6 @@ export function CodePanel({
   >({});
   const contentLoadInFlightRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
-  const panelActionsRef = useRef<HTMLDivElement>(null);
   const isMobile = useIsMobileCodePanel();
   const overlayActive = fullscreen || isMobile;
   const panelRef = useRef<HTMLDivElement>(null);
@@ -219,20 +218,6 @@ export function CodePanel({
     if (activeContentLoad) return;
     requestLoadContent(activeFileId);
   }, [activeFileId, contentPending, activeContentLoad, onLoadContent, requestLoadContent]);
-
-  // 复制 / 下载按钮由 PanelActions 渲染，内容不可用时通过原生 disabled 禁用并拦截点击。
-  useEffect(() => {
-    const root = panelActionsRef.current;
-    if (!root) return;
-    const buttons = root.querySelectorAll<HTMLButtonElement>(
-      'button[aria-label="复制文件内容"], button[aria-label="下载当前文件"]',
-    );
-    buttons.forEach((button) => {
-      button.disabled = contentUnavailable;
-      if (contentUnavailable) button.setAttribute('aria-disabled', 'true');
-      else button.removeAttribute('aria-disabled');
-    });
-  }, [contentUnavailable, active?.id]);
 
   // markdown files default to the source view while streaming; preview is one click away.
   const isMarkdown = active?.language === 'markdown';
@@ -587,27 +572,13 @@ export function CodePanel({
           onSelect={handleSelect}
           onCloseTab={handleCloseTab}
         />
-        <div
-          ref={panelActionsRef}
-          className="flex shrink-0"
-          onClickCapture={(event) => {
-            if (!contentUnavailable) return;
-            const target = event.target as Element | null;
-            if (
-              target?.closest?.(
-                'button[aria-label="复制文件内容"], button[aria-label="下载当前文件"]',
-              )
-            ) {
-              event.preventDefault();
-              event.stopPropagation();
-            }
-          }}
-        >
+        <div className="flex shrink-0">
           <PanelActions
             active={active}
             displayContent={effectiveContent}
             onRun={onRun}
             runBusy={runBusy || editing || contentUnavailable}
+            contentUnavailable={contentUnavailable}
             fullscreen={fullscreen}
             onToggleFullscreen={() => setFullscreen((v) => !v)}
             onClose={handleClosePanel}

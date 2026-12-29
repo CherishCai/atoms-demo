@@ -9,6 +9,7 @@
 import { getAPIBaseURL, getAgUiEndpoint } from './config';
 import { authHeaders } from './authToken';
 import { idbClearSnapshot } from './persistence';
+import { apiBaseFromEndpoint } from './async';
 
 export interface AuthSessionInfo {
   auth_enabled: boolean;
@@ -85,11 +86,11 @@ export async function clearLocalWorkspaceCache(includeAuthToken = false): Promis
   }
 }
 
-/** 拼接后端 API 地址（与 remoteData / sandboxClient 的基址推导保持一致）。 */
+/** 拼接后端 API 地址（复用统一的端点基址推导，与 remoteData / sandboxClient 保持一致）。 */
 export function authApiUrl(path: string): string {
   const endpoint = getAgUiEndpoint();
   if (endpoint) {
-    return `${endpoint.replace(/\/ag-ui\/?$/, '')}${path}`;
+    return `${apiBaseFromEndpoint(endpoint)}${path}`;
   }
   const raw = getAPIBaseURL().replace(/\/+$/, '');
   return `${raw}/api${path}`;

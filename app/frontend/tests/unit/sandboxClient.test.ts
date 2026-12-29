@@ -828,7 +828,7 @@ describe('remote stream premature end recovery', () => {
     });
   });
 
-  it('does not synthesize run_finished when the remote run stream is cancelled', async () => {
+  it('settles a cancelled remote run with a cancelled terminal state when output was already emitted', async () => {
     const started = remoteRun();
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(
@@ -856,7 +856,50 @@ describe('remote stream premature end recovery', () => {
 
     expect(onFallback).not.toHaveBeenCalled();
     expect(events.some((e) => e.type === 'run_output')).toBe(true);
-    expect(events.some((e) => e.type === 'run_finished')).toBe(false);
+    const finished = events[events.length - 1];
+    expect(finished).toMatchObject({
+      type: 'run_finished',
+      run: {
+        id: started.id,
+        session_id: 'ses_demo',
+        file_id: 'fil_1',
+        command: started.command,
+        status: 'failed',
+        exit_code: 130,
+      },
+    });
+    if (finished.type === 'run_finished') {
+      expect(finished.run.output).toContain('partial\n');
+      expect(finished.run.output).toContain('运行已取消');
+    }
+  });
+
+  it('settles a cancelled remote run even when only run_started was emitted', async () => {
+    const started = remoteRun();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(sseBody([customSse('run_started', { run: started })]), { status: 200 }),
+    );
+    const signal = { cancelled: false };
+    const events: EngineEvent[] = [];
+    const onFallback = vi.fn();
+    await runArtifact({
+      sessionId: 'ses_demo',
+      file: file(),
+      command: started.command,
+      signal,
+      emit: (e) => {
+        events.push(e);
+        if (e.type === 'run_started') signal.cancelled = true;
+      },
+      onFallback,
+    });
+
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(events.map((e) => e.type)).toEqual(['run_started', 'run_finished']);
+    expect(events[1]).toMatchObject({
+      type: 'run_finished',
+      run: { id: started.id, status: 'failed', exit_code: 130 },
+    });
   });
 
   it('closes a remote terminal stream that ends after terminal_output without terminal_done', async () => {
@@ -926,7 +969,7 @@ describe('remote stream premature end recovery', () => {
     });
   });
 
-  it('does not synthesize terminal_done when the remote terminal stream is cancelled', async () => {
+  it('closes a cancelled remote terminal stream with a [cancelled] line and exit code 130', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(
         sseBody([
@@ -945,14 +988,29 @@ describe('remote stream premature end recovery', () => {
       signal,
       emit: (e) => {
         events.push(e);
-        if (e.type === 'terminal_output') signal.cancelled = true;
+        if (e.type === 'terminal_output' && e.delta === 'partial\n') signal.cancelled = true;
       },
       onFallback,
     });
 
     expect(onFallback).not.toHaveBeenCalled();
-    expect(events.some((e) => e.type === 'terminal_output')).toBe(true);
-    expect(events.some((e) => e.type === 'terminal_done')).toBe(false);
+    expect(events.some((e) => e.type === 'terminal_output' && e.delta === 'partial\n')).toBe(true);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'terminal_output',
+        stream: 'stderr',
+        delta: '[cancelled]\n',
+      }),
+    );
+    const doneEvents = events.filter((e) => e.type === 'terminal_done');
+    expect(doneEvents).toHaveLength(1);
+    expect(doneEvents[0]).toMatchObject({
+      type: 'terminal_done',
+      session_id: 'ses_demo',
+      command: 'pwd',
+      exit_code: 130,
+    });
+    expect(events[events.length - 1]?.type).toBe('terminal_done');
   });
 });
 

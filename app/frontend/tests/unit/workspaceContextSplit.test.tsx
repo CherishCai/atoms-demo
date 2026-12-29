@@ -5,9 +5,11 @@ import {
   WorkspaceProvider,
   useWorkspace,
   useWorkspaceActions,
+  useWorkspaceProjectsSessions,
   useWorkspaceRemoteStatus,
   useWorkspaceState,
   type WorkspaceActions,
+  type WorkspaceProjectsSessions,
   type WorkspaceRemoteStatus,
 } from '@/lib/workspace';
 import { resetRemoteState } from '@/lib/remoteData';
@@ -186,6 +188,65 @@ describe('Workspace context split', () => {
     expect(getByTestId('remote-probe')).toHaveTextContent('none');
     expect(stateRenders).toBe(baseline.stateRenders);
     expect(actionsRenders).toBe(baseline.actionsRenders);
+  });
+
+  it('keeps projects/sessions consumers stable across streaming tokens but re-renders when lists change', () => {
+    let navRenders = 0;
+    let actionsRenders = 0;
+    const navList: WorkspaceProjectsSessions[] = [];
+    const actionsList: WorkspaceActions[] = [];
+
+    function NavProbe() {
+      const nav = useWorkspaceProjectsSessions();
+      navRenders += 1;
+      navList.push(nav);
+      return null;
+    }
+
+    function ActionsProbe() {
+      const actions = useWorkspaceActions();
+      actionsRenders += 1;
+      actionsList.push(actions);
+      return null;
+    }
+
+    render(
+      <WorkspaceProvider>
+        <NavProbe />
+        <ActionsProbe />
+      </WorkspaceProvider>,
+    );
+    const baseline = { navRenders, actionsRenders };
+    const navBefore = navList[navList.length - 1];
+    const actions = actionsList[actionsList.length - 1];
+    expect(navBefore).toBeDefined();
+
+    act(() => {
+      actions.applyEngineEvent({
+        type: 'message_delta',
+        message_id: 'msg_demo_1',
+        delta: '流式增量',
+      });
+      actions.applyEngineEvent({
+        type: 'file_delta',
+        file_id: 'fil_demo_research',
+        delta: '文件增量',
+      });
+    });
+
+    // 侧边栏依赖的项目 / 会话切片不受流式 token 影响。
+    expect(navRenders).toBe(baseline.navRenders);
+    expect(actionsRenders).toBe(baseline.actionsRenders);
+    expect(navList[navList.length - 1]).toBe(navBefore);
+
+    // 项目 / 会话列表或选中项变化时才重新渲染。
+    act(() => {
+      actions.updateProject(navBefore.projects[0].id, { name: '改名后的项目' });
+    });
+    expect(navRenders).toBeGreaterThan(baseline.navRenders);
+    const navAfter = navList[navList.length - 1];
+    expect(navAfter).not.toBe(navBefore);
+    expect(navAfter.projects[0].name).toBe('改名后的项目');
   });
 
   it('keeps the legacy useWorkspace hook compatible with the split contexts', () => {

@@ -326,14 +326,16 @@ export function useSessionRun({
 
   // A session created from the home page (or "继续追问") arrives with `?new=1`
   // and a pending user message; start the run once, then normalize the URL.
-  const handledNewRef = useRef(false);
+  // 按 `${sessionId}:${locationSearch}` 记录：切换会话或 search 变化后允许再次触发，URL 归一后不重复启动。
+  const handledNewKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (handledNewRef.current) return;
     const isNew = new URLSearchParams(locationSearch).get('new') === '1';
     if (!isNew) {
-      handledNewRef.current = false;
+      handledNewKeyRef.current = null;
       return;
     }
+    const newKey = `${sessionId}:${locationSearch}`;
+    if (handledNewKeyRef.current === newKey) return;
     if (!session || session.status !== 'running') return;
     let lastIndex = -1;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -344,7 +346,7 @@ export function useSessionRun({
     }
     if (lastIndex === -1) return;
     const last = messages[lastIndex];
-    handledNewRef.current = true;
+    handledNewKeyRef.current = newKey;
     const marker = newRunMarkerKey(sessionId, last);
     const hasFollowingOutput = messages
       .slice(lastIndex + 1)
@@ -633,27 +635,30 @@ export function useSessionRun({
     [],
   );
 
-  const handleAnswerQuestion = (messageId: string, answer: QuestionAnswer) => {
-    // 按本轮实际数据源判断：远端端点配置存在但本轮已回退 mock 时，提问由本地 answerRef 持有。
-    if (actualSourceFor(sessionId) === 'remote') {
-      // 远端模式由后端持有等待中的提问：提交回答后等待 question_update 事件同步状态；
-      // 倒计时到点由后端定时器自动按默认选项继续，这里不重复提交 expired。
-      if (answer.expired) return;
-      void answerQuestion(messageId, answer).catch((err) => {
-        toast('提交回答失败', {
-          description: err instanceof Error ? err.message : String(err),
+  const handleAnswerQuestion = useCallback(
+    (messageId: string, answer: QuestionAnswer) => {
+      // 按本轮实际数据源判断：远端端点配置存在但本轮已回退 mock 时，提问由本地 answerRef 持有。
+      if (actualSourceFor(sessionId) === 'remote') {
+        // 远端模式由后端持有等待中的提问：提交回答后等待 question_update 事件同步状态；
+        // 倒计时到点由后端定时器自动按默认选项继续，这里不重复提交 expired。
+        if (answer.expired) return;
+        void answerQuestion(messageId, answer).catch((err) => {
+          toast('提交回答失败', {
+            description: err instanceof Error ? err.message : String(err),
+          });
         });
-      });
-      return;
-    }
-    const pending = answerRef.current;
-    if (!pending) return;
-    answerRef.current = null;
-    pending.resolve(answer);
-  };
+        return;
+      }
+      const pending = answerRef.current;
+      if (!pending) return;
+      answerRef.current = null;
+      pending.resolve(answer);
+    },
+    [actualSourceFor, sessionId],
+  );
 
   /** Continues the interrupted run from the first unfinished step (mock), or restarts the round (remote). */
-  const handleResume = () => {
+  const handleResume = useCallback(() => {
     if (running || !latestRunKey || !lastUserMessage) return;
     // 远端 AG-UI 端点没有续跑语义：按「重新发起本轮」处理，直接发起新的一轮。
     if (actualSourceFor(sessionId) === 'remote') {
@@ -674,9 +679,20 @@ export function useSessionRun({
     const existingMessages = messages.length;
     const existingTasks = tasks.filter((t) => !t.id.startsWith(runTaskPrefix)).length;
     launchRun(lastUserMessage.content, existingMessages, existingTasks, resume);
-  };
+  }, [
+    running,
+    latestRunKey,
+    lastUserMessage,
+    actualSourceFor,
+    sessionId,
+    messages,
+    tasks,
+    steps,
+    files,
+    launchRun,
+  ]);
 
-  const handleStop = async () => {
+  const handleStop = useCallback(async () => {
     // 捕获停止前的运行；等待远端中断期间若已启动新运行，不得误清新运行的 signal / answer。
     const capturedSignal = signalRef.current;
     // 仅真实远端运行需要通知后端中断；mock 回退的运行没有远端任务，直接本地收尾。
@@ -705,7 +721,13 @@ export function useSessionRun({
     }
     clearActiveRunSession(sessionId);
     interruptSession(sessionId);
-  };
+  }, [
+    actualSourceFor,
+    sessionId,
+    cancelPendingSend,
+    clearActiveRunSession,
+    interruptSession,
+  ]);
 
   return {
     running,

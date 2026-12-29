@@ -30,18 +30,11 @@ import {
 import { testBackendConnection, type ConnectionTestResult } from '@/lib/connection';
 import { clearAuthToken, getAuthToken, saveAuthToken } from '@/lib/authToken';
 import { isRemoteDataEnabled, remoteApiBase, resetRemoteState } from '@/lib/remoteData';
+import { backendRootFromEndpoint } from '@/lib/async';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
 import { useAuth } from '@/lib/authContext';
 import { useWorkspaceActions } from '@/lib/workspace';
 import { cn } from '@/lib/utils';
-
-/** 从 AG-UI 端点反推后端根地址（去掉 `/ag-ui`、`/api` 后缀）。 */
-function baseFromEndpoint(endpoint: string): string {
-  return endpoint
-    .replace(/\/ag-ui\/?$/i, '')
-    .replace(/\/api\/?$/i, '')
-    .replace(/\/+$/, '');
-}
 
 const INVALID_ADDRESS_MESSAGE =
   '请输入以 http:// 或 https:// 开头的后端地址，例如 http://127.0.0.1:8080';
@@ -51,7 +44,7 @@ export default function SettingsPage() {
   const { refreshRemoteWorkspace } = useWorkspaceActions();
 
   const [address, setAddress] = useState(
-    () => getConnectionOverride() || baseFromEndpoint(getAgUiEndpoint()),
+    () => getConnectionOverride() || backendRootFromEndpoint(getAgUiEndpoint()),
   );
   const [savedBase, setSavedBase] = useState(() => getConnectionOverride());
   const [error, setError] = useState<string | null>(null);
@@ -77,12 +70,12 @@ export default function SettingsPage() {
   const override = getConnectionOverride();
   const endpoint = getAgUiEndpoint();
   const remoteEnabled = isRemoteDataEnabled();
-  const effectiveBase = remoteApiBase() || (endpoint ? baseFromEndpoint(endpoint) : '');
+  const effectiveBase = remoteApiBase() || (endpoint ? backendRootFromEndpoint(endpoint) : '');
   const normalizedInput = normalizeBackendBase(address);
   const insecureInput = normalizedInput ? isInsecureBackendBase(normalizedInput) : false;
   const insecureActive = effectiveBase ? isInsecureBackendBase(effectiveBase) : false;
   const insecureTarget = insecureInput || insecureActive;
-  const dirty = normalizedInput !== (savedBase || baseFromEndpoint(endpoint));
+  const dirty = normalizedInput !== (savedBase || backendRootFromEndpoint(endpoint));
   const sourceLabel = override
     ? '本地连接设置（已覆盖环境变量）'
     : endpoint
@@ -135,7 +128,7 @@ export default function SettingsPage() {
     setResult(null);
     setError(null);
     const nextEndpoint = getAgUiEndpoint();
-    setAddress(baseFromEndpoint(nextEndpoint));
+    setAddress(backendRootFromEndpoint(nextEndpoint));
     toast('已恢复默认配置', {
       description: nextEndpoint ? '将使用环境变量或运行时配置的后端' : '已回到本地演示模式',
     });

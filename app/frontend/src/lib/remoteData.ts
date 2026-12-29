@@ -29,6 +29,7 @@ import type {
 import { getAPIBaseURL, getAgUiEndpoint } from './config';
 import { authHeaders } from './authToken';
 import { authFetch } from './auth';
+import { backendRootFromEndpoint, isAbortError, raceWithAbort } from './async';
 
 /** 远端探测结果缓存有效期（毫秒）。 */
 export const PROBE_TTL_MS = 30_000;
@@ -37,10 +38,13 @@ export const REQUEST_TIMEOUT_MS = 8_000;
 
 export class RemoteError extends Error {
   readonly status?: number;
-  constructor(message: string, status?: number) {
+  /** 显式指定是否可重试（例如响应体解析失败不是网络错误）；未设置时按状态码推断。 */
+  readonly retryable?: boolean;
+  constructor(message: string, status?: number, retryable?: boolean) {
     super(message);
     this.name = 'RemoteError';
     this.status = status;
+    this.retryable = retryable;
   }
 }
 
@@ -70,8 +74,9 @@ export function isRemoteUnauthorized(err: unknown): boolean {
   return remoteErrorStatus(err) === 401;
 }
 
-/** 可重试错误：网络错误（无状态码）/ 5xx / 408 / 429。 */
+/** 可重试错误：网络错误（无状态码）/ 5xx / 408 / 429；显式标记不可重试的错误除外。 */
 export function isRemoteRetryableError(err: unknown): boolean {
+  if (err instanceof RemoteError && err.retryable !== undefined) return err.retryable;
   const status = remoteErrorStatus(err);
   if (status === undefined) return true;
   if (status >= 500) return true;
@@ -175,17 +180,12 @@ export function isRemoteDataEnabled(): boolean {
  */
 export function remoteApiBase(): string {
   const endpoint = getAgUiEndpoint();
-  if (endpoint) {
-    return endpoint
-      .replace(/\/ag-ui\/?$/, '')
-      .replace(/\/api\/?$/, '')
-      .replace(/\/+$/, '');
-  }
+  if (endpoint) return backendRootFromEndpoint(endpoint);
   if (!isRemoteDataEnabled()) return '';
   // 运行时配置尚未加载时 `getAPIBaseURL()` 会回退到默认值，这里优先读取构建期环境变量。
   const fromEnv = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
   const raw = (fromEnv.trim() || getAPIBaseURL()).trim();
-  return raw.replace(/\/api\/?$/, '').replace(/\/+$/, '');
+  return backendRootFromEndpoint(raw);
 }
 
 function apiUrl(path: string): string {
@@ -223,50 +223,6 @@ export function cachedProbeFailure(): string | null {
   return probeCache.reason ?? '后端不可用';
 }
 
-function createAbortError(): Error {
-  if (typeof DOMException !== 'undefined') return new DOMException('Aborted', 'AbortError');
-  const err = new Error('Aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function isAbortError(err: unknown): boolean {
-  return (
-    (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') ||
-    (err instanceof Error && err.name === 'AbortError')
-  );
-}
-
-/** 让 promise 与取消信号竞速，确保读取响应体阶段也能被超时中断。 */
-function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(createAbortError());
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => signal.removeEventListener('abort', onAbort);
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(createAbortError());
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(value);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      },
-    );
-  });
-}
-
 /** 统一超时保护：覆盖发起请求、读取响应头、读取响应体与解析的完整阶段。 */
 async function withRequestTimeout<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
@@ -300,12 +256,14 @@ async function readError(response: Response, signal?: AbortSignal): Promise<stri
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return withRequestTimeout(async (signal) => {
     const url = apiUrl(path);
+    // 仅在有请求体时声明 JSON Content-Type，避免 GET/DELETE 触发不必要的预检。
+    const headers = {
+      ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...authHeaders(url),
+      ...(init.headers ?? {}),
+    };
     const response = await raceWithAbort(
-      authFetch(url, {
-        ...init,
-        headers: { 'Content-Type': 'application/json', ...authHeaders(url), ...(init.headers ?? {}) },
-        signal,
-      }),
+      authFetch(url, { ...init, headers, signal }),
       signal,
     );
     if (!response.ok) {
@@ -313,7 +271,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     if (response.status === 204) return undefined as T;
     const text = await raceWithAbort(response.text(), signal);
-    return (text ? JSON.parse(text) : undefined) as T;
+    if (!text) return undefined as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      // 响应解析失败不是网络错误：包装为明确不可重试的 RemoteError。
+      throw new RemoteError('响应内容不是合法 JSON', undefined, false);
+    }
   });
 }
 

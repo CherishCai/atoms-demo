@@ -1,5 +1,6 @@
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { useLayoutEffect } from 'react';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import SessionPage from '@/pages/SessionPage';
 import HomePage from '@/pages/HomePage';
@@ -254,6 +255,82 @@ describe('SessionPage integration', () => {
     renderSession();
     const restored = document.querySelector('#composer-compact') as HTMLTextAreaElement;
     expect(restored.value).toBe('未发送的会话草稿');
+  });
+
+  it('isolates composer drafts per session without flashing the previous draft on switch', async () => {
+    const state = createSeedState();
+    const otherSession = {
+      ...state.sessions[0],
+      id: 'ses_other_draft',
+      title: '另一个草稿会话',
+      status: 'done' as const,
+      updated_at: '2026-01-01T00:00:00.000Z',
+    };
+    saveState({ ...state, sessions: [...state.sessions, otherSession] });
+
+    const committedValues: string[] = [];
+    function ComposerProbe() {
+      const location = useLocation();
+      useLayoutEffect(() => {
+        const el = document.querySelector('#composer-compact') as HTMLTextAreaElement | null;
+        if (el) committedValues.push(el.value);
+      }, [location.pathname]);
+      return null;
+    }
+    function SessionSwitcher() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate('/sessions/ses_other_draft')}>
+            去另一个会话
+          </button>
+          <button type="button" onClick={() => navigate('/sessions/ses_demo')}>
+            回到原会话
+          </button>
+        </>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/sessions/ses_demo']}>
+        <WorkspaceProvider>
+          <ComingSoonProvider>
+            <ComposerProbe />
+            <SessionSwitcher />
+            <Routes>
+              <Route path="/sessions/:sessionId" element={<SessionPage />} />
+            </Routes>
+          </ComingSoonProvider>
+        </WorkspaceProvider>
+      </MemoryRouter>,
+    );
+
+    const composer = document.querySelector('#composer-compact') as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: '会话 A 草稿' } });
+    expect(window.localStorage.getItem('atoms.composer.draft.v1:session:ses_demo')).toBe('会话 A 草稿');
+
+    committedValues.length = 0;
+    fireEvent.click(screen.getByRole('button', { name: '去另一个会话' }));
+    expect(await screen.findByRole('heading', { name: '另一个草稿会话' })).toBeInTheDocument();
+    // 切换会话后的首次提交不得闪现上一会话的草稿。
+    expect(committedValues).not.toContain('会话 A 草稿');
+    expect(committedValues[committedValues.length - 1]).toBe('');
+    expect((document.querySelector('#composer-compact') as HTMLTextAreaElement).value).toBe('');
+
+    const otherComposer = document.querySelector('#composer-compact') as HTMLTextAreaElement;
+    fireEvent.change(otherComposer, { target: { value: '会话 B 草稿' } });
+    expect(window.localStorage.getItem('atoms.composer.draft.v1:session:ses_other_draft')).toBe(
+      '会话 B 草稿',
+    );
+    expect(window.localStorage.getItem('atoms.composer.draft.v1:session:ses_demo')).toBe('会话 A 草稿');
+
+    fireEvent.click(screen.getByRole('button', { name: '回到原会话' }));
+    expect(
+      await screen.findByRole('heading', { name: '多智能体协作初版方案' }),
+    ).toBeInTheDocument();
+    expect((document.querySelector('#composer-compact') as HTMLTextAreaElement).value).toBe(
+      '会话 A 草稿',
+    );
   });
 
   it('exports the session as Markdown and JSON downloads from the header menu', async () => {

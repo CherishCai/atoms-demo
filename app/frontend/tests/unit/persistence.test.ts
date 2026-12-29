@@ -7,6 +7,7 @@ import {
   idbLoadSnapshot,
   idbSaveSnapshot,
   isIndexedDbAvailable,
+  resetIdbConnectionCache,
 } from '@/lib/persistence';
 import {
   buildDegradedStateCandidates,
@@ -137,6 +138,7 @@ class FakeDb {
   readonly version: number;
   readonly objectStoreNames: { contains: (name: string) => boolean };
   onversionchange: EventHandler = null;
+  onclose: EventHandler = null;
   closed = false;
 
   constructor(
@@ -228,6 +230,7 @@ function createFakeIndexedDb(): { factory: IDBFactory; control: FakeControl } {
 
 describe('persistence (IndexedDB)', () => {
   afterEach(() => {
+    resetIdbConnectionCache();
     vi.unstubAllGlobals();
   });
 
@@ -240,7 +243,7 @@ describe('persistence (IndexedDB)', () => {
     expect(isIndexedDbAvailable()).toBe(true);
   });
 
-  it('round-trips a snapshot through save, load and clear and closes connections', async () => {
+  it('round-trips a snapshot through save, load and clear while reusing one connection', async () => {
     const { factory, control } = createFakeIndexedDb();
     vi.stubGlobal('indexedDB', factory);
 
@@ -256,13 +259,16 @@ describe('persistence (IndexedDB)', () => {
     await idbClearSnapshot();
     expect(await idbLoadSnapshot()).toBeNull();
 
-    // 全部操作都正常释放了连接。
-    expect(control.openCount).toBeGreaterThanOrEqual(5);
-    expect(control.closedConnections).toBe(control.openCount);
+    // 整个生命周期只打开一次连接，且操作期间不关闭连接。
+    expect(control.openCount).toBe(1);
+    expect(control.closedConnections).toBe(0);
     // 使用约定的库名与 store/key。
     expect(control.data.has(IDB_NAME)).toBe(true);
     expect(control.data.get(IDB_NAME)?.has(IDB_STORE)).toBe(true);
     expect(IDB_SNAPSHOT_KEY).toBe('main');
+
+    resetIdbConnectionCache();
+    expect(control.closedConnections).toBe(1);
   });
 
   it('returns null and does not throw when IndexedDB is unavailable', async () => {
@@ -314,8 +320,24 @@ describe('persistence (IndexedDB)', () => {
     control.abortNextPut = true;
     await expect(idbSaveSnapshot('x')).rejects.toMatchObject({ name: 'AbortError' });
 
-    // 打开失败的一次没有连接可关闭；成功打开后即使写入失败连接也会关闭。
-    expect(control.closedConnections).toBe(control.openCount - 1);
+    // 打开失败不缓存连接；后续写入复用同一个缓存连接。
+    expect(control.openCount).toBe(2);
+    expect(control.closedConnections).toBe(0);
+  });
+
+  it('retries opening after a failed open once the backend recovers', async () => {
+    const { factory, control } = createFakeIndexedDb();
+    vi.stubGlobal('indexedDB', factory);
+
+    control.failOpen = new Error('open failed');
+    await expect(idbSaveSnapshot('x')).rejects.toThrow('open failed');
+    control.failOpen = null;
+
+    await expect(idbSaveSnapshot('x')).resolves.toBeUndefined();
+    await expect(idbSaveSnapshot('y')).resolves.toBeUndefined();
+    expect(await idbLoadSnapshot()).toBe('y');
+    // 失败打开的尝试不计入成功缓存；恢复后只再打开一次并复用。
+    expect(control.openCount).toBe(2);
   });
 
   it('clear is idempotent when nothing is stored', async () => {
@@ -324,19 +346,38 @@ describe('persistence (IndexedDB)', () => {
 
     await expect(idbClearSnapshot()).resolves.toBeUndefined();
     await expect(idbClearSnapshot()).resolves.toBeUndefined();
-    expect(control.closedConnections).toBe(control.openCount);
+    expect(control.openCount).toBe(1);
+    expect(control.closedConnections).toBe(0);
   });
 
-  it('closes cached connections on versionchange', async () => {
+  it('closes the cached connection on versionchange and reopens on the next operation', async () => {
     const { factory, control } = createFakeIndexedDb();
     vi.stubGlobal('indexedDB', factory);
 
     await idbSaveSnapshot('value');
-    // save 完成后连接已关闭；再验证 versionchange 处理器存在且可安全关闭。
     const db = control.lastDb;
-    expect(db?.closed).toBe(true);
+    // 缓存连接持续复用，save 后不关闭。
+    expect(db?.closed).toBe(false);
+    expect(control.openCount).toBe(1);
+
     db?.onversionchange?.({});
     expect(db?.closed).toBe(true);
+
+    expect(await idbLoadSnapshot()).toBe('value');
+    expect(control.openCount).toBe(2);
+    expect(control.lastDb?.closed).toBe(false);
+  });
+
+  it('drops the cached connection when the database fires close', async () => {
+    const { factory, control } = createFakeIndexedDb();
+    vi.stubGlobal('indexedDB', factory);
+
+    await idbSaveSnapshot('value');
+    const db = control.lastDb;
+    db?.onclose?.({});
+    await idbSaveSnapshot('next');
+    expect(control.openCount).toBe(2);
+    expect(await idbLoadSnapshot()).toBe('next');
   });
 });
 

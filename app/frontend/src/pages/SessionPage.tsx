@@ -17,7 +17,6 @@ import type {
   AttachmentMeta,
   FileArtifact,
   PendingAttachment,
-  QuestionAnswer,
   RunRecord,
   WriteApprovalPolicy,
 } from '@/lib/types';
@@ -93,11 +92,24 @@ export default function SessionPage() {
   const { remoteFallback, remoteFallbackTitle, remoteLoading } = useWorkspaceRemoteStatus();
   const { openComingSoon } = useComingSoon();
 
+  const draftKey = sessionId || 'new';
   const draftStorageKey = sessionId ? sessionDraftKey(sessionId) : null;
-  const [draft, setDraft] = useState(() =>
-    draftStorageKey ? readStoredDraft(draftStorageKey) : '',
+  const readDraftForKey = (key: string | null) => (key ? readStoredDraft(key) : '');
+  const [draftState, setDraftState] = useState(() => ({
+    key: draftKey,
+    value: readDraftForKey(draftStorageKey),
+  }));
+  // 同实例切换会话时按 key 在渲染期同步重置草稿，避免旧会话草稿闪现一帧。
+  let draft = draftState.value;
+  if (draftState.key !== draftKey) {
+    draft = readDraftForKey(draftStorageKey);
+    setDraftState({ key: draftKey, value: draft });
+  }
+  const setDraft = useCallback(
+    (value: string) => setDraftState({ key: draftKey, value }),
+    [draftKey],
   );
-  const draftLoadedKeyRef = useRef<string | null>(null);
+  const persistedDraftKeyRef = useRef(draftKey);
   const [tab, setTab] = useState<PanelTab>('process');
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(true);
@@ -402,14 +414,13 @@ export default function SessionPage() {
   // Persist each session's composer draft locally; clearing after submit removes the entry.
   useEffect(() => {
     if (!draftStorageKey) return;
-    if (draftLoadedKeyRef.current !== draftStorageKey) {
-      draftLoadedKeyRef.current = draftStorageKey;
-      const stored = readStoredDraft(draftStorageKey);
-      setDraft((cur) => (stored !== cur ? stored : cur));
+    if (persistedDraftKeyRef.current !== draftKey) {
+      // 切换会话后的首次渲染已按新 key 载入草稿，不把上一会话的草稿回写到新键。
+      persistedDraftKeyRef.current = draftKey;
       return;
     }
     writeStoredDraft(draftStorageKey, draft);
-  }, [draftStorageKey, draft]);
+  }, [draftKey, draftStorageKey, draft]);
 
   const {
     running,
@@ -441,36 +452,6 @@ export default function SessionPage() {
     refreshSession,
     waitForRemoteWrites,
   });
-
-  // useSessionRun returns fresh non-memoized handlers for a few actions; keep the props
-  // handed to memoized children referentially stable without touching that hook.
-  // Refs are updated in effects (not during render) to stay safe under concurrent rendering.
-  const sendPromptRef = useRef(sendPrompt);
-  const answerQuestionRef = useRef(handleAnswerQuestion);
-  const resumeRef = useRef(handleResume);
-  const stopRef = useRef(handleStop);
-  const runningRef = useRef(running);
-  useEffect(() => {
-    sendPromptRef.current = sendPrompt;
-  }, [sendPrompt]);
-  useEffect(() => {
-    answerQuestionRef.current = handleAnswerQuestion;
-  }, [handleAnswerQuestion]);
-  useEffect(() => {
-    resumeRef.current = handleResume;
-  }, [handleResume]);
-  useEffect(() => {
-    stopRef.current = handleStop;
-  }, [handleStop]);
-  useEffect(() => {
-    runningRef.current = running;
-  }, [running]);
-
-  const stableAnswerQuestion = useCallback((messageId: string, answer: QuestionAnswer) => {
-    answerQuestionRef.current(messageId, answer);
-  }, []);
-  const stableResume = useCallback(() => resumeRef.current(), []);
-  const stableStop = useCallback(() => stopRef.current(), []);
 
   /** 上一轮被停止仍有未完成步骤；若之后已有完成的主控回复（后续追问轮），旧步骤不再算作当前中断。 */
   const unfinishedSteps = useMemo(
@@ -556,14 +537,24 @@ export default function SessionPage() {
     const attachments = readyAttachmentMetas(pendingAttachments);
     setDraft('');
     if (draftStorageKey) writeStoredDraft(draftStorageKey, '');
-    if (runningRef.current) {
+    if (running) {
       enqueueMessage(sessionId, clean, attachments);
       setPendingAttachments([]);
       return;
     }
-    const accepted = sendPromptRef.current(clean, attachments);
+    const accepted = sendPrompt(clean, attachments);
     if (accepted) setPendingAttachments([]);
-  }, [draft, draftStorageKey, enqueueMessage, sessionId, pendingAttachments, readyAttachmentMetas]);
+  }, [
+    draft,
+    draftStorageKey,
+    enqueueMessage,
+    running,
+    sendPrompt,
+    sessionId,
+    pendingAttachments,
+    readyAttachmentMetas,
+    setDraft,
+  ]);
 
   const handleQueue = useCallback(() => {
     const clean = draft.trim();
@@ -574,7 +565,15 @@ export default function SessionPage() {
     if (draftStorageKey) writeStoredDraft(draftStorageKey, '');
     enqueueMessage(sessionId, clean, attachments);
     setPendingAttachments([]);
-  }, [draft, draftStorageKey, enqueueMessage, sessionId, pendingAttachments, readyAttachmentMetas]);
+  }, [
+    draft,
+    draftStorageKey,
+    enqueueMessage,
+    sessionId,
+    pendingAttachments,
+    readyAttachmentMetas,
+    setDraft,
+  ]);
 
   const handleRemoveQueued = useCallback(
     (id: string) => {
@@ -591,13 +590,13 @@ export default function SessionPage() {
 
   const handleResend = useCallback(
     (content: string) => {
-      if (runningRef.current) {
+      if (running) {
         enqueueMessage(sessionId, content);
         return;
       }
-      sendPromptRef.current(content);
+      sendPrompt(content);
     },
-    [enqueueMessage, sessionId],
+    [enqueueMessage, running, sendPrompt, sessionId],
   );
 
   const exportSnapshotRef = useRef({ session, project, messages, tasks, files, steps, runs });
@@ -848,7 +847,7 @@ export default function SessionPage() {
                 onResend={handleResend}
                 onOpenTool={openToolDetail}
                 onOpenApproval={openApproval}
-                onAnswerQuestion={stableAnswerQuestion}
+                onAnswerQuestion={handleAnswerQuestion}
               />
             </div>
 
@@ -895,11 +894,11 @@ export default function SessionPage() {
               hasWaitingQuestion={Boolean(waitingQuestion)}
               stepCount={steps.length}
               doneCount={doneCount}
-              onResume={stableResume}
+              onResume={handleResume}
               draft={draft}
               onDraftChange={setDraft}
               onSubmit={handleSubmit}
-              onStop={stableStop}
+              onStop={handleStop}
               running={running}
               onQueue={handleQueue}
               attachments={pendingAttachments}

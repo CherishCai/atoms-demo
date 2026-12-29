@@ -90,6 +90,48 @@ describe('WriteApprovalDialog', () => {
     expect(screen.getByTestId('approval-result')).toHaveTextContent('已拒绝，本次不会修改工作区文件');
   });
 
+  it('manages modal focus and never closes a pending approval with Escape', () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = '打开审批';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const onClose = vi.fn();
+    const { rerender, unmount } = render(
+      <WriteApprovalDialog
+        approval={baseApproval}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    // 初始焦点位于对话框内。
+    expect(screen.getByTestId('write-approval-dialog')).toContainElement(
+      document.activeElement as HTMLElement,
+    );
+    expect(document.activeElement).not.toBe(document.body);
+
+    // pending 审批即使传入 onClose，Esc 也不能误关闭。
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 已决审批的 Esc 语义与 onClose 一致。
+    rerender(
+      <WriteApprovalDialog
+        approval={{ ...baseApproval, status: 'approved', decided_by: 'user' }}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(trigger).toHaveFocus();
+    trigger.remove();
+  });
+
   it('creates new-file diff when old content is empty and shows submitting state on error', async () => {
     let rejectFn!: (err: Error) => void;
     const onApprove = vi.fn(

@@ -114,9 +114,9 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       };
     }
     case 'delete_project': {
-      const sessionIds = state.sessions
-        .filter((s) => s.project_id === action.id)
-        .map((s) => s.id);
+      const sessionIds = new Set(
+        state.sessions.filter((s) => s.project_id === action.id).map((s) => s.id),
+      );
       const projects = state.projects.filter((p) => p.id !== action.id);
       const active_project_id =
         state.active_project_id === action.id
@@ -126,26 +126,24 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         ...state,
         projects,
         sessions: state.sessions.filter((s) => s.project_id !== action.id),
-        messages: state.messages.filter((m) => !sessionIds.includes(m.session_id)),
-        tasks: state.tasks.filter((t) => !sessionIds.includes(t.session_id)),
-        files: state.files.filter((f) => !sessionIds.includes(f.session_id)),
-        file_versions: (state.file_versions ?? []).filter(
-          (v) => !sessionIds.includes(v.session_id),
-        ),
+        messages: state.messages.filter((m) => !sessionIds.has(m.session_id)),
+        tasks: state.tasks.filter((t) => !sessionIds.has(t.session_id)),
+        files: state.files.filter((f) => !sessionIds.has(f.session_id)),
+        file_versions: (state.file_versions ?? []).filter((v) => !sessionIds.has(v.session_id)),
         write_approvals: (state.write_approvals ?? []).filter(
-          (a) => !sessionIds.includes(a.session_id),
+          (a) => !sessionIds.has(a.session_id),
         ),
-        steps: state.steps.filter((s) => !sessionIds.includes(s.session_id)),
-        queued: state.queued.filter((q) => !sessionIds.includes(q.session_id)),
-        runs: (state.runs ?? []).filter((r) => !sessionIds.includes(r.session_id)),
+        steps: state.steps.filter((s) => !sessionIds.has(s.session_id)),
+        queued: state.queued.filter((q) => !sessionIds.has(q.session_id)),
+        runs: (state.runs ?? []).filter((r) => !sessionIds.has(r.session_id)),
         terminal: (state.terminal ?? []).filter(
-          (line) => !line.session_id || !sessionIds.includes(line.session_id),
+          (line) => !line.session_id || !sessionIds.has(line.session_id),
         ),
         editor:
-          state.editor && sessionIds.includes(state.editor.session_id) ? null : state.editor ?? null,
+          state.editor && sessionIds.has(state.editor.session_id) ? null : state.editor ?? null,
         active_project_id,
         active_session_id:
-          state.active_session_id && sessionIds.includes(state.active_session_id)
+          state.active_session_id && sessionIds.has(state.active_session_id)
             ? null
             : state.active_session_id,
       };
@@ -228,11 +226,12 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       const sessions = [...localSessions, ...remoteSessions];
 
       // 仅移除本端已从远端删除的 remote 会话的附属实体；本地演示会话的实体保留。
+      const keptSessionIds = new Set(sessions.map((session) => session.id));
       const removedIds = new Set(
         state.sessions
           .filter(
             (session) =>
-              !sessions.some((kept) => kept.id === session.id) &&
+              !keptSessionIds.has(session.id) &&
               (session.origin === 'remote' || pendingDeleteSessions.has(session.id)),
           )
           .map((session) => session.id),

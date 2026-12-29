@@ -55,7 +55,9 @@ import {
   deleteSession as deleteSessionRemote,
   getFile as getFileRemote,
   isFileContentPending,
+  isRemoteConflict,
   isRemoteDataEnabled,
+  isRemoteNotFound,
   isRemoteUnauthorized,
   markBackendDegraded,
   remoteAuthFailureMessage,
@@ -178,9 +180,18 @@ export interface WorkspaceContextValue extends WorkspaceActions, WorkspaceRemote
   state: WorkspaceState;
 }
 
+/** 导航 / 侧边栏所需的基础数据切片：消息 / 文件流式更新不会改变其引用。 */
+export interface WorkspaceProjectsSessions {
+  projects: Project[];
+  sessions: Session[];
+  active_project_id: string | null;
+  active_session_id: string | null;
+}
+
 const WorkspaceStateContext = createContext<WorkspaceState | null>(null);
 const WorkspaceActionsContext = createContext<WorkspaceActions | null>(null);
 const WorkspaceRemoteStatusContext = createContext<WorkspaceRemoteStatus | null>(null);
+const WorkspaceProjectsSessionsContext = createContext<WorkspaceProjectsSessions | null>(null);
 
 function toastLoadIssue(issue: StorageLoadIssue): void {
   toast('本地快照已损坏', {
@@ -289,7 +300,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
               title: remoteRejectedTitle(401),
               skipDegrade: true,
             });
-          } else {
+          } else if (!isRemoteNotFound(err) && !isRemoteConflict(err)) {
+            // 404 / 409 是明确的业务结果（资源不存在 / 冲突），只向调用方抛错，不降级也不提示回退。
             const reason = remoteErrorMessage(err);
             markBackendDegraded(reason);
             notifyRemoteFallback(reason);
@@ -923,11 +935,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     ],
   );
 
+  // 仅依赖项目 / 会话列表与当前选中项：流式消息 / 文件 / 任务更新不会改变其引用，
+  // 使 Sidebar 等消费者避免每个 token 都重渲染。
+  const projectsSessionsValue = useMemo<WorkspaceProjectsSessions>(
+    () => ({
+      projects: state.projects,
+      sessions: state.sessions,
+      active_project_id: state.active_project_id,
+      active_session_id: state.active_session_id,
+    }),
+    [state.projects, state.sessions, state.active_project_id, state.active_session_id],
+  );
+
   return (
     <WorkspaceStateContext.Provider value={state}>
       <WorkspaceActionsContext.Provider value={actionsValue}>
         <WorkspaceRemoteStatusContext.Provider value={remoteStatusValue}>
-          {children}
+          <WorkspaceProjectsSessionsContext.Provider value={projectsSessionsValue}>
+            {children}
+          </WorkspaceProjectsSessionsContext.Provider>
         </WorkspaceRemoteStatusContext.Provider>
       </WorkspaceActionsContext.Provider>
     </WorkspaceStateContext.Provider>
@@ -952,6 +978,13 @@ export function useWorkspaceActions(): WorkspaceActions {
 export function useWorkspaceRemoteStatus(): WorkspaceRemoteStatus {
   const ctx = useContext(WorkspaceRemoteStatusContext);
   if (!ctx) throw new Error('useWorkspaceRemoteStatus must be used inside WorkspaceProvider');
+  return ctx;
+}
+
+/** 仅订阅项目 / 会话列表与当前选中项；流式消息 / 文件 / 任务更新不会触发重渲染。 */
+export function useWorkspaceProjectsSessions(): WorkspaceProjectsSessions {
+  const ctx = useContext(WorkspaceProjectsSessionsContext);
+  if (!ctx) throw new Error('useWorkspaceProjectsSessions must be used inside WorkspaceProvider');
   return ctx;
 }
 

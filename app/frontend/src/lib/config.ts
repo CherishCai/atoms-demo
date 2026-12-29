@@ -1,3 +1,5 @@
+import { isAbortError, raceWithAbort } from './async';
+
 // Runtime configuration
 interface RuntimeConfig {
   API_BASE_URL: string;
@@ -28,50 +30,6 @@ export interface LoadRuntimeConfigOptions {
   signal?: AbortSignal;
   /** 超时时间（毫秒）：超时后取消请求、结束加载态并标记失败。 */
   timeoutMs?: number;
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== 'undefined') return new DOMException('Aborted', 'AbortError');
-  const err = new Error('Aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function isAbortError(err: unknown): boolean {
-  return (
-    (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') ||
-    (err instanceof Error && err.name === 'AbortError')
-  );
-}
-
-/** 让读取响应头/响应体的阶段也能被取消信号中断（即使底层 fetch 忽略 signal）。 */
-function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(createAbortError());
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => signal.removeEventListener('abort', onAbort);
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(createAbortError());
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(value);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      },
-    );
-  });
 }
 
 function notifyRuntimeConfigListeners(): void {

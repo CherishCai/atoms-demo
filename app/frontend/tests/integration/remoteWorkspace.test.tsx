@@ -1082,6 +1082,44 @@ describe('remote file content on-demand loading', () => {
     expect(fileGetCalls(backend)).toHaveLength(1);
   });
 
+  it.each([
+    [404, '文件不存在'],
+    [409, '文件发生冲突'],
+  ] as const)(
+    'rejects loadFileContent with HTTP %i without degrading or showing a fallback notice',
+    async (status, message) => {
+      const backend = mockBackend({
+        projects: [project],
+        sessions: [session],
+        writeFailures: [
+          { method: 'GET', path: `/api/files/${file.id}`, status, message },
+        ],
+      });
+      const { result } = renderHook(() => useWorkspace(), { wrapper });
+      await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+      await act(async () => {
+        await result.current.refreshSession(session.id);
+      });
+
+      await act(async () => {
+        await expect(result.current.loadFileContent(file.id)).rejects.toThrow(message);
+      });
+      expect(result.current.remoteFallback).toBeNull();
+      expect(result.current.remoteFallbackTitle).toBeNull();
+      expect(remoteOperational()).toBe(true);
+      expect(result.current.state.files.find((f) => f.id === file.id)?.content).toBe('');
+      expect(fileGetCalls(backend)).toHaveLength(1);
+
+      // 未降级：再次调用仍会真正请求远端。
+      await act(async () => {
+        await expect(result.current.loadFileContent(file.id)).rejects.toThrow(message);
+      });
+      expect(fileGetCalls(backend)).toHaveLength(2);
+      expect(result.current.remoteFallback).toBeNull();
+      expect(remoteOperational()).toBe(true);
+    },
+  );
+
   it('shows the auth prompt on 401 without degrading and keeps retrying remote on consecutive 401s', async () => {
     const backend = mockBackend({
       projects: [project],

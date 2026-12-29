@@ -83,14 +83,58 @@ function openDb(): Promise<IDBDatabase> {
         return;
       }
       settled = true;
-      const db = request.result;
-      // 其他标签页触发升级时主动释放连接，避免阻塞。
-      db.onversionchange = () => {
-        safeClose(db);
-      };
-      resolve(db);
+      resolve(request.result);
     };
   });
+}
+
+/** 缓存的 IndexedDB 连接：避免每次保存都重新 open / close。 */
+let cachedDb: IDBDatabase | null = null;
+let openInFlight: Promise<IDBDatabase> | null = null;
+
+/** 测试辅助：释放并丢弃缓存连接，下次读写重新打开。 */
+export function resetIdbConnectionCache(): void {
+  const db = cachedDb;
+  cachedDb = null;
+  openInFlight = null;
+  safeClose(db);
+}
+
+function isInvalidStateError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'InvalidStateError') ||
+    (err instanceof Error && err.name === 'InvalidStateError')
+  );
+}
+
+/** 获取（或打开并缓存）连接；versionchange / close / 打开失败时自动失效重开。 */
+function getDb(): Promise<IDBDatabase> {
+  if (!isIndexedDbAvailable()) {
+    resetIdbConnectionCache();
+    return Promise.reject(new Error('IndexedDB 不可用'));
+  }
+  if (cachedDb) return Promise.resolve(cachedDb);
+  if (openInFlight) return openInFlight;
+  let tracked: Promise<IDBDatabase>;
+  const opened = openDb().then((db) => {
+    cachedDb = db;
+    // 其他标签页触发升级时主动释放连接并清空缓存，避免阻塞并防止复用失效连接。
+    db.onversionchange = () => {
+      if (cachedDb === db) cachedDb = null;
+      safeClose(db);
+    };
+    db.onclose = () => {
+      if (cachedDb === db) cachedDb = null;
+    };
+    return db;
+  });
+  tracked = opened.finally(() => {
+    if (openInFlight === tracked) openInFlight = null;
+  });
+  openInFlight = tracked;
+  return tracked;
 }
 
 function runTransaction<T>(
@@ -138,9 +182,9 @@ function runTransaction<T>(
  */
 export async function idbLoadSnapshot(): Promise<string | null> {
   if (!isIndexedDbAvailable()) return null;
-  let db: IDBDatabase | null = null;
+  let db: IDBDatabase;
   try {
-    db = await openDb();
+    db = await getDb();
   } catch {
     return null;
   }
@@ -150,7 +194,8 @@ export async function idbLoadSnapshot(): Promise<string | null> {
       let tx: IDBTransaction;
       try {
         tx = db.transaction(IDB_STORE, 'readonly');
-      } catch {
+      } catch (err) {
+        if (isInvalidStateError(err)) resetIdbConnectionCache();
         resolve(null);
         return;
       }
@@ -179,8 +224,6 @@ export async function idbLoadSnapshot(): Promise<string | null> {
     });
   } catch {
     return null;
-  } finally {
-    safeClose(db);
   }
 }
 
@@ -189,7 +232,7 @@ export async function idbLoadSnapshot(): Promise<string | null> {
  * 打开、事务或请求失败时 reject 明确错误，供调用方判断配额不足并降级重试。
  */
 export async function idbSaveSnapshot(serialized: string): Promise<void> {
-  const db = await openDb();
+  const db = await getDb();
   try {
     await runTransaction<void>(
       db,
@@ -201,8 +244,9 @@ export async function idbSaveSnapshot(serialized: string): Promise<void> {
       () => undefined,
       '写入 IndexedDB 失败',
     );
-  } finally {
-    safeClose(db);
+  } catch (err) {
+    if (isInvalidStateError(err)) resetIdbConnectionCache();
+    throw err;
   }
 }
 
@@ -211,9 +255,9 @@ export async function idbSaveSnapshot(serialized: string): Promise<void> {
  */
 export async function idbClearSnapshot(): Promise<void> {
   if (!isIndexedDbAvailable()) return;
-  let db: IDBDatabase | null = null;
+  let db: IDBDatabase;
   try {
-    db = await openDb();
+    db = await getDb();
   } catch {
     return;
   }
@@ -222,7 +266,8 @@ export async function idbClearSnapshot(): Promise<void> {
       let tx: IDBTransaction;
       try {
         tx = db.transaction(IDB_STORE, 'readwrite');
-      } catch {
+      } catch (err) {
+        if (isInvalidStateError(err)) resetIdbConnectionCache();
         resolve();
         return;
       }
@@ -247,7 +292,5 @@ export async function idbClearSnapshot(): Promise<void> {
     });
   } catch {
     // 清理失败安全忽略。
-  } finally {
-    safeClose(db);
   }
 }

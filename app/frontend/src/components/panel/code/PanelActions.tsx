@@ -8,6 +8,8 @@ interface PanelActionsProps {
   displayContent: string;
   onRun?: (tab: CodeTab) => void;
   runBusy?: boolean;
+  /** 正文尚未可用（加载中或加载失败）时禁用依赖正文的复制 / 下载按钮。 */
+  contentUnavailable?: boolean;
   fullscreen: boolean;
   onToggleFullscreen: () => void;
   onClose: () => void;
@@ -19,6 +21,7 @@ export function PanelActions({
   displayContent,
   onRun,
   runBusy,
+  contentUnavailable = false,
   fullscreen,
   onToggleFullscreen,
   onClose,
@@ -34,7 +37,7 @@ export function PanelActions({
   );
 
   const handleCopy = async () => {
-    if (!active) return;
+    if (!active || contentUnavailable) return;
     const ok = await copyText(displayContent);
     if (!ok) return;
     setCopied(true);
@@ -43,7 +46,7 @@ export function PanelActions({
   };
 
   const handleDownload = () => {
-    if (!active) return;
+    if (!active || contentUnavailable) return;
     const blob = new Blob([displayContent], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -74,8 +77,10 @@ export function PanelActions({
       )}
       <button
         type="button"
+        disabled={contentUnavailable}
+        aria-disabled={contentUnavailable || undefined}
         onClick={() => void handleCopy()}
-        className="flex h-7 items-center gap-1 rounded px-1.5 text-[12px] text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white"
+        className="flex h-7 items-center gap-1 rounded px-1.5 text-[12px] text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40"
         aria-label="复制文件内容"
       >
         {copied ? (
@@ -87,8 +92,10 @@ export function PanelActions({
       </button>
       <button
         type="button"
+        disabled={contentUnavailable}
+        aria-disabled={contentUnavailable || undefined}
         onClick={handleDownload}
-        className="flex h-7 items-center gap-1 rounded px-1.5 text-[12px] text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white"
+        className="flex h-7 items-center gap-1 rounded px-1.5 text-[12px] text-[#c5c5c5] transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40"
         aria-label="下载当前文件"
       >
         <Download className="h-3.5 w-3.5" aria-hidden />

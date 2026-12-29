@@ -198,7 +198,7 @@ export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
       }
       opts.emit(event);
     };
-    const buildFailedRun = (reason: string): RunRecord => {
+    const buildFailedRun = (reason: string, exitCode = 1): RunRecord => {
       const started = startedRun as RunRecord | null;
       const now = nowIso();
       const command = started?.command ?? opts.command ?? defaultRunCommand(opts.file);
@@ -217,13 +217,22 @@ export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
       };
       const existing = `${base.output ?? ''}${streamedOutput}`;
       const separator = existing && !existing.endsWith('\n') ? '\n' : '';
+      const tag = exitCode === 130 ? '[cancelled]' : '[error]';
       return {
         ...base,
         status: 'failed',
-        exit_code: 1,
-        output: `${existing}${separator}[error] ${reason}\n`,
+        exit_code: exitCode,
+        output: `${existing}${separator}${tag} ${reason}\n`,
         finished_at: now,
       };
+    };
+    /** 远端运行已被取消且已有输出时补发取消终态，避免 RunRecord 永久停留在 running。 */
+    const emitCancelledRun = () => {
+      if (!emittedAny || terminal) return;
+      opts.emit({
+        type: 'run_finished',
+        run: buildFailedRun('运行已取消', 130),
+      });
     };
     const emitRejectedRun = (message: string) => {
       const command = opts.command ?? defaultRunCommand(opts.file);
@@ -254,7 +263,10 @@ export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
     };
     try {
       await runArtifactRemote({ ...opts, emit }, endpoint);
-      if (isCancelled(opts)) return;
+      if (isCancelled(opts)) {
+        emitCancelledRun();
+        return;
+      }
       if (emittedAny) {
         if (!terminal) {
           // 远端流提前结束但未收到 run_finished / error（服务端异常或连接被截断）：
@@ -268,7 +280,10 @@ export async function runArtifact(opts: RunArtifactOptions): Promise<void> {
       }
       opts.onFallback?.('后端未返回运行输出，已回退本地演示');
     } catch (err) {
-      if (isCancelled(opts)) return;
+      if (isCancelled(opts)) {
+        emitCancelledRun();
+        return;
+      }
       if (err instanceof RunRejected) {
         emitRejectedRun(err.message);
         return;
@@ -503,9 +518,28 @@ export async function runTerminalCommand(opts: TerminalOptions): Promise<void> {
       }
       opts.emit(event);
     };
+    /** 远端终端流已被取消且已有输出时补齐 [cancelled] 与终态，避免终端行永久 open。 */
+    const emitCancelledTerminal = () => {
+      if (!emittedAny || terminalDone) return;
+      opts.emit({
+        type: 'terminal_output',
+        session_id: observedSessionId,
+        stream: 'stderr',
+        delta: '[cancelled]\n',
+      });
+      opts.emit({
+        type: 'terminal_done',
+        session_id: observedSessionId,
+        command: observedCommand,
+        exit_code: 130,
+      });
+    };
     try {
       await terminalRemote({ ...opts, emit }, endpoint);
-      if (isCancelled(opts)) return;
+      if (isCancelled(opts)) {
+        emitCancelledTerminal();
+        return;
+      }
       if (emittedAny) {
         if (!terminalDone) {
           // 远端终端流提前结束但未收到 terminal_done：补发结束事件关闭终端行并恢复 busy 状态。
@@ -526,7 +560,10 @@ export async function runTerminalCommand(opts: TerminalOptions): Promise<void> {
       }
       opts.onFallback?.('后端未返回终端输出，已回退本地演示');
     } catch (err) {
-      if (isCancelled(opts)) return;
+      if (isCancelled(opts)) {
+        emitCancelledTerminal();
+        return;
+      }
       if (err instanceof TerminalRejected) {
         opts.emit({ type: 'terminal_output', session_id: opts.sessionId, stream: 'stderr', delta: `${err.message}\n` });
         opts.emit({ type: 'terminal_done', session_id: opts.sessionId, command: opts.command, exit_code: 1 });

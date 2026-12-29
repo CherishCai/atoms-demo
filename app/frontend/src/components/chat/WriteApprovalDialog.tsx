@@ -5,6 +5,7 @@ import { diffLines, diffStats } from '@/lib/diff';
 import { fileLanguage, formatTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { DiffView } from '@/components/panel/code/DiffView';
+import { useModalFocus } from '@/hooks/useModalFocus';
 
 const STATUS_LABEL: Record<WriteApprovalStatus, string> = {
   pending: '待审批',
@@ -40,6 +41,12 @@ export function WriteApprovalDialog({
   const [busy, setBusy] = useState<'approve' | 'reject' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pending = approval.status === 'pending';
+  // pending 审批禁用 Esc 关闭，避免误触跳过审批；非 pending 时 Esc 语义与 onClose 一致。
+  const dialogRef = useModalFocus<HTMLDivElement>({
+    open: true,
+    onClose,
+    closeOnEsc: !pending,
+  });
 
   const diffResult = useMemo(
     () => diffLines(approval.old_content, approval.new_content),
@@ -70,6 +77,8 @@ export function WriteApprovalDialog({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-3 sm:p-6"
       role="dialog"
       aria-modal="true"

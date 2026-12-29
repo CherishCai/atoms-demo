@@ -162,6 +162,36 @@ describe('CheckpointDrawer', () => {
     );
   });
 
+  it('moves focus into the drawer, closes on Escape and restores focus on unmount', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = '打开快照';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const onClose = vi.fn();
+    const { unmount } = render(
+      <CheckpointDrawer
+        sessionId="ses_1"
+        onClose={onClose}
+        onList={vi.fn().mockResolvedValue([])}
+        onCreate={vi.fn()}
+        onGet={vi.fn()}
+        onRestore={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    const drawer = screen.getByTestId('checkpoint-drawer');
+    expect(drawer).toContainElement(document.activeElement as HTMLElement);
+    expect(screen.getByRole('button', { name: '关闭工作区快照' })).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(trigger).toHaveFocus();
+    trigger.remove();
+  });
+
   it('compares the opened snapshot against another snapshot and summarizes file diffs', async () => {
     const autoDetail: CheckpointDetail = {
       ...autoCp,

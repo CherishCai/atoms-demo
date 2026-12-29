@@ -980,7 +980,15 @@ describe('CodePanel on-demand content loading', () => {
     expect(screen.queryByRole('button', { name: '编辑文件' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '格式化代码' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '复制文件内容' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '复制文件内容' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(screen.getByRole('button', { name: '下载当前文件' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '下载当前文件' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(screen.getByRole('button', { name: '运行当前文件' })).toBeDisabled();
 
     await act(async () => {
@@ -992,7 +1000,13 @@ describe('CodePanel on-demand content loading', () => {
     expect(screen.getByTestId('code-panel-body')).toHaveTextContent('# 调研报告');
     expect(screen.getByRole('button', { name: '编辑文件' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '复制文件内容' })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: '复制文件内容' })).not.toHaveAttribute(
+      'aria-disabled',
+    );
     expect(screen.getByRole('button', { name: '下载当前文件' })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: '下载当前文件' })).not.toHaveAttribute(
+      'aria-disabled',
+    );
     expect(onLoadContent).toHaveBeenCalledTimes(1);
   });
 
