@@ -161,6 +161,110 @@ describe('CheckpointDrawer', () => {
       expect(screen.queryByTestId('checkpoint-item-ckpt_manual')).not.toBeInTheDocument(),
     );
   });
+
+  it('compares the opened snapshot against another snapshot and summarizes file diffs', async () => {
+    const autoDetail: CheckpointDetail = {
+      ...autoCp,
+      files: [
+        {
+          ...detail.files[0],
+          checkpoint_id: autoCp.id,
+          content: "print('b')\n",
+        },
+        {
+          checkpoint_id: autoCp.id,
+          path: 'docs/c.md',
+          name: 'c.md',
+          language: 'markdown',
+          summary: '',
+          size_bytes: 6,
+          content: '# c\n',
+          created_at: ts,
+        },
+        {
+          checkpoint_id: autoCp.id,
+          path: 'docs/empty.md',
+          name: 'empty.md',
+          language: 'markdown',
+          summary: '',
+          size_bytes: 0,
+          content: '',
+          created_at: ts,
+        },
+      ],
+    };
+    const onGet = vi.fn((_sessionId: string, checkpointId: string) =>
+      Promise.resolve(checkpointId === autoCp.id ? autoDetail : detail),
+    );
+    render(
+      <CheckpointDrawer
+        sessionId="ses_1"
+        onClose={vi.fn()}
+        onList={vi.fn().mockResolvedValue([manualCp, autoCp])}
+        onCreate={vi.fn()}
+        onGet={onGet}
+        onRestore={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '查看快照文件 发布前' }));
+    expect(await screen.findByTestId('checkpoint-files')).toHaveTextContent('scripts/a.py');
+
+    fireEvent.change(screen.getByLabelText('选择对比快照 发布前'), {
+      target: { value: autoCp.id },
+    });
+    await waitFor(() => expect(onGet).toHaveBeenCalledWith('ses_1', autoCp.id));
+    const diff = await screen.findByTestId('checkpoint-diff');
+    expect(diff).toHaveTextContent('新增 2 个 · 删除 1 个 · 修改 1 个文件');
+    expect(screen.getByTestId('checkpoint-diff-scripts/a.py')).toHaveTextContent('修改');
+    expect(screen.getByTestId('checkpoint-diff-docs/b.md')).toHaveTextContent('删除');
+    expect(screen.getByTestId('checkpoint-diff-docs/c.md')).toHaveTextContent('新增');
+    expect(screen.getByTestId('checkpoint-diff-docs/empty.md')).toHaveTextContent('新增');
+    expect(screen.queryByText("- print('a')")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '查看行差异 scripts/a.py' }));
+    expect(screen.getByTestId('checkpoint-diff-scripts/a.py')).toHaveTextContent("- print('a')");
+    expect(screen.getByTestId('checkpoint-diff-scripts/a.py')).toHaveTextContent("+ print('b')");
+  });
+
+  it('shows compare load failure and allows retrying the same target', async () => {
+    const autoDetail: CheckpointDetail = {
+      ...autoCp,
+      files: [{ ...detail.files[0], checkpoint_id: autoCp.id, content: "print('retry')\n" }],
+    };
+    let failCompare = true;
+    const onGet = vi.fn((_sessionId: string, checkpointId: string) => {
+      if (checkpointId === autoCp.id && failCompare) {
+        return Promise.reject(new Error('对比加载失败'));
+      }
+      return Promise.resolve(checkpointId === autoCp.id ? autoDetail : detail);
+    });
+    render(
+      <CheckpointDrawer
+        sessionId="ses_1"
+        onClose={vi.fn()}
+        onList={vi.fn().mockResolvedValue([manualCp, autoCp])}
+        onCreate={vi.fn()}
+        onGet={onGet}
+        onRestore={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '查看快照文件 发布前' }));
+    await screen.findByTestId('checkpoint-files');
+    fireEvent.change(screen.getByLabelText('选择对比快照 发布前'), {
+      target: { value: autoCp.id },
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('对比加载失败');
+    expect(screen.queryByTestId('checkpoint-diff')).not.toBeInTheDocument();
+
+    failCompare = false;
+    fireEvent.click(screen.getByRole('button', { name: '重试加载对比快照' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('checkpoint-diff')).toHaveTextContent('修改 1 个文件'),
+    );
+  });
 });
 
 describe('restoreCheckpoint action refreshes session files', () => {

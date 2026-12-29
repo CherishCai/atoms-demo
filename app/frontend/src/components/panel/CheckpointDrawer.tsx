@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Camera, Clock, Files, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import type {
   CheckpointDetail,
@@ -7,8 +7,91 @@ import type {
 } from '@/lib/types';
 import { formatBytes, formatTime } from '@/lib/format';
 import { confirmEditorLeave, hasEditorUnsavedDraft } from '@/lib/editorLeaveGuard';
+import { diffLines, diffStats, type DiffLine } from '@/lib/diff';
 import { toast } from '@/components/ui/sonner';
 import { cn } from '@/lib/utils';
+
+interface CheckpointDiffEntry {
+  path: string;
+  kind: 'added' | 'removed' | 'changed';
+  additions: number;
+  deletions: number;
+  lines: DiffLine[];
+}
+
+/** 计算「当前查看快照 → 对比快照」的文件级差异（忽略内容完全相同的文件）。 */
+function diffCheckpointFiles(base: CheckpointDetail, target: CheckpointDetail): CheckpointDiffEntry[] {
+  const baseFiles = new Map(base.files.map((file) => [file.path, file]));
+  const targetFiles = new Map(target.files.map((file) => [file.path, file]));
+  const paths = Array.from(new Set([...baseFiles.keys(), ...targetFiles.keys()])).sort();
+  const entries: CheckpointDiffEntry[] = [];
+  for (const path of paths) {
+    const before = baseFiles.get(path);
+    const after = targetFiles.get(path);
+    const lines = diffLines(before?.content ?? '', after?.content ?? '');
+    const stats = diffStats(lines);
+    if (before && after) {
+      // 两边都存在但内容一致：不算差异（新增 / 删除的空文件仍要保留条目）。
+      if (stats.additions === 0 && stats.deletions === 0) continue;
+      entries.push({
+        path,
+        kind: 'changed',
+        additions: stats.additions,
+        deletions: stats.deletions,
+        lines,
+      });
+      continue;
+    }
+    entries.push({
+      path,
+      kind: !before ? 'added' : 'removed',
+      additions: stats.additions,
+      deletions: stats.deletions,
+      lines,
+    });
+  }
+  return entries;
+}
+
+/** 行差异按需展开渲染，避免折叠状态下也为每个文件挂载数百行 DOM。 */
+function CheckpointDiffLines({ entry }: { entry: CheckpointDiffEntry }) {
+  const [open, setOpen] = useState(false);
+  const changes = entry.lines.filter((line) => line.kind !== 'same');
+  if (changes.length === 0) return null;
+  return (
+    <div className="mt-1">
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+        aria-label={`${open ? '收起' : '查看'}行差异 ${entry.path}`}
+        className="text-[11px] text-ink-muted hover:text-ink"
+      >
+        {open ? '收起行差异' : '查看行差异'}
+      </button>
+      {open && (
+        <ul className="mt-1 max-h-48 space-y-0.5 overflow-auto font-mono-num text-[10.5px] leading-relaxed">
+          {changes.slice(0, 200).map((line, index) => (
+            <li
+              key={`${entry.path}-${index}`}
+              className={cn(
+                'whitespace-pre-wrap break-all rounded px-1',
+                line.kind === 'add'
+                  ? 'bg-ok/10 text-ok'
+                  : 'bg-destructive/10 text-destructive',
+              )}
+            >
+              {line.kind === 'add' ? '+' : '-'} {line.text}
+            </li>
+          ))}
+          {changes.length > 200 && (
+            <li className="px-1 text-ink-muted">仅显示前 200 行差异</li>
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
 
 interface CheckpointDrawerProps {
   sessionId: string;
@@ -48,6 +131,19 @@ export function CheckpointDrawer({
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [compareId, setCompareId] = useState('');
+  const [compareDetail, setCompareDetail] = useState<CheckpointDetail | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  const compareGenRef = useRef(0);
+
+  // 组件卸载时让在途对比请求失效，避免卸载后写入状态。
+  useEffect(
+    () => () => {
+      compareGenRef.current += 1;
+    },
+    [],
+  );
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -64,6 +160,14 @@ export function CheckpointDrawer({
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  const compareEntries = useMemo(
+    () =>
+      detail && compareDetail && compareDetail.id === compareId
+        ? diffCheckpointFiles(detail, compareDetail)
+        : [],
+    [detail, compareDetail, compareId],
+  );
 
   const handleCreate = async () => {
     if (creating) return;
@@ -86,17 +190,50 @@ export function CheckpointDrawer({
   const handleShowFiles = async (cp: WorkspaceCheckpoint) => {
     if (detailLoadingId) return;
     if (detail?.id === cp.id) {
+      compareGenRef.current += 1;
       setDetail(null);
+      setCompareId('');
+      setCompareDetail(null);
+      setCompareLoading(false);
+      setCompareError(null);
       return;
     }
     setDetailLoadingId(cp.id);
     setError(null);
+    compareGenRef.current += 1;
+    setCompareId('');
+    setCompareDetail(null);
+    setCompareLoading(false);
+    setCompareError(null);
     try {
       setDetail(await onGet(sessionId, cp.id));
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : '加载快照文件清单失败');
     } finally {
       setDetailLoadingId(null);
+    }
+  };
+
+  const handleCompareChange = async (nextId: string) => {
+    const generation = ++compareGenRef.current;
+    setCompareId(nextId);
+    setCompareError(null);
+    setCompareDetail(null);
+    if (!nextId) {
+      setCompareLoading(false);
+      return;
+    }
+    setCompareLoading(true);
+    try {
+      const nextDetail = await onGet(sessionId, nextId);
+      if (compareGenRef.current !== generation) return;
+      setCompareDetail(nextDetail);
+    } catch (err) {
+      if (compareGenRef.current !== generation) return;
+      setCompareDetail(null);
+      setCompareError(err instanceof Error && err.message ? err.message : '加载对比快照失败');
+    } finally {
+      if (compareGenRef.current === generation) setCompareLoading(false);
     }
   };
 
@@ -127,7 +264,14 @@ export function CheckpointDrawer({
       await onDelete(sessionId, cp.id);
       setConfirmDeleteId(null);
       setCheckpoints((prev) => prev.filter((c) => c.id !== cp.id));
-      if (detail?.id === cp.id) setDetail(null);
+      if (detail?.id === cp.id || compareId === cp.id) {
+        compareGenRef.current += 1;
+        setCompareId('');
+        setCompareDetail(null);
+        setCompareLoading(false);
+        setCompareError(null);
+        if (detail?.id === cp.id) setDetail(null);
+      }
       toast('已删除工作区快照');
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : '删除快照失败');
@@ -278,24 +422,125 @@ export function CheckpointDrawer({
                     </div>
 
                     {detail?.id === cp.id && (
-                      <ul
-                        data-testid="checkpoint-files"
-                        className="mt-2 space-y-1 rounded-lg border border-line bg-surface p-2"
-                      >
-                        {detail.files.length === 0 ? (
-                          <li className="text-[11.5px] text-ink-muted">快照为空（当时工作区没有文件）</li>
-                        ) : (
-                          detail.files.map((f) => (
-                            <li
-                              key={f.path}
-                              className="flex items-center gap-2 text-[11.5px] text-ink"
+                      <>
+                        <ul
+                          data-testid="checkpoint-files"
+                          className="mt-2 space-y-1 rounded-lg border border-line bg-surface p-2"
+                        >
+                          {detail.files.length === 0 ? (
+                            <li className="text-[11.5px] text-ink-muted">快照为空（当时工作区没有文件）</li>
+                          ) : (
+                            detail.files.map((f) => (
+                              <li
+                                key={f.path}
+                                className="flex items-center gap-2 text-[11.5px] text-ink"
+                              >
+                                <span className="min-w-0 flex-1 truncate font-mono-num">{f.path}</span>
+                                <span className="shrink-0 text-ink-muted">{formatBytes(f.size_bytes)}</span>
+                              </li>
+                            ))
+                          )}
+                        </ul>
+                        <div className="mt-1.5 rounded-lg border border-line bg-surface p-2" data-testid="checkpoint-compare">
+                          <label className="flex items-center gap-1.5 text-[11.5px] text-ink-muted">
+                            与其它快照对比
+                            <select
+                              aria-label={`选择对比快照 ${cp.reason || cp.id}`}
+                              value={compareId}
+                              onChange={(e) => void handleCompareChange(e.target.value)}
+                              disabled={checkpoints.length < 2}
+                              className="min-w-0 flex-1 rounded-lg border border-line bg-canvas px-2 py-1 text-[11.5px] text-ink outline-none focus:border-ink/30"
                             >
-                              <span className="min-w-0 flex-1 truncate font-mono-num">{f.path}</span>
-                              <span className="shrink-0 text-ink-muted">{formatBytes(f.size_bytes)}</span>
-                            </li>
-                          ))
-                        )}
-                      </ul>
+                              <option value="">选择快照…</option>
+                              {checkpoints
+                                .filter((other) => other.id !== cp.id)
+                                .map((other) => (
+                                  <option key={other.id} value={other.id}>
+                                    {other.reason || (other.kind === 'auto' ? '自动快照' : '手动快照')} ·{' '}
+                                    {formatTime(other.created_at)}
+                                  </option>
+                                ))}
+                            </select>
+                          </label>
+                          {compareLoading && (
+                            <p className="mt-1.5 text-[11.5px] text-ink-muted">正在加载对比快照…</p>
+                          )}
+                          {compareError && (
+                            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                              <p role="alert" className="text-[11.5px] text-destructive">
+                                {compareError}
+                              </p>
+                              {compareId && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCompareChange(compareId)}
+                                  aria-label="重试加载对比快照"
+                                  className="rounded-lg border border-line px-2 py-0.5 text-[11px] font-medium text-ink-muted hover:text-ink"
+                                >
+                                  重试
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          {compareDetail && compareDetail.id === compareId && !compareLoading && (
+                            <div className="mt-1.5" data-testid="checkpoint-diff">
+                              {compareEntries.length === 0 ? (
+                                <p className="text-[11.5px] text-ink-muted">两个快照的文件内容一致。</p>
+                              ) : (
+                                <>
+                                  <p className="text-[11.5px] text-ink-muted">
+                                    相对「
+                                    {compareDetail.reason ||
+                                      (compareDetail.kind === 'auto' ? '自动快照' : '手动快照')}
+                                    」：新增{' '}
+                                    {compareEntries.filter((entry) => entry.kind === 'added').length}{' '}
+                                    个 · 删除{' '}
+                                    {compareEntries.filter((entry) => entry.kind === 'removed').length}{' '}
+                                    个 · 修改{' '}
+                                    {compareEntries.filter((entry) => entry.kind === 'changed').length}{' '}
+                                    个文件
+                                  </p>
+                                  <ul className="mt-1.5 space-y-1">
+                                    {compareEntries.map((entry) => (
+                                      <li
+                                        key={entry.path}
+                                        data-testid={`checkpoint-diff-${entry.path}`}
+                                        className="rounded-lg border border-line bg-canvas p-1.5 text-[11.5px]"
+                                      >
+                                        <div className="flex items-center gap-2">
+                                          <span
+                                            className={cn(
+                                              'rounded px-1.5 py-0.5 text-[10px] font-semibold',
+                                              entry.kind === 'added'
+                                                ? 'bg-brand-soft text-brand'
+                                                : entry.kind === 'removed'
+                                                  ? 'bg-destructive/10 text-destructive'
+                                                  : 'bg-secondary text-ink-muted',
+                                            )}
+                                          >
+                                            {entry.kind === 'added'
+                                              ? '新增'
+                                              : entry.kind === 'removed'
+                                                ? '删除'
+                                                : '修改'}
+                                          </span>
+                                          <span className="min-w-0 flex-1 truncate font-mono-num">
+                                            {entry.path}
+                                          </span>
+                                          <span className="shrink-0 text-[10.5px] text-ink-muted">
+                                            +{entry.additions} -{entry.deletions}
+                                          </span>
+                                        </div>
+                                        <CheckpointDiffLines entry={entry} />
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </>
                     )}
 
                     {confirming && (
