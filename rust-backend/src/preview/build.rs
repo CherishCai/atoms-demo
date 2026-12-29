@@ -18,16 +18,16 @@ use super::{
 
 /// 预览构建内 `npm install` 的公共参数：限制重试次数与单次请求超时，避免网络不可用时长时间挂起。
 ///
-/// 风险边界说明：`npm install` 默认会执行依赖包的生命周期脚本（preinstall / install / postinstall），
+/// 风险边界说明：`npm install` 会执行依赖包的生命周期脚本（preinstall / install / postinstall），
 /// `npm run build` 会执行模型生成的 `package.json` 中的 build 脚本；二者都在临时预览容器内运行。
-/// 可将 `SANDBOX_NPM_IGNORE_SCRIPTS` 设为 true 追加 `--ignore-scripts` 禁用安装脚本（默认 false：
-/// 强制禁用可能破坏 Vite / esbuild 原生二进制安装，且无容器环境无法验证构建）。隔离仍依赖容器能力裁剪、
+/// 默认追加 `--ignore-scripts` 禁用安装脚本（`SANDBOX_NPM_IGNORE_SCRIPTS=true`），
+/// 仅在依赖需要原生二进制安装后脚本时可显式设为 false 放开。隔离仍依赖容器能力裁剪、
 /// 只读根文件系统与 tmpfs、网络隔离、构建超时、仅挂载会话工作目录以及构建结束立即销毁临时预览容器。
 const NPM_INSTALL_FLAGS: &str = "--no-audit --no-fund --prefer-offline --loglevel=error --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=2000 --fetch-timeout=20000";
 const LOG_TAIL_CHARS: usize = 6000;
 
-/// 组合本次 `npm install` 使用的参数：`SANDBOX_NPM_IGNORE_SCRIPTS=true` 时追加 `--ignore-scripts`，
-/// 否则保持既有参数不变。
+/// 组合本次 `npm install` 使用的参数：默认追加 `--ignore-scripts`，
+/// 仅当 `SANDBOX_NPM_IGNORE_SCRIPTS=false` 时放开依赖生命周期脚本。
 pub(super) fn npm_install_flags(config: &Config) -> String {
     if config.sandbox_npm_ignore_scripts {
         format!("{NPM_INSTALL_FLAGS} --ignore-scripts")
@@ -179,10 +179,10 @@ async fn run_in_container(
 fn clean_old_outputs(config: &Config, session_id: &str) -> Result<(), String> {
     let base = session_root(config, session_id);
     let root = safe_fs::ensure_dir_within(&base, &preview_root(config, session_id))?;
-    let _ = safe_fs::remove_entry_no_follow(&root.join("static"));
+    let _ = safe_fs::remove_entry_under(&base, &root.join("static"));
     // 仅保留 node_modules 以便复用缓存；任何被替换为符号链接的目录都会直接失败而不是越界写入。
-    safe_fs::clear_dir_no_follow(&root.join("app"), &["node_modules"])?;
-    let _ = safe_fs::remove_entry_no_follow(&root.join(META_FILE));
+    safe_fs::clear_dir_under(&base, &root.join("app"), &["node_modules"])?;
+    let _ = safe_fs::remove_entry_under(&base, &root.join(META_FILE));
     Ok(())
 }
 

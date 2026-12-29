@@ -349,23 +349,20 @@ mod tests {
     }
 
     #[test]
-    fn npm_install_flags_append_ignore_scripts_only_when_configured() {
+    fn npm_install_flags_ignore_scripts_by_default_and_allow_opt_out() {
         let default_cfg = Config::from_lookup(|_| None);
         let flags = npm_install_flags(&default_cfg);
         assert!(flags.contains("--no-audit"));
         assert!(flags.contains("--fetch-timeout=20000"));
-        assert!(
-            !flags.contains("--ignore-scripts"),
-            "default must keep existing npm install behavior"
-        );
+        assert!(flags.ends_with("--ignore-scripts"), "flags={flags}");
 
-        let ignore_cfg = Config::from_lookup(|key| {
-            (key == "SANDBOX_NPM_IGNORE_SCRIPTS").then(|| "true".to_string())
+        let allow_cfg = Config::from_lookup(|key| {
+            (key == "SANDBOX_NPM_IGNORE_SCRIPTS").then(|| "false".to_string())
         });
-        let flags = npm_install_flags(&ignore_cfg);
+        let flags = npm_install_flags(&allow_cfg);
         assert!(flags.contains("--no-audit"));
         assert!(flags.contains("--fetch-timeout=20000"));
-        assert!(flags.ends_with("--ignore-scripts"), "flags={flags}");
+        assert!(!flags.contains("--ignore-scripts"), "flags={flags}");
     }
 
     #[test]

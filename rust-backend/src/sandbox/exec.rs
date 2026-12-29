@@ -3,6 +3,7 @@
 //! 说明：从 `sandbox.rs` 拆出，保留原有实现与行为不变。
 
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -20,13 +21,26 @@ pub(super) const MAX_CAPTURED_OUTPUT_CHARS: usize = 64 * 1024;
 
 /// 从管道分块读取输出：既流式发送给前端，又限制累积与发送量；单行超长也不会无界分配，
 /// 超限后继续排空管道（防止子进程阻塞）但不再累积或转发。
+#[cfg(test)]
 pub(super) async fn pump_pipe<R: AsyncRead + Unpin>(
+    pipe: R,
+    tx: mpsc::Sender<EngineEvent>,
+    kind: String,
+    session_id: String,
+    run_id: String,
+    stream: &'static str,
+) -> String {
+    pump_pipe_with_sink(pipe, tx, kind, session_id, run_id, stream, None).await
+}
+
+async fn pump_pipe_with_sink<R: AsyncRead + Unpin>(
     mut pipe: R,
     tx: mpsc::Sender<EngineEvent>,
     kind: String,
     session_id: String,
     run_id: String,
     stream: &'static str,
+    sink: Option<Arc<Mutex<String>>>,
 ) -> String {
     let mut acc = String::new();
     let mut chars = 0usize;
@@ -78,6 +92,11 @@ pub(super) async fn pump_pipe<R: AsyncRead + Unpin>(
         let len = text.chars().count();
         if chars + len <= MAX_CAPTURED_OUTPUT_CHARS {
             acc.push_str(&text);
+            if let Some(sink) = &sink
+                && let Ok(mut buf) = sink.lock()
+            {
+                buf.push_str(&text);
+            }
             chars += len;
             let _ = send_chunk(&tx, &kind, &session_id, &run_id, stream, &text).await;
         } else {
@@ -85,6 +104,11 @@ pub(super) async fn pump_pipe<R: AsyncRead + Unpin>(
             if remaining > 0 {
                 let clipped: String = text.chars().take(remaining).collect();
                 acc.push_str(&clipped);
+                if let Some(sink) = &sink
+                    && let Ok(mut buf) = sink.lock()
+                {
+                    buf.push_str(&clipped);
+                }
                 let _ = send_chunk(&tx, &kind, &session_id, &run_id, stream, &clipped).await;
             }
             let notice = format!(
@@ -92,6 +116,11 @@ pub(super) async fn pump_pipe<R: AsyncRead + Unpin>(
                 MAX_CAPTURED_OUTPUT_CHARS
             );
             acc.push_str(&notice);
+            if let Some(sink) = &sink
+                && let Ok(mut buf) = sink.lock()
+            {
+                buf.push_str(&notice);
+            }
             let _ = send_chunk(&tx, &kind, &session_id, &run_id, stream, &notice).await;
             truncated = true;
         }
@@ -192,13 +221,18 @@ pub async fn exec_stream(
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let out_buf = Arc::new(Mutex::new(String::new()));
+    let err_buf = Arc::new(Mutex::new(String::new()));
     let tx_out = tx.clone();
     let sid = session_id.to_string();
     let rid = run_id.to_string();
     let k = kind.to_string();
-    let out_task = tokio::spawn(async move {
+    let out_sink = Arc::clone(&out_buf);
+    let mut out_task = tokio::spawn(async move {
         match stdout {
-            Some(pipe) => pump_pipe(pipe, tx_out, k, sid, rid, "stdout").await,
+            Some(pipe) => {
+                pump_pipe_with_sink(pipe, tx_out, k, sid, rid, "stdout", Some(out_sink)).await
+            }
             None => String::new(),
         }
     });
@@ -206,9 +240,12 @@ pub async fn exec_stream(
     let sid2 = session_id.to_string();
     let rid2 = run_id.to_string();
     let k2 = kind.to_string();
-    let err_task = tokio::spawn(async move {
+    let err_sink = Arc::clone(&err_buf);
+    let mut err_task = tokio::spawn(async move {
         match stderr {
-            Some(pipe) => pump_pipe(pipe, tx_err, k2, sid2, rid2, "stderr").await,
+            Some(pipe) => {
+                pump_pipe_with_sink(pipe, tx_err, k2, sid2, rid2, "stderr", Some(err_sink)).await
+            }
             None => String::new(),
         }
     });
@@ -232,8 +269,21 @@ pub async fn exec_stream(
             return (msg, 124);
         }
     };
-    let out = out_task.await.unwrap_or_default();
-    let err = err_task.await.unwrap_or_default();
+    // 后台子进程可能继承并占住 stdout / stderr 管道：主进程退出后两路并行短暂排空，
+    // 超时中止读取任务并从共享缓冲保留已读内容，避免 exec_stream 永久挂起或丢失输出。
+    let drain_timeout = Duration::from_secs(1);
+    let (out_wait, err_wait) = tokio::join!(
+        tokio::time::timeout(drain_timeout, &mut out_task),
+        tokio::time::timeout(drain_timeout, &mut err_task),
+    );
+    if out_wait.is_err() {
+        out_task.abort();
+    }
+    if err_wait.is_err() {
+        err_task.abort();
+    }
+    let out = out_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
+    let err = err_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
     let mut combined = format!("{out}{err}");
     if code == 124 {
         let msg = format!("命令超时（超过 {} ms），已终止。\n", timeout.as_millis());

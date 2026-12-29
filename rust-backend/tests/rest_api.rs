@@ -833,6 +833,23 @@ async fn custom_ids_are_validated_and_message_seq_is_unique() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    // 短 id / 低多样性 id 不能作为预览能力凭证。
+    for weak in ["demo", "aaaaaaaaaaaa", "ses_1"] {
+        let (status, _, _) = send(
+            &t.app,
+            req_json(
+                Method::POST,
+                "/api/sessions",
+                &json!({ "id": weak, "project_id": pid }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "weak session id {weak} should be rejected"
+        );
+    }
 
     let (status, _, body) = send(
         &t.app,

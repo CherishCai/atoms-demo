@@ -157,37 +157,42 @@ pub(super) fn remove_stale_manifest_entries(
         let target = root.join(&rel);
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
-                let _ = crate::safe_fs::remove_entry_no_follow(&target);
+                if let Err(err) = crate::safe_fs::remove_entry_under(root, &target) {
+                    tracing::warn!("清理旧会话产物失败（{}）：{err}", target.display());
+                }
             }
             Ok(meta) if meta.is_dir() => {
-                // 容器可能在旧产物路径上创建了目录；仅当为空目录时移除，避免误删容器生成内容。
-                let empty = std::fs::read_dir(&target)
-                    .map(|mut it| it.next().is_none())
-                    .unwrap_or(false);
-                if empty {
-                    let _ = std::fs::remove_dir(&target);
-                } else {
-                    tracing::warn!(
-                        "旧会话产物路径已是非空目录，保留不删除：{}",
-                        target.display()
-                    );
-                    continue;
+                // 容器可能在旧产物路径上创建了目录；仅当为真实空目录时移除（不跟随符号链接）。
+                match crate::safe_fs::remove_empty_dir_under(root, &target) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            "旧会话产物路径已是非空目录或被替换，保留不删除：{}",
+                            target.display()
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!("清理旧会话产物目录失败（{}）：{err}", target.display());
+                        continue;
+                    }
                 }
             }
             _ => continue,
         }
-        let mut parent = target.parent();
+        let mut parent = target.parent().map(std::path::Path::to_path_buf);
         while let Some(dir) = parent {
             if dir == root || !dir.starts_with(root) {
                 break;
             }
-            let empty = std::fs::read_dir(dir)
-                .map(|mut it| it.next().is_none())
-                .unwrap_or(false);
-            if !empty || std::fs::remove_dir(dir).is_err() {
-                break;
+            match crate::safe_fs::remove_empty_dir_under(root, &dir) {
+                Ok(true) => parent = dir.parent().map(std::path::Path::to_path_buf),
+                Ok(false) => break,
+                Err(err) => {
+                    tracing::warn!("回收空目录失败（{}）：{err}", dir.display());
+                    break;
+                }
             }
-            parent = dir.parent();
         }
     }
     Ok(())
@@ -330,11 +335,37 @@ pub(super) const PREVIEW_CLEAR_PROXY_ARGS: &[&str] = &[
     "all_proxy=",
 ];
 
+/// 容器运行时 CLI 单次调用的默认超时（避免运行时卡住长期占用会话锁与并发名额）。
+const CLI_TIMEOUT: Duration = Duration::from_secs(15);
+/// `container run` 创建容器可能较慢，给更长的超时。
+const CONTAINER_RUN_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn cli_output<I, S>(
+    bin: &str,
+    args: I,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    match tokio::time::timeout(
+        timeout,
+        Command::new(bin).kill_on_drop(true).args(args).output(),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{bin} 调用超时（{}s）", timeout.as_secs()),
+        )),
+    }
+}
+
 async fn container_label(bin: &str, name: &str, label: &str) -> String {
     let format = format!(r#"{{{{index .Config.Labels "{label}"}}}}"#);
-    Command::new(bin)
-        .args(["inspect", "-f", format.as_str(), name])
-        .output()
+    cli_output(bin, ["inspect", "-f", format.as_str(), name], CLI_TIMEOUT)
         .await
         .ok()
         .filter(|o| o.status.success())
@@ -429,9 +460,7 @@ async fn ensure_container_with_network(
 }
 
 async fn image_exists(bin: &str, image: &str) -> bool {
-    Command::new(bin)
-        .args(["image", "inspect", image])
-        .output()
+    cli_output(bin, ["image", "inspect", image], CLI_TIMEOUT)
         .await
         .map(|output| output.status.success())
         .unwrap_or(false)
@@ -479,7 +508,7 @@ fn prepare_container_workdir(
                 ancestor.push(dir);
                 match std::fs::symlink_metadata(&ancestor) {
                     Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => {
-                        crate::safe_fs::remove_entry_no_follow(&ancestor)?;
+                        crate::safe_fs::remove_entry_under(&host_root, &ancestor)?;
                     }
                     _ => {}
                 }
@@ -491,7 +520,7 @@ fn prepare_container_workdir(
             && meta.is_dir()
             && !meta.file_type().is_symlink()
         {
-            crate::safe_fs::remove_entry_no_follow(&target)?;
+            crate::safe_fs::remove_entry_under(&host_root, &target)?;
         }
         crate::safe_fs::write_file_under(&host_root, &host_root, rel, content.as_bytes())
             .map_err(|e| format!("写入会话产物失败: {e}"))?;
@@ -556,14 +585,16 @@ async fn ensure_container_with_image(
         session_id,
         &workdir_label_value,
     );
-    let running = Command::new(bin)
-        .args(["inspect", "-f", "{{.State.Running}}", name.as_str()])
-        .output()
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
-        .unwrap_or(false);
+    let running = cli_output(
+        bin,
+        ["inspect", "-f", "{{.State.Running}}", name.as_str()],
+        CLI_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+    .unwrap_or(false);
     if running {
         let current = ContainerFingerprint {
             image: container_label(bin, &name, "atoms.image").await,
@@ -593,10 +624,7 @@ async fn ensure_container_with_image(
         );
     }
     // 清理已停止或配置不一致的同名容器后重新创建。
-    let _ = Command::new(bin)
-        .args(["rm", "-f", name.as_str()])
-        .output()
-        .await;
+    let _ = cli_output(bin, ["rm", "-f", name.as_str()], CLI_TIMEOUT).await;
     let args = build_run_args(
         config,
         &name,
@@ -607,9 +635,7 @@ async fn ensure_container_with_image(
         network_enabled,
         &expected_fingerprint,
     );
-    let output = Command::new(bin)
-        .args(&args)
-        .output()
+    let output = cli_output(bin, &args, CONTAINER_RUN_TIMEOUT)
         .await
         .map_err(|e| format!("无法启动 {bin}：{e}"))?;
     if !output.status.success() {
@@ -715,9 +741,7 @@ pub async fn remove_container(runtime: Runtime, session_id: &str) -> Result<(), 
         return Ok(());
     }
     let name = container_name(session_id);
-    let output = Command::new(runtime.as_str())
-        .args(["rm", "-f", name.as_str()])
-        .output()
+    let output = cli_output(runtime.as_str(), ["rm", "-f", name.as_str()], CLI_TIMEOUT)
         .await
         .map_err(|err| {
             format!(
@@ -753,22 +777,21 @@ pub async fn cleanup_orphan_containers(
     if runtime == Runtime::Simulated {
         return 0;
     }
-    let output = tokio::time::timeout(
+    let output = cli_output(
+        runtime.as_str(),
+        [
+            "ps",
+            "-a",
+            "--filter",
+            "label=atoms.sandbox=1",
+            "--format",
+            "{{.Names}}\t{{.Labels}}",
+        ],
         Duration::from_secs(5),
-        Command::new(runtime.as_str())
-            .args([
-                "ps",
-                "-a",
-                "--filter",
-                "label=atoms.sandbox=1",
-                "--format",
-                "{{.Names}}\t{{.Labels}}",
-            ])
-            .output(),
     )
     .await;
     let output = match output {
-        Ok(Ok(out)) if out.status.success() => out,
+        Ok(out) if out.status.success() => out,
         _ => return 0,
     };
     // 先列出容器再查询会话：若在两步之间新建了会话，其容器不会出现在上面的列表里，不会被误删。
@@ -786,15 +809,14 @@ pub async fn cleanup_orphan_containers(
     );
     let mut removed = 0;
     for name in names {
-        let result = tokio::time::timeout(
+        match cli_output(
+            runtime.as_str(),
+            ["rm", "-f", name.as_str()],
             Duration::from_secs(15),
-            Command::new(runtime.as_str())
-                .args(["rm", "-f", name.as_str()])
-                .output(),
         )
-        .await;
-        match result {
-            Ok(Ok(out)) if out.status.success() => removed += 1,
+        .await
+        {
+            Ok(out) if out.status.success() => removed += 1,
             _ => tracing::warn!("清理孤儿沙箱容器失败或超时：{name}"),
         }
     }

@@ -179,18 +179,32 @@ pub fn remove_session_workdir(config: &Config, session_id: &str) -> Result<(), S
     }
     let mut failures = Vec::new();
     let target = std::path::PathBuf::from(host_workdir(config, session_id));
-    if let Err(err) = crate::safe_fs::remove_entry_no_follow(&target) {
+    let workdir_root = target
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| target.clone());
+    if let Err(err) = crate::safe_fs::remove_entry_under(&workdir_root, &target) {
         failures.push(format!("工作目录 {}：{err}", target.display()));
     }
     // 同步清理会话级 npm 缓存目录，避免长期运行后缓存目录累积。
-    if let Some(cache_dir) = host_npm_cache_dir(config, session_id)
-        && let Err(err) = crate::safe_fs::remove_entry_no_follow(std::path::Path::new(&cache_dir))
-    {
-        failures.push(format!("npm 缓存目录 {cache_dir}：{err}"));
+    if let Some(cache_dir) = host_npm_cache_dir(config, session_id) {
+        let cache_path = std::path::Path::new(&cache_dir);
+        let cache_root = cache_path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| cache_path.to_path_buf());
+        if let Err(err) = crate::safe_fs::remove_entry_under(&cache_root, cache_path) {
+            failures.push(format!("npm 缓存目录 {cache_dir}：{err}"));
+        }
     }
     // 清理会话产物清单，避免删除会话后残留元数据。
     let manifest = crate::sandbox::manifest_path(config, session_id);
-    if let Err(err) = crate::safe_fs::remove_entry_no_follow(&manifest) {
+    let manifest_root = manifest
+        .parent()
+        .and_then(|p| p.parent())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from(&config.sandbox_workdir));
+    if let Err(err) = crate::safe_fs::remove_entry_under(&manifest_root, &manifest) {
         failures.push(format!("产物清单 {}：{err}", manifest.display()));
     }
     if failures.is_empty() {

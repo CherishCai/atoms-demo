@@ -150,8 +150,8 @@ pub struct Config {
     /// 仅允许访问 npm registry / 镜像源，不能访问局域网或云元数据地址（如 `169.254.169.254`），
     /// 再将本项配置为该网络名；设为 `none` 会禁用预览容器网络（`npm install` 将无法访问网络）。
     pub sandbox_preview_network: String,
-    /// 是否在预览构建的 `npm install` 中追加 `--ignore-scripts`（`SANDBOX_NPM_IGNORE_SCRIPTS`，默认 false）。
-    /// 启用后可阻止依赖包生命周期脚本执行；可能破坏 esbuild / Vite 等依赖原生二进制安装的包，请按项目验证。
+    /// 是否在预览构建的 `npm install` 中追加 `--ignore-scripts`（`SANDBOX_NPM_IGNORE_SCRIPTS`，默认 true）。
+    /// 默认禁用依赖包生命周期脚本以降低预览构建的供应链风险；如项目依赖原生二进制安装后脚本，可显式设为 false。
     pub sandbox_npm_ignore_scripts: bool,
     /// `/api/config` 下发给前端的 AG-UI 端点；托管前端且留空时按请求 Host 自动推导同源端点。
     pub agui_endpoint: String,
@@ -315,14 +315,13 @@ impl Config {
             sandbox_preview_network: lookup("SANDBOX_PREVIEW_NETWORK")
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default(),
+            // 安全开关 fail-closed：仅明确设为 false 类值时才放开安装脚本，其余值（含拼写错误）保持禁用。
             sandbox_npm_ignore_scripts: lookup("SANDBOX_NPM_IGNORE_SCRIPTS")
                 .map(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
+                    let v = v.trim().to_ascii_lowercase();
+                    !matches!(v.as_str(), "0" | "false" | "no" | "off")
                 })
-                .unwrap_or(false),
+                .unwrap_or(true),
             agui_endpoint: env_or("AGUI_ENDPOINT", ""),
             frontend_dist: env_or("FRONTEND_DIST", DEFAULT_FRONTEND_DIST),
             api_token: lookup("API_TOKEN")
@@ -442,7 +441,7 @@ mod tests {
         assert_eq!(cfg.sandbox_tmpfs_size, "64m");
         assert_eq!(cfg.sandbox_disk_limit_mb, 512);
         assert_eq!(cfg.sandbox_preview_network, "");
-        assert!(!cfg.sandbox_npm_ignore_scripts);
+        assert!(cfg.sandbox_npm_ignore_scripts);
         assert_eq!(cfg.agui_endpoint, "");
         assert_eq!(cfg.frontend_dist, "../app/frontend/dist");
         assert!(cfg.api_token.is_none());
@@ -485,7 +484,7 @@ mod tests {
         assert_eq!(cfg.sandbox_tmpfs_size, "64m");
         assert_eq!(cfg.sandbox_disk_limit_mb, 512);
         assert_eq!(cfg.sandbox_preview_network, "");
-        assert!(!cfg.sandbox_npm_ignore_scripts);
+        assert!(cfg.sandbox_npm_ignore_scripts);
         assert!(cfg.api_token.is_none());
         assert_eq!(cfg.rate_limit_per_minute, 0);
         assert!(cfg.trusted_proxies.is_empty());
@@ -777,14 +776,16 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_npm_ignore_scripts_accepts_truthy_tokens_only() {
-        for token in ["1", "true", "TRUE", "yes", "On", " on "] {
+    fn sandbox_npm_ignore_scripts_fails_closed_and_accepts_false_tokens() {
+        for token in [
+            "1", "true", "TRUE", "yes", "On", " on ", " ", "maybe", "ture",
+        ] {
             assert!(
                 config_from(&[("SANDBOX_NPM_IGNORE_SCRIPTS", token)]).sandbox_npm_ignore_scripts,
                 "token={token}"
             );
         }
-        for token in ["0", "false", "no", "off", "maybe", ""] {
+        for token in ["0", "false", "FALSE", "no", "off"] {
             assert!(
                 !config_from(&[("SANDBOX_NPM_IGNORE_SCRIPTS", token)]).sandbox_npm_ignore_scripts,
                 "token={token}"

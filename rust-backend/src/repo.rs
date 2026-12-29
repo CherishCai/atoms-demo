@@ -9,6 +9,9 @@ pub fn new_id(prefix: &str) -> String {
 }
 
 const MAX_ID_LEN: usize = 64;
+/// 自定义会话 id 作为预览静态资源的能力凭证，要求足够长度与字符多样性，避免 `demo` / `a` 等低熵值被猜测。
+const MIN_SESSION_ID_LEN: usize = 12;
+const MIN_SESSION_ID_DISTINCT_CHARS: usize = 6;
 
 pub(super) fn validate_custom_id(id: &str, kind: &str) -> Result<(), AppError> {
     if id.is_empty()
@@ -20,6 +23,14 @@ pub(super) fn validate_custom_id(id: &str, kind: &str) -> Result<(), AppError> {
         return Err(AppError::BadRequest(format!(
             "{kind} id 只能包含字母、数字、下划线和连字符，且长度不超过 {MAX_ID_LEN}"
         )));
+    }
+    if kind == "session" {
+        let distinct = id.chars().collect::<std::collections::HashSet<_>>().len();
+        if id.chars().count() < MIN_SESSION_ID_LEN || distinct < MIN_SESSION_ID_DISTINCT_CHARS {
+            return Err(AppError::BadRequest(format!(
+                "{kind} id 至少需要 {MIN_SESSION_ID_LEN} 个字符且包含至少 {MIN_SESSION_ID_DISTINCT_CHARS} 个不同字符"
+            )));
+        }
     }
     Ok(())
 }

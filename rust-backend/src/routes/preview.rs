@@ -215,8 +215,14 @@ pub(super) async fn delete_preview(
         }
     }
     let root = preview::preview_root(&st.config, &id);
-    let _ =
-        tokio::task::spawn_blocking(move || crate::safe_fs::remove_entry_no_follow(&root)).await;
+    let session_base = root
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| root.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::safe_fs::remove_entry_under(&session_base, &root)
+    })
+    .await;
     st.previews
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -315,34 +321,71 @@ async fn serve_preview_file(
     if !target_canon.starts_with(&root_canon) {
         return plain_text(axum::http::StatusCode::BAD_REQUEST, "invalid preview path");
     }
-    let file = match tokio::fs::File::open(&target_canon).await {
+    let std_file = match crate::safe_fs::open_no_follow(&target_canon) {
         Ok(file) => file,
         Err(_) => return plain_text(axum::http::StatusCode::NOT_FOUND, "not found"),
     };
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_PREVIEW_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .is_err()
-    {
-        return plain_text(axum::http::StatusCode::NOT_FOUND, "not found");
-    }
-    if bytes.len() as u64 > MAX_PREVIEW_FILE_BYTES {
-        return plain_text(
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "preview file too large",
-        );
-    }
+    let file = tokio::fs::File::from_std(std_file);
     let mime = preview::mime_for(&target_canon.to_string_lossy());
     // HTML 入口注入存储兜底脚本：响应 CSP 以 opaque origin 沙箱运行，localStorage 需内存版实现。
-    let body: Vec<u8> = if mime.starts_with("text/html") {
-        match String::from_utf8(bytes) {
+    // 其它静态资源直接流式回传，避免每个请求整文件读入内存。
+    let body: axum::body::Body = if mime.starts_with("text/html") {
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_PREVIEW_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .is_err()
+        {
+            return plain_text(axum::http::StatusCode::NOT_FOUND, "not found");
+        }
+        if bytes.len() as u64 > MAX_PREVIEW_FILE_BYTES {
+            return plain_text(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "preview file too large",
+            );
+        }
+        let injected = match String::from_utf8(bytes) {
             Ok(html) => preview::inject_preview_shim(&html).into_bytes(),
             Err(err) => err.into_bytes(),
-        }
+        };
+        injected.into()
     } else {
-        bytes
+        match file.metadata().await {
+            Ok(meta) if meta.len() > MAX_PREVIEW_FILE_BYTES => {
+                return plain_text(
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    "preview file too large",
+                );
+            }
+            Err(_) => return plain_text(axum::http::StatusCode::NOT_FOUND, "not found"),
+            Ok(_) => {}
+        }
+        axum::body::Body::from_stream(async_stream::stream! {
+            let mut file = file;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut sent: u64 = 0;
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if sent.saturating_add(n as u64) > MAX_PREVIEW_FILE_BYTES {
+                            yield Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "preview file too large",
+                            ));
+                            break;
+                        }
+                        sent += n as u64;
+                        yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(&buf[..n]));
+                    }
+                    Err(err) => {
+                        yield Err(err);
+                        break;
+                    }
+                }
+            }
+        })
     };
     let mut response = ([(axum::http::header::CONTENT_TYPE, mime)], body).into_response();
     let headers = response.headers_mut();
