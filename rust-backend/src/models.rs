@@ -7,6 +7,8 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// 项目规范（保存时 trim，最多 8000 字符；真实模型编排时注入 Agent 系统提示词）。
+    pub instructions: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -398,12 +400,28 @@ pub struct CreateProject {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// 可选项目规范（缺省为空串），保存时 trim 且最多 8000 字符。
+    #[serde(default)]
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct UpdateProject {
     pub name: Option<String>,
     pub description: Option<String>,
+    /// 缺省（None）表示保持原项目规范不变；`Some("")` 表示清空。
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+/// 重命名文件请求体：`name` 与 `path` 至少提供一个非空值。
+/// 仅提供 `name` 时保持原目录；仅提供 `path` 时文件名取自路径末段。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RenameFileRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

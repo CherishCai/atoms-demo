@@ -3,7 +3,6 @@
 use std::sync::atomic::Ordering;
 
 use crate::agent_tools;
-use crate::agents;
 use crate::mock;
 use crate::models::{EngineEvent, Message, Task, UpdateTask};
 use crate::repo::{self, new_id, now_iso};
@@ -213,7 +212,7 @@ impl RunContext {
         let history = self.agent_history(&role).await;
         let system = format!(
             "{}\n\n你现在被主控在追问阶段分派处理一项追加任务。你可以使用工具：list_files / search_files 查看或检索工作区文件，read_file 读取文件，write_file 创建或修改文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修改文件后请用 run_command 验证。不要再次分派；如果缺少关键信息，把疑问写进结果由主控决定是否询问用户。",
-            agents::resolve_instruction(&self.pool, &role).await
+            self.instruction_for(&role).await
         );
         let history_block = if history.trim().is_empty() {
             String::new()
@@ -227,7 +226,8 @@ impl RunContext {
             detail,
             history_block
         );
-        let outcome = match &self.backend {
+        let role_backend = self.backend_for_role(&role);
+        let outcome = match &role_backend {
             TextBackend::Llm { client, model } => {
                 match self
                     .stream_llm_with_tools(

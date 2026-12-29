@@ -5,8 +5,8 @@ use serde::Deserialize;
 use crate::error::AppError;
 use crate::models::{
     CreateFile, CreateMessage, CreateTask, FileArtifact, FileVersion, FileVersionMeta, Message,
-    ProcessStep, RollbackFileRequest, RollbackFileResponse, Task, UpdateFileRequest,
-    UpdateFileResponse, UpdateMessage, UpdateTask,
+    ProcessStep, RenameFileRequest, RollbackFileRequest, RollbackFileResponse, Task,
+    UpdateFileRequest, UpdateFileResponse, UpdateMessage, UpdateTask,
 };
 use crate::repo;
 use crate::state::AppState;
@@ -147,6 +147,16 @@ pub(super) async fn delete_file(
 ) -> Result<axum::http::StatusCode, AppError> {
     repo::delete_file(&st.pool, &id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/files/{id}/rename`：重命名文件（仅更新 name / path / language，不改正文与版本）。
+pub(super) async fn rename_file(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameFileRequest>,
+) -> Result<Json<FileArtifact>, AppError> {
+    let file = repo::rename_file(&st.pool, &id, body.name.as_deref(), body.path.as_deref()).await?;
+    Ok(Json(file))
 }
 
 /// `GET /api/files/{id}/versions`：文件版本列表（按版本号倒序，不含正文）。

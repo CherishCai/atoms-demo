@@ -612,6 +612,7 @@ async fn recover_after_failure_resets_running_session_and_children() {
             id: None,
             name: "恢复测试".into(),
             description: String::new(),
+            instructions: None,
         },
     )
     .await

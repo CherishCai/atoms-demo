@@ -192,6 +192,34 @@ struct RunContext {
     attachments: Vec<AttachmentMeta>,
 }
 
+impl RunContext {
+    /// 解析角色系统提示词，并在项目规范非空时追加 `\n\n【项目规范】\n{instructions}`。
+    pub(super) async fn instruction_for(&self, role_id: &str) -> String {
+        let base = crate::agents::resolve_instruction(&self.pool, role_id).await;
+        match crate::repo::get_project_instructions(&self.pool, &self.session_id).await {
+            Ok(instructions) if !instructions.trim().is_empty() => {
+                format!("{base}\n\n【项目规范】\n{}", instructions.trim())
+            }
+            Ok(_) => base,
+            Err(err) => {
+                tracing::warn!("读取项目规范失败，跳过注入（{role_id}）：{err}");
+                base
+            }
+        }
+    }
+
+    /// 按角色返回模型后端：克隆同一个客户端，仅替换请求 model（未配置角色模型时回退主模型）。
+    pub(super) fn backend_for_role(&self, role_id: &str) -> TextBackend {
+        match &self.backend {
+            TextBackend::Llm { client, .. } => TextBackend::Llm {
+                client: client.clone(),
+                model: self.config.model_for_role(role_id),
+            },
+            TextBackend::Mock => TextBackend::Mock,
+        }
+    }
+}
+
 /// 提问卡片的最终结果（用于编排上下文与展示）。
 #[derive(Debug, Clone)]
 struct QuestionOutcome {

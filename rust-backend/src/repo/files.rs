@@ -176,6 +176,135 @@ pub async fn delete_file(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 规范化并校验文件相对路径：trim、反斜杠转正斜杠、拒绝空串 / 绝对路径 /
+/// `..` 段 / 控制字符 / Windows 盘符；多余空段与 `.` 段会被去除。
+pub fn normalize_file_path(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest("文件路径不能为空".into()));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AppError::BadRequest("文件路径包含非法控制字符".into()));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(AppError::BadRequest("文件路径必须是相对路径".into()));
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for segment in normalized.split('/') {
+        let seg = segment.trim();
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(AppError::BadRequest("文件路径不允许包含 ..".into()));
+        }
+        // 首段或任意段以 Windows 盘符（如 `C:`）开头都拒绝。
+        let seg_bytes = seg.as_bytes();
+        if seg_bytes.len() >= 2 && seg_bytes[0].is_ascii_alphabetic() && seg_bytes[1] == b':' {
+            return Err(AppError::BadRequest("文件路径不能包含 Windows 盘符".into()));
+        }
+        segments.push(seg.to_string());
+    }
+    if segments.is_empty() {
+        return Err(AppError::BadRequest("文件路径不能为空".into()));
+    }
+    Ok(segments.join("/"))
+}
+
+/// 规范化并校验单个文件名：trim、拒绝空串 / 控制字符 / 路径分隔符 / `.`、`..` 与盘符。
+fn normalize_file_name(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest("文件名不能为空".into()));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AppError::BadRequest("文件名包含非法控制字符".into()));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(AppError::BadRequest("文件名不能包含路径分隔符".into()));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains(':') {
+        return Err(AppError::BadRequest("文件名不合法".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 重命名文件：仅更新 `name` / `path` / `language`，不改正文、大小与版本历史。
+///
+/// `name` 与 `path` 至少提供一个非空值：仅提供 `name` 时保持原目录；仅提供 `path` 时
+/// 文件名取路径末段；同会话活跃文件路径冲突返回 409，文件不存在返回 404。
+pub async fn rename_file(
+    pool: &SqlitePool,
+    file_id: &str,
+    name: Option<&str>,
+    path: Option<&str>,
+) -> Result<FileArtifact, AppError> {
+    let name = name.map(str::trim).filter(|s| !s.is_empty());
+    let path = path.map(str::trim).filter(|s| !s.is_empty());
+    if name.is_none() && path.is_none() {
+        return Err(AppError::BadRequest("至少需要提供 name 或 path".into()));
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let current = sqlx::query_as::<_, FileArtifact>(
+        "SELECT id, session_id, task_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at \
+         FROM file_artifacts WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(file_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("file {file_id} not found")))?;
+
+    let new_path = match path {
+        Some(raw) => normalize_file_path(raw)?,
+        None => {
+            let new_name = normalize_file_name(name.unwrap_or_default())?;
+            let dir = current.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let joined = if dir.is_empty() {
+                new_name
+            } else {
+                format!("{dir}/{new_name}")
+            };
+            normalize_file_path(&joined)?
+        }
+    };
+    let new_name = match name {
+        Some(raw) => normalize_file_name(raw)?,
+        None => {
+            let base = new_path.rsplit('/').next().unwrap_or(&new_path);
+            normalize_file_name(base)?
+        }
+    };
+    let conflict: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM file_artifacts WHERE session_id = ? AND path = ? AND id != ? AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(&current.session_id)
+    .bind(&new_path)
+    .bind(file_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if conflict.is_some() {
+        return Err(AppError::Conflict(format!("文件路径已存在：{new_path}")));
+    }
+    let language = language_from_name(&new_name);
+    sqlx::query(
+        "UPDATE file_artifacts SET name = ?, path = ?, language = ? WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(&new_name)
+    .bind(&new_path)
+    .bind(&language)
+    .bind(file_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(FileArtifact {
+        name: new_name,
+        path: new_path,
+        language,
+        ..current
+    })
+}
+
 // ===================== File versions =====================
 
 /// 在已有事务内追加一条文件版本快照：版本号由 `INSERT ... SELECT MAX(version)+1` 原子计算，

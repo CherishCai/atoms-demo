@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -112,6 +113,9 @@ pub struct Config {
     pub llm_base_url: String,
     /// 模型名，例如 `gpt-4o-mini`、`deepseek-chat`。
     pub llm_model: String,
+    /// 按角色覆盖的模型名（`LLM_MODEL_LEAD` / `LLM_MODEL_RESEARCH` / `LLM_MODEL_WRITER` /
+    /// `LLM_MODEL_CODER` / `LLM_MODEL_REVIEWER`）；未设置或为空时回退 `llm_model`。
+    pub llm_role_models: HashMap<String, String>,
     /// 供应商显示名，用于日志与错误信息。
     pub llm_provider_name: String,
     /// 是否启用容器沙箱（`SANDBOX_ENABLED`，默认 true）。关闭或运行时不可用时回退为模拟运行。
@@ -215,6 +219,15 @@ pub struct Config {
 }
 
 impl Config {
+    /// 返回指定角色使用的模型名：优先按角色环境变量覆盖，未配置 / 为空时回退主模型。
+    pub fn model_for_role(&self, role_id: &str) -> String {
+        self.llm_role_models
+            .get(role_id)
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| self.llm_model.clone())
+    }
+
     /// 解析可用的前端构建产物目录：存在 `index.html` 时返回路径（托管静态文件），否则返回 `None`。
     pub fn frontend_dist_dir(&self) -> Option<PathBuf> {
         let raw = self.frontend_dist.trim();
@@ -247,6 +260,22 @@ impl Config {
     /// 从任意键值查询闭包构建配置（便于在测试中注入配置，避免修改进程环境变量）。
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
         let env_or = |key: &str, default: &str| lookup_or(&lookup, key, default);
+        let llm_model = env_or("LLM_MODEL", "gpt-4o-mini");
+        let mut llm_role_models = HashMap::new();
+        for (role, key) in [
+            ("lead", "LLM_MODEL_LEAD"),
+            ("research", "LLM_MODEL_RESEARCH"),
+            ("writer", "LLM_MODEL_WRITER"),
+            ("coder", "LLM_MODEL_CODER"),
+            ("reviewer", "LLM_MODEL_REVIEWER"),
+        ] {
+            if let Some(model) = lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                llm_role_models.insert(role.to_string(), model);
+            }
+        }
         Self {
             host: env_or("HOST", "127.0.0.1"),
             port: lookup("PORT")
@@ -269,7 +298,8 @@ impl Config {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),
             llm_base_url: env_or("LLM_BASE_URL", "https://api.openai.com/v1"),
-            llm_model: env_or("LLM_MODEL", "gpt-4o-mini"),
+            llm_model,
+            llm_role_models,
             llm_provider_name: env_or("LLM_PROVIDER_NAME", "openai-compatible"),
             sandbox_enabled: lookup("SANDBOX_ENABLED")
                 .map(|v| {
@@ -899,5 +929,35 @@ mod tests {
         assert_eq!(custom.context_recent_task_limit, 3);
         assert_eq!(custom.context_file_top_k, 2);
         assert_eq!(custom.context_file_excerpt_chars, 200);
+    }
+
+    #[test]
+    fn role_models_default_to_primary_and_can_be_overridden_per_role() {
+        let cfg = config_from(&[("LLM_MODEL", "main-model")]);
+        assert!(cfg.llm_role_models.is_empty());
+        for role in ["lead", "research", "writer", "coder", "reviewer", "unknown"] {
+            assert_eq!(cfg.model_for_role(role), "main-model", "role={role}");
+        }
+
+        let cfg = config_from(&[
+            ("LLM_MODEL", "main-model"),
+            ("LLM_MODEL_LEAD", " lead-model "),
+            ("LLM_MODEL_RESEARCH", "research-model"),
+            ("LLM_MODEL_WRITER", "   "),
+            ("LLM_MODEL_CODER", "coder-model"),
+            ("LLM_MODEL_REVIEWER", "reviewer-model"),
+        ]);
+        assert_eq!(cfg.model_for_role("lead"), "lead-model");
+        assert_eq!(cfg.model_for_role("research"), "research-model");
+        // 空白值不写入覆盖表，回退主模型
+        assert!(!cfg.llm_role_models.contains_key("writer"));
+        assert_eq!(cfg.model_for_role("writer"), "main-model");
+        assert_eq!(cfg.model_for_role("coder"), "coder-model");
+        assert_eq!(cfg.model_for_role("reviewer"), "reviewer-model");
+        assert_eq!(cfg.model_for_role("unknown"), "main-model");
+
+        let cfg = config_from(&[("LLM_MODEL_LEAD", "lead-only")]);
+        assert_eq!(cfg.model_for_role("lead"), "lead-only");
+        assert_eq!(cfg.model_for_role("coder"), "gpt-4o-mini");
     }
 }

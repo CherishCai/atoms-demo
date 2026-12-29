@@ -33,7 +33,7 @@ use self::projects::{
 use self::records::{
     create_file, create_message, create_task, delete_file, delete_message, delete_step,
     delete_task, get_file, get_file_version, list_file_versions, list_files, list_messages,
-    list_steps, list_tasks, rollback_file, update_file, update_message, update_task,
+    list_steps, list_tasks, rename_file, rollback_file, update_file, update_message, update_task,
 };
 use self::runtime::{
     health, health_live, list_runs, run_session_artifact, runtime_config, terminal_command,
@@ -152,6 +152,7 @@ pub fn api_router(config: &Config) -> Router<AppState> {
         .route("/files/{id}/versions", get(list_file_versions))
         .route("/files/{id}/versions/{version}", get(get_file_version))
         .route("/files/{id}/rollback", post(rollback_file))
+        .route("/files/{id}/rename", post(rename_file))
         // Session workspace checkpoints: list / create manual / detail / restore / delete
         .route(
             "/sessions/{id}/checkpoints",

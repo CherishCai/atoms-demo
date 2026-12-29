@@ -16,7 +16,6 @@ use sqlx::SqlitePool;
 use tokio::sync::watch;
 
 use crate::agent_tools;
-use crate::agents;
 use crate::config::Config;
 use crate::error::AppError;
 use crate::mock;
@@ -31,9 +30,10 @@ use super::hub::{EventHub, wait_cancel};
 use super::{RunContext, TextBackend, agent_label, chunk_delay, split_chunks, step_defs};
 
 impl RunContext {
-    /// 按角色构建带滚动摘要与最近窗口的历史上下文（使用会话配置与当前模型后端）。
+    /// 按角色构建带滚动摘要与最近窗口的历史上下文（使用会话配置与对应角色模型后端）。
     pub(super) async fn agent_history(&self, role_id: &str) -> String {
-        let llm = match &self.backend {
+        let backend = self.backend_for_role(role_id);
+        let llm = match &backend {
             TextBackend::Llm { client, model } => Some((client, model.as_str())),
             TextBackend::Mock => None,
         };
@@ -173,12 +173,13 @@ impl RunContext {
         deliverable: &mock::Deliverable,
         context: &str,
     ) -> mock::Deliverable {
-        match &self.backend {
+        let backend = self.backend_for_role(role_id);
+        match &backend {
             TextBackend::Mock => deliverable.clone(),
             TextBackend::Llm { client, model } => {
                 // 注入该交付物所属角色的历史工作轨迹。
                 let history = self.agent_history(role_id).await;
-                let role_prompt = agents::resolve_instruction(&self.pool, role_id).await;
+                let role_prompt = self.instruction_for(role_id).await;
                 let prompt_with_attachments = self.prompt_with_attachments();
                 let mut cancel = self.cancel.clone();
                 let generation = tokio::select! {
@@ -253,7 +254,7 @@ impl RunContext {
 write_file 创建或覆盖文件，edit_file 修改已有文件，run_command 在会话沙箱容器中执行命令验证（受终端白名单限制）。\
 必须用 write_file 把所有指定交付文件写入工作区，路径必须与计划一致；可按需创建额外支撑文件。\
 完成后用简洁中文总结产出与验证结果。",
-            agents::resolve_instruction(&self.pool, role_id).await,
+            self.instruction_for(role_id).await,
             crate::orchestrator::stage_label(stage)
         );
         let history = self.agent_history(role_id).await;
@@ -456,7 +457,8 @@ async fn build_follow_up_history(ctx: &RunContext, current_user_msg_id: &str) ->
             dialog_items.push((m.seq, line));
         }
     }
-    let llm = match &ctx.backend {
+    let summary_backend = ctx.backend_for_role("lead");
+    let llm = match &summary_backend {
         TextBackend::Llm { client, model } => Some((client, model.as_str())),
         TextBackend::Mock => None,
     };
@@ -704,7 +706,7 @@ impl RunContext {
         if self.is_cancelled() {
             return Ok(StageTaskOutcome::Cancelled);
         }
-        let result = match self.backend.clone() {
+        let result = match self.backend_for_role(&task.role_id) {
             TextBackend::Llm { client, model } => {
                 match self
                     .run_first_round_llm_stage(
@@ -1138,7 +1140,7 @@ pub(super) async fn execute_run(
     }
 
     // 首轮规划前确认方向：演示模式保持固定提问卡片；真实模型模式按需调用 AskUserQuestion 澄清。
-    let (confirmed, confirmed_prefix) = match ctx.backend.clone() {
+    let (confirmed, confirmed_prefix) = match ctx.backend_for_role("lead") {
         TextBackend::Mock => {
             // 主控发布提问卡片（kind=question）并等待用户选择；60 秒倒计时结束或全速模式按默认选项继续。
             let auto_continue_at = (chrono::Utc::now() + chrono::Duration::seconds(60))
@@ -1198,7 +1200,7 @@ pub(super) async fn execute_run(
     let plans = match &ctx.backend {
         TextBackend::Llm { client, model } => {
             let fallback = mock::plan_from_prompt(&prompt);
-            let lead_prompt = agents::resolve_instruction(&ctx.pool, "lead").await;
+            let lead_prompt = ctx.instruction_for("lead").await;
             let mut cancel = ctx.cancel.clone();
             let prompt_for_model = ctx.prompt_with_attachments();
             let plan_result = tokio::select! {
@@ -1460,7 +1462,7 @@ pub(super) async fn execute_run(
         )
         .await?;
     ctx.pause(10).await;
-    let review_result = match ctx.backend.clone() {
+    let review_result = match ctx.backend_for_role("reviewer") {
         TextBackend::Llm { client, model } => {
             match ctx
                 .run_first_round_llm_stage(
@@ -1528,7 +1530,7 @@ pub(super) async fn execute_run(
     // ---------- 4.1 追问确认：是否立即安排修复 ----------
     // 演示模式保留固定确认卡片；真实模型模式由主控按需调用 AskUserQuestion 并在内部工具循环中解析决策 JSON
     // （不创建可见消息 / 不流式输出，仅按需发布的提问卡片可见）。
-    let skip_fix = match ctx.backend.clone() {
+    let skip_fix = match ctx.backend_for_role("lead") {
         TextBackend::Mock => {
             let auto_continue_at = (chrono::Utc::now() + chrono::Duration::seconds(60))
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1608,12 +1610,12 @@ pub(super) async fn execute_run(
             )
             .await?;
         ctx.pause(10).await;
-        let fix_backend = ctx.backend.clone();
+        let fix_backend = ctx.backend_for_role("coder");
         match fix_backend {
             TextBackend::Llm { client, model } => {
                 let system = format!(
                     "{}\n\n你现在作为编码 Agent 修复评审提出的问题。你可以使用工具完成工作：list_files / search_files 查看或检索工作区文件，read_file 读取文件，edit_file 对已有交付文件做精确修改（优先），write_file 覆盖或新增文件，run_command 在会话沙箱容器中执行命令（受终端白名单限制）。修复结果必须写回会话产物文件（修改会立即持久化并记录版本），不要只在回复文字里描述改法；修改文件后请用 run_command 验证，并用简洁中文说明修改了哪些文件与验证结果。",
-                    agents::resolve_instruction(&ctx.pool, "coder").await
+                    ctx.instruction_for("coder").await
                 );
                 // 编码修复阶段注入 coder 自身的历史工作轨迹。
                 let history = ctx.agent_history("coder").await;
@@ -1718,11 +1720,11 @@ pub(super) async fn execute_run(
             )
             .await?;
         ctx.pause(8).await;
-        recheck_result = match ctx.backend.clone() {
+        recheck_result = match ctx.backend_for_role("reviewer") {
             TextBackend::Llm { client, model } => {
                 let system = format!(
                     "{}\n\n你现在作为评审 Agent 复检编码 Agent 的修复结果。你可以使用工具：list_files / search_files 查看或检索最新工作区文件内容，read_file 读取文件，run_command 执行验证命令（受终端白名单限制）；如复检发现仍有关键问题，可用 write_file / edit_file 更新评审报告文件。请用简洁中文给出复检结论（已修复项与遗留问题）。",
-                    agents::resolve_instruction(&ctx.pool, "reviewer").await
+                    ctx.instruction_for("reviewer").await
                 );
                 let history = ctx.agent_history("reviewer").await;
                 let history_block = if history.trim().is_empty() {
