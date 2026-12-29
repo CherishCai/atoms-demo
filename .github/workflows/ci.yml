@@ -144,6 +144,120 @@ jobs:
             exit 1
           fi
 
+  real-backend-e2e:
+    name: Real backend preview e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: app/frontend/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: app/frontend/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-backend
+
+      - name: Install frontend dependencies
+        working-directory: app/frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        working-directory: app/frontend
+        run: pnpm run build
+
+      - name: Build backend
+        working-directory: rust-backend
+        run: cargo build --locked
+
+      - name: Pull sandbox images
+        run: |
+          docker pull rust:1-bookworm
+          docker pull node:24-bookworm
+
+      - name: Start backend
+        working-directory: rust-backend
+        env:
+          HOST: 127.0.0.1
+          PORT: "8080"
+          DATABASE_URL: sqlite://data/e2e.db
+          FRONTEND_DIST: ../app/frontend/dist
+          SANDBOX_RUNTIME: docker
+          SANDBOX_IMAGE: rust:1-bookworm
+          SANDBOX_IMAGE_NODE: node:24-bookworm
+          DEMO_DELAY_MS: "0"
+          LLM_ENABLED: "false"
+        run: |
+          mkdir -p data
+          nohup ./target/debug/multiagent-backend > "$RUNNER_TEMP/backend.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if health="$(curl -fsS http://127.0.0.1:8080/api/health 2>/dev/null)"; then
+              printf '%s\n' "$health"
+              # 容器运行时不可用时 e2e 用例会全部 skip 并返回 0，这里显式校验避免假绿。
+              if printf '%s\n' "$health" | grep -q '"sandbox_runtime":"docker"'; then
+                exit 0
+              fi
+              echo "sandbox runtime is not docker" >&2
+              cat "$RUNNER_TEMP/backend.log" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/backend.log" >&2
+          exit 1
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('app/frontend/pnpm-lock.yaml') }}
+
+      - name: Install Playwright Chromium
+        working-directory: app/frontend
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Real backend preview e2e
+        working-directory: app/frontend
+        env:
+          E2E_REAL_BACKEND: "1"
+          E2E_BACKEND_URL: http://127.0.0.1:8080
+          E2E_BASE_URL: http://127.0.0.1:8080
+        run: |
+          set +e
+          output="$(pnpm exec playwright test tests/e2e/react-preview.spec.ts 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          # 真实模型用例在 mock LLM 下跳过属预期，但其余用例被整体跳过时必须失败。
+          if ! printf '%s\n' "$output" | grep -qE '[1-9][0-9]* passed'; then
+            echo "no real backend e2e tests passed unexpectedly" >&2
+            exit 1
+          fi
+
+      - name: Upload logs and artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-backend-e2e-artifacts
+          path: |
+            app/frontend/test-results
+            app/frontend/playwright-report
+            ${{ runner.temp }}/backend.log
+          if-no-files-found: ignore
+          retention-days: 7
+
   docker:
     name: Docker image build
     runs-on: ubuntu-latest
@@ -151,8 +265,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: docker/setup-buildx-action@v3
+
       - name: Build runtime image
-        run: docker build -t atoms-demo:ci .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: atoms-demo:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   audit:
     name: Security audit (dependencies)

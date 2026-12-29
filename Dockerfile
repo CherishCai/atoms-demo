@@ -5,7 +5,8 @@ FROM node:24-bookworm AS frontend
 RUN npm install -g pnpm@12.21.0
 WORKDIR /build/app/frontend
 COPY app/frontend/package.json app/frontend/pnpm-lock.yaml app/frontend/pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
 COPY app/frontend/ ./
 RUN pnpm run build
 
@@ -16,9 +17,17 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build/rust-backend
+# 先只拷贝依赖清单并编译占位 crate，让依赖编译层在源码改动时保持命中缓存。
 COPY rust-backend/Cargo.toml rust-backend/Cargo.lock ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    mkdir -p src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && printf '\n' > src/lib.rs \
+    && cargo build --release --locked \
+    && rm -rf src
 COPY rust-backend/ ./
-RUN cargo build --release --locked
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release --locked
 
 # ---- 3. 运行镜像 ----
 FROM debian:bookworm-slim AS runtime

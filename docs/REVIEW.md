@@ -33,11 +33,11 @@
 - 前端默认 Playwright e2e 仍基于本地 mock 演示引擎；真实后端 Node / React 预览链路已由 `tests/e2e/react-preview.spec.ts`（`E2E_REAL_BACKEND=1`）覆盖（历史全部通过，早于 `AskUserQuestion` 流程改造；最新复跑状态见 `docs/ACCEPTANCE.md`），其余真实模型链路通过后端集成测试与接口级实测验证。
 - 沙箱为演示级隔离：单会话单容器、命令级白名单、无交互式 PTY；多人共享环境需改用命令模板白名单并加固运行时隔离。
 - 后端静态托管读取构建产物目录：前端代码改动后需重新 `pnpm run build` 才会生效；未构建时后端仍只提供 API 与 JSON 服务信息。
-- 无用户体系与鉴权（单一工作空间）；演示期不做历史数据兼容。
+- 无用户体系与鉴权（单一工作空间）；演示期不做历史数据兼容。（历史快照；当前已实现可选管理员登录与 `API_TOKEN` 访问令牌，见 `README.md` 与 `docs/FEATURES.md` 第 10 节）
 
 ## 4. 后续方向
 
 - 前端 e2e 接入真实后端（`FakeLlm` 或受控模型环境），覆盖「发需求 → 生成 `.py` → 运行成功」的浏览器端全链路。
 - 真实模型支持每个 Agent 多文件产物，并在修复复检轮自动回写产物文件。
 - 引入 `bollard` 等 Rust 原生 Docker API 替换 CLI 调用，路由与事件协议保持不变。
-- 接入 CI 执行 `cargo test` 与前端测试。
+- 接入 CI 执行 `cargo test` 与前端测试。（已完成，见 `.github/workflows/ci.yml`）

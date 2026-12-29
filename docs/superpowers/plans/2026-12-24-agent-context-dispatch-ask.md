@@ -1,5 +1,7 @@
 # Agent 独立上下文、追问按需分派与 AskUserQuestion 实现计划
 
+> 状态：已完成（2026-12-24）；本文件保留为历史实施计划，checkbox 未逐项回勾。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 为每个 Agent 注入自身历史轨迹、让追问阶段由主控按需分派子 Agent，并用 `AskUserQuestion` 多问题工具替换真实模型模式下首轮两处固定提问模板。

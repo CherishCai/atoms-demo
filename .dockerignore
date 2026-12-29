@@ -2,6 +2,7 @@
 .github
 .worktrees
 .atoms
+.wiki.md*
 .DS_Store
 **/node_modules
 **/dist

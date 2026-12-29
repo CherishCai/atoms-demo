@@ -2,7 +2,7 @@
 
 > **一句话说明**：这是一个「Rust + React 的多智能体协作工作台」——输入一句需求，5 个角色（主控 Mike、调研、写作、编码 Alex、评审）分步骤协作产出代码、文件与报告，并在内置代码面板/运行终端里查看与运行结果。
 >
-> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（**370 项通过：220 单元 + 150 集成**，`cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` 通过，CI 固定 Rust 1.95.0；真实容器分支因未设置 `ATOMS_REAL_CONTAINER_TESTS=1` 且本机无可用 podman / docker 按预期跳过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）历史实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式历史实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络，支持只读根文件系统/`tmpfs`、工作区磁盘保护与预览网络配置（历史 Podman 6.2.0 + `rust:1-bookworm` / `node:24-slim` 复跑真实容器测试与预览 e2e：3 passed + 1 skipped，真实模型用例无密钥跳过）；可选 `API_TOKEN` 访问令牌鉴权（含受保护的 `GET /api/metrics` 与测试连接令牌校验）、`RATE_LIMIT_PER_MINUTE` 限流与 `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 并发上限（429 / 退出期 503）已启用；静态响应安全头 / CSP 与统一 JSON 错误信封、文件列表元数据模式与正文懒加载、Workspace context 拆分、代码面板草稿保护 / 冲突处理、401/429/503 业务拒绝不回退 mock、404 路由与跨会话状态隔离已实现；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）历史实机复跑通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片；5 个预置 Agent 的系统提示词可在设置页编辑并持久化到 SQLite（`agent_prompts`，迁移 `0011`）；前端 Vitest **44 个文件 620 项通过**、默认 Playwright mock e2e **6/6 通过**；工作区持久化默认 IndexedDB（回退 localStorage 并可迁移旧快照），大文件与长会话已窗口化渲染；代码面板草稿支持浏览器前进/后退拦截（Navigation API 可用时）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
+> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（**445 项通过：248 单元 + 197 集成**，`cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` 通过，CI 固定 Rust 1.95.0；真实容器分支因未设置 `ATOMS_REAL_CONTAINER_TESTS=1` 按预期跳过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）历史实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式历史实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络，支持只读根文件系统/`tmpfs`、工作区磁盘保护与预览网络配置（历史 Podman 6.2.0 + `rust:1-bookworm` / `node:24-slim` 复跑真实容器测试与预览 e2e：3 passed + 1 skipped，真实模型用例无密钥跳过）；可选管理员登录（`AUTH_ENABLED=true`，Argon2id 密码哈希、HttpOnly + SameSite=Strict 会话 Cookie 与写请求 `X-CSRF-Token`，迁移 `0015`）与 `API_TOKEN` 访问令牌鉴权（含受保护的 `GET /api/metrics` 与测试连接令牌校验）、`RATE_LIMIT_PER_MINUTE` 限流与 `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 并发上限（429 / 退出期 503）已启用；静态响应安全头 / CSP 与统一 JSON 错误信封、文件列表元数据模式与正文懒加载、Workspace context 拆分、代码面板草稿保护 / 冲突处理、401/429/503 业务拒绝不回退 mock、404 路由与跨会话状态隔离已实现；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）历史实机复跑通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片；5 个预置 Agent 的系统提示词可在设置页编辑并持久化到 SQLite（`agent_prompts`，迁移 `0011`）；前端 Vitest **54 个文件 691 项通过**、默认 Playwright mock e2e **6/6 通过**；工作区持久化默认 IndexedDB（回退 localStorage 并可迁移旧快照），大文件与长会话已窗口化渲染；代码面板草稿支持浏览器前进/后退拦截（Navigation API 可用时）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
 
 ---
 
@@ -100,7 +100,7 @@ cp .env.example .env
 cargo run
 ```
 - 默认监听 `http://127.0.0.1:8080`。
-- 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0011）。
+- 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0015）。
 - 访问控制（可选）：在 `.env` 设置 `API_TOKEN` 后所有 `/api/*` 需 `Authorization: Bearer <token>`（公开端点见 `rust-backend/docs/API.md`；`GET /api/metrics` 不在公开端点内，需携带令牌）；`RATE_LIMIT_PER_MINUTE`（默认 0）可开启按 IP 限流。
 - 并发上限（可选）：`MAX_ACTIVE_RUNS`（默认 0 不限）限制全局活跃协作会话数，超限新会话启动返回 429 `too_many_requests`（同会话重复启动仍 409）；`MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限）限制全局在途沙箱后台任务（运行 / 终端 / 预览构建与 Agent `run_command` 共享计数），超限返回 429；服务优雅退出期间新运行 / 终端 / 预览请求优先返回 503 `unavailable`。
 - 健康检查与指标：访问 `GET /api/health`，返回 `llm_mode`（mock / llm）、`llm_model`、`sandbox_runtime`、`sandbox_image`、`sandbox_enabled`、`db_ok` 等；`GET /api/metrics`（需令牌）返回 `service`、`version`、`uptime_seconds`、`active_runs`、`max_active_runs`、`active_sandbox_tasks`、`max_concurrent_sandbox_tasks`、`llm_mode`、`sandbox_runtime`。
@@ -162,16 +162,16 @@ cargo run
 | `pnpm run lint` | 通过 |
 | `pnpm run typecheck` | 通过 |
 | `pnpm run build` | 通过 |
-| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **44 个文件 620/620 通过**（含代码面板草稿保护 / 冲突 / 导航确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与手动恢复、404 路由、IME、跨会话状态隔离、Agent 系统提示词恢复默认确认等测试；本轮已在本机复跑通过） |
+| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **54 个文件 691/691 通过**（含代码面板草稿保护 / 冲突 / 导航确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与手动恢复、404 路由、IME、跨会话状态隔离、Agent 系统提示词恢复默认确认等测试；本轮已在本机复跑通过） |
 | 端到端测试（`pnpm run test:e2e`，Playwright，默认 6 条 mock 用例） | 通过（6 passed + 4 skipped；`react-preview.spec.ts` 4 项需 `E2E_REAL_BACKEND=1`；首次需 `pnpm exec playwright install chromium`；本轮本机未复跑） |
-| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`） | 历史以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：2048 单组件 fixture、多文件 Vite 项目 fixture 与静态预览隔离 fixture（opaque origin / 模块脚本 / localStorage 兜底 / 父页面隔离）通过；真实模型用例因未启用真实模型跳过（用例已改为适配按需 `AskUserQuestion` 卡片，不再假设固定模板；其历史真实模型结果早于本次流程改造，待启用真实模型后复跑）；本轮本机无 Podman/Docker 与 Node 环境未复跑 |
+| 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`） | 历史以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：2048 单组件 fixture、多文件 Vite 项目 fixture 与静态预览隔离 fixture（opaque origin / 模块脚本 / localStorage 兜底 / 父页面隔离）通过；真实模型用例因未启用真实模型跳过（用例已改为适配按需 `AskUserQuestion` 卡片，不再假设固定模板；其历史真实模型结果早于本次流程改造，待启用真实模型后复跑）；2026-12-29 使用本机 Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（真实模型用例跳过） |
 
 ### 后端（已编译并实跑）
 | 检查项 | 状态 |
 | --- | --- |
 | `cargo build` / `cargo run` | Rust 1.95.0（CI 固定）与 1.100.1 环境编译通过；MSRV `cargo +1.95.0 check --locked --all-targets` 通过 |
 | `cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` | 通过 |
-| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：220 单元 + 集成 150 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `auth_api` 13 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4）= 370 项** |
+| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：248 单元 + 集成 197 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `attachments_api` 9 + `auth_api` 13 + `auth_login_api` 19 + `context_governance` 5 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `parallel_subagents` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 + `workspace_checkpoints` 4 + `write_approval` 6）= 445 项** |
 | HTTP 安全头 / CSP / 统一错误信封 | 通过：`tests/http_hardening.rs` 覆盖静态页面 / 资源 / SPA 回退安全头与 CSP、`/api` `no-store` 且无静态 CSP、400 / 405 / 413 / 415 / 422 统一 JSON 信封与 `Allow` 头保留、404 / 409 既有 JSON 不重复包装、与 CORS 共存 |
 | 文件元数据模式与懒加载 | 通过：`tests/lazy_files.rs` 覆盖 `?meta=1` / `?meta=true` 大小写不敏感、未知值回退完整模式、缺失会话 404、`GET /api/files/{id}` 完整正文；前端集成测试覆盖打开按需加载 / 重试 / 导出前加载 |
 | 运行指标与并发上限 | 通过：`tests/ops_platform.rs` 覆盖 `GET /api/metrics` 字段与鉴权、`MAX_ACTIVE_RUNS=1` 时 429 与同会话 409、`MAX_CONCURRENT_SANDBOX_TASKS=1` 时 terminal / run / preview 429 且预览不残留 `building`；`tests/agent_tools.rs` 覆盖 `run_command` 共享上限 |
