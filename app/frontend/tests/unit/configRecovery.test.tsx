@@ -1,3 +1,6 @@
+import { deferred } from '../helpers/async';
+import { sonnerMock } from '../helpers/mocks';
+import { jsonResponse as json } from '../helpers/http';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRemoteSync } from '@/lib/workspace/remoteSync';
@@ -12,27 +15,7 @@ const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
 }));
 
-vi.mock('@/components/ui/sonner', () => ({
-  toast: mocks.toast,
-  Toaster: () => null,
-}));
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+vi.mock('@/components/ui/sonner', () => sonnerMock(mocks.toast));
 
 describe('runtime config late arrival recovery', () => {
   beforeEach(() => {

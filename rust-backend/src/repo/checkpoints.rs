@@ -207,7 +207,8 @@ pub async fn restore_checkpoint(
     checkpoint_id: &str,
     prune_extra: bool,
 ) -> Result<RestoreCheckpointResponse, AppError> {
-    let mut tx = pool.begin().await?;
+    // BEGIN IMMEDIATE：先读后写的恢复在并发文件写入下直接排队获取写锁，避免升级事务触发 SQLITE_BUSY_SNAPSHOT。
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     // 快照与文件明细必须在同一写事务内读取：并发删除快照时不能把空文件列表当成
     // “空工作区快照”而把当前会话全部文件 prune 掉。
     let checkpoint: WorkspaceCheckpoint = sqlx::query_as(

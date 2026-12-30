@@ -1,7 +1,8 @@
+import { jsonResponse } from '../helpers/http';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalAuditSection } from '@/components/settings/ApprovalAuditSection';
-import { resetRemoteState } from '@/lib/remoteData';
+import { teardownRemoteTestEnv } from '../helpers/remote';
 import type { WriteApproval } from '@/lib/types';
 
 const ts = '2026-01-01T00:00:00.000Z';
@@ -30,9 +31,7 @@ function approval(overrides: Partial<WriteApproval> = {}): WriteApproval {
 
 describe('ApprovalAuditSection', () => {
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('shows a connection hint when no remote endpoint is configured', () => {
@@ -65,15 +64,9 @@ describe('ApprovalAuditSection', () => {
       if (url.pathname === '/api/approvals') {
         const status = url.searchParams.get('status');
         const list = status ? all.filter((item) => item.status === status) : all;
-        return new Response(JSON.stringify(list), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return jsonResponse(list);
       }
-      return new Response(JSON.stringify({ error: { code: 'not_found', message: 'missing' } }), {
-        status: 404,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return jsonResponse({ error: { code: 'not_found', message: 'missing' } }, 404);
     });
 
     render(<ApprovalAuditSection />);
@@ -103,15 +96,22 @@ describe('ApprovalAuditSection', () => {
   it('renders an error alert when loading fails', async () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error: { code: 'forbidden', message: '无权限访问' } }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' },
-      }),
+      jsonResponse({ error: { code: 'forbidden', message: '无权限访问' } }, 403),
     );
     render(<ApprovalAuditSection />);
     fireEvent.click(screen.getByRole('button', { name: '查看审批记录' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('无权限访问');
     expect(screen.queryByText('暂无审批记录。')).not.toBeInTheDocument();
+  });
+
+  it('shows the unified access-token hint on 401 without exposing raw HTTP 401', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 401 }));
+    render(<ApprovalAuditSection />);
+    fireEvent.click(screen.getByRole('button', { name: '查看审批记录' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      '需要访问令牌：请在「连接设置」中保存访问令牌',
+    );
   });
 
   it('labels command approvals in the audit list', async () => {
@@ -127,10 +127,7 @@ describe('ApprovalAuditSection', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = new URL(String(input));
       if (url.pathname === '/api/approvals') {
-        return new Response(JSON.stringify([commandApproval]), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return jsonResponse([commandApproval]);
       }
       return new Response('{}', { status: 404 });
     });

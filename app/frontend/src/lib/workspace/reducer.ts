@@ -37,8 +37,8 @@ export type Action =
   | { type: 'delete_project'; id: string }
   | { type: 'set_active_project'; id: string | null }
   | { type: 'create_session'; session: Session }
-  | { type: 'update_session'; id: string; patch: Partial<Pick<Session, 'title' | 'status'>> }
-  | { type: 'sync_session'; session: Session }
+  | { type: 'update_session'; id: string; patch: Partial<Pick<Session, 'title'>> }
+  | { type: 'sync_session'; session: Session; preserveLocal?: boolean }
   | { type: 'delete_session'; id: string }
   | { type: 'set_active_session'; id: string | null }
   | {
@@ -181,7 +181,13 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       const sessions = exists
         ? state.sessions.map((s) =>
             s.id === action.session.id
-              ? { ...action.session, origin: s.origin ?? action.session.origin }
+              ? {
+                  ...action.session,
+                  // 创建回调补发期间本地可能已推进状态 / 标题（例如 ?new=1 已开始运行或标题已生成），
+                  // 仅在该场景保留本地演进，避免被创建时旧快照重置。
+                  ...(action.preserveLocal ? { title: s.title, status: s.status } : {}),
+                  origin: s.origin ?? action.session.origin,
+                }
               : s,
           )
         : [{ ...action.session, origin: action.session.origin ?? 'remote' }, ...state.sessions];
@@ -540,9 +546,8 @@ export function reducer(state: WorkspaceState, action: Action): WorkspaceState {
     }
     case 'hydrate_file_content': {
       const existing = state.files.find((f) => f.id === action.file.id);
-      if (!existing) {
-        return { ...state, files: upsertFile(state.files, action.file) };
-      }
+      // 目标文件已被删除（或会话已删除）时忽略晚到的正文响应，避免复活已删文件。
+      if (!existing) return state;
       // 本地仍在流式写入或已经有正文（例如已加载 / 本地编辑）时不回退为远端快照。
       if (existing.status === 'streaming' || existing.content !== '') return state;
       const hydrated: FileArtifact = {

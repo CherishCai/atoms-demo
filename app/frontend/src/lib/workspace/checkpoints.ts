@@ -20,17 +20,14 @@ import {
   isRemoteUnauthorized,
   listCheckpoints as listCheckpointsRemote,
   listWriteApprovals as listWriteApprovalsRemote,
-  markBackendDegraded,
-  remoteAuthFailureMessage,
   remoteErrorStatus,
-  remoteErrorMessage,
   remoteOperational,
-  remoteRejectedTitle,
   restoreCheckpoint as restoreCheckpointRemote,
   setExecPolicy as setExecPolicyRemote,
   setWritePolicy as setWritePolicyRemote,
 } from '../remoteData';
 import type { Action } from './reducer';
+import { handleRemoteFailure } from './remoteFailure';
 
 interface WorkspaceExtrasOptions {
   dispatch: Dispatch<Action>;
@@ -47,19 +44,8 @@ export function useWorkspaceExtras({
   notifyRemoteFallback,
   refreshSession,
 }: WorkspaceExtrasOptions) {
-  const handleRemoteFailure = useCallback(
-    (err: unknown) => {
-      if (isRemoteUnauthorized(err)) {
-        notifyRemoteFallback(remoteAuthFailureMessage(err), {
-          title: remoteRejectedTitle(401),
-          skipDegrade: true,
-        });
-        return;
-      }
-      const reason = remoteErrorMessage(err);
-      markBackendDegraded(reason);
-      notifyRemoteFallback(reason);
-    },
+  const onRemoteFailure = useCallback(
+    (err: unknown) => handleRemoteFailure(err, notifyRemoteFallback),
     [notifyRemoteFallback],
   );
 
@@ -75,11 +61,11 @@ export function useWorkspaceExtras({
       try {
         return await listCheckpointsRemote(sessionId);
       } catch (err) {
-        if (!isRemoteNotFound(err)) handleRemoteFailure(err);
+        if (!isRemoteNotFound(err)) onRemoteFailure(err);
         throw err;
       }
     },
-    [handleRemoteFailure, requireRemote],
+    [onRemoteFailure, requireRemote],
   );
 
   const createCheckpoint = useCallback(
@@ -88,11 +74,11 @@ export function useWorkspaceExtras({
       try {
         return await createCheckpointRemote(sessionId, reason);
       } catch (err) {
-        if (!isRemoteNotFound(err)) handleRemoteFailure(err);
+        if (!isRemoteNotFound(err)) onRemoteFailure(err);
         throw err;
       }
     },
-    [handleRemoteFailure, requireRemote],
+    [onRemoteFailure, requireRemote],
   );
 
   const getCheckpoint = useCallback(
@@ -101,11 +87,11 @@ export function useWorkspaceExtras({
       try {
         return await getCheckpointRemote(sessionId, checkpointId);
       } catch (err) {
-        if (!isRemoteNotFound(err)) handleRemoteFailure(err);
+        if (!isRemoteNotFound(err)) onRemoteFailure(err);
         throw err;
       }
     },
-    [handleRemoteFailure, requireRemote],
+    [onRemoteFailure, requireRemote],
   );
 
   const restoreCheckpoint = useCallback(
@@ -131,12 +117,12 @@ export function useWorkspaceExtras({
         return result;
       } catch (err) {
         if (!isRemoteNotFound(err) && remoteErrorStatus(err) !== 409) {
-          handleRemoteFailure(err);
+          onRemoteFailure(err);
         }
         throw err;
       }
     },
-    [dispatch, handleRemoteFailure, refreshSession, requireRemote],
+    [dispatch, onRemoteFailure, refreshSession, requireRemote],
   );
 
   const deleteCheckpoint = useCallback(
@@ -145,11 +131,11 @@ export function useWorkspaceExtras({
       try {
         await deleteCheckpointRemote(sessionId, checkpointId);
       } catch (err) {
-        if (!isRemoteNotFound(err)) handleRemoteFailure(err);
+        if (!isRemoteNotFound(err)) onRemoteFailure(err);
         throw err;
       }
     },
-    [handleRemoteFailure, requireRemote],
+    [onRemoteFailure, requireRemote],
   );
 
   const getWritePolicy = useCallback(
@@ -159,11 +145,11 @@ export function useWorkspaceExtras({
         return (await getWritePolicyRemote(sessionId)).policy;
       } catch (err) {
         if (isRemoteNotFound(err)) return 'auto';
-        handleRemoteFailure(err);
+        onRemoteFailure(err);
         return 'auto';
       }
     },
-    [handleRemoteFailure],
+    [onRemoteFailure],
   );
 
   const setWritePolicy = useCallback(
@@ -172,20 +158,11 @@ export function useWorkspaceExtras({
       try {
         return (await setWritePolicyRemote(sessionId, policy)).policy;
       } catch (err) {
-        if (isRemoteUnauthorized(err)) {
-          handleRemoteFailure(err);
-        } else {
-          const status = remoteErrorStatus(err);
-          if (status === undefined || status >= 500) {
-            const reason = remoteErrorMessage(err);
-            markBackendDegraded(reason);
-            notifyRemoteFallback(reason);
-          }
-        }
+        onRemoteFailure(err);
         throw err;
       }
     },
-    [handleRemoteFailure, notifyRemoteFallback, requireRemote],
+    [onRemoteFailure, requireRemote],
   );
 
   const getExecPolicy = useCallback(
@@ -196,12 +173,11 @@ export function useWorkspaceExtras({
       } catch (err) {
         if (isRemoteNotFound(err)) return 'auto';
         // 429 / 503 业务拒绝：保持默认 auto，不标记降级也不回退 mock 数据。
-        const status = remoteErrorStatus(err);
-        if (status !== 429 && status !== 503) handleRemoteFailure(err);
+        onRemoteFailure(err);
         return 'auto';
       }
     },
-    [handleRemoteFailure],
+    [onRemoteFailure],
   );
 
   const setExecPolicy = useCallback(
@@ -210,21 +186,12 @@ export function useWorkspaceExtras({
       try {
         return (await setExecPolicyRemote(sessionId, policy)).policy;
       } catch (err) {
-        if (isRemoteUnauthorized(err)) {
-          handleRemoteFailure(err);
-        } else {
-          const status = remoteErrorStatus(err);
-          // 429 / 503 属于业务拒绝：只抛错供 UI 提示，不标记降级。
-          if (status === undefined || (status >= 500 && status !== 503)) {
-            const reason = remoteErrorMessage(err);
-            markBackendDegraded(reason);
-            notifyRemoteFallback(reason);
-          }
-        }
+        // 429 / 503 属于业务拒绝：只抛错供 UI 提示，不标记降级。
+        onRemoteFailure(err);
         throw err;
       }
     },
-    [handleRemoteFailure, notifyRemoteFallback, requireRemote],
+    [onRemoteFailure, requireRemote],
   );
 
   const respondWriteApproval = useCallback(
@@ -256,17 +223,11 @@ export function useWorkspaceExtras({
           }
           throw err;
         }
-        if (isRemoteUnauthorized(err)) {
-          handleRemoteFailure(err);
-        } else if (status === undefined || status >= 500) {
-          const message = remoteErrorMessage(err);
-          markBackendDegraded(message);
-          notifyRemoteFallback(message);
-        }
+        onRemoteFailure(err);
         throw err;
       }
     },
-    [dispatch, handleRemoteFailure, notifyRemoteFallback, requireRemote],
+    [dispatch, onRemoteFailure, requireRemote],
   );
 
   /** 刷新会话审批记录（页面刷新 / 重连后恢复未决审批与审计记录）；失败静默，不打断会话加载。 */
@@ -277,15 +238,11 @@ export function useWorkspaceExtras({
         const approvals = await listWriteApprovalsRemote(sessionId);
         dispatch({ type: 'hydrate_approvals', sessionId, approvals });
       } catch (err) {
-        if (isRemoteUnauthorized(err)) {
-          notifyRemoteFallback(remoteAuthFailureMessage(err), {
-            title: remoteRejectedTitle(401),
-            skipDegrade: true,
-          });
-        }
+        // 仅 401 提示鉴权失效；刷新审批记录失败保持静默，不打断会话加载。
+        if (isRemoteUnauthorized(err)) onRemoteFailure(err);
       }
     },
-    [dispatch, notifyRemoteFallback],
+    [dispatch, onRemoteFailure],
   );
 
   return {

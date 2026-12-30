@@ -1,3 +1,4 @@
+import { jsonResponse as json } from '../helpers/http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attachmentErrorMessage,
@@ -15,19 +16,13 @@ import {
   validateAttachmentFile,
 } from '@/lib/attachments';
 import { RemoteError, markBackendDegraded, resetRemoteState } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import { clearAuthToken, resetAuthTokenCache, saveAuthToken } from '@/lib/authToken';
 import type { AttachmentMeta } from '@/lib/types';
 
 const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
 const BASE = 'http://127.0.0.1:8080';
 const ts = '2026-01-01T00:00:00.000Z';
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 function remoteMeta(overrides: Partial<AttachmentMeta> = {}): AttachmentMeta {
   return {
@@ -99,17 +94,14 @@ describe('attachment local helpers', () => {
 
 describe('attachment remote client', () => {
   beforeEach(() => {
-    resetRemoteState();
+    setupRemoteTestEnv(ENDPOINT);
     resetAuthTokenCache();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
   });
 
   afterEach(() => {
     clearAuthToken();
     resetAuthTokenCache();
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('treats attachments as remote only when enabled and not degraded', () => {
@@ -194,12 +186,18 @@ describe('attachment remote client', () => {
     expect(url).not.toContain('secret-token');
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer secret-token');
 
-    await downloadAttachment('ses_1', remoteMeta());
-    expect(createObjectURL).toHaveBeenCalledTimes(1);
-    expect(clickSpy).toHaveBeenCalledTimes(1);
-    expect(clickedDownload).toBe('report.md');
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-url');
+    vi.useFakeTimers();
+    try {
+      await downloadAttachment('ses_1', remoteMeta());
+      expect(createObjectURL).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(clickedDownload).toBe('report.md');
+      // 下载链接释放安排在 0ms 定时器中，用假时钟确定性触发。
+      vi.advanceTimersByTime(0);
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-url');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rejects downloading local-only attachment metadata', async () => {

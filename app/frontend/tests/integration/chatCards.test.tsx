@@ -610,20 +610,14 @@ describe('ChatTimeline long-list windowing', () => {
     // 滚动到底部：末尾消息进入窗口，顶部消息被裁掉。
     scroller.scrollTop = 31980 - 600;
     fireEvent.scroll(scroller);
-    await act(async () => {
-      await new Promise((resolve) => window.setTimeout(resolve, 32));
-    });
-    expect(screen.getByText('消息 200')).toBeInTheDocument();
+    expect(await screen.findByText('消息 200')).toBeInTheDocument();
     expect(screen.queryByText('消息 1')).not.toBeInTheDocument();
     expect(renderedIds().length).toBeLessThan(30);
 
     // 滚动回顶部：首条消息重新渲染。
     scroller.scrollTop = 0;
     fireEvent.scroll(scroller);
-    await act(async () => {
-      await new Promise((resolve) => window.setTimeout(resolve, 32));
-    });
-    expect(screen.getByText('消息 1')).toBeInTheDocument();
+    expect(await screen.findByText('消息 1')).toBeInTheDocument();
     expect(screen.queryByText('消息 200')).not.toBeInTheDocument();
   });
 
@@ -636,10 +630,7 @@ describe('ChatTimeline long-list windowing', () => {
 
     rerender(<ChatTimeline messages={[...messages, { ...makeMessages(201)[200]! }]} />);
     expect(scroller.scrollTop).toBe(31980);
-    await act(async () => {
-      await new Promise((resolve) => window.setTimeout(resolve, 0));
-    });
-    expect(screen.getByText('消息 201')).toBeInTheDocument();
+    expect(await screen.findByText('消息 201')).toBeInTheDocument();
     expect(screen.queryByText('消息 1')).not.toBeInTheDocument();
 
     // 更新末条消息内容：窗口内就地刷新，不新增渲染项。

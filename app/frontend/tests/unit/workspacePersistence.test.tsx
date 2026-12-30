@@ -1,3 +1,5 @@
+import { sonnerMock } from '../helpers/mocks';
+import { deferred } from '../helpers/async';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,10 +15,7 @@ const persistenceMocks = vi.hoisted(() => ({
   clear: vi.fn(async (): Promise<void> => undefined),
 }));
 
-vi.mock('@/components/ui/sonner', () => ({
-  toast: mocks.toast,
-  Toaster: () => null,
-}));
+vi.mock('@/components/ui/sonner', () => sonnerMock(mocks.toast));
 
 vi.mock('@/lib/persistence', () => ({
   isIndexedDbAvailable: () => persistenceMocks.available,
@@ -25,7 +24,7 @@ vi.mock('@/lib/persistence', () => ({
   idbClearSnapshot: () => persistenceMocks.clear(),
 }));
 
-import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
+import { PERSIST_THROTTLE_MS, WorkspaceProvider, useWorkspace } from '@/lib/workspace';
 import { createSeedState } from '@/lib/seed';
 import {
   STORAGE_BACKUP_KEY,
@@ -70,7 +69,7 @@ describe('workspace persistence warning recovery', () => {
         result.current.createProject('第一次失败', '');
       });
       act(() => {
-        vi.advanceTimersByTime(500);
+        vi.advanceTimersByTime(PERSIST_THROTTLE_MS);
       });
       expect(mocks.toast).toHaveBeenCalledTimes(1);
       expect(mocks.toast.mock.calls[0][0]).toBe('本地存储空间不足');
@@ -81,7 +80,7 @@ describe('workspace persistence warning recovery', () => {
         result.current.createProject('写入成功', '');
       });
       act(() => {
-        vi.advanceTimersByTime(500);
+        vi.advanceTimersByTime(PERSIST_THROTTLE_MS);
       });
       expect(window.localStorage.getItem('atoms.multiagent.v1')).toContain('写入成功');
 
@@ -91,7 +90,7 @@ describe('workspace persistence warning recovery', () => {
         result.current.createProject('再次失败', '');
       });
       act(() => {
-        vi.advanceTimersByTime(500);
+        vi.advanceTimersByTime(PERSIST_THROTTLE_MS);
       });
       expect(mocks.toast).toHaveBeenCalledTimes(2);
       expect(mocks.toast.mock.calls[1][0]).toBe('本地存储空间不足');
@@ -138,7 +137,7 @@ describe('workspace persistence warning recovery', () => {
         result.current.createProject('降级保存', '');
       });
       act(() => {
-        vi.advanceTimersByTime(500);
+        vi.advanceTimersByTime(PERSIST_THROTTLE_MS);
       });
 
       expect(mocks.toast).toHaveBeenCalledTimes(1);
@@ -152,6 +151,71 @@ describe('workspace persistence warning recovery', () => {
     } finally {
       setItemSpy.mockRestore();
     }
+  });
+
+  it('throttles streaming updates into one write and skips rewriting an unchanged snapshot', () => {
+    vi.useFakeTimers();
+    window.localStorage.clear();
+    const originalSetItem = Storage.prototype.setItem;
+    let storageWrites = 0;
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(function (this: Storage, key: string, value: string) {
+        if (key === STORAGE_KEY) storageWrites += 1;
+        return originalSetItem.call(this, key, value);
+      });
+
+    try {
+      const { result, unmount } = renderHook(() => useWorkspace(), { wrapper });
+      act(() => {
+        result.current.createProject('节流一', '');
+        result.current.createProject('节流二', '');
+      });
+      act(() => {
+        vi.advanceTimersByTime(PERSIST_THROTTLE_MS - 1);
+      });
+      expect(storageWrites).toBe(0);
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(storageWrites).toBe(1);
+      expect(window.localStorage.getItem(STORAGE_KEY)).toContain('节流二');
+
+      // 保存成功后状态未再变化：后续隐藏 / pagehide 不得重复整包序列化写入。
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      expect(storageWrites).toBe(1);
+
+      // 新变更才触发下一次节流写入。
+      act(() => {
+        result.current.createProject('节流三', '');
+      });
+      act(() => {
+        vi.advanceTimersByTime(PERSIST_THROTTLE_MS);
+      });
+      expect(storageWrites).toBe(2);
+      expect(window.localStorage.getItem(STORAGE_KEY)).toContain('节流三');
+      unmount();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it('keeps dirty state when pagehide flushes an old snapshot before passive effects update stateRef', () => {
+    vi.useFakeTimers();
+    window.localStorage.clear();
+    const { result, unmount } = renderHook(() => useWorkspace(), { wrapper });
+    act(() => {
+      result.current.createProject('竞态项目', '');
+      // 模拟提交后 passive effect 前触发 pagehide：此时 stateRef 仍是旧状态，但 revision 已自增。
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    act(() => {
+      vi.advanceTimersByTime(PERSIST_THROTTLE_MS);
+    });
+    expect(window.localStorage.getItem(STORAGE_KEY)).toContain('竞态项目');
+    unmount();
   });
 
   it('flushes pending persistence on visibilitychange only when the page becomes hidden', () => {
@@ -186,14 +250,6 @@ describe('workspace persistence warning recovery', () => {
     }
   });
 });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
 
 describe('workspace IndexedDB persistence', () => {
   afterEach(() => {
@@ -292,28 +348,33 @@ describe('workspace IndexedDB persistence', () => {
   });
 
   it('does not persist before IndexedDB startup hydration completes', async () => {
-    persistenceMocks.available = true;
-    window.localStorage.clear();
-    const pending = deferred<string | null>();
-    persistenceMocks.load.mockReturnValue(pending.promise);
-    const idbState = { ...createSeedState(), active_project_id: 'prj_loaded_late' };
+    vi.useFakeTimers();
+    try {
+      persistenceMocks.available = true;
+      window.localStorage.clear();
+      const pending = deferred<string | null>();
+      persistenceMocks.load.mockReturnValue(pending.promise);
+      const idbState = { ...createSeedState(), active_project_id: 'prj_loaded_late' };
 
-    const { result, unmount } = renderHook(() => useWorkspace(), { wrapper });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 600));
-    });
-    expect(persistenceMocks.save).not.toHaveBeenCalled();
+      const { result, unmount } = renderHook(() => useWorkspace(), { wrapper });
+      act(() => {
+        vi.advanceTimersByTime(PERSIST_THROTTLE_MS * 2);
+      });
+      expect(persistenceMocks.save).not.toHaveBeenCalled();
 
-    await act(async () => {
-      pending.resolve(serializeWorkspaceState(idbState));
-      await pending.promise;
-    });
-    await waitFor(() => expect(result.current.state.active_project_id).toBe('prj_loaded_late'));
-    expect(persistenceMocks.save).not.toHaveBeenCalled();
+      await act(async () => {
+        pending.resolve(serializeWorkspaceState(idbState));
+        await pending.promise;
+      });
+      expect(result.current.state.active_project_id).toBe('prj_loaded_late');
+      expect(persistenceMocks.save).not.toHaveBeenCalled();
 
-    await act(async () => {
-      unmount();
-    });
+      await act(async () => {
+        unmount();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('falls back to localStorage when IndexedDB fails with a non-quota error', async () => {
@@ -436,44 +497,75 @@ describe('workspace IndexedDB persistence', () => {
   });
 
   it('coalesces writes to at most one in-flight IndexedDB save and flushes the latest state', async () => {
+    vi.useFakeTimers();
+    try {
+      persistenceMocks.available = true;
+      window.localStorage.clear();
+      persistenceMocks.load.mockResolvedValue(null);
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let saveCount = 0;
+      persistenceMocks.save.mockImplementation(async () => {
+        saveCount += 1;
+        if (saveCount === 1) await firstGate;
+      });
+
+      const { result, unmount } = renderHook(() => useWorkspace(), { wrapper });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      act(() => {
+        result.current.createProject('第一次写入', '');
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PERSIST_THROTTLE_MS);
+      });
+      expect(persistenceMocks.save).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        result.current.createProject('第二次写入', '');
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PERSIST_THROTTLE_MS);
+      });
+      // 第二次写入触发节流期间仍只有一个 in-flight 写入，完成后补写最新状态。
+      expect(persistenceMocks.save).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        releaseFirst();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(persistenceMocks.save).toHaveBeenCalledTimes(2);
+      const saved = persistenceMocks.save.mock.calls.at(-1)?.[0] ?? '';
+      expect(saved).toContain('第二次写入');
+      expect(persistenceMocks.save.mock.calls.every((call) => typeof call[0] === 'string')).toBe(true);
+      await act(async () => {
+        unmount();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not clear dirty state when pagehide persists a stale snapshot to IndexedDB before effects flush', async () => {
     persistenceMocks.available = true;
     window.localStorage.clear();
     persistenceMocks.load.mockResolvedValue(null);
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    let saveCount = 0;
-    persistenceMocks.save.mockImplementation(async () => {
-      saveCount += 1;
-      if (saveCount === 1) await firstGate;
-    });
 
     const { result, unmount } = renderHook(() => useWorkspace(), { wrapper });
     await act(async () => {
       await Promise.resolve();
     });
     act(() => {
-      result.current.createProject('第一次写入', '');
+      result.current.createProject('IDB 竞态项目', '');
+      window.dispatchEvent(new Event('pagehide'));
     });
-    await waitFor(() => expect(persistenceMocks.save).toHaveBeenCalledTimes(1), { timeout: 2000 });
-    act(() => {
-      result.current.createProject('第二次写入', '');
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 600));
-    });
-    // 第二次写入触发节流期间仍只有一个 in-flight 写入，完成后补写最新状态。
-    expect(persistenceMocks.save).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      releaseFirst();
-      await Promise.resolve();
-    });
-    await waitFor(() => {
-      const saved = persistenceMocks.save.mock.calls.at(-1)?.[0] ?? '';
-      expect(saved).toContain('第二次写入');
-    });
-    expect(persistenceMocks.save.mock.calls.every((call) => typeof call[0] === 'string')).toBe(true);
+    await waitFor(
+      () => expect(persistenceMocks.save.mock.calls.at(-1)?.[0] ?? '').toContain('IDB 竞态项目'),
+      { timeout: 2000 },
+    );
     await act(async () => {
       unmount();
     });

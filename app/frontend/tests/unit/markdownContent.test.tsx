@@ -43,6 +43,7 @@ describe('MarkdownContent security', () => {
   it.each(unsafeLinks)('never emits an unsafe href for %s', (markdown) => {
     const { container } = renderMarkdown(markdown);
     const links = Array.from(container.querySelectorAll('a'));
+    expect(links.length).toBeGreaterThan(0);
 
     for (const link of links) {
       const href = Array.from(link.getAttribute('href') ?? '')
@@ -124,6 +125,7 @@ describe('MarkdownPreview security', () => {
   it.each(unsafePreviewLinks)('never emits an unsafe href for %s', (markdown) => {
     const { container } = render(<MarkdownPreview content={markdown} />);
     const links = Array.from(container.querySelectorAll('a'));
+    expect(links.length).toBeGreaterThan(0);
 
     for (const link of links) {
       const href = Array.from(link.getAttribute('href') ?? '')

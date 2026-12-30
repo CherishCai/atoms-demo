@@ -4,186 +4,32 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::*;
 use multiagent_backend::approvals;
-use multiagent_backend::build_app;
 use multiagent_backend::models::WriteApproval;
 use multiagent_backend::repo;
-use multiagent_backend::sandbox::Runtime;
-use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
-
-type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
-
-struct ScriptedLlm {
-    script: ScriptFn,
-    requests: Mutex<Vec<CapturedRequest>>,
-}
-
-#[derive(Debug, Clone)]
-struct CapturedRequest {
-    system: String,
-    tool_names: Vec<String>,
-    function_responses: Vec<Value>,
-}
-
-impl ScriptedLlm {
-    fn new(script: ScriptFn) -> Self {
-        Self {
-            script,
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-    fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-fn system_text(req: &LlmRequest) -> String {
-    req.contents
-        .iter()
-        .filter(|c| c.role == "system")
-        .flat_map(|c| c.parts.iter().filter_map(|p| p.text()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn function_responses(req: &LlmRequest) -> Vec<Value> {
-    req.contents
-        .iter()
-        .flat_map(|c| c.parts.iter())
-        .filter_map(|p| match p {
-            adk_rust::Part::FunctionResponse {
-                function_response, ..
-            } => Some(function_response.response.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn has_function_response(req: &LlmRequest) -> bool {
-    !function_responses(req).is_empty()
-}
-
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmResponse {
-    let parts = calls
-        .into_iter()
-        .map(|(id, name, args)| adk_rust::Part::FunctionCall {
-            name: name.to_string(),
-            args,
-            id: Some(id.into()),
-            thought_signature: None,
-        })
-        .collect();
-    LlmResponse {
-        content: Some(Content {
-            role: "model".to_string(),
-            parts,
-        }),
-        partial: false,
-        turn_complete: false,
-        ..Default::default()
-    }
-}
-
-#[adk_rust::async_trait]
-impl Llm for ScriptedLlm {
-    fn name(&self) -> &str {
-        "scripted-approval-llm"
-    }
-    async fn generate_content(
-        &self,
-        req: LlmRequest,
-        _stream: bool,
-    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(CapturedRequest {
-                system: system_text(&req),
-                tool_names: req.tools.keys().cloned().collect(),
-                function_responses: function_responses(&req),
-            });
-        let responses = (self.script)(&req);
-        let stream: adk_rust::LlmResponseStream =
-            Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)));
-        Ok(stream)
-    }
-}
 
 async fn new_scripted_app(
     script: ScriptFn,
     approval_timeout_ms: u64,
 ) -> (TestApp, Arc<ScriptedLlm>) {
-    let pool = test_pool().await;
     let mut config = test_config();
     config.llm_enabled = true;
     config.llm_model = "scripted-model".to_string();
     config.write_approval_timeout_ms = approval_timeout_ms;
     let llm = Arc::new(ScriptedLlm::new(script));
-    let trait_llm: Arc<dyn Llm> = llm.clone();
-    let state = AppState::new(pool.clone(), config, Some(trait_llm), Runtime::Simulated);
-    (
-        TestApp {
-            app: build_app(state),
-            pool,
-        },
-        llm,
-    )
+    let app = new_app_with_llm(config, llm.clone()).await;
+    (app, llm)
 }
 
 async fn setup_session_with_prior_user(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "审批测试项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "审批测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let sid = str_field(&parse_json(&body), "id");
-    let (status, _, _) = send(
-        app,
-        req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            &json!({ "role": "user", "content": "先准备一下工作区" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    sid
+    create_session_with_prior_user(app, "审批测试项目", "审批测试", "先准备一下工作区").await
 }
 
 async fn set_policy(app: &axum::Router, sid: &str, policy: &str) -> (StatusCode, Value) {
@@ -222,14 +68,14 @@ async fn list_approvals(app: &axum::Router, sid: &str, query: &str) -> Vec<Value
 }
 
 async fn wait_pending_approval(app: &axum::Router, sid: &str) -> Value {
-    for _ in 0..300 {
-        let pending = list_approvals(app, sid, "?status=pending").await;
-        if let Some(first) = pending.first() {
-            return first.clone();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("no pending approval appeared within timeout");
+    wait_for(Duration::from_secs(5), || async {
+        list_approvals(app, sid, "?status=pending")
+            .await
+            .into_iter()
+            .next()
+    })
+    .await
+    .expect("no pending approval appeared within timeout")
 }
 
 async fn post_decision(app: &axum::Router, approval_id: &str, body: Value) -> (StatusCode, Value) {
@@ -261,6 +107,42 @@ fn agui_attach_request(sid: &str) -> Request<Body> {
         .header("accept", "text/event-stream")
         .body(Body::empty())
         .expect("build agui attach request")
+}
+
+async fn open_agui_sse_stream(
+    app: &axum::Router,
+    req: Request<Body>,
+) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin {
+    use tower::ServiceExt;
+    let resp = app.clone().oneshot(req).await.expect("router oneshot");
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.into_body().into_data_stream()
+}
+
+async fn next_sse_frame<S>(stream: &mut S, buf: &mut String) -> Option<SseFrame>
+where
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
+{
+    use futures_util::StreamExt;
+    loop {
+        if let Some(idx) = buf.find("\n\n") {
+            let block: String = buf.drain(..idx + 2).collect();
+            if let Some(frame) = parse_sse(&block).into_iter().next() {
+                return Some(frame);
+            }
+            continue;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("timed out waiting for AG-UI SSE frame")
+        {
+            Some(Ok(chunk)) => {
+                buf.push_str(std::str::from_utf8(&chunk).expect("AG-UI SSE chunk is utf8"))
+            }
+            Some(Err(err)) => panic!("read AG-UI SSE chunk: {err}"),
+            None => return None,
+        }
+    }
 }
 
 fn follow_up_write_script(path: &'static str, content: &'static str) -> ScriptFn {
@@ -320,19 +202,34 @@ async fn default_policy_is_auto_and_ask_mode_approve_writes_file_without_duplica
     assert!(list_files(&t.app, &sid).await.is_empty());
     assert!(approvals::is_pending(&approval_id));
 
-    // 挂起期间重连（AG-UI attach）重放历史事件：包含写审批 pending 事件与 awaiting_approval 工具卡片，
-    // 且重放不得执行写操作。
-    let app_attach = t.app.clone();
-    let sid_attach = sid.clone();
-    let attach_task =
-        tokio::spawn(async move { send(&app_attach, agui_attach_request(&sid_attach)).await });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // 挂起期间重连（AG-UI attach）重放历史事件：以 replay_complete 帧作为重放边界条件等待，
+    // 不依赖固定 sleep；重放包含写审批 pending 事件与 awaiting_approval 工具卡片且不得执行写操作。
+    let mut attach_stream = open_agui_sse_stream(&t.app, agui_attach_request(&sid)).await;
+    let mut attach_buf = String::new();
+    let mut attach_frames = Vec::new();
+    loop {
+        let frame = next_sse_frame(&mut attach_stream, &mut attach_buf)
+            .await
+            .expect("attach stream ended before replay_complete");
+        let replay_complete =
+            frame.data["type"] == "CUSTOM" && frame.data["name"] == "replay_complete";
+        attach_frames.push(frame);
+        if replay_complete {
+            break;
+        }
+    }
     assert!(
         list_files(&t.app, &sid).await.is_empty(),
         "replay must not execute pending write"
     );
     let tool_events = list_approvals(&t.app, &sid, "").await;
     assert_eq!(tool_events.len(), 1);
+    assert!(
+        agui_custom_names(&attach_frames)
+            .iter()
+            .any(|n| n == "write_approval_update"),
+        "attach replay should carry pending write_approval_update"
+    );
 
     // 提交 approve：文件落库并继续 Agent 循环。
     let (status, decided) =
@@ -431,9 +328,9 @@ async fn default_policy_is_auto_and_ask_mode_approve_writes_file_without_duplica
     assert_eq!(list_files(&t.app, &sid).await.len(), 1);
 
     // 重连 attach 响应包含 pending / approved 审批事件且文件仍只有一份。
-    let (status, _, body) = attach_task.await.expect("attach task");
-    assert_eq!(status, StatusCode::OK);
-    let attach_frames = parse_sse(core::str::from_utf8(&body).unwrap());
+    while let Some(frame) = next_sse_frame(&mut attach_stream, &mut attach_buf).await {
+        attach_frames.push(frame);
+    }
     assert!(
         agui_custom_names(&attach_frames)
             .iter()

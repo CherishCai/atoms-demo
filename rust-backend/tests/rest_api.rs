@@ -188,33 +188,59 @@ async fn sessions_crud_filtering_and_status_validation() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(parse_json(&body).as_array().unwrap().len(), 2);
 
-    // Update title & status
+    // Update title only; status is read-only and remains idle.
     let (status, _, body) = send(
         &t.app,
         req_json(
             Method::PATCH,
             &format!("/api/sessions/{sid}"),
-            &json!({ "title": "改名", "status": "running" }),
+            &json!({ "title": "改名" }),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let updated = parse_json(&body);
     assert_eq!(updated["title"], "改名");
-    assert_eq!(updated["status"], "running");
+    assert_eq!(updated["status"], "idle");
 
-    // Invalid status → 400
+    // Non-empty status cannot be written through PATCH (would desync active_runs).
+    for requested in ["running", "done", "bogus"] {
+        let (status, _, body) = send(
+            &t.app,
+            req_json(
+                Method::PATCH,
+                &format!("/api/sessions/{sid}"),
+                &json!({ "title": "不应生效", "status": requested }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "status={requested} body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(parse_json(&body)["error"]["code"], "bad_request");
+    }
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
+    let session = parse_json(&body);
+    assert_eq!(session["status"], "idle");
+    assert_eq!(session["title"], "改名");
+
+    // Empty status is treated as absent and title still updates.
     let (status, _, body) = send(
         &t.app,
         req_json(
             Method::PATCH,
             &format!("/api/sessions/{sid}"),
-            &json!({ "status": "bogus" }),
+            &json!({ "title": "再次改名", "status": "" }),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(parse_json(&body)["error"]["code"], "bad_request");
+    assert_eq!(status, StatusCode::OK);
+    let updated = parse_json(&body);
+    assert_eq!(updated["title"], "再次改名");
+    assert_eq!(updated["status"], "idle");
 
     // Delete → 204, then 404
     let (status, _, _) = send(&t.app, req_delete(&format!("/api/sessions/{sid}"))).await;
@@ -683,6 +709,75 @@ async fn create_file_validates_content_and_computes_size_server_side() {
 }
 
 #[tokio::test]
+async fn create_file_normalizes_and_rejects_invalid_names_and_paths() {
+    let t = new_app().await;
+    let pid = create_project(&t.app, "项目").await;
+    let sid = create_session(&t.app, &pid, "路径校验").await;
+
+    // 规范化：trim、反斜杠转正斜杠、去除 `.` 与重复空段。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({
+                "name": "  report.md  ",
+                "path": " ./docs//sub\\report.md ",
+                "content": "# report"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body={body:?}");
+    let file = parse_json(&body);
+    assert_eq!(file["name"], "report.md");
+    assert_eq!(file["path"], "docs/sub/report.md");
+    assert_eq!(file["language"], "markdown");
+
+    // 规范化后同路径再次创建返回 409。
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/files"),
+            &json!({ "name": "report.md", "path": "docs/sub/report.md", "content": "dup" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 非法 name / path 统一返回 400 且不落库。
+    let invalid_cases = [
+        json!({ "name": "a.md", "path": "../escape.md" }),
+        json!({ "name": "a.md", "path": "docs/../../escape.md" }),
+        json!({ "name": "a.md", "path": "/abs/a.md" }),
+        json!({ "name": "a.md", "path": "C:\\Windows\\a.md" }),
+        json!({ "name": "bad/name.md", "path": "docs/bad.md" }),
+        json!({ "name": "..", "path": "docs/ok.md" }),
+        json!({ "name": "a\u{0007}.md", "path": "docs/a.md" }),
+        json!({ "name": "a.md", "path": "docs/a\u{0000}.md" }),
+        json!({ "name": "   ", "path": "docs/a.md" }),
+        json!({ "name": "a.md", "path": "   " }),
+    ];
+    for body in invalid_cases {
+        let (status, _, resp) = send(
+            &t.app,
+            req_json(Method::POST, &format!("/api/sessions/{sid}/files"), &body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "body={body} resp={}",
+            String::from_utf8_lossy(&resp)
+        );
+        assert_eq!(parse_json(&resp)["error"]["code"], "bad_request");
+    }
+    let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}/files"))).await;
+    assert_eq!(parse_json(&body).as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn steps_list_and_delete_returns_not_found_for_missing_step() {
     let t = new_app().await;
     let pid = create_project(&t.app, "项目").await;
@@ -798,29 +893,7 @@ async fn unknown_route_returns_unified_not_found_payload() {
     assert_eq!(err["error"]["message"], "route not found");
 }
 
-async fn create_project(app: &axum::Router, name: &str) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(Method::POST, "/api/projects", &json!({ "name": name })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
-}
-
-async fn create_session(app: &axum::Router, project_id: &str, title: &str) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": project_id, "title": title }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
-}
+// create_project / create_session 复用 common 中的公共准备辅助。
 
 #[tokio::test]
 async fn custom_ids_are_validated_and_message_seq_is_unique() {

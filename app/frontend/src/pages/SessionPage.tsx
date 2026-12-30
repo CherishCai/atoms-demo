@@ -7,53 +7,53 @@ import { CodePanel } from '@/components/panel/CodePanel';
 import { SandboxDock, type DockTab } from '@/components/panel/SandboxDock';
 import { useComingSoon } from '@/components/common/ComingSoon';
 import {
-  isFileContentPending,
   useWorkspaceActions,
   useWorkspaceRemoteStatus,
   useWorkspaceState,
 } from '@/lib/workspace';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
-import type {
-  AttachmentMeta,
-  ExecPolicy,
-  FileArtifact,
-  PendingAttachment,
-  RunRecord,
-  SessionUsage,
-  WriteApprovalPolicy,
-} from '@/lib/types';
+import type { RunRecord } from '@/lib/types';
 import { runKeyOfStep } from '@/lib/demoEngine';
 import { hasUnfinishedSteps } from '@/lib/sessionSteps';
 import { defaultRunCommand } from '@/lib/sandboxClient';
 import { cn } from '@/lib/utils';
-import { toast } from '@/components/ui/sonner';
-import {
-  buildSessionExport,
-  downloadText,
-  sessionExportFilename,
-  type SessionExportFormat,
-} from '@/lib/sessionExport';
+import { compareIsoAsc, compareSeqAsc } from '@/lib/sort';
 import { SessionHeader } from './session/SessionHeader';
 import { SessionEmptyState } from './session/SessionEmptyState';
 import { SessionMobileInfoPanel } from './session/SessionMobileInfoPanel';
 import { SessionComposer } from './session/SessionComposer';
 import { useSessionRun } from './session/useSessionRun';
-import { readStoredDraft, sessionDraftKey, writeStoredDraft } from '@/components/chat/draftStorage';
+import { useSessionDraft } from './session/useSessionDraft';
+import { useSessionApprovals } from './session/useSessionApprovals';
 import { useSandboxActions } from './session/useSandboxActions';
 import { useCodePanelTabs } from './session/useCodePanelTabs';
 import { buildContinuePrompt } from './session/continuePrompt';
+import { useSessionAttachments } from './session/useSessionAttachments';
+import { useSessionPolicies } from './session/useSessionPolicies';
+import { useSessionUsage } from './session/useSessionUsage';
+import { useSessionExport } from './session/useSessionExport';
+import { useSessionForkActions } from './session/useSessionForkActions';
+import { useComposerSubmit } from './session/useComposerSubmit';
 import { CheckpointDrawer } from '@/components/panel/CheckpointDrawer';
 import { WriteApprovalDialog } from '@/components/chat/WriteApprovalDialog';
-import { getSessionUsage, isRemoteDataEnabled } from '@/lib/remoteData';
-import {
-  attachmentErrorMessage,
-  deleteAttachmentRemote,
-  localAttachmentMeta,
-  pendingFromFile,
-  shouldUploadAttachmentsRemote,
-  uploadAttachmentRemote,
-  validateAttachmentFile,
-} from '@/lib/attachments';
+import { isRemoteDataEnabled } from '@/lib/remoteData';
+import { deleteAttachmentRemote } from '@/lib/attachments';
+
+function isSortedBy<T>(list: T[], compare: (a: T, b: T) => number): boolean {
+  for (let i = 1; i < list.length; i += 1) {
+    if (compare(list[i - 1]!, list[i]!) > 0) return false;
+  }
+  return true;
+}
+
+/** 已按同序维护的会话切片：单次过滤即可，仅在异常乱序时才排序（避免每个流式 delta 全量 sort）。 */
+function sessionSlice<T extends { session_id: string }>(list: T[], sessionId: string): T[] {
+  const out: T[] = [];
+  for (const item of list) {
+    if (item.session_id === sessionId) out.push(item);
+  }
+  return out;
+}
 
 export default function SessionPage() {
   const { sessionId = '' } = useParams();
@@ -98,27 +98,11 @@ export default function SessionPage() {
     respondWriteApproval,
     refreshApprovals,
   } = useWorkspaceActions();
-  const { remoteFallback, remoteFallbackTitle, remoteLoading } = useWorkspaceRemoteStatus();
+  const { remoteFallback, remoteFallbackTitle, remoteLoading, recoveryGeneration } =
+    useWorkspaceRemoteStatus();
   const { openComingSoon } = useComingSoon();
 
-  const draftKey = sessionId || 'new';
-  const draftStorageKey = sessionId ? sessionDraftKey(sessionId) : null;
-  const readDraftForKey = (key: string | null) => (key ? readStoredDraft(key) : '');
-  const [draftState, setDraftState] = useState(() => ({
-    key: draftKey,
-    value: readDraftForKey(draftStorageKey),
-  }));
-  // 同实例切换会话时按 key 在渲染期同步重置草稿，避免旧会话草稿闪现一帧。
-  let draft = draftState.value;
-  if (draftState.key !== draftKey) {
-    draft = readDraftForKey(draftStorageKey);
-    setDraftState({ key: draftKey, value: draft });
-  }
-  const setDraft = useCallback(
-    (value: string) => setDraftState({ key: draftKey, value }),
-    [draftKey],
-  );
-  const persistedDraftKeyRef = useRef(draftKey);
+  const { draft, setDraft, draftStorageKey } = useSessionDraft(sessionId);
   const [tab, setTab] = useState<PanelTab>('process');
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(true);
@@ -130,159 +114,19 @@ export default function SessionPage() {
   const previewButtonRef = useRef<HTMLButtonElement>(null);
   const terminalButtonRef = useRef<HTMLButtonElement>(null);
   const [checkpointOpen, setCheckpointOpen] = useState(false);
-  const [writePolicy, setWritePolicyState] = useState<WriteApprovalPolicy>('auto');
-  const [writePolicySaving, setWritePolicySaving] = useState(false);
-  const policySeqRef = useRef(0);
-  const [execPolicy, setExecPolicyState] = useState<ExecPolicy>('auto');
-  const [execPolicySaving, setExecPolicySaving] = useState(false);
-  const execPolicySeqRef = useRef(0);
-  /** 当前会话模型用量（远端模式加载，失败静默）。 */
-  const [sessionUsage, setSessionUsage] = useState<SessionUsage | null>(null);
-  const [forking, setForking] = useState(false);
-  const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(null);
-  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
-  const pendingControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const pendingSeqRef = useRef(0);
   const workspaceToolsEnabled = isRemoteDataEnabled();
-
-  // 切换会话 / 卸载时中止在途上传并清空待发送附件，避免旧会话结果写入新会话。
-  useEffect(() => {
-    pendingSeqRef.current += 1;
-    const controllers = pendingControllersRef.current;
-    for (const controller of controllers.values()) controller.abort();
-    controllers.clear();
-    setPendingAttachments([]);
-    return () => {
-      pendingSeqRef.current += 1;
-      for (const controller of controllers.values()) controller.abort();
-      controllers.clear();
-    };
-  }, [sessionId]);
-
-  const startRemoteAttachmentUpload = useCallback(
-    (targetSessionId: string, key: string, file: File) => {
-      const seq = pendingSeqRef.current;
-      const controller = new AbortController();
-      pendingControllersRef.current.set(key, controller);
-      void (async () => {
-        try {
-          const meta = await uploadAttachmentRemote(targetSessionId, file, controller.signal);
-          if (seq !== pendingSeqRef.current || controller.signal.aborted) return;
-          setPendingAttachments((prev) =>
-            prev.map((item) =>
-              item.key === key
-                ? { ...item, status: 'ready' as const, attachment: meta, error: undefined }
-                : item,
-            ),
-          );
-        } catch (err) {
-          if (seq !== pendingSeqRef.current || controller.signal.aborted) return;
-          const message = attachmentErrorMessage(err);
-          setPendingAttachments((prev) =>
-            prev.map((item) =>
-              item.key === key ? { ...item, status: 'error' as const, error: message } : item,
-            ),
-          );
-          toast('附件上传失败', { description: `${file.name}：${message}` });
-        } finally {
-          if (pendingControllersRef.current.get(key) === controller) {
-            pendingControllersRef.current.delete(key);
-          }
-        }
-      })();
-    },
-    [],
-  );
-
-  const handleFilesSelected = useCallback(
-    (files: File[]) => {
-      const additions: PendingAttachment[] = [];
-      const uploads: Array<{ key: string; file: File }> = [];
-      const remote = shouldUploadAttachmentsRemote();
-      for (const file of files) {
-        const pending = pendingFromFile(file);
-        const validationError = validateAttachmentFile(file);
-        if (validationError) {
-          additions.push({ ...pending, status: 'error', error: validationError });
-          continue;
-        }
-        if (remote) {
-          additions.push({ ...pending, status: 'uploading' });
-          uploads.push({ key: pending.key, file });
-        } else {
-          additions.push({
-            ...pending,
-            status: 'ready',
-            attachment: localAttachmentMeta(sessionId, file),
-          });
-        }
-      }
-      if (additions.length > 0) {
-        setPendingAttachments((prev) => [...prev, ...additions]);
-      }
-      for (const item of uploads) {
-        startRemoteAttachmentUpload(sessionId, item.key, item.file);
-      }
-    },
-    [sessionId, startRemoteAttachmentUpload],
-  );
-
-  const handleRemoveAttachment = useCallback(
-    (key: string) => {
-      const item = pendingAttachments.find((entry) => entry.key === key);
-      const controller = pendingControllersRef.current.get(key);
-      if (controller) {
-        controller.abort();
-        pendingControllersRef.current.delete(key);
-      }
-      setPendingAttachments((prev) => prev.filter((entry) => entry.key !== key));
-      const attachment = item?.attachment;
-      if (attachment && attachment.origin !== 'local') {
-        void deleteAttachmentRemote(sessionId, attachment.id).catch(() => undefined);
-      }
-    },
-    [pendingAttachments, sessionId],
-  );
-
-  const handleRetryAttachment = useCallback(
-    (key: string) => {
-      const item = pendingAttachments.find((entry) => entry.key === key);
-      if (!item?.file) return;
-      const validationError = validateAttachmentFile(item.file);
-      if (validationError) {
-        setPendingAttachments((prev) =>
-          prev.map((entry) =>
-            entry.key === key
-              ? { ...entry, status: 'error' as const, error: validationError }
-              : entry,
-          ),
-        );
-        return;
-      }
-      if (!shouldUploadAttachmentsRemote()) {
-        setPendingAttachments((prev) =>
-          prev.map((entry) =>
-            entry.key === key
-              ? {
-                  ...entry,
-                  status: 'ready' as const,
-                  error: undefined,
-                  attachment: localAttachmentMeta(sessionId, item.file!),
-                }
-              : entry,
-          ),
-        );
-        return;
-      }
-      setPendingAttachments((prev) =>
-        prev.map((entry) =>
-          entry.key === key ? { ...entry, status: 'uploading' as const, error: undefined } : entry,
-        ),
-      );
-      startRemoteAttachmentUpload(sessionId, key, item.file);
-    },
-    [pendingAttachments, sessionId, startRemoteAttachmentUpload],
-  );
+  const { focusedApproval, openApproval, closeApproval } = useSessionApprovals({
+    sessionId,
+    source: state.write_approvals,
+    resetKey: workspaceToolsEnabled,
+  });
+  const {
+    pendingAttachments,
+    clearAttachments,
+    handleFilesSelected,
+    handleRemoveAttachment,
+    handleRetryAttachment,
+  } = useSessionAttachments(sessionId);
 
   const session = useMemo(
     () => state.sessions.find((s) => s.id === sessionId),
@@ -294,50 +138,27 @@ export default function SessionPage() {
     [state.projects, projectId],
   );
 
-  const messages = useMemo(
-    () =>
-      state.messages
-        .filter((m) => m.session_id === sessionId)
-        .sort((a, b) => a.seq - b.seq),
-    [state.messages, sessionId],
-  );
-  const tasks = useMemo(
-    () =>
-      state.tasks
-        .filter((t) => t.session_id === sessionId)
-        .sort((a, b) => a.seq - b.seq),
-    [state.tasks, sessionId],
-  );
-  const files = useMemo(
-    () =>
-      state.files
-        .filter((f) => f.session_id === sessionId)
-        .sort((a, b) => (a.created_at > b.created_at ? 1 : -1)),
-    [state.files, sessionId],
-  );
-  const queued = useMemo(
-    () => state.queued.filter((q) => q.session_id === sessionId),
-    [state.queued, sessionId],
-  );
-  const approvals = useMemo(
-    () =>
-      (state.write_approvals ?? [])
-        .filter((a) => a.session_id === sessionId)
-        .slice()
-        .sort((a, b) => (a.requested_at < b.requested_at ? 1 : a.requested_at > b.requested_at ? -1 : 0)),
-    [state.write_approvals, sessionId],
-  );
-  const pendingApproval = useMemo(
-    () => approvals.find((a) => a.status === 'pending'),
-    [approvals],
-  );
-  const focusedApproval = useMemo(
-    () =>
-      selectedApprovalId
-        ? approvals.find((a) => a.id === selectedApprovalId) ?? pendingApproval ?? null
-        : pendingApproval ?? null,
-    [approvals, pendingApproval, selectedApprovalId],
-  );
+  const messages = useMemo(() => {
+    const list = sessionSlice(state.messages, sessionId);
+    return isSortedBy(list, compareSeqAsc) ? list : list.sort(compareSeqAsc);
+  }, [state.messages, sessionId]);
+  const tasks = useMemo(() => {
+    const list = sessionSlice(state.tasks, sessionId);
+    return isSortedBy(list, compareSeqAsc) ? list : list.sort(compareSeqAsc);
+  }, [state.tasks, sessionId]);
+  const files = useMemo(() => {
+    const list = sessionSlice(state.files, sessionId);
+    const byCreated = (a: (typeof list)[number], b: (typeof list)[number]) =>
+      compareIsoAsc(a.created_at, b.created_at);
+    return isSortedBy(list, byCreated) ? list : list.sort(byCreated);
+  }, [state.files, sessionId]);
+  const queued = useMemo(() => {
+    const list = [];
+    for (const item of state.queued) {
+      if (item.session_id === sessionId) list.push(item);
+    }
+    return list;
+  }, [state.queued, sessionId]);
   const { steps, sessionSteps } = useMemo(() => {
     const list = state.steps.filter((s) => s.session_id === sessionId);
     if (list.length === 0) return { steps: [], sessionSteps: list };
@@ -359,7 +180,7 @@ export default function SessionPage() {
         latest = group;
       }
     }
-    return { steps: [...latest].sort((a, b) => a.seq - b.seq), sessionSteps: list };
+    return { steps: [...latest].sort(compareSeqAsc), sessionSteps: list };
   }, [state.steps, sessionId]);
 
   const { latestRunKey, doneCount, currentStep } = useMemo(
@@ -370,10 +191,13 @@ export default function SessionPage() {
     }),
     [steps],
   );
-  const lastUserMessage = useMemo(
-    () => [...messages].reverse().find((m) => m.role === 'user'),
-    [messages],
-  );
+  const lastUserMessage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i]!;
+      if (message.role === 'user') return message;
+    }
+    return undefined;
+  }, [messages]);
 
   const sessionProjectId = session?.project_id;
 
@@ -385,100 +209,42 @@ export default function SessionPage() {
     if (sessionProjectId) setActiveProject(sessionProjectId);
   }, [sessionProjectId, setActiveProject]);
 
-  // 远端模式：读取会话写文件审批策略并恢复审批记录（刷新 / 重连后未决审批可继续处理）。
+  const closeCheckpoint = useCallback(() => setCheckpointOpen(false), []);
   useEffect(() => {
     setCheckpointOpen(false);
-    setSelectedApprovalId(null);
-    if (!workspaceToolsEnabled) {
-      setWritePolicyState('auto');
-      setExecPolicyState('auto');
-      return;
-    }
-    let cancelled = false;
-    const seq = ++policySeqRef.current;
-    const execSeq = ++execPolicySeqRef.current;
-    setWritePolicySaving(false);
-    setExecPolicySaving(false);
-    void (async () => {
-      // 新会话从首页创建时会排队「创建会话 + 初始写策略」，等待队列落库后再读取避免读到默认 auto。
-      await waitForRemoteWrites();
-      if (cancelled || policySeqRef.current !== seq) return;
-      try {
-        const policy = await getWritePolicy(sessionId);
-        if (!cancelled && policySeqRef.current === seq) setWritePolicyState(policy);
-      } catch {
-        if (!cancelled && policySeqRef.current === seq) setWritePolicyState('auto');
-      }
-    })();
-    void (async () => {
-      await waitForRemoteWrites();
-      if (cancelled || execPolicySeqRef.current !== execSeq) return;
-      try {
-        const policy = await getExecPolicy(sessionId);
-        if (!cancelled && execPolicySeqRef.current === execSeq) setExecPolicyState(policy);
-      } catch {
-        if (!cancelled && execPolicySeqRef.current === execSeq) setExecPolicyState('auto');
-      }
-    })();
-    void refreshApprovals(sessionId);
-    return () => {
-      cancelled = true;
-      policySeqRef.current += 1;
-      execPolicySeqRef.current += 1;
-    };
-  }, [
+  }, [sessionId, workspaceToolsEnabled]);
+
+  // 远端模式：读取会话写文件 / 命令执行审批策略并恢复审批记录（刷新 / 重连后未决审批可继续处理）。
+  const {
+    writePolicy,
+    writePolicySaving,
+    execPolicy,
+    execPolicySaving,
+    handleChangePolicy,
+    handleChangeExecPolicy,
+  } = useSessionPolicies({
     sessionId,
-    workspaceToolsEnabled,
+    enabled: workspaceToolsEnabled,
     getWritePolicy,
+    setWritePolicy,
     getExecPolicy,
+    setExecPolicy,
     refreshApprovals,
     waitForRemoteWrites,
-  ]);
+    recoveryGeneration,
+  });
 
   // 远端模式：加载当前会话的模型用量（失败静默，不影响会话其它内容）。
-  useEffect(() => {
-    setSessionUsage(null);
-    if (!isRemoteDataEnabled()) return;
-    let cancelled = false;
-    void (async () => {
-      // 与写策略 / 命令策略一致：新建远端会话时等待排队写入落库后再读取，避免首屏 404 静默。
-      await waitForRemoteWrites();
-      if (cancelled) return;
-      try {
-        const usage = await getSessionUsage(sessionId);
-        if (!cancelled) setSessionUsage(usage);
-      } catch {
-        // 失败静默：不展示用量 chip。
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [sessionId, session?.status, waitForRemoteWrites]);
+  const sessionUsage = useSessionUsage({
+    sessionId,
+    sessionStatus: session?.status,
+    waitForRemoteWrites,
+    recoveryGeneration,
+  });
 
-  // 有新待审批时自动聚焦该审批；保留用户正在查看的非 pending 审批记录。
-  useEffect(() => {
-    if (!pendingApproval) return;
-    if (selectedApprovalId === pendingApproval.id) return;
-    const current = selectedApprovalId
-      ? approvals.find((a) => a.id === selectedApprovalId)
-      : undefined;
-    if (!current || current.status === 'pending') {
-      setSelectedApprovalId(pendingApproval.id);
-    }
-  }, [approvals, pendingApproval, selectedApprovalId]);
-
-  // Persist each session's composer draft locally; clearing after submit removes the entry.
-  useEffect(() => {
-    if (!draftStorageKey) return;
-    if (persistedDraftKeyRef.current !== draftKey) {
-      // 切换会话后的首次渲染已按新 key 载入草稿，不把上一会话的草稿回写到新键。
-      persistedDraftKeyRef.current = draftKey;
-      return;
-    }
-    writeStoredDraft(draftStorageKey, draft);
-  }, [draftKey, draftStorageKey, draft]);
-
+  const locationState = location.state as { continuePrompt?: unknown } | null;
+  const continuePrompt =
+    typeof locationState?.continuePrompt === 'string' ? locationState.continuePrompt : undefined;
   const {
     running,
     waitingQuestion,
@@ -508,6 +274,8 @@ export default function SessionPage() {
     dismissRemoteFallback,
     refreshSession,
     waitForRemoteWrites,
+    recoveryGeneration,
+    continuePrompt,
   });
 
   /** 上一轮被停止仍有未完成步骤；若之后已有完成的主控回复（后续追问轮），旧步骤不再算作当前中断。 */
@@ -577,71 +345,17 @@ export default function SessionPage() {
     setActiveFile,
   });
 
-  // Esc leaves terminal fullscreen without closing the dock.
-  useEffect(() => {
-    if (!dockFullscreen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setDockFullscreen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [dockFullscreen]);
-
-  const readyAttachmentMetas = useCallback(
-    (items: PendingAttachment[]): AttachmentMeta[] =>
-      items
-        .filter((item) => item.status === 'ready' && item.attachment)
-        .map((item) => item.attachment as AttachmentMeta),
-    [],
-  );
-
-  const handleSubmit = useCallback(() => {
-    const clean = draft.trim();
-    if (!clean) return;
-    if (pendingAttachments.some((item) => item.status !== 'ready')) return;
-    const attachments = readyAttachmentMetas(pendingAttachments);
-    setDraft('');
-    if (draftStorageKey) writeStoredDraft(draftStorageKey, '');
-    if (running) {
-      enqueueMessage(sessionId, clean, attachments);
-      setPendingAttachments([]);
-      return;
-    }
-    const accepted = sendPrompt(clean, attachments);
-    if (accepted) setPendingAttachments([]);
-  }, [
+  const { handleSubmit, handleQueue } = useComposerSubmit({
+    sessionId,
     draft,
+    setDraft,
     draftStorageKey,
-    enqueueMessage,
+    pendingAttachments,
+    clearAttachments,
     running,
-    sendPrompt,
-    sessionId,
-    pendingAttachments,
-    readyAttachmentMetas,
-    setDraft,
-  ]);
-
-  const handleQueue = useCallback(() => {
-    const clean = draft.trim();
-    if (!clean) return;
-    if (pendingAttachments.some((item) => item.status !== 'ready')) return;
-    const attachments = readyAttachmentMetas(pendingAttachments);
-    setDraft('');
-    if (draftStorageKey) writeStoredDraft(draftStorageKey, '');
-    enqueueMessage(sessionId, clean, attachments);
-    setPendingAttachments([]);
-  }, [
-    draft,
-    draftStorageKey,
     enqueueMessage,
-    sessionId,
-    pendingAttachments,
-    readyAttachmentMetas,
-    setDraft,
-  ]);
+    sendPrompt,
+  });
 
   const handleRemoveQueued = useCallback(
     (id: string) => {
@@ -667,66 +381,16 @@ export default function SessionPage() {
     [enqueueMessage, running, sendPrompt, sessionId],
   );
 
-  const exportSnapshotRef = useRef({ session, project, messages, tasks, files, steps, runs });
-  useEffect(() => {
-    exportSnapshotRef.current = { session, project, messages, tasks, files, steps, runs };
-  }, [session, project, messages, tasks, files, steps, runs]);
-
-  /** Exports the current session (timeline, tasks, files, steps and runs) as a Markdown or JSON download. */
-  const handleExport = useCallback(
-    async (format: SessionExportFormat) => {
-      const initialSnap = exportSnapshotRef.current;
-      if (!initialSnap.session) return;
-      let loadedFiles: FileArtifact[] = [];
-      const pendingFiles = initialSnap.files.filter(isFileContentPending);
-      if (pendingFiles.length > 0) {
-        // 先按需加载当前会话所有待加载的文件正文，避免导出空正文；失败仍继续导出。
-        const results = await Promise.allSettled(
-          pendingFiles.map((file) => loadFileContent(file.id)),
-        );
-        const failures = results.filter((result) => result.status === 'rejected');
-        loadedFiles = results
-          .filter((result): result is PromiseFulfilledResult<FileArtifact | void> => result.status === 'fulfilled')
-          .flatMap((result) => (result.value ? [result.value] : []));
-        if (failures.length > 0) {
-          toast.error('部分文件正文加载失败', {
-            description: '已继续导出，未加载正文的文件内容可能为空',
-          });
-        }
-      }
-      const snap = exportSnapshotRef.current;
-      if (!snap.session) return;
-      const loadedFilesById = new Map(loadedFiles.map((file) => [file.id, file]));
-      const content = buildSessionExport(
-        {
-          session: snap.session,
-          project: snap.project,
-          messages: snap.messages,
-          tasks: snap.tasks,
-          files: snap.files.map((file) =>
-            isFileContentPending(file) ? (loadedFilesById.get(file.id) ?? file) : file,
-          ),
-          steps: snap.steps,
-          runs: snap.runs,
-          exportedAt: new Date().toISOString(),
-        },
-        format,
-      );
-      const filename = sessionExportFilename(snap.session.title, format);
-      const mime =
-        format === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
-      const ok = downloadText(filename, content, mime);
-      if (ok) {
-        toast.success(`已导出 ${filename}`, {
-          description:
-            format === 'json' ? '包含完整结构化会话数据' : '包含任务清单、产出文件与完整会话记录',
-        });
-      } else {
-        toast.error('导出失败', { description: '当前环境不支持文件下载' });
-      }
-    },
-    [loadFileContent],
-  );
+  const { handleExport } = useSessionExport({
+    session,
+    project,
+    messages,
+    tasks,
+    files,
+    steps,
+    runs,
+    loadFileContent,
+  });
 
   const openTask = useCallback((taskId: string) => {
     setActiveTaskId(taskId);
@@ -793,98 +457,24 @@ export default function SessionPage() {
   const onVoice = useCallback(() => openComingSoon('tools'), [openComingSoon]);
   const onSingleAgent = useCallback(() => openComingSoon('single-agent'), [openComingSoon]);
   const openCheckpoints = useCallback(() => setCheckpointOpen(true), []);
-  const openApproval = useCallback((approvalId: string) => setSelectedApprovalId(approvalId), []);
-  const handleChangePolicy = useCallback(
-    (next: WriteApprovalPolicy) => {
-      if (next === writePolicy || writePolicySaving) return;
-      const seq = ++policySeqRef.current;
-      const previous = writePolicy;
-      setWritePolicySaving(true);
-      setWritePolicyState(next);
-      void setWritePolicy(sessionId, next)
-        .then((saved) => {
-          if (policySeqRef.current !== seq) return;
-          setWritePolicySaving(false);
-          setWritePolicyState(saved);
-          toast(`写文件审批策略已切换为${saved === 'ask' ? '写前审批' : '自动应用'}`, {
-            description:
-              saved === 'ask'
-                ? 'Agent 通过 write_file / edit_file 写文件前会请求你的批准。'
-                : 'Agent 写入工作区文件将自动应用。',
-          });
-        })
-        .catch((err) => {
-          if (policySeqRef.current !== seq) return;
-          setWritePolicySaving(false);
-          setWritePolicyState(previous);
-          toast('切换写文件审批策略失败', {
-            description: err instanceof Error ? err.message : String(err),
-          });
-        });
-    },
-    [sessionId, writePolicy, writePolicySaving, setWritePolicy],
+  const { forking, handleFork, handleForkFromCheckpoint } = useSessionForkActions({
+    sessionId,
+    navigate,
+    forkSession,
+    closeCheckpoint,
+  });
+
+  const handleCodeCreateFile = useCallback(
+    (input: { path: string; content?: string }) => createFile(sessionId, input),
+    [createFile, sessionId],
   );
-  const handleChangeExecPolicy = useCallback(
-    (next: ExecPolicy) => {
-      if (next === execPolicy || execPolicySaving) return;
-      const seq = ++execPolicySeqRef.current;
-      const previous = execPolicy;
-      setExecPolicySaving(true);
-      setExecPolicyState(next);
-      void setExecPolicy(sessionId, next)
-        .then((saved) => {
-          if (execPolicySeqRef.current !== seq) return;
-          setExecPolicySaving(false);
-          setExecPolicyState(saved);
-          toast(`命令执行审批策略已切换为${saved === 'ask' ? '执行前审批' : '自动执行'}`, {
-            description:
-              saved === 'ask'
-                ? 'Agent 通过 run_command 执行命令前会请求你的批准。'
-                : 'Agent 在沙箱中执行命令将自动放行。',
-          });
-        })
-        .catch((err) => {
-          if (execPolicySeqRef.current !== seq) return;
-          setExecPolicySaving(false);
-          setExecPolicyState(previous);
-          toast('切换命令执行审批策略失败', {
-            description: err instanceof Error ? err.message : String(err),
-          });
-        });
-    },
-    [sessionId, execPolicy, execPolicySaving, setExecPolicy],
+  const handleCodeRenameFile = useCallback(
+    (fileId: string, input: { name?: string; path?: string }) => renameFile(fileId, input),
+    [renameFile],
   );
-
-  const handleFork = useCallback(async () => {
-    if (forking) return;
-    if (!confirmEditorLeave()) return;
-    setForking(true);
-    try {
-      const forked = await forkSession(sessionId);
-      toast('会话已分叉', { description: forked.title });
-      navigate(`/sessions/${forked.id}`);
-    } catch (err) {
-      toast('分叉会话失败', {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setForking(false);
-    }
-  }, [forking, forkSession, sessionId, navigate]);
-
-  const onFork = useCallback(() => {
-    void handleFork();
-  }, [handleFork]);
-
-  const handleForkFromCheckpoint = useCallback(
-    async (srcSessionId: string, checkpointId: string) => {
-      // 草稿保护已在 CheckpointDrawer 触发分叉前确认。
-      const forked = await forkSession(srcSessionId, { from_checkpoint_id: checkpointId });
-      setCheckpointOpen(false);
-      toast('已从快照分叉会话', { description: forked.title });
-      navigate(`/sessions/${forked.id}`);
-    },
-    [forkSession, navigate],
+  const handleCodeDeleteFile = useCallback(
+    (fileId: string) => deleteFile(fileId),
+    [deleteFile],
   );
 
   const codePanelFiles = useMemo(
@@ -965,7 +555,7 @@ export default function SessionPage() {
               workspaceToolsEnabled={workspaceToolsEnabled}
               onOpenCheckpoints={openCheckpoints}
               usage={sessionUsage}
-              onFork={onFork}
+              onFork={handleFork}
               forking={forking}
               canContinue={!running && !waitingQuestion && (unfinishedTasks.length > 0 || unfinishedSteps)}
               onContinue={handleContinue}
@@ -1100,9 +690,9 @@ export default function SessionPage() {
                 onRollbackVersion={rollbackFileVersion}
                 onSaveContent={saveFileContent}
                 onLoadContent={loadFileContent}
-                onCreateFile={async (input) => createFile(sessionId, input)}
-                onRenameFile={(fileId, input) => renameFile(fileId, input)}
-                onDeleteFile={(fileId) => deleteFile(fileId)}
+                onCreateFile={handleCodeCreateFile}
+                onRenameFile={handleCodeRenameFile}
+                onDeleteFile={handleCodeDeleteFile}
               />
             </aside>
           )}
@@ -1130,11 +720,7 @@ export default function SessionPage() {
           onReject={async (reason) => {
             await respondWriteApproval(focusedApproval.id, 'reject', reason);
           }}
-          onClose={
-            focusedApproval.status === 'pending'
-              ? undefined
-              : () => setSelectedApprovalId(null)
-          }
+          onClose={focusedApproval.status === 'pending' ? undefined : closeApproval}
         />
       )}
     </AppShell>

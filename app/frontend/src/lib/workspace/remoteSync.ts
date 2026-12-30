@@ -17,7 +17,19 @@ import {
   REMOTE_AUTH_REQUIRED_MESSAGE,
 } from '../remoteData';
 import { subscribeRuntimeConfig } from '../config';
+import {
+  broadcastWorkspaceSync,
+  createSyncSenderId,
+  createWriteQueueEntryId,
+  loadWriteQueue,
+  subscribeWorkspaceSync,
+  WorkspaceQueueCoordinator,
+  type PersistedWriteEntry,
+  type WorkspaceSyncMessage,
+} from '../queueStore';
 import type { Action } from './reducer';
+
+export { WRITE_QUEUE_STORAGE_KEY, WORKSPACE_SYNC_CHANNEL } from '../queueStore';
 
 /** 降级写队列自动恢复探测的初始退避间隔（毫秒）。 */
 export const WRITE_RETRY_BASE_MS = 1_000;
@@ -47,8 +59,15 @@ export interface RemoteWriteMeta {
 }
 
 interface RemoteWriteEntry {
-  task: () => Promise<void>;
+  /** 可执行写任务；从持久化队列恢复的条目没有闭包，恢复同步后按远端为准清理。 */
+  task?: () => Promise<void>;
   meta?: RemoteWriteMeta;
+  /** 持久化条目 id（跨刷新 / 跨标签页队列视图使用）。 */
+  id?: string;
+  /** 入队时间（epoch ms）。 */
+  createdAt?: number;
+  /** 从 localStorage 恢复的条目。 */
+  restored?: boolean;
 }
 
 type WriteErrorOutcome = 'continue' | 'reconcile' | 'stop' | 'auth';
@@ -77,6 +96,12 @@ interface RemoteSync {
   refreshSession: (sessionId: string) => Promise<boolean>;
   refreshRemoteWorkspace: () => Promise<void>;
   waitForRemoteWrites: () => Promise<void>;
+  /** 当前降级写队列（可序列化视图）。 */
+  pendingWrites: PersistedWriteEntry[];
+  /** 当前降级写队列长度。 */
+  pendingWriteCount: number;
+  /** 远端恢复代数：每次恢复 / 手动刷新成功后递增，驱动会话详情与策略 / 用量等查询重新加载。 */
+  recoveryGeneration: number;
 }
 
 export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
@@ -84,7 +109,29 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   const [remoteFallback, setRemoteFallback] = useState<string | null>(null);
   const [remoteFallbackTitle, setRemoteFallbackTitle] = useState<string | null>(null);
   const [remoteLoading, setRemoteLoading] = useState<boolean>(() => isRemoteDataEnabled());
+  /** 持久化写队列的只读视图（数量 / 条目），供跨标签页同步与后续 UI 展示。 */
+  const [pendingWrites, setPendingWrites] = useState<PersistedWriteEntry[]>([]);
+  const [recoveryGeneration, setRecoveryGeneration] = useState(0);
+  const mountedRef = useRef(true);
   const hydratedRef = useRef(false);
+  const remoteFallbackRef = useRef<string | null>(null);
+  /** 本标签页发送者 id（惰性初始化一次），用于忽略自身广播。 */
+  const [senderId] = useState(createSyncSenderId);
+  /** 跨标签页队列合并 / 快照比较 / 持久化协调器。 */
+  const queueCoordinatorRef = useRef<WorkspaceQueueCoordinator | null>(null);
+  if (!queueCoordinatorRef.current) {
+    queueCoordinatorRef.current = new WorkspaceQueueCoordinator({
+      senderId,
+      onEntriesChanged: (entries) => {
+        if (mountedRef.current) setPendingWrites(entries);
+      },
+    });
+  }
+  const queueCoordinator = queueCoordinatorRef.current;
+  /** 正在由其它标签页广播触发的远端重新同步：期间抑制向外广播，避免广播循环。 */
+  const resyncingFromRemoteRef = useRef(false);
+  /** 持久化队列只在首次挂载时恢复一次。 */
+  const restoredQueueRef = useRef(false);
   /** 远端写操作串行队列：保证先创建项目再创建会话等依赖顺序。 */
   const remoteChainRef = useRef<Promise<void>>(Promise.resolve());
   /** 降级期间攒下的远端写操作，探测恢复后按入队顺序补发。 */
@@ -103,14 +150,55 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   const recoveryRef = useRef<Promise<void> | null>(null);
   /** 定时器回调始终调用最新的恢复函数（避免与回调定义顺序循环依赖）。 */
   const recoverRef = useRef<() => Promise<void>>(async () => {});
-  const mountedRef = useRef(true);
   /** 是否存在进行中的恢复流程（用函数读取 ref，避免 TS 对 ref 属性做控制流收窄）。 */
   const hasPendingRecovery = useCallback(() => recoveryRef.current !== null, []);
+
+  /** 收集当前降级写队列中可序列化的条目（仅包含带 meta 的写操作）。 */
+  const collectPersistedEntries = useCallback((): PersistedWriteEntry[] => {
+    const out: PersistedWriteEntry[] = [];
+    for (const entry of pendingWritesRef.current) {
+      if (!entry.meta || !entry.id || entry.createdAt === undefined) continue;
+      out.push({ id: entry.id, createdAt: entry.createdAt, meta: entry.meta });
+    }
+    return out;
+  }, []);
+
+  /** 持久化合并后的队列快照、更新队列视图并向其它标签页广播本标签页条目（快照未变化时跳过）。 */
+  const syncQueueState = useCallback(() => {
+    queueCoordinator.syncLocal(collectPersistedEntries());
+  }, [collectPersistedEntries, queueCoordinator]);
+
+  /** 清理从持久化恢复的旧条目（无闭包任务，远端水合 / 对账后以远端权威数据为准）。 */
+  const clearRestoredEntries = useCallback(() => {
+    const hasRestored =
+      pendingWritesRef.current.some((entry) => entry.restored) ||
+      unsettledWritesRef.current.some((entry) => entry.restored);
+    if (!hasRestored) return;
+    pendingWritesRef.current = pendingWritesRef.current.filter((entry) => !entry.restored);
+    unsettledWritesRef.current = unsettledWritesRef.current.filter((entry) => !entry.restored);
+    syncQueueState();
+  }, [syncQueueState]);
+
+  /** 由其它标签页广播触发的静默远端重新同步（抑制回广播，避免循环）。 */
+  const requestRemoteResync = useCallback(() => {
+    if (!mountedRef.current) return;
+    if (!isRemoteDataEnabled()) return;
+    if (resyncingFromRemoteRef.current) return;
+    resyncingFromRemoteRef.current = true;
+    queueCoordinator.beginResync();
+    void recoverRef.current()
+      .catch(() => undefined)
+      .finally(() => {
+        resyncingFromRemoteRef.current = false;
+        queueCoordinator.endResync(collectPersistedEntries());
+      });
+  }, [collectPersistedEntries, queueCoordinator]);
 
   const notifyRemoteFallback = useCallback(
     (reason: string, options?: NotifyRemoteFallbackOptions) => {
       // 默认不写标题，让 AppShell / SessionComposer 维持各自原有的默认文案。
       const customTitle = options?.title ?? null;
+      remoteFallbackRef.current = reason;
       setRemoteFallback(reason);
       setRemoteFallbackTitle(customTitle);
       if (options?.skipDegrade !== true) markBackendDegraded(reason);
@@ -120,11 +208,24 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   );
 
   const clearRemoteFallback = useCallback(() => {
+    const hadFallback = remoteFallbackRef.current !== null;
+    remoteFallbackRef.current = null;
+    setRemoteFallback(null);
+    setRemoteFallbackTitle(null);
+    if (hadFallback && !resyncingFromRemoteRef.current) {
+      broadcastWorkspaceSync({
+        type: 'remote_recovered',
+        senderId,
+        at: Date.now(),
+      });
+    }
+  }, [senderId]);
+
+  const dismissRemoteFallback = useCallback(() => {
+    remoteFallbackRef.current = null;
     setRemoteFallback(null);
     setRemoteFallbackTitle(null);
   }, []);
-
-  const dismissRemoteFallback = clearRemoteFallback;
 
   const clearRetryTimer = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -196,6 +297,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
       if (isRemoteUnauthorized(err)) {
         // 401 写操作保留在队列头部等待令牌恢复后补发，不静默丢弃本地乐观实体。
         pendingWritesRef.current.unshift(entry);
+        syncQueueState();
         reportAuthFailure(err);
         return 'auth';
       }
@@ -204,12 +306,12 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         return 'reconcile';
       }
       pendingWritesRef.current.unshift(entry);
-      const reason = remoteErrorMessage(err);
-      markBackendDegraded(reason);
-      notifyRemoteFallback(reason);
+      syncQueueState();
+      // 降级缓存由 notifyRemoteFallback 统一写入（skipDegrade 时除外），避免重复调用。
+      notifyRemoteFallback(remoteErrorMessage(err));
       return 'stop';
     },
-    [notifyRemoteFallback, reportAuthFailure],
+    [notifyRemoteFallback, reportAuthFailure, syncQueueState],
   );
 
   /** 拉取远端权威列表并水合本地状态（同时保护其它尚未完成的乐观写）。 */
@@ -221,6 +323,8 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         listSessionsRemote(),
       ]);
       if (!mountedRef.current) return;
+      // 远端列表已重新水合：先清理无法重放的历史恢复条目，避免它们继续保护陈旧的乐观实体。
+      clearRestoredEntries();
       dispatch({
         type: 'hydrate_remote',
         projects,
@@ -234,11 +338,16 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         reportAuthFailure(err);
         return;
       }
-      const reason = remoteErrorMessage(err);
-      markBackendDegraded(reason);
-      notifyRemoteFallback(reason);
+      notifyRemoteFallback(remoteErrorMessage(err));
     }
-  }, [clearRemoteFallback, dispatch, getHydrateProtection, notifyRemoteFallback, reportAuthFailure]);
+  }, [
+    clearRemoteFallback,
+    clearRestoredEntries,
+    dispatch,
+    getHydrateProtection,
+    notifyRemoteFallback,
+    reportAuthFailure,
+  ]);
 
   const removeUnsettled = useCallback((entry: RemoteWriteEntry) => {
     unsettledWritesRef.current = unsettledWritesRef.current.filter((item) => item !== entry);
@@ -264,6 +373,11 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   /** 执行单个写操作并处理失败；成功或丢弃（404/409）后移出未完成集合，网络失败保留等待重试。 */
   const executeWrite = useCallback(
     async (entry: RemoteWriteEntry): Promise<WriteErrorOutcome | 'ok'> => {
+      if (!entry.task) {
+        // 从持久化恢复的旧条目没有闭包任务：远端恢复后可执行时直接清理，由后续水合对账。
+        removeUnsettled(entry);
+        return 'ok';
+      }
       try {
         await entry.task();
         removeUnsettled(entry);
@@ -285,18 +399,25 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
   const runRemoteWrite = useCallback(
     (task: () => Promise<void>, meta?: RemoteWriteMeta) => {
       if (!isRemoteDataEnabled()) return;
-      const entry: RemoteWriteEntry = { task, meta };
+      const entry: RemoteWriteEntry = {
+        task,
+        meta,
+        id: meta ? createWriteQueueEntryId() : undefined,
+        createdAt: Date.now(),
+      };
       unsettledWritesRef.current.push(entry);
       // 只要旧队列尚未清空，新写入就必须排在队尾：即使探测缓存过期导致 `remoteOperational()`
       // 暂时回落到 true，也不能绕过旧队列直接发送，否则补发时会与旧写入乱序。
       if (pendingWritesRef.current.length > 0 || !remoteOperational() || replayingRef.current) {
         pendingWritesRef.current.push(entry);
+        syncQueueState();
         scheduleRetry();
         return;
       }
       remoteChainRef.current = remoteChainRef.current.then(async () => {
         if (pendingWritesRef.current.length > 0 || !remoteOperational() || replayingRef.current) {
           pendingWritesRef.current.push(entry);
+          syncQueueState();
           scheduleRetry();
           return;
         }
@@ -304,7 +425,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         if (outcome === 'reconcile') await reconcileFromRemote();
       });
     },
-    [executeWrite, reconcileFromRemote, scheduleRetry],
+    [executeWrite, reconcileFromRemote, scheduleRetry, syncQueueState],
   );
 
   /** 探测恢复后按序补发降级期间排队的写操作；返回是否遇到需要以远端为准重新对账的失败。 */
@@ -319,10 +440,11 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         // 冲突/404/永久 4xx 已在 handleWriteError 中提示；继续后续项，网络失败或鉴权失败则停止。
         if (outcome === 'stop' || outcome === 'auth') break;
       }
+      syncQueueState();
     });
     await remoteChainRef.current.catch(() => undefined);
     return needsReconcile;
-  }, [executeWrite]);
+  }, [executeWrite, syncQueueState]);
 
   /** 拉取单个会话的消息 / 任务 / 文件 / 步骤 / 运行记录并写入本地状态。 */
   const loadSessionIntoStore = useCallback(async (sessionId: string) => {
@@ -343,9 +465,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
           reportAuthFailure(err);
           return false;
         }
-        const reason = remoteErrorMessage(err);
-        markBackendDegraded(reason);
-        notifyRemoteFallback(reason);
+        notifyRemoteFallback(remoteErrorMessage(err));
         return false;
       }
     },
@@ -379,8 +499,8 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         const probe = await probeBackendDetailed(forceProbe);
         if (!mountedRef.current) return;
         if (!probe.ok) {
-          markBackendDegraded(probe.reason);
           if (!options.silent) notifyRemoteFallback(probe.reason ?? '后端不可用');
+          else markBackendDegraded(probe.reason);
           scheduleRetry();
           return;
         }
@@ -417,9 +537,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
               reportAuthFailure(err);
               return;
             }
-            const reason = remoteErrorMessage(err);
-            markBackendDegraded(reason);
-            notifyRemoteFallback(reason);
+            notifyRemoteFallback(remoteErrorMessage(err));
             scheduleRetry();
             return;
           }
@@ -438,6 +556,7 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
               clearRetryTimer();
               retryDelayRef.current = WRITE_RETRY_BASE_MS;
             }
+            setRecoveryGeneration((generation) => generation + 1);
           } else if (!authBlockedRef.current) {
             scheduleRetry();
           }
@@ -483,6 +602,41 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     };
   }, [clearRetryTimer]);
 
+  // 初始化时恢复持久化的降级写队列（仅包含可序列化条目）。
+  useEffect(() => {
+    if (restoredQueueRef.current) return;
+    restoredQueueRef.current = true;
+    const stored = loadWriteQueue();
+    if (stored.length === 0) return;
+    const restoredEntries: RemoteWriteEntry[] = stored.map((item) => ({
+      meta: item.meta,
+      id: item.id,
+      createdAt: item.createdAt,
+      restored: true,
+    }));
+    pendingWritesRef.current = [...restoredEntries, ...pendingWritesRef.current];
+    unsettledWritesRef.current = [...restoredEntries, ...unsettledWritesRef.current];
+    queueCoordinator.hydrate(stored);
+  }, [queueCoordinator]);
+
+  // 多标签页同步：收到其它标签页的队列变化 / 远端恢复广播后刷新队列视图或静默重新同步。
+  useEffect(() => {
+    const unsubscribe = subscribeWorkspaceSync((message: WorkspaceSyncMessage) => {
+      if (message.senderId === senderId) return;
+      if (message.type === 'queue_changed') {
+        const shouldResync = queueCoordinator.applyRemoteQueue(
+          message,
+          collectPersistedEntries(),
+          { inFallback: remoteFallbackRef.current !== null || !remoteOperational() },
+        );
+        if (shouldResync) requestRemoteResync();
+        return;
+      }
+      requestRemoteResync();
+    });
+    return unsubscribe;
+  }, [collectPersistedEntries, queueCoordinator, requestRemoteResync, senderId]);
+
   // Remote hydration: on mount, probe the backend and pull projects + sessions into the store.
   useEffect(() => {
     if (hydratedRef.current) return;
@@ -496,9 +650,10 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
       const probe = await probeBackendDetailed();
       if (cancelled) return;
       if (!probe.ok) {
-        markBackendDegraded(probe.reason);
         notifyRemoteFallback(probe.reason ?? '后端不可用');
         setRemoteLoading(false);
+        // 恢复队列非空时按指数退避自动重试，避免挂载探测失败后队列永久停留。
+        if (pendingWritesRef.current.length > 0) scheduleRetry();
         return;
       }
       try {
@@ -507,6 +662,9 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
           listSessionsRemote(),
         ]);
         if (cancelled) return;
+        // 恢复队列 → 水合 → 清理：先从恢复队列中移除无法重放的持久化条目（仅保留可重放的实时写），
+        // 再计算保护集合，避免过期的恢复条目继续保护被远端清单淘汰的乐观实体。
+        clearRestoredEntries();
         // Session detail is loaded by SessionPage (and then reattached if still running);
         // avoid a second in-flight snapshot that could overwrite replayed live events.
         dispatch({
@@ -520,9 +678,9 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
         if (isRemoteUnauthorized(err)) {
           reportAuthFailure(err);
         } else {
-          const reason = remoteErrorMessage(err);
-          markBackendDegraded(reason);
-          notifyRemoteFallback(reason);
+          notifyRemoteFallback(remoteErrorMessage(err));
+          // 列表拉取失败（而非探测失败）同样需要驱动降级队列退避重试，避免队列永久滞留。
+          if (pendingWritesRef.current.length > 0) scheduleRetry();
         }
       } finally {
         if (!cancelled) setRemoteLoading(false);
@@ -557,7 +715,26 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     };
   }, [refreshRemoteWorkspace]);
 
-  const waitForRemoteWrites = useCallback(() => remoteChainRef.current.catch(() => undefined), []);
+  /**
+   * 等待当前已排队的远端写操作落库或明确结束：先等串行链，再等待进行中的恢复补发；
+   * 若后端可用且仍有待补发队列则主动触发一次补发。离线 / 401 阻塞时立即结束，
+   * 避免调用方（策略 / 用量 / 启动运行）无限挂起并按降级语义继续。
+   */
+  const waitForRemoteWrites = useCallback(async () => {
+    for (let round = 0; round < 4; round += 1) {
+      await remoteChainRef.current.catch(() => undefined);
+      if (pendingWritesRef.current.length === 0) return;
+      if (!isRemoteDataEnabled() || authBlockedRef.current) return;
+      const recovery = recoveryRef.current;
+      if (recovery) {
+        await recovery.catch(() => undefined);
+        continue;
+      }
+      // 降级（离线）时不主动探测或等待退避定时器，保持原有离线立即回退 mock 的语义。
+      if (!remoteOperational()) return;
+      await replayPendingWrites().catch(() => false);
+    }
+  }, [replayPendingWrites]);
 
   return {
     remoteFallback,
@@ -569,5 +746,8 @@ export function useRemoteSync(dispatch: Dispatch<Action>): RemoteSync {
     refreshSession,
     refreshRemoteWorkspace,
     waitForRemoteWrites,
+    pendingWrites,
+    pendingWriteCount: pendingWrites.length,
+    recoveryGeneration,
   };
 }

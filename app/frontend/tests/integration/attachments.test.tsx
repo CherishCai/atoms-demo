@@ -1,24 +1,18 @@
+import { jsonResponse as json } from '../helpers/http';
+import { renderWithProviders } from '../helpers/render';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import HomePage from '@/pages/HomePage';
 import SessionPage from '@/pages/SessionPage';
-import { WorkspaceProvider } from '@/lib/workspace';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import { Composer } from '@/components/chat/Composer';
 import { resetRemoteState } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import { clearAuthToken, resetAuthTokenCache, saveAuthToken } from '@/lib/authToken';
 import type { AttachmentMeta, Message, PendingAttachment, Project, Session } from '@/lib/types';
 
 const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
 const ts = '2026-01-01T00:00:00.000Z';
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 function selectFiles(input: HTMLElement, files: File[]) {
   Object.defineProperty(input, 'files', { value: files, configurable: true });
@@ -26,17 +20,12 @@ function selectFiles(input: HTMLElement, files: File[]) {
 }
 
 function renderRoutes(initialPath: string) {
-  return render(
-    <MemoryRouter initialEntries={[initialPath]}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <Routes>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/sessions/:sessionId" element={<SessionPage />} />
-          </Routes>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
+  return renderWithProviders(
+    <Routes>
+      <Route path="/" element={<HomePage />} />
+      <Route path="/sessions/:sessionId" element={<SessionPage />} />
+    </Routes>,
+    { initialEntries: [initialPath] },
   );
 }
 
@@ -218,18 +207,15 @@ const uploadedMeta: AttachmentMeta = {
 
 describe('remote SessionPage attachments', () => {
   beforeEach(() => {
-    resetRemoteState();
+    setupRemoteTestEnv(ENDPOINT);
     resetAuthTokenCache();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
     saveAuthToken('remote-token');
   });
 
   afterEach(() => {
     clearAuthToken();
     resetAuthTokenCache();
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('uploads on select, reports failure, retries, sends attachment id and downloads with auth header', async () => {
@@ -338,8 +324,79 @@ describe('remote SessionPage attachments', () => {
     await waitFor(() => expect(clickedDownload).toBe('notes.md'));
   });
 
-  it('aborts in-flight upload when leaving the page', async () => {
+  it('deletes the server attachment when an in-flight upload is removed before completion', async () => {
+    const pendingMeta: AttachmentMeta = { ...uploadedMeta, id: 'att_remote_2' };
+    let resolveUpload!: (response: Response) => void;
+    const deletePaths: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/health') return json({ status: 'ok' });
+      if (url.pathname === '/api/projects') return json([project]);
+      if (url.pathname === '/api/sessions' && method === 'GET') return json([session]);
+      if (url.pathname === '/api/sessions/ses_remote/messages') return json([remoteUserMessage]);
+      if (
+        url.pathname === '/api/sessions/ses_remote/tasks' ||
+        url.pathname === '/api/sessions/ses_remote/files' ||
+        url.pathname === '/api/sessions/ses_remote/steps' ||
+        url.pathname === '/api/sessions/ses_remote/runs' ||
+        url.pathname === '/api/sessions/ses_remote/approvals'
+      ) {
+        return json([]);
+      }
+      if (
+        url.pathname === '/api/sessions/ses_remote/write-policy' ||
+        url.pathname === '/api/sessions/ses_remote/exec-policy'
+      ) {
+        return json({ session_id: session.id, policy: 'auto' });
+      }
+      if (url.pathname === '/api/sessions/ses_remote/attachments' && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveUpload = resolve;
+        });
+      }
+      if (
+        url.pathname === '/api/sessions/ses_remote/attachments/att_remote_2' &&
+        method === 'DELETE'
+      ) {
+        deletePaths.push(url.pathname);
+        return new Response(null, { status: 204 });
+      }
+      return json({ error: { code: 'not_found', message: `unhandled ${method} ${url.pathname}` } }, 404);
+    });
+
+    renderRoutes('/sessions/ses_remote');
+    expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
+    selectFiles(screen.getByTestId('composer-file-input') as HTMLInputElement, [
+      new File(['in-progress'], 'notes.md', { type: 'text/markdown' }),
+    ]);
+    expect(await screen.findByTestId('pending-attachment-chip')).toHaveAttribute(
+      'data-status',
+      'uploading',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '移除附件 notes.md' }));
+    await waitFor(() =>
+      expect(screen.queryByTestId('pending-attachment-chip')).not.toBeInTheDocument(),
+    );
+    expect(deletePaths).toHaveLength(0);
+
+    // 服务端上传完成后按返回 id 删除残留附件，不再重新加入待发送列表。
+    await act(async () => {
+      resolveUpload(json(pendingMeta, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(deletePaths).toEqual(['/api/sessions/ses_remote/attachments/att_remote_2']),
+    );
+    expect(screen.queryByTestId('pending-attachment-chip')).not.toBeInTheDocument();
+  });
+
+  it('cleans up the server attachment when leaving the page during an upload', async () => {
+    const pendingMeta: AttachmentMeta = { ...uploadedMeta, id: 'att_remote_leave' };
+    let resolveUpload!: (response: Response) => void;
     let uploadAborted = false;
+    const deletePaths: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = new URL(String(input));
       const method = (init?.method ?? 'GET').toUpperCase();
@@ -356,12 +413,19 @@ describe('remote SessionPage attachments', () => {
         return json([]);
       }
       if (url.pathname === '/api/sessions/ses_remote/attachments' && method === 'POST') {
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => {
-            uploadAborted = true;
-            reject(new DOMException('Aborted', 'AbortError'));
-          });
+        init?.signal?.addEventListener('abort', () => {
+          uploadAborted = true;
         });
+        return new Promise<Response>((resolve) => {
+          resolveUpload = resolve;
+        });
+      }
+      if (
+        url.pathname === `/api/sessions/ses_remote/attachments/${pendingMeta.id}` &&
+        method === 'DELETE'
+      ) {
+        deletePaths.push(url.pathname);
+        return new Response(null, { status: 204 });
       }
       return json({ error: { code: 'not_found', message: `unhandled ${method}` } }, 404);
     });
@@ -378,6 +442,14 @@ describe('remote SessionPage attachments', () => {
     );
 
     view.unmount();
-    await waitFor(() => expect(uploadAborted).toBe(true));
+    // 不直接 abort 客户端请求（否则服务端可能落盘孤儿附件），等待上传完成后按返回 id 清理。
+    await act(async () => {
+      resolveUpload(json(pendingMeta, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(deletePaths).toEqual([`/api/sessions/ses_remote/attachments/${pendingMeta.id}`]),
+    );
+    expect(uploadAborted).toBe(false);
   });
 });

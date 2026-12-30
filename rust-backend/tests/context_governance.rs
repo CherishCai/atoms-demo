@@ -8,7 +8,6 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
-use axum::http::{Method, StatusCode};
 use common::*;
 use multiagent_backend::build_app;
 use multiagent_backend::config::Config;
@@ -16,7 +15,6 @@ use multiagent_backend::repo;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::session_context::{self, SCOPE_DIALOG};
 use multiagent_backend::state::AppState;
-use serde_json::json;
 use sqlx::SqlitePool;
 
 const TS: &str = "2026-01-01T00:00:00.000Z";
@@ -148,20 +146,6 @@ async fn insert_file(
     sqlx::query("INSERT INTO file_artifacts (id, session_id, agent_id, name, path, language, size_bytes, summary, content, status, created_at) VALUES (?, ?, 'coder', ?, ?, 'text', ?, ?, ?, 'done', ?)")
         .bind(id).bind(sid).bind(name).bind(path).bind(content.len() as i64).bind(summary).bind(content).bind(TS)
         .execute(pool).await.unwrap();
-}
-
-async fn stream_follow_up(app: &axum::Router, sid: &str, prompt: &str) -> Vec<SseFrame> {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/stream"),
-            &json!({ "prompt": prompt }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    parse_sse(core::str::from_utf8(&body).unwrap())
 }
 
 #[tokio::test]

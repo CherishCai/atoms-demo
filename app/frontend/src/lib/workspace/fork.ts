@@ -1,29 +1,26 @@
 import { useCallback, type Dispatch } from 'react';
 import type {
-  Clarification,
   FileArtifact,
   FileVersion,
   Message,
   ProcessStep,
   Session,
   Task,
-  ToolCall,
   WorkspaceState,
 } from '../types';
 import {
-  RemoteError,
   forkSession as forkSessionRemote,
   isRemoteDataEnabled,
-  isRemoteUnauthorized,
-  markBackendDegraded,
-  remoteAuthFailureMessage,
-  remoteErrorMessage,
   remoteOperational,
-  remoteRejectedTitle,
   type ForkSessionOptions,
 } from '../remoteData';
 import { nowIso, uid } from '../format';
+import { compareSeqAsc } from '../sort';
+import { capFileVersions } from './fileVersions';
+import { makeLocalFileVersion, nextLocalFileVersion } from './helpers';
+import { cloneForkMessage, normalizeForkProgressStatus } from './forkNormalize';
 import type { Action } from './reducer';
+import { handleRemoteFailure } from './remoteFailure';
 
 interface SessionForkOptions {
   stateRef: { current: WorkspaceState };
@@ -34,47 +31,25 @@ interface SessionForkOptions {
 const FORK_TITLE_SUFFIX = ' (副本)';
 const MAX_SESSION_TITLE_CHARS = 200;
 
+/**
+ * 副本运行 id 映射：保留 `tsk_<runId>_<n>` / `stp_<runId>_<key>` 约定，
+ * 仅为每组旧运行分配新的 runId，确保与续跑（`tsk_${latestRunKey}_`）匹配且不与源会话 id 冲突。
+ */
+function parseTaskRun(id: string): { runId: string; suffix: string } | null {
+  const match = /^tsk_(.+)_(\d+)$/.exec(id);
+  return match ? { runId: match[1]!, suffix: match[2]! } : null;
+}
+
+function parseStepRun(id: string): { runId: string; key: string } | null {
+  const match = /^stp_(.+)_([^_]+)$/.exec(id);
+  return match ? { runId: match[1]!, key: match[2]! } : null;
+}
+
 function forkTitle(sourceTitle: string): string {
   const chars = Array.from(sourceTitle.trim());
   const budget = Math.max(0, MAX_SESSION_TITLE_CHARS - FORK_TITLE_SUFFIX.length);
   const base = chars.slice(0, budget).join('').trimEnd() || '新的协作会话';
   return `${base}${FORK_TITLE_SUFFIX}`;
-}
-
-/** 分叉归一化：在途消息 / 提问 / 工具 / 任务 / 步骤状态与后端 `fork_session` 保持一致。 */
-function normalizeForkMessageStatus(status: Message['status']): Message['status'] {
-  return status === 'streaming' ? 'done' : status;
-}
-
-function normalizeForkQuestion(question: Clarification | undefined): Clarification | undefined {
-  if (!question || question.status !== 'waiting') return question;
-  return { ...question, status: 'skipped' };
-}
-
-function normalizeForkTool(tool: ToolCall): ToolCall {
-  const next: ToolCall = { ...tool };
-  // 审批记录不随会话复制，避免副本引用源会话审批。
-  delete next.approval_id;
-  if (next.status === 'running' || next.status === 'awaiting_approval') next.status = 'error';
-  return next;
-}
-
-function normalizeForkTools(tools: ToolCall[] | undefined): ToolCall[] | undefined {
-  return tools?.map((tool) => normalizeForkTool(tool));
-}
-
-function normalizeForkSegments(segments: Message['segments']): Message['segments'] {
-  return segments?.map((segment) =>
-    segment.type === 'tool' && segment.tool
-      ? { ...segment, tool: normalizeForkTool(segment.tool) }
-      : segment,
-  );
-}
-
-function normalizeForkProgressStatus<T extends 'pending' | 'in_progress' | 'done'>(
-  status: T,
-): T {
-  return (status === 'in_progress' ? 'pending' : status) as T;
 }
 
 /**
@@ -91,20 +66,8 @@ export function useSessionFork({ stateRef, dispatch, notifyRemoteFallback }: Ses
           dispatch({ type: 'set_active_session', id: created.id });
           return created;
         } catch (err) {
-          if (isRemoteUnauthorized(err)) {
-            notifyRemoteFallback(remoteAuthFailureMessage(err), {
-              title: remoteRejectedTitle(401),
-              skipDegrade: true,
-            });
-          } else {
-            const status = err instanceof RemoteError ? err.status : undefined;
-            // 429 / 503 / 4xx 属于业务拒绝：只抛错不回退 mock；网络错误与其它 5xx 才标记降级。
-            if (status === undefined || (status >= 500 && status !== 503)) {
-              const reason = remoteErrorMessage(err);
-              markBackendDegraded(reason);
-              notifyRemoteFallback(reason);
-            }
-          }
+          // 429 / 503 / 4xx 属于业务拒绝：只抛错不回退 mock；401 走鉴权提示；网络错误与其它 5xx 标记降级。
+          handleRemoteFailure(err, notifyRemoteFallback);
           throw err;
         }
       }
@@ -127,18 +90,39 @@ export function useSessionFork({ stateRef, dispatch, notifyRemoteFallback }: Ses
       };
       const sourceMessages = state.messages
         .filter((m) => m.session_id === sessionId)
-        .sort((a, b) => a.seq - b.seq);
+        .sort(compareSeqAsc);
       let selectedMessages = sourceMessages;
       if (options?.up_to_message_id) {
         const idx = sourceMessages.findIndex((m) => m.id === options.up_to_message_id);
         if (idx < 0) throw new Error('消息不属于源会话');
         selectedMessages = sourceMessages.slice(0, idx + 1);
       }
+      const forkRunIds = new Map<string, string>();
+      const mapForkRunId = (oldRunId: string): string => {
+        let mapped = forkRunIds.get(oldRunId);
+        if (!mapped) {
+          mapped = uid('run');
+          forkRunIds.set(oldRunId, mapped);
+        }
+        return mapped;
+      };
+      const taskFallbackIndex = new Map<string, number>();
       const taskIdMap = new Map<string, string>();
       const tasks: Task[] = state.tasks
         .filter((t) => t.session_id === sessionId)
         .map((t) => {
-          const id = uid('tsk');
+          const parsed = parseTaskRun(t.id);
+          let runId: string;
+          let suffix: string;
+          if (parsed) {
+            runId = parsed.runId;
+            suffix = parsed.suffix;
+          } else {
+            runId = t.id.startsWith('tsk_') ? t.id.slice(4) : t.id;
+            suffix = String((taskFallbackIndex.get(runId) ?? 0) + 1);
+            taskFallbackIndex.set(runId, Number(suffix));
+          }
+          const id = `tsk_${mapForkRunId(runId)}_${suffix}`;
           taskIdMap.set(t.id, id);
           return {
             ...t,
@@ -151,24 +135,14 @@ export function useSessionFork({ stateRef, dispatch, notifyRemoteFallback }: Ses
           };
         });
       const messageIdMap = new Map(selectedMessages.map((m) => [m.id, uid('msg')]));
-      const messages: Message[] = selectedMessages.map((m) => ({
-        id: messageIdMap.get(m.id)!,
-        session_id: session.id,
-        seq: m.seq,
-        role: m.role,
-        agent_id: m.agent_id,
-        content: m.content,
-        status: normalizeForkMessageStatus(m.status),
-        kind: m.kind,
-        task_ref: m.task_ref ? taskIdMap.get(m.task_ref) : undefined,
-        run_ref: m.run_ref,
-        question: normalizeForkQuestion(m.question),
-        assignment: m.assignment,
-        tools: normalizeForkTools(m.tools),
-        segments: normalizeForkSegments(m.segments),
-        parent_ref: m.parent_ref ? messageIdMap.get(m.parent_ref) : undefined,
-        created_at: m.created_at,
-      }));
+      const messages: Message[] = selectedMessages.map((m) =>
+        cloneForkMessage(m, {
+          id: messageIdMap.get(m.id)!,
+          sessionId: session.id,
+          taskIdMap,
+          messageIdMap,
+        }),
+      );
       const fileIdMap = new Map<string, string>();
       const files: FileArtifact[] = state.files
         .filter((f) => f.session_id === sessionId)
@@ -195,23 +169,53 @@ export function useSessionFork({ stateRef, dispatch, notifyRemoteFallback }: Ses
             session_id: session.id,
           };
         });
+      // 与后端一致：为每个副本文件追加一条 `fork` 初始版本记录，便于后续 diff / 回滚；
+      // 追加后按本地版本上限裁剪，避免副本文件版本数超过 MAX_LOCAL_FILE_VERSIONS。
+      let cappedVersions = versions;
+      for (const file of files) {
+        const versionsForFile = cappedVersions.filter((v) => v.file_id === file.id);
+        const forkVersion = makeLocalFileVersion(
+          file,
+          nextLocalFileVersion(versionsForFile, file.id),
+          file.content,
+          file.size_bytes,
+          'fork',
+          '分叉创建初始版本',
+        );
+        cappedVersions = capFileVersions([...cappedVersions, forkVersion], file.id);
+      }
+      const stepFallbackKey = new Map<string, number>();
       const steps: ProcessStep[] = state.steps
         .filter((s) => s.session_id === sessionId)
-        .map((s) => ({
-          ...s,
-          id: uid('stp'),
-          session_id: session.id,
-          status: normalizeForkProgressStatus(s.status),
-          created_at: now,
-          updated_at: now,
-        }));
+        .map((s) => {
+          const parsed = parseStepRun(s.id);
+          let runId: string;
+          let key: string;
+          if (parsed) {
+            runId = parsed.runId;
+            key = parsed.key;
+          } else {
+            runId = s.id.startsWith('stp_') ? s.id.slice(4) : s.id;
+            const nextIndex = (stepFallbackKey.get(runId) ?? 0) + 1;
+            stepFallbackKey.set(runId, nextIndex);
+            key = s.key ?? `step${nextIndex}`;
+          }
+          return {
+            ...s,
+            id: `stp_${mapForkRunId(runId)}_${key}`,
+            session_id: session.id,
+            status: normalizeForkProgressStatus(s.status),
+            created_at: now,
+            updated_at: now,
+          };
+        });
       dispatch({
         type: 'fork_local_session',
         session,
         messages,
         tasks,
         files,
-        versions,
+        versions: cappedVersions,
         steps,
       });
       return session;

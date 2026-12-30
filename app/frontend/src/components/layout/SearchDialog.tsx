@@ -2,12 +2,26 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { FileText, Loader2, MessageSquare, Search, X } from 'lucide-react';
 import { useModalFocus } from '@/hooks/useModalFocus';
 import {
-  isRemoteUnauthorized,
-  remoteAuthFailureMessage,
-  remoteErrorMessage,
+  isRemoteDataEnabled,
   searchWorkspace,
 } from '@/lib/remoteData';
-import type { SearchResponse } from '@/lib/types';
+import { remoteErrorDisplayMessage } from '@/lib/remoteErrorPolicy';
+import { searchLocalWorkspace } from '@/lib/localSearch';
+import { useWorkspaceState } from '@/lib/workspace';
+import type { SearchResponse, WorkspaceState } from '@/lib/types';
+
+/**
+ * 本地演示模式按需订阅工作区状态并写入 ref：远端模式下不挂载，避免流式 token 期间整层重渲染。
+ */
+function LocalSearchStateBridge({
+  stateRef,
+}: {
+  stateRef: { current: WorkspaceState | null };
+}) {
+  const state = useWorkspaceState();
+  stateRef.current = state;
+  return null;
+}
 
 interface SearchDialogProps {
   onClose: () => void;
@@ -30,6 +44,8 @@ export function SearchDialog({ onClose, onSelectSession }: SearchDialogProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SearchResponse | null>(null);
+  const localStateRef = useRef<WorkspaceState | null>(null);
+  const localMode = !isRemoteDataEnabled();
   const inputRef = useRef<HTMLInputElement>(null);
   const requestGenRef = useRef(0);
   useEffect(
@@ -47,10 +63,23 @@ export function SearchDialog({ onClose, onSelectSession }: SearchDialogProps) {
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
     const clean = query.trim();
-    if (!clean || loading) return;
+    if (!clean) return;
+    // latest-wins：允许加载期间提交新关键词，旧请求结果按 generation 丢弃。
     const generation = ++requestGenRef.current;
     setLoading(true);
+    setResult(null);
     setError(null);
+    if (!isRemoteDataEnabled()) {
+      // 本地演示模式：直接检索当前工作区状态中的消息正文与文件正文。
+      const snapshot = localStateRef.current;
+      const data = snapshot
+        ? searchLocalWorkspace(snapshot, clean, 10)
+        : { query: clean, messages: [], files: [] };
+      if (requestGenRef.current !== generation) return;
+      setResult(data);
+      setLoading(false);
+      return;
+    }
     try {
       const data = await searchWorkspace(clean, 10);
       if (requestGenRef.current !== generation) return;
@@ -58,7 +87,7 @@ export function SearchDialog({ onClose, onSelectSession }: SearchDialogProps) {
     } catch (err) {
       if (requestGenRef.current !== generation) return;
       setResult(null);
-      setError(isRemoteUnauthorized(err) ? remoteAuthFailureMessage(err) : remoteErrorMessage(err));
+      setError(remoteErrorDisplayMessage(err));
     } finally {
       if (requestGenRef.current === generation) setLoading(false);
     }
@@ -73,11 +102,13 @@ export function SearchDialog({ onClose, onSelectSession }: SearchDialogProps) {
       ref={containerRef}
       tabIndex={-1}
       className="fixed inset-0 z-[75] flex items-start justify-center bg-black/45 p-4 pt-[12vh]"
+      data-mode={localMode ? 'local' : 'remote'}
       role="dialog"
       aria-modal="true"
       aria-label="全局搜索"
       data-testid="global-search-dialog"
     >
+      {localMode && <LocalSearchStateBridge stateRef={localStateRef} />}
       <div className="flex max-h-[74vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl">
         <div className="flex items-center gap-2 border-b border-line px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-ink-muted" aria-hidden />
@@ -85,7 +116,14 @@ export function SearchDialog({ onClose, onSelectSession }: SearchDialogProps) {
             <input
               ref={inputRef}
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                // 关键词变化立即作废进行中的请求并清空旧结果 / 错误，避免旧结果展示在新 query 下。
+                requestGenRef.current += 1;
+                setLoading(false);
+                setResult(null);
+                setError(null);
+              }}
               placeholder="搜索消息与文件内容…"
               aria-label="全局搜索关键词"
               maxLength={200}
@@ -93,7 +131,7 @@ export function SearchDialog({ onClose, onSelectSession }: SearchDialogProps) {
             />
             <button
               type="submit"
-              disabled={loading || !query.trim()}
+              disabled={!query.trim()}
               className="inline-flex h-8 shrink-0 items-center rounded-lg bg-ink px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-brand disabled:opacity-40"
             >
               {loading ? '搜索中…' : '搜索'}

@@ -16,25 +16,6 @@ use serde_json::json;
 const INDEX_MARKER: &str = "Atoms HTTP 加固";
 const EXPECTED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self' http: https:; frame-src 'self' http: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
 
-fn make_dist(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "atoms-http-hardening-{label}-{}",
-        multiagent_backend::repo::new_id("t")
-    ));
-    fs::create_dir_all(dir.join("assets")).expect("create dist assets dir");
-    fs::write(
-        dir.join("index.html"),
-        format!("<!doctype html><html><body><div id=\"root\">{INDEX_MARKER}</div></body></html>"),
-    )
-    .expect("write index.html");
-    fs::write(
-        dir.join("assets/app.js"),
-        "console.log('atoms-http-hardening');",
-    )
-    .expect("write asset");
-    dir
-}
-
 async fn app_with_config(dist: Option<&PathBuf>, cors_origin: &str) -> TestApp {
     let pool = test_pool().await;
     let mut config = test_config();
@@ -112,7 +93,7 @@ fn assert_common_security_headers(headers: &axum::http::HeaderMap, label: &str) 
 
 #[tokio::test]
 async fn static_frontend_responses_receive_security_headers_and_csp() {
-    let dir = make_dist("static");
+    let dir = make_dist("http-hardening", INDEX_MARKER);
     let t = app_with_config(Some(&dir), "").await;
 
     for (path, expected_marker, expected_type) in [

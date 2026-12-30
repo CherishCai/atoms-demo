@@ -21,6 +21,20 @@ fn parse_max_parallel_subagents(raw: Option<String>) -> usize {
         .unwrap_or(DEFAULT_MAX_PARALLEL_SUBAGENTS)
 }
 
+/// 解析非负整数预算阈值（默认 / 非法 / 负数回退 0，表示不启用）。
+fn parse_budget_i64(raw: Option<String>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v >= 0)
+        .unwrap_or(0)
+}
+
+/// 解析非负费用预算阈值（默认 / 非法 / 负数 / 非有限值回退 0.0，表示不启用）。
+fn parse_budget_f64(raw: Option<String>) -> f64 {
+    raw.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
 /// 把 IPv4-mapped IPv6 地址（如 `::ffff:127.0.0.1`）归一化为 IPv4，便于与可信代理配置匹配。
 pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -118,6 +132,11 @@ pub struct Config {
     pub llm_role_models: HashMap<String, String>,
     /// 供应商显示名，用于日志与错误信息。
     pub llm_provider_name: String,
+    /// 全局模型 token 预算阈值（`LLM_BUDGET_TOKENS`，默认 0 表示不启用；非法 / 负数回退 0）。
+    pub llm_budget_tokens: i64,
+    /// 全局模型费用预算阈值（`LLM_BUDGET_COST_USD`，与 `llm_usage.cost` 同单位，默认 0 表示不启用；
+    /// 非法 / 负数 / 非有限值回退 0。0 表示不启用该维度预算）。
+    pub llm_budget_cost_usd: f64,
     /// 是否启用容器沙箱（`SANDBOX_ENABLED`，默认 true）。关闭或运行时不可用时回退为模拟运行。
     pub sandbox_enabled: bool,
     /// 容器运行时：`auto`（优先 podman，回退 docker）| `podman` | `docker` | `none`。
@@ -301,6 +320,8 @@ impl Config {
             llm_model,
             llm_role_models,
             llm_provider_name: env_or("LLM_PROVIDER_NAME", "openai-compatible"),
+            llm_budget_tokens: parse_budget_i64(lookup("LLM_BUDGET_TOKENS")),
+            llm_budget_cost_usd: parse_budget_f64(lookup("LLM_BUDGET_COST_USD")),
             sandbox_enabled: lookup("SANDBOX_ENABLED")
                 .map(|v| {
                     !matches!(
@@ -457,6 +478,8 @@ mod tests {
         assert_eq!(cfg.llm_base_url, "https://api.openai.com/v1");
         assert_eq!(cfg.llm_model, "gpt-4o-mini");
         assert_eq!(cfg.llm_provider_name, "openai-compatible");
+        assert_eq!(cfg.llm_budget_tokens, 0);
+        assert_eq!(cfg.llm_budget_cost_usd, 0.0);
         assert!(cfg.sandbox_enabled);
         assert_eq!(cfg.sandbox_runtime, "auto");
         assert_eq!(cfg.sandbox_image, "rust:1-bookworm");
@@ -536,6 +559,8 @@ mod tests {
             ("LLM_BASE_URL", "https://example.test/v1"),
             ("LLM_MODEL", "model-x"),
             ("LLM_PROVIDER_NAME", "custom"),
+            ("LLM_BUDGET_TOKENS", " 50000 "),
+            ("LLM_BUDGET_COST_USD", " 2.5 "),
             ("SANDBOX_ENABLED", "false"),
             ("SANDBOX_RUNTIME", "docker"),
             ("SANDBOX_IMAGE", "node:20"),
@@ -570,6 +595,8 @@ mod tests {
         assert_eq!(cfg.llm_base_url, "https://example.test/v1");
         assert_eq!(cfg.llm_model, "model-x");
         assert_eq!(cfg.llm_provider_name, "custom");
+        assert_eq!(cfg.llm_budget_tokens, 50_000);
+        assert_eq!(cfg.llm_budget_cost_usd, 2.5);
         assert!(!cfg.sandbox_enabled);
         assert_eq!(cfg.sandbox_runtime, "docker");
         assert_eq!(cfg.sandbox_image, "node:20");
@@ -863,6 +890,42 @@ mod tests {
         assert_eq!(cfg.max_active_runs, 0);
         assert_eq!(cfg.max_concurrent_sandbox_tasks, 0);
     }
+    #[test]
+    fn llm_budget_env_defaults_zero_and_invalid_values_fall_back() {
+        let cfg = config_from(&[]);
+        assert_eq!(cfg.llm_budget_tokens, 0);
+        assert_eq!(cfg.llm_budget_cost_usd, 0.0);
+
+        let blank = config_from(&[("LLM_BUDGET_TOKENS", "  "), ("LLM_BUDGET_COST_USD", "   ")]);
+        assert_eq!(blank.llm_budget_tokens, 0);
+        assert_eq!(blank.llm_budget_cost_usd, 0.0);
+
+        for (key, value) in [
+            ("LLM_BUDGET_TOKENS", "lots"),
+            ("LLM_BUDGET_TOKENS", "-1"),
+            ("LLM_BUDGET_TOKENS", "1.5"),
+            ("LLM_BUDGET_COST_USD", "nan"),
+            ("LLM_BUDGET_COST_USD", "inf"),
+            ("LLM_BUDGET_COST_USD", "-0.5"),
+            ("LLM_BUDGET_COST_USD", "expensive"),
+        ] {
+            let cfg = config_from(&[(key, value)]);
+            assert_eq!(cfg.llm_budget_tokens, 0, "key={key} value={value}");
+            assert_eq!(cfg.llm_budget_cost_usd, 0.0, "key={key} value={value}");
+        }
+
+        let zero = config_from(&[("LLM_BUDGET_TOKENS", "0"), ("LLM_BUDGET_COST_USD", "0")]);
+        assert_eq!(zero.llm_budget_tokens, 0);
+        assert_eq!(zero.llm_budget_cost_usd, 0.0);
+
+        let custom = config_from(&[
+            ("LLM_BUDGET_TOKENS", " 12345 "),
+            ("LLM_BUDGET_COST_USD", " 0.75 "),
+        ]);
+        assert_eq!(custom.llm_budget_tokens, 12_345);
+        assert_eq!(custom.llm_budget_cost_usd, 0.75);
+    }
+
     #[test]
     fn max_parallel_subagents_bounds_and_fallbacks() {
         assert_eq!(

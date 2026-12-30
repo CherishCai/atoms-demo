@@ -95,17 +95,15 @@ async fn post_preview_and_wait(app: &axum::Router, path: &str) -> (StatusCode, a
     if status_of(&body)["status"] != "building" {
         return (status, body);
     }
-    for _ in 0..2000 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    wait_for(std::time::Duration::from_secs(10), || async {
         let (s, _, b) = send(app, req_get(path)).await;
         if s != StatusCode::OK {
-            return (s, b);
+            return Some((s, b));
         }
-        if status_of(&b)["status"] != "building" {
-            return (StatusCode::OK, b);
-        }
-    }
-    panic!("preview build did not finish");
+        (status_of(&b)["status"] != "building").then_some((StatusCode::OK, b))
+    })
+    .await
+    .expect("preview build did not finish")
 }
 
 fn status_of(body: &axum::body::Bytes) -> Value {
@@ -604,15 +602,11 @@ async fn concurrent_preview_start_returns_conflict_while_session_lock_is_held() 
     assert_eq!(status, StatusCode::CONFLICT);
 
     drop(held);
-    let mut ready = false;
-    for _ in 0..200 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let ready = wait_until(std::time::Duration::from_secs(5), || async {
         let (_, _, body) = send(&app, req_get(&format!("/api/sessions/{sid}/preview"))).await;
-        if status_of(&body)["status"] == "ready" {
-            ready = true;
-            break;
-        }
-    }
+        status_of(&body)["status"] == "ready"
+    })
+    .await;
     assert!(
         ready,
         "preview should finish ready after session lock is released"

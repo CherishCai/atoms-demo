@@ -10,7 +10,7 @@ import {
   runTerminalCommand,
 } from '@/lib/sandboxClient';
 import { toast } from '@/components/ui/sonner';
-import { remoteRejectedTitle } from '@/lib/remoteData';
+import { remoteRejectionNotice } from '@/lib/remoteErrorPolicy';
 
 export interface UseSandboxActionsOptions {
   sessionId: string;
@@ -112,7 +112,8 @@ export function useSandboxActions({
         emit: applyEngineEvent,
         onFallback: handleBackendFallback,
         onRemoteRejected: (status: number, message: string) => {
-          toast(remoteRejectedTitle(status), { description: message });
+          const notice = remoteRejectionNotice(status, message);
+          toast(notice.title, { description: notice.description });
         },
         signal,
       }).finally(() => {
@@ -195,7 +196,8 @@ export function useSandboxActions({
         emit: applyEngineEvent,
         onFallback: handleBackendFallback,
         onRemoteRejected: (status: number, message: string) => {
-          toast(remoteRejectedTitle(status), { description: message });
+          const notice = remoteRejectionNotice(status, message);
+          toast(notice.title, { description: notice.description });
         },
         signal,
       }).finally(() => {

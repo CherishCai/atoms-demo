@@ -17,6 +17,7 @@ import {
   nextLocalFileVersion,
   openEditorTab,
   settleSessionEntities,
+  updateById,
   upsertBySeq,
   upsertFile,
   upsertRun,
@@ -63,89 +64,72 @@ export function applyEngineEvent(
         ...state,
         messages: upsertBySeq<Message>(state.messages, event.message),
       };
-    case 'message_delta':
-      return {
-        ...state,
-        messages: state.messages.map((m) => {
-          if (m.id !== event.message_id) return m;
-          const content = m.content + event.delta;
-          // 纯文本消息直接由 content 渲染，无需同时维护一份重复的 segments 正文副本；
-          // 出现 thinking / tool 分段后再按需物化，保持时间顺序不变。
-          if ((!m.segments || m.segments.length === 0) && (m.tools?.length ?? 0) === 0) {
-            return { ...m, content };
-          }
-          return {
-            ...m,
-            content,
-            segments: appendTextSegment(
-              resolveMessageSegments(m),
-              'message',
-              event.delta,
-              m.id,
-            ),
-          };
-        }),
-      };
-    case 'thinking_delta':
-      return {
-        ...state,
-        messages: state.messages.map((m) =>
-          m.id === event.message_id
-            ? {
-                ...m,
-                segments: appendTextSegment(
-                  resolveMessageSegments(m),
-                  'thinking',
-                  event.delta,
-                  m.id,
-                ),
-              }
-            : m,
-        ),
-      };
-    case 'message_end':
-      return {
-        ...state,
-        messages: state.messages.map((m) =>
-          m.id === event.message_id
-            ? { ...m, status: 'done', kind: event.kind ?? m.kind }
-            : m,
-        ),
-      };
-    case 'question_update':
-      return {
-        ...state,
-        messages: state.messages.map((m) =>
-          m.id === event.message_id ? { ...m, question: event.question } : m,
-        ),
-      };
-    case 'assignment_update':
-      return {
-        ...state,
-        messages: state.messages.map((m) =>
-          m.id === event.message_id ? { ...m, assignment: event.assignment } : m,
-        ),
-      };
+    case 'message_delta': {
+      const messages = updateById(state.messages, event.message_id, (m) => {
+        const content = m.content + event.delta;
+        // 纯文本消息直接由 content 渲染，无需同时维护一份重复的 segments 正文副本；
+        // 出现 thinking / tool 分段后再按需物化，保持时间顺序不变。
+        if ((!m.segments || m.segments.length === 0) && (m.tools?.length ?? 0) === 0) {
+          return { ...m, content };
+        }
+        return {
+          ...m,
+          content,
+          segments: appendTextSegment(resolveMessageSegments(m), 'message', event.delta, m.id),
+        };
+      });
+      return messages === state.messages ? state : { ...state, messages };
+    }
+    case 'thinking_delta': {
+      const messages = updateById(state.messages, event.message_id, (m) => ({
+        ...m,
+        segments: appendTextSegment(resolveMessageSegments(m), 'thinking', event.delta, m.id),
+      }));
+      return messages === state.messages ? state : { ...state, messages };
+    }
+    case 'message_end': {
+      const messages = updateById(state.messages, event.message_id, (m): Message => ({
+        ...m,
+        status: 'done',
+        kind: event.kind ?? m.kind,
+      }));
+      return messages === state.messages ? state : { ...state, messages };
+    }
+    case 'question_update': {
+      const messages = updateById(state.messages, event.message_id, (m) => ({
+        ...m,
+        question: event.question,
+      }));
+      return messages === state.messages ? state : { ...state, messages };
+    }
+    case 'assignment_update': {
+      const messages = updateById(state.messages, event.message_id, (m) => ({
+        ...m,
+        assignment: event.assignment,
+      }));
+      return messages === state.messages ? state : { ...state, messages };
+    }
     case 'write_approval_update':
       return {
         ...state,
         write_approvals: upsertApproval(state.write_approvals ?? [], event.approval),
       };
-    case 'tool_update':
-      return {
-        ...state,
-        messages: state.messages.map((m) => {
-          if (m.id !== event.message_id) return m;
-          const tools = m.tools ?? [];
-          const idx = tools.findIndex((t) => t.id === event.tool.id);
-          const next = idx === -1 ? [...tools, event.tool] : tools.map((t) => (t.id === event.tool.id ? event.tool : t));
-          return {
-            ...m,
-            tools: next,
-            segments: upsertToolSegment(resolveMessageSegments(m), event.tool, m.id),
-          };
-        }),
-      };
+    case 'tool_update': {
+      const messages = updateById(state.messages, event.message_id, (m) => {
+        const tools = m.tools ?? [];
+        const idx = tools.findIndex((t) => t.id === event.tool.id);
+        const next =
+          idx === -1
+            ? [...tools, event.tool]
+            : tools.map((t) => (t.id === event.tool.id ? event.tool : t));
+        return {
+          ...m,
+          tools: next,
+          segments: upsertToolSegment(resolveMessageSegments(m), event.tool, m.id),
+        };
+      });
+      return messages === state.messages ? state : { ...state, messages };
+    }
     case 'step_update':
       return { ...state, steps: upsertBySeq<ProcessStep>(state.steps, event.step) };
     case 'task_update':
@@ -179,18 +163,13 @@ export function applyEngineEvent(
         file_versions: nextVersions,
       };
     }
-    case 'file_delta':
-      return {
-        ...state,
-        files: state.files.map((f) =>
-          f.id === event.file_id
-            ? (() => {
-                const content = f.content + event.delta;
-                return { ...f, content, size_bytes: byteLength(content) };
-              })()
-            : f,
-        ),
-      };
+    case 'file_delta': {
+      const files = updateById(state.files, event.file_id, (f) => {
+        const content = f.content + event.delta;
+        return { ...f, content, size_bytes: byteLength(content) };
+      });
+      return files === state.files ? state : { ...state, files };
+    }
     case 'file_update': {
       const previous = state.files.find((f) => f.id === event.file.id);
       let versions = state.file_versions ?? [];

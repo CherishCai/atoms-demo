@@ -57,7 +57,11 @@ pub fn map_stream_with_warmup(
         let mut mapper = AgUiMapper::new(thread_id.clone(), run_id.clone());
         let mut saw_started = false;
         let mut saw_terminal = false;
+        let mut saw_replay_complete = false;
         for event in &warmup {
+            if matches!(event, EngineEvent::ReplayComplete) {
+                saw_replay_complete = true;
+            }
             for ev in mapper.map(event) {
                 match ev.event_type() {
                     ag_ui::EventType::RunStarted => saw_started = true,
@@ -68,6 +72,9 @@ pub fn map_stream_with_warmup(
         }
         futures_util::pin_mut!(events);
         while let Some(event) = events.next().await {
+            if matches!(event, EngineEvent::ReplayComplete) {
+                saw_replay_complete = true;
+            }
             for ev in mapper.map(&event) {
                 match ev.event_type() {
                     ag_ui::EventType::RunStarted => saw_started = true,
@@ -77,7 +84,9 @@ pub fn map_stream_with_warmup(
                 yield ev;
             }
         }
-        if !saw_terminal {
+        // 重放流以 ReplayComplete 正常收尾（如进程重启后读取 run_events 结束），
+        // 不应再补发 RUN_ERROR 或 RUN_STARTED。
+        if !saw_terminal && !saw_replay_complete {
             if !saw_started {
                 yield Event::run_started(thread_id, run_id);
             }

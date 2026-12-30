@@ -132,17 +132,18 @@ pub async fn create_file(
         let _ = get_task(pool, task_id).await?;
     }
     validate_file_content_len(&input.content)?;
-    let language = input
-        .language
-        .unwrap_or_else(|| language_from_name(&input.name));
+    // 与 rename_file / 沙箱路径语义保持一致：创建时同样规范化并校验 name / path。
+    let name = normalize_file_name(&input.name)?;
+    let path = normalize_file_path(&input.path)?;
+    let language = input.language.unwrap_or_else(|| language_from_name(&name));
     let size_bytes = byte_len(&input.content);
     let file = FileArtifact {
         id: new_id("fil"),
         session_id: session_id.to_string(),
         task_id: input.task_id,
         agent_id: input.agent_id,
-        name: input.name,
-        path: input.path,
+        name,
+        path,
         language,
         // 文件大小始终由服务端按实际正文计算，忽略客户端传入的 size_bytes。
         size_bytes,

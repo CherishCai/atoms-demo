@@ -63,28 +63,9 @@ fn multipart_req(
 }
 
 async fn setup_session(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "抽取项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "抽取会话" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
+    create_project_and_session(app, "抽取项目", "抽取会话")
+        .await
+        .1
 }
 
 async fn upload(
@@ -327,6 +308,14 @@ async fn extracted_documents_get_unique_paths_and_invalid_files_stay_binary_only
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&body[..], broken_pdf.as_slice());
+
+    // 删除仅二进制附件（无 materialized_path）正常成功，不触发二次抽取且不影响工作区。
+    let (status, _, _) = send(
+        &t.app,
+        req_delete(&format!("/api/sessions/{sid}/attachments/{aid}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // 工作区仍只有两个成功抽取的 DOCX 文本文件。
     let files = list_workspace_files(&t.app, &sid).await;

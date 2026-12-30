@@ -1,8 +1,12 @@
+import { jsonResponse as json } from '../helpers/http';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
+import { MAX_LOCAL_FILE_VERSIONS } from '@/lib/workspace/fileVersions';
+import { runKeyOfStep } from '@/lib/demoEngine';
 import { resetRemoteState } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import type { FileArtifact, Project, Session } from '@/lib/types';
 
 const wrapper = ({ children }: { children: ReactNode }) => (
@@ -10,13 +14,6 @@ const wrapper = ({ children }: { children: ReactNode }) => (
 );
 
 const ts = '2026-01-01T00:00:00.000Z';
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 describe('workspace Task 6 local actions', () => {
   afterEach(() => {
@@ -154,6 +151,8 @@ describe('workspace Task 6 local actions', () => {
           content: '等待中',
           status: 'streaming',
           kind: 'question',
+          run_ref: 'run_source',
+          task_ref: 'tsk_inflight',
           question: { prompt: '确认？', options: [], status: 'waiting' },
           tools: [
             {
@@ -165,6 +164,27 @@ describe('workspace Task 6 local actions', () => {
               started_at: ts,
             },
           ],
+          created_at: ts,
+        },
+      });
+      result.current.applyEngineEvent({
+        type: 'message_start',
+        message: {
+          id: 'msg_assignment',
+          session_id: 'ses_demo',
+          seq: 1000,
+          role: 'agent',
+          agent_id: 'lead',
+          content: '',
+          status: 'done',
+          kind: 'assignment',
+          assignment: {
+            from: 'lead',
+            to: 'coder',
+            title: '进行中任务',
+            task_ref: 'tsk_inflight',
+            status: 'accepted',
+          },
           created_at: ts,
         },
       });
@@ -209,12 +229,26 @@ describe('workspace Task 6 local actions', () => {
     )!;
     expect(forkedMessage.status).toBe('done');
     expect(forkedMessage.question?.status).toBe('skipped');
+    expect(forkedMessage.question?.answers).toEqual([]);
     expect(forkedMessage.tools?.[0].status).toBe('error');
+    // 运行记录不随会话复制：副本消息清空 run_ref。
+    expect(forkedMessage.run_ref).toBeUndefined();
 
     const forkedTask = result.current.state.tasks.find(
       (t) => t.session_id === forked.id && t.title === '进行中任务',
     )!;
     expect(forkedTask.status).toBe('pending');
+    expect(forkedMessage.task_ref).toBe(forkedTask.id);
+
+    // 指派卡片的 task_ref 按任务 id 重映射到副本任务（不再指向源任务）。
+    const forkedAssignment = result.current.state.messages.find(
+      (m) =>
+        m.session_id === forked.id &&
+        m.kind === 'assignment' &&
+        m.assignment?.title === '进行中任务',
+    )!;
+    expect(forkedAssignment.assignment?.task_ref).toBe(forkedTask.id);
+    expect(forkedAssignment.assignment?.task_ref).not.toBe('tsk_inflight');
 
     const forkedStep = result.current.state.steps.find(
       (s) => s.session_id === forked.id && s.title === '执行中步骤',
@@ -229,7 +263,76 @@ describe('workspace Task 6 local actions', () => {
       (v) => v.file_id === forkedFile.id,
     );
     expect(forkedVersions.length).toBeGreaterThan(0);
-    expect(forkedVersions[0].session_id).toBe(forked.id);
+    expect(forkedVersions.every((v) => v.session_id === forked.id)).toBe(true);
+    // 与后端一致：分叉为每个副本文件追加一条 `fork` 初始版本。
+    const forkVersions = forkedVersions.filter((v) => v.source === 'fork');
+    expect(forkVersions).toHaveLength(1);
+    expect(forkVersions[0].content).toBe('# v1\n');
+    expect(forkVersions[0].version).toBe(
+      Math.max(...forkedVersions.filter((v) => v.source !== 'fork').map((v) => v.version)) + 1,
+    );
+  });
+
+  it('generates forked task/step ids following the run convention so resume matches copied tasks', async () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    let forked!: Session;
+    await act(async () => {
+      forked = await result.current.forkSession('ses_demo');
+    });
+    const copiedTasks = result.current.state.tasks.filter((t) => t.session_id === forked.id);
+    const copiedSteps = result.current.state.steps.filter((s) => s.session_id === forked.id);
+    expect(copiedTasks.length).toBeGreaterThan(0);
+    expect(copiedSteps.length).toBeGreaterThan(0);
+    const runKey = runKeyOfStep(copiedSteps[0]!);
+    expect(runKey).not.toBe('');
+    for (const step of copiedSteps) {
+      expect(step.id).toMatch(/^stp_.+_[^_]+$/);
+      expect(runKeyOfStep(step)).toBe(runKey);
+    }
+    for (const task of copiedTasks) {
+      expect(task.id).toMatch(new RegExp(`^tsk_${runKey}_\\d+$`));
+      expect(task.id.startsWith(`tsk_${runKey}_`)).toBe(true);
+    }
+    // 副本任务 id 不再与源会话任务冲突。
+    const sourceTaskIds = new Set(
+      result.current.state.tasks.filter((t) => t.session_id === 'ses_demo').map((t) => t.id),
+    );
+    expect(copiedTasks.every((t) => !sourceTaskIds.has(t.id))).toBe(true);
+  });
+
+  it('caps forked file versions at MAX_LOCAL_FILE_VERSIONS per file', async () => {
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await act(async () => {
+      await result.current.createFile('ses_demo', { path: 'docs/many.md', content: '# v1\n' });
+    });
+    const sourceFile = result.current.state.files.find(
+      (f) => f.session_id === 'ses_demo' && f.path === 'docs/many.md',
+    )!;
+    for (let version = 2; version <= MAX_LOCAL_FILE_VERSIONS; version += 1) {
+      await act(async () => {
+        await result.current.saveFileContent(sourceFile.id, `# v${version}\n`);
+      });
+    }
+    const sourceVersions = (result.current.state.file_versions ?? []).filter(
+      (v) => v.file_id === sourceFile.id,
+    );
+    expect(sourceVersions).toHaveLength(MAX_LOCAL_FILE_VERSIONS);
+
+    let forked!: Session;
+    await act(async () => {
+      forked = await result.current.forkSession('ses_demo');
+    });
+    const forkedFile = result.current.state.files.find(
+      (f) => f.session_id === forked.id && f.path === 'docs/many.md',
+    )!;
+    const forkedVersions = (result.current.state.file_versions ?? []).filter(
+      (v) => v.file_id === forkedFile.id,
+    );
+    expect(forkedVersions).toHaveLength(MAX_LOCAL_FILE_VERSIONS);
+    const forkVersion = forkedVersions.find((v) => v.source === 'fork');
+    expect(forkVersion).toBeTruthy();
+    expect(forkVersion?.version).toBe(MAX_LOCAL_FILE_VERSIONS + 1);
+    expect(forkedVersions.some((v) => v.version === 1)).toBe(false);
   });
 });
 
@@ -269,6 +372,8 @@ describe('workspace Task 6 remote actions', () => {
     files: FileArtifact[];
     forkStatus?: number;
     createFileStatus?: number;
+    filePatchStatus?: number;
+    writePolicyStatus?: number;
   }
 
   function mockBackend(initial: Partial<RemoteState> = {}) {
@@ -278,6 +383,8 @@ describe('workspace Task 6 remote actions', () => {
       files: initial.files ?? [remoteFile],
       forkStatus: initial.forkStatus,
       createFileStatus: initial.createFileStatus,
+      filePatchStatus: initial.filePatchStatus,
+      writePolicyStatus: initial.writePolicyStatus,
     };
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -348,6 +455,41 @@ describe('workspace Task 6 remote actions', () => {
         state.files = state.files.filter((f) => f.id !== 'fil_remote_1');
         return new Response(null, { status: 204 });
       }
+      if (path === '/api/files/fil_remote_1' && method === 'PATCH') {
+        if (state.filePatchStatus && state.filePatchStatus >= 400) {
+          return json(
+            { error: { code: 'rejected', message: `保存被拒绝 ${state.filePatchStatus}` } },
+            state.filePatchStatus,
+          );
+        }
+        const content = String((body as { content?: string })?.content ?? '');
+        const updated = { ...remoteFile, content, size_bytes: content.length };
+        state.files = state.files.map((f) => (f.id === updated.id ? updated : f));
+        return json({
+          file: updated,
+          version: {
+            id: 'filv_fil_remote_1_2',
+            file_id: updated.id,
+            version: 2,
+            size_bytes: content.length,
+            source: 'user',
+            summary: '手动编辑保存',
+            created_at: ts,
+          },
+        });
+      }
+      if (path === '/api/sessions/ses_remote/write-policy') {
+        if (state.writePolicyStatus && state.writePolicyStatus >= 400) {
+          return json(
+            { error: { code: 'rejected', message: `策略被拒绝 ${state.writePolicyStatus}` } },
+            state.writePolicyStatus,
+          );
+        }
+        return json({
+          session_id: 'ses_remote',
+          policy: method === 'PUT' ? (body as { policy: string }).policy : 'auto',
+        });
+      }
       if (path === '/api/sessions/ses_remote/exec-policy') {
         return json({
           session_id: 'ses_remote',
@@ -360,14 +502,11 @@ describe('workspace Task 6 remote actions', () => {
   }
 
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    setupRemoteTestEnv();
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('creates, renames and deletes files through remote endpoints', async () => {
@@ -444,6 +583,32 @@ describe('workspace Task 6 remote actions', () => {
     expect(result.current.remoteFallback).toBeNull();
   });
 
+  it('rejects file mutations while the remote backend is degraded instead of mutating local only', async () => {
+    mockBackend();
+    const { result } = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    const filesBefore = result.current.state.files;
+
+    act(() => {
+      result.current.notifyRemoteFallback('后端不可用');
+    });
+    await expect(
+      result.current.createFile('ses_remote', { path: 'docs/offline.md' }),
+    ).rejects.toThrow('后端暂不可用');
+    await expect(
+      result.current.renameFile('fil_remote_1', { name: 'b.md' }),
+    ).rejects.toThrow('后端暂不可用');
+    await expect(result.current.deleteFile('fil_remote_1')).rejects.toThrow('后端暂不可用');
+    await expect(
+      result.current.saveFileContent('fil_remote_1', 'changed'),
+    ).rejects.toThrow('后端暂不可用');
+    await expect(
+      result.current.rollbackFileVersion('fil_remote_1', 1),
+    ).rejects.toThrow('后端暂不可用');
+    // 不把离线修改写入本地乐观状态，避免恢复后被远端快照覆盖丢失。
+    expect(result.current.state.files).toEqual(filesBefore);
+  });
+
   it('forks a remote session, adds it to sessions and switches active session', async () => {
     const backend = mockBackend();
     const { result } = renderHook(() => useWorkspace(), { wrapper });
@@ -495,6 +660,50 @@ describe('workspace Task 6 remote actions', () => {
       (c) => c.method === 'PATCH' && c.path === '/api/projects/prj_remote',
     );
     expect(patch?.body).toMatchObject({ instructions: '新规范' });
+  });
+
+  it.each([503, 429])(
+    'does not degrade on HTTP %i file save / write policy business rejections',
+    async (status) => {
+      mockBackend({ filePatchStatus: status, writePolicyStatus: status });
+      const { result } = renderHook(() => useWorkspace(), { wrapper });
+      await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+      await act(async () => {
+        await expect(result.current.saveFileContent('fil_remote_1', 'new')).rejects.toThrow();
+      });
+      await expect(result.current.getWritePolicy('ses_remote')).resolves.toBe('auto');
+      await expect(result.current.setWritePolicy('ses_remote', 'ask')).rejects.toThrow();
+      expect(result.current.remoteFallback).toBeNull();
+      expect(result.current.remoteFallbackTitle).toBeNull();
+    },
+  );
+
+  it('degrades on HTTP 500 file save / write policy failures and shows the auth prompt on 401', async () => {
+    const backend500 = mockBackend({ filePatchStatus: 500, writePolicyStatus: 500 });
+    const first = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(first.result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await expect(first.result.current.saveFileContent('fil_remote_1', 'new')).rejects.toThrow();
+    });
+    await waitFor(() => expect(first.result.current.remoteFallback).not.toBeNull());
+    expect(backend500.calls.some((c) => c.method === 'PATCH')).toBe(true);
+    first.unmount();
+
+    vi.restoreAllMocks();
+    resetRemoteState();
+    mockBackend({ filePatchStatus: 401, writePolicyStatus: 401 });
+    const second = renderHook(() => useWorkspace(), { wrapper });
+    await waitFor(() => expect(second.result.current.remoteLoading).toBe(false));
+    await act(async () => {
+      await expect(
+        second.result.current.setWritePolicy('ses_remote', 'ask'),
+      ).rejects.toThrow();
+    });
+    await waitFor(() =>
+      expect(second.result.current.remoteFallbackTitle).toBe('需要访问令牌'),
+    );
+    expect(second.result.current.remoteFallback).not.toBeNull();
   });
 
   it('reads and writes exec policy through the workspace actions', async () => {

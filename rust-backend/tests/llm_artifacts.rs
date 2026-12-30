@@ -12,9 +12,6 @@ use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
 use axum::http::{Method, StatusCode};
 use common::*;
 use multiagent_backend::agents;
-use multiagent_backend::build_app;
-use multiagent_backend::sandbox::Runtime;
-use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,15 +65,6 @@ impl FakeLlm {
     }
 }
 
-fn join_text(content: &Content) -> String {
-    content
-        .parts
-        .iter()
-        .filter_map(|p| p.text())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn first_backtick_path(text: &str) -> Option<String> {
     let start = text.find('`')? + 1;
     let rest = &text[start..];
@@ -84,81 +72,11 @@ fn first_backtick_path(text: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-fn text_response_with_usage(
-    text: &str,
-    prompt: i32,
-    candidates: i32,
-    total: i32,
-    cost: Option<f64>,
-) -> LlmResponse {
-    LlmResponse {
-        usage_metadata: Some(adk_rust::UsageMetadata {
-            prompt_token_count: prompt,
-            candidates_token_count: candidates,
-            total_token_count: total,
-            cost,
-            ..Default::default()
-        }),
-        ..text_response(text)
-    }
-}
-
-fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmResponse {
-    let parts = calls
-        .into_iter()
-        .map(|(id, name, args)| adk_rust::Part::FunctionCall {
-            name: name.to_string(),
-            args,
-            id: Some(id.into()),
-            thought_signature: None,
-        })
-        .collect();
-    LlmResponse {
-        content: Some(Content {
-            role: "model".to_string(),
-            parts,
-        }),
-        partial: false,
-        turn_complete: false,
-        ..Default::default()
-    }
-}
-
-fn stream_of(responses: Vec<LlmResponse>) -> adk_rust::LlmResponseStream {
-    Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)))
-}
-
 /// 先产出一段部分内容，再以流错误中断。
 fn partial_then_error_stream(partial: &str, err: &str) -> adk_rust::LlmResponseStream {
     let partial = text_response(partial);
     let err = adk_rust::AdkError::model(err);
     Box::pin(futures_util::stream::iter(vec![Ok(partial), Err(err)]))
-}
-
-fn request_text(req: &LlmRequest, role: &str) -> String {
-    req.contents
-        .iter()
-        .filter(|c| c.role == role)
-        .map(join_text)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn has_function_response(req: &LlmRequest) -> bool {
-    req.contents.iter().any(|c| {
-        c.parts
-            .iter()
-            .any(|p| matches!(p, adk_rust::Part::FunctionResponse { .. }))
-    })
 }
 
 fn fake_plan_json() -> String {
@@ -323,137 +241,22 @@ impl Llm for FakeLlm {
 }
 
 async fn new_llm_app_tracked(mode: FakeMode) -> (TestApp, Arc<FakeLlm>) {
-    let pool = test_pool().await;
     let mut config = test_config();
     config.llm_enabled = true;
     config.llm_model = "fake-model".to_string();
     let fake = Arc::new(FakeLlm::new(mode));
-    let llm: Arc<dyn Llm> = fake.clone();
-    let state = AppState::new(pool.clone(), config, Some(llm), Runtime::Simulated);
-    (
-        TestApp {
-            app: build_app(state),
-            pool,
-        },
-        fake,
-    )
+    let app = new_app_with_llm(config, fake.clone()).await;
+    (app, fake)
 }
 
 async fn new_llm_app(mode: FakeMode) -> TestApp {
     new_llm_app_tracked(mode).await.0
 }
 
-type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
-
-/// 单次模型请求快照：system / user 文本、声明的工具名与已回传的 FunctionResponse。
-#[derive(Debug, Clone)]
-struct CapturedRequest {
-    system: String,
-    user: String,
-    tool_names: Vec<String>,
-    function_responses: Vec<Value>,
-}
-
-fn function_responses(req: &LlmRequest) -> Vec<Value> {
-    req.contents
-        .iter()
-        .flat_map(|c| c.parts.iter())
-        .filter_map(|p| match p {
-            adk_rust::Part::FunctionResponse {
-                function_response, ..
-            } => Some(function_response.response.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-struct ScriptedLlm {
-    script: ScriptFn,
-    requests: std::sync::Mutex<Vec<CapturedRequest>>,
-}
-
-impl ScriptedLlm {
-    fn new(script: ScriptFn) -> Self {
-        Self {
-            script,
-            requests: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-#[adk_rust::async_trait]
-impl Llm for ScriptedLlm {
-    fn name(&self) -> &str {
-        "scripted-llm"
-    }
-
-    async fn generate_content(
-        &self,
-        req: LlmRequest,
-        _stream: bool,
-    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(CapturedRequest {
-                system: request_text(&req, "system"),
-                user: request_text(&req, "user"),
-                tool_names: req.tools.keys().cloned().collect(),
-                function_responses: function_responses(&req),
-            });
-        let responses = (self.script)(&req);
-        Ok(stream_of(responses))
-    }
-}
-
-async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
-    let pool = test_pool().await;
-    let mut config = test_config();
-    config.llm_enabled = true;
-    config.llm_model = "scripted-model".to_string();
-    let llm = Arc::new(ScriptedLlm::new(script));
-    let trait_llm: Arc<dyn Llm> = llm.clone();
-    let state = AppState::new(pool.clone(), config, Some(trait_llm), Runtime::Simulated);
-    (
-        TestApp {
-            app: build_app(state),
-            pool,
-        },
-        llm,
-    )
-}
-
 async fn setup_session(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "LLM 产物项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "Python 产物测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
+    create_project_and_session(app, "LLM 产物项目", "Python 产物测试")
+        .await
+        .1
 }
 
 async fn run_prompt(app: &axum::Router, sid: &str, prompt: &str) -> Vec<SseFrame> {

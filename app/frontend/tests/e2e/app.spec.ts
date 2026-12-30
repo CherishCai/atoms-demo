@@ -22,6 +22,40 @@ async function resetWorkspace(page: Page, path = '/') {
   await expect(page.locator('body')).toBeVisible();
 }
 
+/** 等待工作区快照（throttle 后的 IndexedDB / localStorage 回退）包含指定内容，替代固定 sleep。 */
+async function waitForPersisted(page: Page, needle: string) {
+  await expect
+    .poll(async () =>
+      page.evaluate(async () => {
+        const local = window.localStorage.getItem('atoms.multiagent.v1') ?? '';
+        const idb = await new Promise<string>((resolve) => {
+          const request = indexedDB.open('atoms-workspace');
+          request.onerror = () => resolve('');
+          request.onsuccess = () => {
+            const db = request.result;
+            try {
+              const tx = db.transaction('snapshots', 'readonly');
+              const get = tx.objectStore('snapshots').get('main');
+              get.onsuccess = () => {
+                db.close();
+                resolve(typeof get.result === 'string' ? get.result : '');
+              };
+              get.onerror = () => {
+                db.close();
+                resolve('');
+              };
+            } catch {
+              db.close();
+              resolve('');
+            }
+          };
+        });
+        return `${local}\n${idb}`;
+      }),
+    )
+    .toContain(needle);
+}
+
 async function answerQuestionsWithSkip(page: Page, count: number, timeout = 90_000) {
   for (let i = 0; i < count; i += 1) {
     const skip = page.getByRole('button', { name: '全部跳过' });
@@ -122,7 +156,8 @@ test.describe('多智能体协作工作台主流程', () => {
     // Collapse the dock, then reload: persisted workspace restores editor tabs and terminal lines.
     await page.getByRole('button', { name: '收起运行与终端面板' }).click();
     await expect(dock).toHaveCount(0);
-    await page.waitForTimeout(600);
+    await waitForPersisted(page, '已手动编辑');
+    await waitForPersisted(page, 'docs/调研报告.md');
     await page.reload();
     await expect(page.getByRole('heading', { name: '多智能体协作初版方案' })).toBeVisible();
     await expect(page.getByTestId('code-panel')).toBeVisible();
@@ -209,7 +244,7 @@ test.describe('多智能体协作工作台主流程', () => {
     await expect(page.getByTestId('sandbox-dock')).toHaveAttribute('data-fullscreen', 'false');
 
     // Reload: the new session and its deliverables are restored from local persistence.
-    await page.waitForTimeout(600);
+    await waitForPersisted(page, '本次协作已完成');
     await page.reload();
     // 首条长消息经总结后成为会话标题（侧栏与页头同步）。
     await expect(page.getByRole('heading', { name: /Rust React 多智能体协作/ })).toBeVisible();

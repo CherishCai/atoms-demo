@@ -46,7 +46,8 @@ impl RunContext {
             )
             .await?;
         // 先注册等待通道再广播 MessageEnd，避免客户端秒答命中 404。
-        let pending = (self.delay_ms != 0).then(|| questions::register(&msg.id));
+        let pending = (self.delay_ms != 0)
+            .then(|| questions::register_for_session(&self.session_id, &msg.id));
         self.end_message(&msg, "question").await;
         let outcome = self
             .wait_for_question_answer(&msg, &question, default_option_id, pending)
@@ -106,7 +107,7 @@ impl RunContext {
         } else {
             let rx = match pending {
                 Some(rx) => rx,
-                None => questions::register(&msg.id),
+                None => questions::register_for_session(&self.session_id, &msg.id),
             };
             let _pending_guard = PendingQuestionGuard(&msg.id);
             let mut cancel = self.cancel.clone();
@@ -289,7 +290,8 @@ impl RunContext {
             }
         };
         // 先注册等待通道再广播 MessageEnd，避免客户端秒答命中 404。
-        let pending = (self.delay_ms != 0).then(|| questions::register(&msg.id));
+        let pending = (self.delay_ms != 0)
+            .then(|| questions::register_for_session(&self.session_id, &msg.id));
         self.end_message(&msg, "question").await;
         let outcome = self
             .wait_for_question_answer(&msg, &payload, "", pending)

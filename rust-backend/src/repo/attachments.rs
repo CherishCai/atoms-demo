@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use sqlx::SqlitePool;
 
 use crate::attachments::{
-    extract_text_from_attachment, mime_from_filename, sanitize_filename, sanitize_mime,
+    extract_text_from_attachment_async, mime_from_filename, sanitize_filename, sanitize_mime,
     text_content_for_workspace, unique_upload_path,
 };
 use crate::config::Config;
@@ -26,7 +26,7 @@ fn file_language(name: &str) -> String {
 /// 附件可物化到工作区的文本与目标上传文件名：
 /// 普通文本附件直接解码并保留原名；PDF / DOCX 抽取文本成功时使用 `<原名>.extracted.txt`。
 /// 两者均不适用或抽取失败时返回 `None`（保持仅二进制存储）。
-fn workspace_text_for_attachment(
+async fn workspace_text_for_attachment(
     filename: &str,
     mime: &str,
     bytes: &[u8],
@@ -34,7 +34,8 @@ fn workspace_text_for_attachment(
     if let Some(text) = text_content_for_workspace(bytes, mime, filename) {
         return Some((text, filename.to_string()));
     }
-    extract_text_from_attachment(filename, mime, bytes)
+    extract_text_from_attachment_async(filename, mime, bytes)
+        .await
         .map(|text| (text, format!("{filename}.extracted.txt")))
 }
 
@@ -71,7 +72,7 @@ pub async fn create_attachment(
             config.attachment_max_bytes, size
         )));
     }
-    let materialized_text = workspace_text_for_attachment(&filename, &mime, &input.content);
+    let materialized_text = workspace_text_for_attachment(&filename, &mime, &input.content).await;
 
     let mut tx = pool.begin().await?;
     // 先对会话行做一次无变化 UPDATE 以取得 SQLite 写锁，串行化同库并发上传，避免数量 / 总量检查竞态。
@@ -242,14 +243,13 @@ pub async fn delete_attachment(
     session_id: &str,
     attachment_id: &str,
 ) -> Result<AttachmentMeta, AppError> {
-    let mut tx = pool.begin().await?;
     let full = sqlx::query_as::<_, AttachmentContent>(
         "SELECT id, session_id, message_id, filename, mime, size_bytes, materialized_path, created_at, content \
          FROM attachments WHERE id = ? AND session_id = ?",
     )
     .bind(attachment_id)
     .bind(session_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await?
     .ok_or_else(|| AppError::NotFound(format!("attachment {attachment_id} not found")))?;
     let meta = AttachmentMeta {
@@ -262,15 +262,27 @@ pub async fn delete_attachment(
         materialized_path: full.materialized_path.clone(),
         created_at: full.created_at.clone(),
     };
-    sqlx::query("DELETE FROM attachments WHERE id = ? AND session_id = ?")
+    // 抽取 PDF / DOCX 可能耗时数秒，必须在开启写事务前完成，避免删除事务持有 SQLite 写锁阻塞全场。
+    // 仅携带物化路径的附件才需要比对抽取文本，避免为仅二进制附件重复执行抽取。
+    let expected = if meta.materialized_path.is_some() {
+        workspace_text_for_attachment(&full.filename, &full.mime, &full.content).await
+    } else {
+        None
+    };
+    let mut tx = pool.begin().await?;
+    let deleted = sqlx::query("DELETE FROM attachments WHERE id = ? AND session_id = ?")
         .bind(attachment_id)
         .bind(session_id)
         .execute(&mut *tx)
         .await?;
+    if deleted.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!(
+            "attachment {attachment_id} not found"
+        )));
+    }
     if let Some(path) = meta.materialized_path.as_deref() {
         // 仅删除仍保持上传原样（版本 1 且 source=upload、正文与附件物化文本一致）的物化文件；
         // 被 Agent 重命名或原位编辑过的工作区文件不受影响。
-        let expected = workspace_text_for_attachment(&full.filename, &full.mime, &full.content);
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT id, content FROM file_artifacts WHERE session_id = ? AND path = ? AND deleted_at IS NULL",
         )

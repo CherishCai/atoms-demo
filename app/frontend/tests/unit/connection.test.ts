@@ -1,3 +1,4 @@
+import { jsonResponse } from '../helpers/http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CONNECTION_OVERRIDE_KEY,
@@ -17,13 +18,6 @@ import {
 import { healthUrl, parseHealthPayload, testBackendConnection } from '@/lib/connection';
 import { clearAuthToken, resetAuthTokenCache, saveAuthToken } from '@/lib/authToken';
 import { isRemoteDataEnabled, remoteApiBase, resetRemoteState } from '@/lib/remoteData';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 describe('connection override priority', () => {
   beforeEach(() => {

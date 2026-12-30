@@ -1,3 +1,5 @@
+import { sonnerMock } from '../helpers/mocks';
+import { jsonResponse as json } from '../helpers/http';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -5,10 +7,7 @@ const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
 }));
 
-vi.mock('@/components/ui/sonner', () => ({
-  toast: mocks.toast,
-  Toaster: () => null,
-}));
+vi.mock('@/components/ui/sonner', () => sonnerMock(mocks.toast));
 
 import {
   WRITE_RETRY_BASE_MS,
@@ -19,31 +18,22 @@ import {
   PROBE_TTL_MS,
   createProject,
   createSession,
-  resetRemoteState,
 } from '@/lib/remoteData';
+import { saveWriteQueue } from '@/lib/queueStore';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 
 const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
 const BASE = 'http://127.0.0.1:8080';
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
 describe('useRemoteSync write conflicts', () => {
   beforeEach(() => {
-    resetRemoteState();
+    setupRemoteTestEnv(ENDPOINT);
     vi.clearAllMocks();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
   });
 
   afterEach(() => {
     vi.useRealTimers();
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('reconciles with the remote list and shows a toast on 409 writes without replaying them later', async () => {
@@ -132,7 +122,53 @@ describe('useRemoteSync write conflicts', () => {
       await result.current.refreshRemoteWorkspace();
     });
     expect(task).toHaveBeenCalledTimes(1);
+    expect(result.current.recoveryGeneration).toBe(2);
     unmount();
+  });
+
+  it('schedules retry when mount hydration list fetch fails with a restored write queue', async () => {
+    window.localStorage.clear();
+    saveWriteQueue([
+      {
+        id: 'wq_mount_list_fail',
+        createdAt: 1,
+        meta: { entity: 'project', id: 'prj_mount_fail', operation: 'delete' },
+      },
+    ]);
+    let projectsCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/health') return json({ status: 'ok' });
+      if (url.pathname === '/api/projects' && method === 'GET') {
+        projectsCalls += 1;
+        if (projectsCalls === 1) {
+          return json({ error: { message: '列表暂不可用' } }, 500);
+        }
+        return json([]);
+      }
+      if (url.pathname === '/api/sessions' && method === 'GET') return json([]);
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+      return json({}, 404);
+    });
+
+    const dispatch = vi.fn();
+    const { result, unmount } = renderHook(() => useRemoteSync(dispatch));
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    expect(result.current.remoteFallback).toBeTruthy();
+    await waitFor(() => expect(result.current.pendingWriteCount).toBe(1));
+    expect(result.current.recoveryGeneration).toBe(0);
+
+    // 探测成功但列表拉取失败：队列非空时应继续退避重试并最终恢复。
+    await waitFor(() => expect(result.current.remoteFallback).toBeNull(), {
+      timeout: 4000,
+      interval: 50,
+    });
+    expect(projectsCalls).toBe(2);
+    expect(result.current.pendingWriteCount).toBe(0);
+    expect(result.current.recoveryGeneration).toBe(1);
+    unmount();
+    window.localStorage.clear();
   });
 
   it('drops permanent 4xx writes without degrading or blocking later writes', async () => {
@@ -230,18 +266,128 @@ describe('useRemoteSync write conflicts', () => {
   });
 });
 
-describe('useRemoteSync automatic recovery', () => {
+describe('useRemoteSync waitForRemoteWrites', () => {
   beforeEach(() => {
-    resetRemoteState();
+    setupRemoteTestEnv(ENDPOINT);
     vi.clearAllMocks();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
   });
 
   afterEach(() => {
     vi.useRealTimers();
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
+  });
+
+  it('waits for queued writes replayed during recovery before resolving', async () => {
+    let failPost = true;
+    let holdPost = false;
+    let resolvePost: ((response: Response) => void) | null = null;
+    let postCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/health') return json({ status: 'ok' });
+      if (method === 'GET') return json([]);
+      if (url.pathname === '/api/projects' && method === 'POST') {
+        postCalls += 1;
+        if (failPost) throw new Error('network down');
+        if (holdPost) {
+          return new Promise<Response>((resolve) => {
+            resolvePost = resolve;
+          });
+        }
+        return json(
+          { id: 'prj_wait', name: 'wait', description: '', created_at: '', updated_at: '' },
+          201,
+        );
+      }
+      return json({}, 404);
+    });
+
+    const dispatch = vi.fn();
+    const { result, unmount } = renderHook(() => useRemoteSync(dispatch));
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+
+    result.current.runRemoteWrite(
+      async () => {
+        await createProject({ id: 'prj_wait', name: 'wait' });
+      },
+      { entity: 'project', id: 'prj_wait', operation: 'create' },
+    );
+    await waitFor(() => expect(result.current.pendingWriteCount).toBe(1));
+    expect(result.current.remoteFallback).toBeTruthy();
+
+    // 离线 / 降级且未恢复时不无限挂起。
+    await expect(result.current.waitForRemoteWrites()).resolves.toBeUndefined();
+
+    failPost = false;
+    holdPost = true;
+    const refresh = result.current.refreshRemoteWorkspace();
+    const wait = result.current.waitForRemoteWrites();
+    let waited = false;
+    void wait.then(() => {
+      waited = true;
+    });
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // 补发尚未落库：waitForRemoteWrites 必须继续等待而不是提前返回（避免后续请求 404 / 回退 mock）。
+    expect(waited).toBe(false);
+    expect(postCalls).toBe(2);
+
+    await act(async () => {
+      resolvePost!(
+        json(
+          { id: 'prj_wait', name: 'wait', description: '', created_at: '', updated_at: '' },
+          201,
+        ),
+      );
+      await Promise.all([refresh, wait]);
+    });
+    expect(waited).toBe(true);
+    expect(result.current.pendingWriteCount).toBe(0);
+    expect(result.current.remoteFallback).toBeNull();
+    unmount();
+  });
+
+  it('resolves immediately when auth-blocked with a queued write', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/health') return json({ status: 'ok' });
+      if (method === 'GET') return json([]);
+      if (url.pathname === '/api/projects' && method === 'POST') {
+        return json({ error: { message: '缺少或无效的访问令牌' } }, 401);
+      }
+      return json({}, 404);
+    });
+
+    const dispatch = vi.fn();
+    const { result, unmount } = renderHook(() => useRemoteSync(dispatch));
+    await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+    result.current.runRemoteWrite(
+      async () => {
+        await createProject({ id: 'prj_auth_blocked', name: 'auth' });
+      },
+      { entity: 'project', id: 'prj_auth_blocked', operation: 'create' },
+    );
+    await waitFor(() => expect(result.current.remoteFallbackTitle).toBe('需要访问令牌'));
+    expect(result.current.pendingWriteCount).toBe(1);
+    await expect(result.current.waitForRemoteWrites()).resolves.toBeUndefined();
+    unmount();
+  });
+});
+
+describe('useRemoteSync automatic recovery', () => {
+  beforeEach(() => {
+    setupRemoteTestEnv(ENDPOINT);
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    teardownRemoteTestEnv();
   });
 
   it('stops automatic retries when a queued write is rejected with 401 after recovery', async () => {

@@ -1,3 +1,4 @@
+import { jsonResponse } from '../helpers/http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   composeRunCommand,
@@ -355,7 +356,7 @@ describe('remote backend unavailable fallback', () => {
 
   it('treats a remote run HTTP 404 as a business rejection and continues with the mock stream', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error: { message: '会话不存在' } }), { status: 404 }),
+      jsonResponse({ error: { message: '会话不存在' } }, 404),
     );
     const events: EngineEvent[] = [];
     const onFallback = vi.fn();
@@ -381,7 +382,7 @@ describe('remote backend unavailable fallback', () => {
 
   it('treats a remote run HTTP 409 as a business rejection without falling back', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error: { message: '会话正在运行' } }), { status: 409 }),
+      jsonResponse({ error: { message: '会话正在运行' } }, 409),
     );
     const events: EngineEvent[] = [];
     const onFallback = vi.fn();
@@ -433,7 +434,7 @@ describe('remote backend unavailable fallback', () => {
 
   it('does not fall back when the remote run rejects the command with HTTP 400', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error: { message: '命令 `curl` 不在白名单内' } }), { status: 400 }),
+      jsonResponse({ error: { message: '命令 `curl` 不在白名单内' } }, 400),
     );
     const events: EngineEvent[] = [];
     const onFallback = vi.fn();
@@ -475,7 +476,7 @@ describe('remote backend unavailable fallback', () => {
 
   it('treats a remote terminal HTTP 404 as a business rejection and continues with the mock shell', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error: { message: '会话不存在' } }), { status: 404 }),
+      jsonResponse({ error: { message: '会话不存在' } }, 404),
     );
     const events: EngineEvent[] = [];
     const onFallback = vi.fn();
@@ -498,7 +499,7 @@ describe('remote backend unavailable fallback', () => {
 
   it('treats a remote terminal HTTP 409 as a business rejection without falling back', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error: { message: '会话正在运行' } }), { status: 409 }),
+      jsonResponse({ error: { message: '会话正在运行' } }, 409),
     );
     const events: EngineEvent[] = [];
     const onFallback = vi.fn();
@@ -569,7 +570,7 @@ describe('remote backend unavailable fallback', () => {
 
   it('does not fall back when the remote terminal rejects a command with HTTP 400', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error: { message: '命令不在白名单内' } }), { status: 400 }),
+      jsonResponse({ error: { message: '命令不在白名单内' } }, 400),
     );
     const events: EngineEvent[] = [];
     const onFallback = vi.fn();
@@ -1044,7 +1045,7 @@ describe('preview client', () => {
     };
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
-      .mockImplementation(async () => new Response(JSON.stringify(payload), { status: 200 }));
+      .mockImplementation(async () => jsonResponse(payload));
 
     const built = await startPreview('ses_demo');
     expect(built).toMatchObject({ status: 'ready', kind: 'react', entry: 'index.html' });
@@ -1104,9 +1105,7 @@ describe('preview client', () => {
   it('surfaces the backend error message when preview start is rejected', async () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error: { code: 'conflict', message: 'preview is already building' } }), {
-        status: 409,
-      }),
+      jsonResponse({ error: { code: 'conflict', message: 'preview is already building' } }, 409),
     );
     await expect(startPreview('ses_demo')).rejects.toThrow('preview is already building');
   });

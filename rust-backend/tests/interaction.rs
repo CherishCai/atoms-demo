@@ -11,71 +11,14 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use common::*;
-use multiagent_backend::build_app;
 use multiagent_backend::orchestrator;
 use multiagent_backend::repo;
-use multiagent_backend::sandbox::Runtime;
-use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
 
-async fn new_delay_app(delay_ms: u64) -> TestApp {
-    let pool = test_pool().await;
-    let mut config = test_config();
-    config.demo_delay_ms = delay_ms;
-    let state = AppState::new(pool.clone(), config, None, Runtime::Simulated);
-    TestApp {
-        app: build_app(state),
-        pool,
-    }
-}
-
 async fn setup_session(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "交互测试项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "交互测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
-}
-
-async fn wait_waiting_question(
-    pool: &sqlx::SqlitePool,
-    sid: &str,
-    exclude: Option<&str>,
-) -> String {
-    for _ in 0..300 {
-        if let Ok(messages) = repo::list_messages(pool, sid).await
-            && let Some(msg) = messages.iter().rev().find(|m| {
-                m.kind.as_deref() == Some("question")
-                    && m.question
-                        .as_ref()
-                        .and_then(|q| q.get("status"))
-                        .and_then(Value::as_str)
-                        == Some("waiting")
-                    && exclude.map(|ex| ex != m.id).unwrap_or(true)
-            })
-        {
-            return msg.id.clone();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting for a waiting question in session {sid}");
+    create_project_and_session(app, "交互测试项目", "交互测试")
+        .await
+        .1
 }
 
 async fn answer(app: &axum::Router, message_id: &str, body: Value) -> StatusCode {
@@ -93,7 +36,7 @@ async fn answer(app: &axum::Router, message_id: &str, body: Value) -> StatusCode
 
 #[tokio::test]
 async fn interactive_questions_wait_for_user_choice_and_skip_fix_round() {
-    let t = new_delay_app(1).await;
+    let t = new_app_with_delay(1).await;
     let sid = setup_session(&t.app).await;
 
     // 并发发起流式协作，后端应停在第一张提问卡片等待用户作答。
@@ -414,7 +357,7 @@ async fn follow_up_keyword_routes_to_coder_in_demo_mode() {
 
 #[tokio::test]
 async fn interrupt_endpoint_cancels_waiting_run_and_resets_session() {
-    let t = new_delay_app(1).await;
+    let t = new_app_with_delay(1).await;
     let sid = setup_session(&t.app).await;
 
     let app_for_stream = t.app.clone();
@@ -484,16 +427,9 @@ async fn interrupt_endpoint_cancels_waiting_run_and_resets_session() {
 async fn startup_recovery_resets_sessions_left_running() {
     let t = new_app().await;
     let sid = setup_session(&t.app).await;
-    let (status, _, _) = send(
-        &t.app,
-        req_json(
-            Method::PATCH,
-            &format!("/api/sessions/{sid}"),
-            &json!({ "status": "running" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    repo::set_session_status(&t.pool, &sid, "running")
+        .await
+        .expect("seed running session");
 
     let recovered = orchestrator::recover_stale_running_sessions(&t.pool).await;
     assert_eq!(recovered, 1);
@@ -583,7 +519,7 @@ where
 
 #[tokio::test]
 async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
-    let t = new_delay_app(1).await;
+    let t = new_app_with_delay(1).await;
     let sid = setup_session(&t.app).await;
 
     let app_for_stream = t.app.clone();
@@ -600,7 +536,18 @@ async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
     // 模拟浏览器刷新：客户端连接断开（丢弃流），后台运行不应被取消或回收。
     handle.abort();
     let _ = handle.await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // 条件等待后台运行仍保持活动且会话状态为 running（不依赖固定 sleep 等待断开传播）。
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            orchestrator::has_active_run(&sid)
+                && repo::get_session(&t.pool, &sid)
+                    .await
+                    .map(|session| session.status == "running")
+                    .unwrap_or(false)
+        })
+        .await,
+        "disconnect must not cancel the run"
+    );
     let (_, _, body) = send(&t.app, req_get(&format!("/api/sessions/{sid}"))).await;
     assert_eq!(
         parse_json(&body)["status"],
@@ -676,7 +623,7 @@ async fn refresh_reconnect_replays_history_without_interrupting_running_loop() {
 #[tokio::test]
 async fn agui_attach_with_after_cursor_mid_stream_keeps_remaining_deltas() {
     // 放慢分块节奏，保证首次 attach 能稳定捕到流式消息的开头并构造中间游标。
-    let t = new_delay_app(20).await;
+    let t = new_app_with_delay(20).await;
     let sid = setup_session(&t.app).await;
 
     let app_for_stream = t.app.clone();

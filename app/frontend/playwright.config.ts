@@ -11,8 +11,6 @@ const shouldStartPreview =
 // and reuses it locally; point E2E_BASE_URL at another running instance to skip the webServer.
 export default defineConfig({
   testDir: './tests/e2e',
-  // Plugin unit tests use node:test; keep them out of generated-app E2E runs.
-  testIgnore: ['**/plugins/*.test.ts'],
   fullyParallel: false,
   workers: 1,
   timeout: 90_000,

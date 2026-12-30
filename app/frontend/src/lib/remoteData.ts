@@ -419,9 +419,10 @@ export function createSession(input: CreateSessionInput): Promise<Session> {
   });
 }
 
+/** 后端 `PATCH /api/sessions/{id}` 仅接受非空 title（拒绝非空 status，返回 400）。 */
 export function updateSession(
   id: string,
-  patch: Partial<Pick<Session, 'title' | 'status'>>,
+  patch: Partial<Pick<Session, 'title'>>,
 ): Promise<Session> {
   return request<Session>(`/sessions/${encodeURIComponent(id)}`, {
     method: 'PATCH',

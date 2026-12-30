@@ -1,3 +1,4 @@
+import { jsonResponse } from '../helpers/http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getAPIBaseURL,
@@ -12,13 +13,6 @@ import {
   subscribeRuntimeConfig,
 } from '@/lib/config';
 import { isRemoteDataEnabled, resetRemoteState } from '@/lib/remoteData';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 describe('runtime config loading', () => {
   beforeEach(() => {

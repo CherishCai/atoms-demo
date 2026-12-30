@@ -240,17 +240,16 @@ pub(super) async fn run_session_artifact(
             }
         };
 
+    // 持会话锁并复查会话仍存在：与删除会话 / 其它沙箱任务互斥，避免竞态下为已删会话重建容器。
+    let session_guard = Some(sandbox::acquire_session_lock(&id).await);
+    let _ = repo::get_session(&st.pool, &id).await?;
     // 挂载该会话的全部文本产物（代码面板中的文件），让容器 /workspace 可见。
+    let files = repo::list_files(&st.pool, &id).await?;
     let mounted: Vec<(String, String)> = files
         .iter()
         .map(|f| (f.path.clone(), f.content.clone()))
         .collect();
     let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
-    let session_guard = if st.runtime == sandbox::Runtime::Simulated {
-        None
-    } else {
-        Some(sandbox::acquire_session_lock(&id).await)
-    };
     let mut setup_error: Option<String> = None;
     let container =
         match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
@@ -398,17 +397,15 @@ pub(super) async fn terminal_command(
                 ));
             }
         };
+    // 持会话锁并复查会话仍存在：与删除会话 / 其它沙箱任务互斥，避免竞态下为已删会话重建容器。
+    let session_guard = Some(sandbox::acquire_session_lock(&id).await);
+    let _ = repo::get_session(&st.pool, &id).await?;
     let files = repo::list_files(&st.pool, &id).await?;
     let mounted: Vec<(String, String)> = files
         .iter()
         .map(|f| (f.path.clone(), f.content.clone()))
         .collect();
     let image = sandbox::resolve_session_image(&st.pool, &st.config, &id).await;
-    let session_guard = if st.runtime == sandbox::Runtime::Simulated {
-        None
-    } else {
-        Some(sandbox::acquire_session_lock(&id).await)
-    };
     let mut setup_error: Option<String> = None;
     let container =
         match sandbox::ensure_container(&st.config, st.runtime, &id, &mounted, &image).await {
@@ -581,7 +578,10 @@ mod tests {
         let cache_for_task = cache.clone();
         let handle =
             tokio::spawn(async move { db_quick_check_ok(&pool_for_task, &cache_for_task).await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // 让出调度直到后台任务真正运行并阻塞在连接获取上，替代固定 sleep 造成的不确定时序。
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
 
         let lock = tokio::time::timeout(Duration::from_millis(100), cache.lock())
             .await

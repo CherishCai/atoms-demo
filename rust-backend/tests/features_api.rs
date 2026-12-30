@@ -3,34 +3,11 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
 use axum::http::{Method, StatusCode};
 use common::*;
-use multiagent_backend::build_app;
-use multiagent_backend::sandbox::Runtime;
-use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
-
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-fn role_text(req: &LlmRequest, role: &str) -> String {
-    req.contents
-        .iter()
-        .filter(|c| c.role == role)
-        .flat_map(|c| c.parts.iter())
-        .filter_map(|p| p.text())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 fn fake_plan_json() -> String {
     json!({
@@ -64,53 +41,12 @@ fn fake_plan_json() -> String {
     .to_string()
 }
 
-#[derive(Debug, Clone)]
-struct CapturedRequest {
-    model: String,
-    system: String,
-    user: String,
-}
-
-struct CapturingLlm {
-    requests: Mutex<Vec<CapturedRequest>>,
-}
-
-impl CapturingLlm {
-    fn new() -> Self {
-        Self {
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-#[adk_rust::async_trait]
-impl Llm for CapturingLlm {
-    fn name(&self) -> &str {
-        "capturing-llm"
-    }
-
-    async fn generate_content(
-        &self,
-        req: LlmRequest,
-        _stream: bool,
-    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
-        let system = role_text(&req, "system");
-        let user = role_text(&req, "user");
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(CapturedRequest {
-                model: req.model.clone(),
-                system: system.clone(),
-                user,
-            });
+async fn new_llm_app(
+    mut config: multiagent_backend::config::Config,
+) -> (TestApp, Arc<ScriptedLlm>) {
+    config.llm_enabled = true;
+    let fake = Arc::new(ScriptedLlm::new(Box::new(|req| {
+        let system = system_text(req);
         let text = if system.contains("【需求澄清阶段】") {
             "可以开始拆解。".to_string()
         } else if system.contains("只输出一个 JSON 对象") {
@@ -122,53 +58,14 @@ impl Llm for CapturingLlm {
         } else {
             "（FakeLlm）阶段输出完成。".to_string()
         };
-        let stream = futures_util::stream::iter(vec![Ok(text_response(&text))]);
-        Ok(Box::pin(stream))
-    }
-}
-
-async fn new_llm_app(
-    mut config: multiagent_backend::config::Config,
-) -> (TestApp, Arc<CapturingLlm>) {
-    config.llm_enabled = true;
-    let pool = test_pool().await;
-    let fake = Arc::new(CapturingLlm::new());
-    let llm: Arc<dyn Llm> = fake.clone();
-    let state = AppState::new(pool.clone(), config, Some(llm), Runtime::Simulated);
-    (
-        TestApp {
-            app: build_app(state),
-            pool,
-        },
-        fake,
-    )
+        vec![text_response(&text)]
+    })));
+    let app = new_app_with_llm(config, fake.clone()).await;
+    (app, fake)
 }
 
 async fn create_project_and_session(app: &axum::Router) -> (String, String) {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "项目", "description": "描述" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let project = parse_json(&body);
-    let pid = str_field(&project, "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "会话" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let session = parse_json(&body);
-    (pid, str_field(&session, "id"))
+    common::create_project_and_session(app, "项目", "会话").await
 }
 
 #[tokio::test]

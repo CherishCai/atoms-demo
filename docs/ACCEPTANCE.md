@@ -2,7 +2,7 @@
 
 > **一句话说明**：这是一个「Rust + React 的多智能体协作工作台」——输入一句需求，5 个角色（主控 Mike、调研、写作、编码 Alex、评审）分步骤协作产出代码、文件与报告，并在内置代码面板/运行终端里查看与运行结果。
 >
-> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（**450 项通过：252 单元 + 198 集成**，`cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` 通过，CI 固定 Rust 1.95.0；真实容器分支因未设置 `ATOMS_REAL_CONTAINER_TESTS=1` 按预期跳过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）历史实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式历史实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络，支持只读根文件系统/`tmpfs`、工作区磁盘保护与预览网络配置（历史 Podman 6.2.0 + `rust:1-bookworm` / `node:24-slim` 复跑真实容器测试与预览 e2e：3 passed + 1 skipped，真实模型用例无密钥跳过）；可选管理员登录（`AUTH_ENABLED=true`，Argon2id 密码哈希、HttpOnly + SameSite=Strict 会话 Cookie 与写请求 `X-CSRF-Token`，迁移 `0015`）与 `API_TOKEN` 访问令牌鉴权（含受保护的 `GET /api/metrics` 与测试连接令牌校验）、`RATE_LIMIT_PER_MINUTE` 限流与 `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 并发上限（429 / 退出期 503）已启用；静态响应安全头 / CSP 与统一 JSON 错误信封、文件列表元数据模式与正文懒加载、Workspace context 拆分、代码面板草稿保护 / 冲突处理、401/429/503 业务拒绝不回退 mock、404 路由与跨会话状态隔离已实现；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）历史实机复跑通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片；5 个预置 Agent 的系统提示词可在设置页编辑并持久化到 SQLite（`agent_prompts`，迁移 `0011`）；前端 Vitest **55 个文件 698 项通过**、默认 Playwright mock e2e **6/6 通过**；工作区持久化默认 IndexedDB（回退 localStorage 并可迁移旧快照），大文件与长会话已窗口化渲染；代码面板草稿支持浏览器前进/后退拦截（Navigation API 可用时）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
+> **当前状态**：前端演示路径开箱即用；Rust 后端已在本机 Rust 1.100.1 环境完成编译与全量 `cargo test`（**555 项通过**，`cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` 通过，CI 固定 Rust 1.95.0；真实容器分支已以 `ATOMS_REAL_CONTAINER_TESTS=1` + Podman `rust:1-bookworm` 实机复跑通过），Podman 真实容器与 OpenAI 兼容大模型（`deepseek-v4.1-flash`）历史实机联调通过（模型生成 `.py` 产物并在容器内运行）；后端也可直接托管前端构建产物（`pnpm run build` 后的单服务模式历史实测）；前端需求会话自动选用 Node 镜像、其余使用默认镜像；沙箱默认禁网，可通过 `SANDBOX_NETWORK_ENABLED=true` 可选开放默认网络，支持只读根文件系统/`tmpfs`、工作区磁盘保护与预览网络配置（Podman 6.2.0 + `rust:1-bookworm` / `node:24-slim` 复跑真实容器测试与预览 e2e：3 passed + 1 skipped，真实模型用例无密钥跳过）；可选管理员登录（`AUTH_ENABLED=true`，Argon2id 密码哈希、HttpOnly + SameSite=Strict 会话 Cookie 与写请求 `X-CSRF-Token`，迁移 `0015`）与 `API_TOKEN` 访问令牌鉴权（含受保护的 `GET /api/metrics` 与测试连接令牌校验）、`RATE_LIMIT_PER_MINUTE` 限流与 `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 并发上限（429 / 退出期 503）已启用；静态响应安全头 / CSP 与统一 JSON 错误信封、文件列表元数据模式与正文懒加载、Workspace context 拆分、代码面板草稿保护 / 冲突处理、401/429/503 业务拒绝不回退 mock、404 路由与跨会话状态隔离已实现；路线 A 应用预览（React 模板在临时启网容器内构建（构建后销毁容器）并经 CSP sandbox 隔离 iframe 预览）历史实机复跑通过；真实模型模式支持各角色独立历史上下文、追问按需 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片；5 个预置 Agent 的系统提示词可在设置页编辑并持久化到 SQLite（`agent_prompts`，迁移 `0011`）；前端 Vitest **81 个文件 913 项通过**、默认 Playwright mock e2e **6/6 通过**；工作区持久化默认 IndexedDB（回退 localStorage 并可迁移旧快照），大文件与长会话已窗口化渲染；代码面板草稿支持浏览器前进/后退拦截（Navigation API 可用时）。本地对接前置要求：Rust 1.95+，可选 podman / docker + `rust:1-bookworm`、`node:24-bookworm` 镜像。
 
 ---
 
@@ -26,7 +26,7 @@
 - **指派卡片**：显示「主控 Mike → 调研 / 写作 / 编码 / 评审」，角色状态有 **待接手 / 已接手 / 已完成 / 已取消**（取消分派时标记 `cancelled`，任务回落 `pending` 且 `result = "已取消"`）。
 - **工具调用卡片**：按「思考（可折叠）→ 消息 → 工具」的真实发生顺序交错展示；点击工具卡片可展开入参/结果。
 - **嵌套回复**：子任务结果以「子任务回复」形式嵌套展示，层级清晰。
-- **工具调用（真实模型）**：在修复复检轮、后续追问与追问分派子 Agent 中，真实模型可自主调用 `list_files` / `search_files` / `read_file` / `write_file` / `edit_file` / `run_command`（子 Agent 仅此 6 个会话工具；主控追问另可用 `dispatch_agent` 与 `AskUserQuestion`）；工具卡片实时从「执行中」变为「完成 / 失败」，展开可看入参与结果；`write_file` 的改动会同步刷新代码面板，`run_command` 在会话沙箱容器中真实执行（受终端白名单限制）。
+- **工具调用（真实模型）**：在首轮各角色（调研 / 写作 / 编码 / 评审）、修复复检轮、后续追问与追问分派子 Agent 中，真实模型可自主调用 `list_files` / `search_files` / `read_file` / `write_file` / `edit_file` / `run_command`（子 Agent 仅此 6 个会话工具；主控追问另可用 `dispatch_agent` 与 `AskUserQuestion`）；工具卡片实时从「执行中」变为「完成 / 失败」，展开可看入参与结果；`write_file` 的改动会同步刷新代码面板，`run_command` 在会话沙箱容器中真实执行（受终端白名单限制）。
 
 ### ③ 页头操作：中断、继续、刷新恢复、导出
 - **中断**：协作进行中点停止，顶部显示「已中断」；远端模式下同时调用 `POST /api/sessions/{id}/interrupt` 取消后端运行并立即回收会话状态，可马上继续发送新消息（仅显式停止会取消运行；刷新页面 / 断开流不会中断后台轮次，会自动重连并续听输出；后端重启时自动回收残留 `running` 会话）。
@@ -101,7 +101,7 @@ cp .env.example .env
 cargo run
 ```
 - 默认监听 `http://127.0.0.1:8080`。
-- 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0015）。
+- 首次启动会自动建库并跑迁移（SQLite，`data/multiagent.db`，迁移 0001–0023）。
 - 访问控制（可选）：在 `.env` 设置 `API_TOKEN` 后所有 `/api/*` 需 `Authorization: Bearer <token>`（公开端点见 `rust-backend/docs/API.md`；`GET /api/metrics` 不在公开端点内，需携带令牌）；`RATE_LIMIT_PER_MINUTE`（默认 0）可开启按 IP 限流。
 - 并发上限（可选）：`MAX_ACTIVE_RUNS`（默认 0 不限）限制全局活跃协作会话数，超限新会话启动返回 429 `too_many_requests`（同会话重复启动仍 409）；`MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限）限制全局在途沙箱后台任务（运行 / 终端 / 预览构建与 Agent `run_command` 共享计数），超限返回 429；服务优雅退出期间新运行 / 终端 / 预览请求优先返回 503 `unavailable`。
 - 健康检查与指标：访问 `GET /api/health`，返回 `llm_mode`（mock / llm）、`llm_model`、`sandbox_runtime`、`sandbox_image`、`sandbox_enabled`、`db_ok` 等；`GET /api/metrics`（需令牌）返回 `service`、`version`、`uptime_seconds`、`active_runs`、`max_active_runs`、`active_sandbox_tasks`、`max_concurrent_sandbox_tasks`、`llm_mode`、`sandbox_runtime`、`projects_total`、`sessions_total`、`messages_total`、`files_total`。
@@ -123,11 +123,11 @@ cargo run
 - `LLM_MODEL`（默认 `gpt-4o-mini`；如 `deepseek-v4.1-flash`）
 - `LLM_PROVIDER_NAME`（可选，日志 / 错误展示用）
 
-启用后不仅对话文案来自模型，**任务计划与 4 个交付文件**也由模型生成：主控模型输出 JSON 计划决定文件路径与语言（如 Python 需求生成 `scripts/sales_stats.py`），各角色模型直接产出文件正文；工具调用目标与默认运行命令随之适配（`.py` 检查命令为 `python3 -m py_compile '<path>'`）。
+启用后不仅对话文案来自模型，**任务计划与 4 个交付文件**也由模型生成：主控模型输出 JSON 计划决定文件路径与语言（如 Python 需求生成 `scripts/sales_stats.py`），首轮各角色模型通过会话工具（`write_file` / `edit_file` / `run_command` 等）写入交付文件（模型未写出计划文件时回退单文件生成与占位内容）；工具调用目标与默认运行命令随之适配（`.py` 检查命令为 `python3 -m py_compile '<path>'`）。
 
 > 失败回退：计划 JSON 解析失败回退演示计划、单个文件生成失败写入对应语言注释的占位内容、阶段调用失败回退演示文案，以上均发送非终止 `warning`（前端 toast 轻提示，整轮仍可完成）；仅致命错误才终止会话并回收状态。`/api/health` 的 `llm_mode` 可确认当前是否真实模式。
 >
-> 工具调用：真实模型在修复复检轮、多轮追问与追问分派子 Agent 中通过 OpenAI function calling 使用 `list_files` / `search_files` / `read_file` / `write_file` / `edit_file` / `run_command` 六个会话工具；主控追问另可用 `dispatch_agent`（每次追问最多分派 3 次，产生任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅 6 个会话工具且不可再分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。最多 256 轮模型调用 / 256 次工具调用；达到任一上限会发送 `warning` 并以 toast「工具调用已终止」提示原因，同时在回复末尾追加终止说明后正常结束；`write_file` 落库并推送文件事件，`run_command` 在会话沙箱容器中执行（受终端白名单、沙箱后台任务上限与退出闸门约束；仅模拟运行时走模拟执行，真实运行时容器准备或执行失败会返回错误），工具结果以 `FunctionResponse` 回传模型。各角色模型请求注入自身历史工作轨迹（`agent_history`，≤4000 字、最近 6 个任务，子 Agent 互不可见）；首轮调研 / 写作 / 编码 / 评审阶段同样通过会话工具写入交付文件（每个任务可规划 1–5 个 `deliverables`，首个为主交付文件；模型未写出计划文件时回退单文件生成与占位内容）；修复复检轮通过工具把修改写回已有产物并追加版本，复检轮可读取 / 运行验证最新文件。
+> 工具调用：真实模型在首轮各角色、修复复检轮、多轮追问与追问分派子 Agent 中通过 OpenAI function calling 使用 `list_files` / `search_files` / `read_file` / `write_file` / `edit_file` / `run_command` 六个会话工具；主控追问另可用 `dispatch_agent`（每次追问最多分派 3 次，产生任务 + 指派卡片 + 嵌套子 Agent 消息，子 Agent 仅 6 个会话工具且不可再分派）与 `AskUserQuestion`（每次工具循环最多 2 次，评审后决策循环最多 1 次）。最多 256 轮模型调用 / 256 次工具调用；达到任一上限会发送 `warning` 并以 toast「工具调用已终止」提示原因，同时在回复末尾追加终止说明后正常结束；`write_file` 落库并推送文件事件，`run_command` 在会话沙箱容器中执行（受终端白名单、沙箱后台任务上限与退出闸门约束；仅模拟运行时走模拟执行，真实运行时容器准备或执行失败会返回错误），工具结果以 `FunctionResponse` 回传模型。各角色模型请求注入自身历史工作轨迹（`agent_history`，≤4000 字、最近 6 个任务，子 Agent 互不可见）；首轮每个任务可规划 1–5 个 `deliverables`（首个为主交付文件）；修复复检轮通过工具把修改写回已有产物并追加版本，复检轮可读取 / 运行验证最新文件。
 >
 > 提问交互：演示模式保留首轮两张固定单问题模板卡片并等待用户选择（最长 60 秒；`demo_delay_ms=0` 的全速演示/测试模式自动按默认选项继续），选中的初版方向会写入规划提示词；第二张卡片选「只记录问题，暂不修复」或「先交付」时跳过修复复检轮。真实模型模式改为主控按需调用 `AskUserQuestion` 发多问题卡片（1–4 题、单选 / 多选 / 自定义，答案提交 `POST /api/messages/{id}/answer` 的 `answers` 数组，规范字段 `selected_option_ids`；每次工具循环最多 2 次，评审后决策循环最多 1 次），评审后在内部工具循环中解析决策 JSON `{"action":"fix"|"skip","note":"..."}`（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON / 失败发 `warning` 并按 `fix` 继续）。同一会话继续发消息走主控结合上下文的追问回复（真实模型可 `dispatch_agent` 分派并产生任务 / 指派卡片 / 子 Agent 消息与产物文件，演示模式按关键词路由分派），不重跑两轮编排的提问 / 拆解流程。
 >
@@ -163,7 +163,7 @@ cargo run
 | `pnpm run lint` | 通过 |
 | `pnpm run typecheck` | 通过 |
 | `pnpm run build` | 通过 |
-| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **55 个文件 698 项全部通过**（含代码面板草稿保护 / 冲突 / 导航确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与手动恢复、404 路由、IME、跨会话状态隔离、Agent 系统提示词恢复默认确认等测试；本轮已在本机复跑通过） |
+| 单元 + 集成测试（`pnpm run test:unit` / `pnpm run test:integration`） | **81 个文件 913 项全部通过**（含代码面板草稿保护 / 冲突 / 导航确认、文件正文懒加载与 401、大文件与长会话窗口化渲染、IndexedDB 持久化与 localStorage 迁移/回退、Workspace context 拆分、401/429/503 业务拒绝、写队列分类与手动恢复、404 路由、IME、跨会话状态隔离、Agent 系统提示词恢复默认确认，以及本地分叉归一化 / `fork` 初始版本、用量预算展示、弹层焦点回绕与全屏终端弹层栈、`waitForRemoteWrites` 补发等待、队列延迟出队、统一错误分类与排序稳定性等新增测试；本轮已在本机复跑通过） |
 | 端到端测试（`pnpm run test:e2e`，Playwright，默认 6 条 mock 用例） | 通过（6 passed + 4 skipped；`react-preview.spec.ts` 4 项需 `E2E_REAL_BACKEND=1`；首次需 `pnpm exec playwright install chromium`；本轮已在本机复跑通过） |
 | 真实后端 Node / 预览 e2e（`E2E_REAL_BACKEND=1 pnpm exec playwright test tests/e2e/react-preview.spec.ts`） | 历史以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 **3 passed + 1 skipped**：2048 单组件 fixture、多文件 Vite 项目 fixture 与静态预览隔离 fixture（opaque origin / 模块脚本 / localStorage 兜底 / 父页面隔离）通过；真实模型用例因未启用真实模型跳过（用例已改为适配按需 `AskUserQuestion` 卡片，不再假设固定模板；其历史真实模型结果早于本次流程改造，待启用真实模型后复跑）；2026-12-29 使用本机 Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（真实模型用例跳过） |
 
@@ -172,7 +172,7 @@ cargo run
 | --- | --- |
 | `cargo build` / `cargo run` | Rust 1.95.0（CI 固定）与 1.100.1 环境编译通过；MSRV `cargo +1.95.0 check --locked --all-targets` 通过 |
 | `cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` | 通过 |
-| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：252 单元 + 集成 198 项（`agent_history` 1 + `agent_prompts_api` 5 + `agent_tools` 8 + `agui_stream` 8 + `ask_user` 12 + `attachments_api` 9 + `auth_api` 13 + `auth_login_api` 19 + `context_governance` 5 + `file_versions` 6 + `follow_up_dispatch` 6 + `http_hardening` 7 + `interaction` 8 + `lazy_files` 5 + `llm_artifacts` 22 + `ops_platform` 4 + `parallel_subagents` 4 + `preview_api` 9 + `rest_api` 20 + `runtime_recovery` 1 + `sandbox_api` 11 + `static_frontend` 4 + `workspace_checkpoints` 4 + `write_approval` 7）= 450 项** |
+| 单元测试 + 集成测试（`cargo test`，内存 SQLite） | **全部通过：`cargo test --locked` 共 555 项（298 单元 + 257 集成、33 组）**（含 `session_lifecycle` / `run_journal` / `eval_replay` 与 FTS5 搜索、用量预算、审批收束、分叉归一化、日志重放完成后清理重放目标与取消收尾等用例；`cargo fmt --check` / `cargo clippy --locked --all-targets -- -D warnings` 通过） |
 | HTTP 安全头 / CSP / 统一错误信封 | 通过：`tests/http_hardening.rs` 覆盖静态页面 / 资源 / SPA 回退安全头与 CSP、`/api` `no-store` 且无静态 CSP、400 / 405 / 413 / 415 / 422 统一 JSON 信封与 `Allow` 头保留、404 / 409 既有 JSON 不重复包装、与 CORS 共存 |
 | 文件元数据模式与懒加载 | 通过：`tests/lazy_files.rs` 覆盖 `?meta=1` / `?meta=true` 大小写不敏感、未知值回退完整模式、缺失会话 404、`GET /api/files/{id}` 完整正文；前端集成测试覆盖打开按需加载 / 重试 / 导出前加载 |
 | 运行指标与并发上限 | 通过：`tests/ops_platform.rs` 覆盖 `GET /api/metrics` 字段与鉴权、`MAX_ACTIVE_RUNS=1` 时 429 与同会话 409、`MAX_CONCURRENT_SANDBOX_TASKS=1` 时 terminal / run / preview 429 且预览不残留 `building`；`tests/agent_tools.rs` 覆盖 `run_command` 共享上限 |
@@ -183,7 +183,7 @@ cargo run
 | 前端草稿保护与业务拒绝 | 通过：`codePanel.test.tsx` 覆盖草稿切换 / 关闭 / 冲突 / 站内导航 / beforeunload 确认；`remoteWorkspace.test.tsx` / `remoteSync.test.tsx` / `sandboxClient.test.ts` / `aguiClient.test.ts` 覆盖 401 / 429 / 503 不回退 mock、文件版本 401 鉴权提示与写队列分类 / 手动恢复；`workspaceContextSplit.test.tsx` 覆盖 context 拆分隔离；`notFoundRoute.test.tsx` 覆盖 404 路由 |
 | 沙箱镜像选择（前端需求 → Node 镜像） | 通过：单元 + 集成测试覆盖前端首条消息选 `node:24-bookworm`、其它需求 / 无消息用默认镜像、后续追问不改变会话镜像；Node 镜像失败自动回退默认镜像 |
 | 后端直接托管前端（`pnpm run build` + `cargo run`） | 通过：`GET /` 与 SPA 路由返回前端页面、静态资源 MIME 正确、`/api` 正常、未知 `/api/*` 为 JSON 404、`/api/config` 自动推导同源 `AGUI_ENDPOINT` |
-| 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 历史实机通过：`.py` 产物运行、终端 `python3` / `rustc` / `cargo` 版本检查、删除会话回收容器；本轮未设置 `ATOMS_REAL_CONTAINER_TESTS=1`，分支按预期打印 `skip` 并返回（Cargo 计为通过）；真实容器相关路径另由本机 Podman + 真实后端预览 e2e 覆盖 |
+| 真实容器分支（`ATOMS_REAL_CONTAINER_TESTS=1`，Podman + `rust:1-bookworm`） | 已实机复跑通过（1 passed）：`.py` 产物运行；历史验证覆盖终端 `python3` / `rustc` / `cargo` 版本检查与删除会话回收容器；真实容器相关路径另由本机 Podman + 真实后端预览 e2e 覆盖 |
 | 应用预览（路线 A） | 通过：单组件模板 / 多文件 Vite 项目（`npm run build` 类型检查失败时回退 `vite build`）/ 静态 HTML 托管；会话级 npm 缓存挂载与保留 `node_modules` 复用（同会话二次构建约 2s）；真实 Podman + Node 镜像构建并在浏览器 e2e 中验证 2048 可交互；删除会话清理宿主沙箱与预览目录 |
 | 真实模型联调（OpenAI 兼容 `deepseek-v4.1-flash`） | 通过：模型生成任务计划与 `.py` 产物、无回退 `warning`，并在 Podman 容器内运行成功 |
 | 交互式提问与多轮追问（真实模型） | 本轮由 FakeLlm 集成测试覆盖（`llm_artifacts` / `follow_up_dispatch` / `ask_user`）：首轮规划前按需 `AskUserQuestion`（不提问无卡片、逐题答案写入规划方向）；评审后决策 JSON 的 `skip` / `fix` / 非法 JSON 回退，且决策为内部工具循环不创建可见消息 / 不输出原始 JSON；追问 `dispatch_agent` 可创建任务 / 指派卡片 / 子 Agent 消息与产物文件。历史真实模型实测早于本次流程改造（旧固定模板卡片与「跳过修复」固定选项行为已移除） |

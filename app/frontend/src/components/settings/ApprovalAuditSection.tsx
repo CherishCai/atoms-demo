@@ -1,15 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { Loader2, RefreshCw, ShieldAlert } from 'lucide-react';
 import { getAuthToken } from '@/lib/authToken';
 import { formatTime } from '@/lib/format';
 import {
-  RemoteError,
   isRemoteDataEnabled,
   listAllWriteApprovals,
   remoteApiBase,
-  remoteAuthFailureMessage,
-  remoteErrorMessage,
 } from '@/lib/remoteData';
+import { remoteErrorDisplayMessage } from '@/lib/remoteErrorPolicy';
+import { useRemoteQuery } from '@/hooks/useRemoteQuery';
 import type { WriteApproval, WriteApprovalStatus } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
@@ -35,46 +34,15 @@ export function ApprovalAuditSection() {
   const remoteEnabled = isRemoteDataEnabled();
   const apiBase = remoteApiBase();
   const authToken = getAuthToken();
-  const requestGenRef = useRef(0);
   const [expanded, setExpanded] = useState(false);
   const [status, setStatus] = useState<'' | WriteApprovalStatus>('');
-  const [items, setItems] = useState<WriteApproval[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [reloadToken, setReloadToken] = useState(0);
-
-  useEffect(() => {
-    const generation = ++requestGenRef.current;
-    if (!remoteEnabled || !apiBase || !expanded) {
-      setItems([]);
-      setLoading(false);
-      setError(null);
-      return;
-    }
-    let cancelled = false;
-    const isCurrent = () => !cancelled && requestGenRef.current === generation;
-    setLoading(true);
-    setError(null);
-    listAllWriteApprovals(status || undefined, 50)
-      .then((list) => {
-        if (isCurrent()) setItems(list);
-      })
-      .catch((err: unknown) => {
-        if (!isCurrent()) return;
-        setItems([]);
-        setError(
-          err instanceof RemoteError && err.status === 401
-            ? remoteAuthFailureMessage(err.message)
-            : remoteErrorMessage(err),
-        );
-      })
-      .finally(() => {
-        if (isCurrent()) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [remoteEnabled, apiBase, authToken, expanded, status, reloadToken]);
+  const { data, loading, error, refresh } = useRemoteQuery<WriteApproval[]>({
+    enabled: remoteEnabled && Boolean(apiBase) && expanded,
+    fetcher: () => listAllWriteApprovals(status || undefined, 50),
+    formatError: remoteErrorDisplayMessage,
+    deps: [remoteEnabled, apiBase, authToken, expanded, status],
+  });
+  const items = data ?? [];
 
   return (
     <section
@@ -126,7 +94,7 @@ export function ApprovalAuditSection() {
             </label>
             <button
               type="button"
-              onClick={() => setReloadToken((value) => value + 1)}
+              onClick={refresh}
               disabled={loading}
               aria-label="刷新审批记录"
               className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 text-[12px] font-medium text-ink-muted transition-colors hover:text-ink disabled:opacity-50"

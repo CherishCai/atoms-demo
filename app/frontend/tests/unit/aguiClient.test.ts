@@ -516,6 +516,57 @@ describe('attachAgUiSession (reconnect)', () => {
     expect(contents.get('msg_stream')).toBe('你好世界');
   });
 
+  it('reports replayed when the stream ends after replay_complete without a terminal event', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        [
+          'data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n',
+          'data: {"type":"CUSTOM","name":"message","value":{"message":{"id":"msg_replay","session_id":"ses_1","seq":2,"role":"agent","agent_id":"lead","content":"重放消息","status":"done","created_at":"2026-01-01T00:00:00.000Z"}}}\n\n',
+          'data: {"type":"CUSTOM","name":"replay_complete","value":{}}\n\n',
+        ].join(''),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    const events: EngineEvent[] = [];
+    const result = await attachAgUiSession({
+      sessionId: 'ses_1',
+      existingMessageCount: 1,
+      after: 4,
+      afterRunId: 'r1',
+      emit: (event) => events.push(event),
+      signal: { cancelled: false },
+    });
+    expect(result).toBe('replayed');
+    expect(events.map((e) => e.type)).toEqual([
+      'session_status',
+      'message_start',
+      'replay_complete',
+    ]);
+  });
+
+  it('still emits an error when a POST stream ends after replay_complete without completion', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        [
+          'data: {"type":"RUN_STARTED","threadId":"ses_1","runId":"r1"}\n\n',
+          'data: {"type":"CUSTOM","name":"replay_complete","value":{}}\n\n',
+        ].join(''),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    const events: EngineEvent[] = [];
+    await runAgUiSession({
+      sessionId: 'ses_1',
+      prompt: '继续',
+      existingMessageCount: 0,
+      emit: (event) => events.push(event),
+      signal: { cancelled: false },
+    });
+    expect(events.map((e) => e.type)).toEqual(['session_status', 'replay_complete', 'error']);
+  });
+
   it('reports inactive on 204 and ended when the stream closes without a terminal event', async () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 204 }));

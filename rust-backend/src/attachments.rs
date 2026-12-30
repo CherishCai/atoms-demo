@@ -6,8 +6,10 @@
 
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
+use std::time::Duration;
 
 use crate::models::AttachmentMeta;
+use crate::text::truncate_chars;
 
 /// 单个附件允许物化的最大字符数（与代码面板 / 模型工具写文件上限一致）。
 pub const MATERIALIZE_MAX_CHARS: usize = 500_000;
@@ -280,6 +282,10 @@ pub fn text_content_for_workspace(bytes: &[u8], mime: &str, filename: &str) -> O
 
 /// DOCX `word/document.xml` 最多读取的字节数（防止超大/压缩炸弹占用内存）。
 const MAX_DOCX_XML_BYTES: u64 = 8 * 1024 * 1024;
+/// PDF 抽取允许的最大输入字节数（超过则告警并按二进制附件处理，不阻塞上传）。
+pub const MAX_PDF_INPUT_BYTES: usize = 32 * 1024 * 1024;
+/// DOCX / PDF 文本抽取的默认超时（异步调用路径使用；超时只告警并返回 `None`）。
+pub const EXTRACT_TIMEOUT: Duration = Duration::from_secs(10);
 /// DOCX 标准 MIME。
 const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
@@ -288,15 +294,6 @@ fn file_extension_lower(filename: &str) -> String {
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default()
-}
-
-/// 按字符数截断文本（超出时保留前 `max_chars` 个字符）。
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        text.chars().take(max_chars).collect()
-    }
 }
 
 /// XML 1.0 合法字符：拒绝 `\0` 与其他 C0 控制字符（保留 `\t` / `\n` / `\r`）。
@@ -436,8 +433,17 @@ fn extract_docx_text(bytes: &[u8]) -> String {
     }
 }
 
-/// 从 PDF 字节抽取文本；解析失败或 panic 只记录告警并返回空串（不阻塞上传）。
+/// 从 PDF 字节抽取文本；输入超过 [`MAX_PDF_INPUT_BYTES`]、解析失败或 panic
+/// 只记录告警并返回空串（不阻塞上传）。
 fn extract_pdf_text(bytes: &[u8]) -> String {
+    if bytes.len() > MAX_PDF_INPUT_BYTES {
+        tracing::warn!(
+            "PDF 附件大小 {} 字节超过抽取上限 {} 字节，按二进制附件处理",
+            bytes.len(),
+            MAX_PDF_INPUT_BYTES
+        );
+        return String::new();
+    }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pdf_extract::extract_text_from_mem(bytes)
     })) {
@@ -453,26 +459,96 @@ fn extract_pdf_text(bytes: &[u8]) -> String {
     }
 }
 
+/// 可抽取文本的文档类型（仅 DOCX / PDF）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractableDocument {
+    Docx,
+    Pdf,
+}
+
+/// 按文件名（扩展名）与 MIME 判断是否属于可抽取文本的 DOCX / PDF；非文档类返回 `None`。
+fn extractable_document_kind(filename: &str, mime: &str) -> Option<ExtractableDocument> {
+    let ext = file_extension_lower(filename);
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    if ext == "docx" || mime_lower == DOCX_MIME {
+        Some(ExtractableDocument::Docx)
+    } else if ext == "pdf" || mime_lower == "application/pdf" {
+        Some(ExtractableDocument::Pdf)
+    } else {
+        None
+    }
+}
+
 /// 从 DOCX / PDF 附件字节抽取可读文本，供物化到会话工作区。
 ///
 /// - DOCX（`.docx` 或 DOCX MIME）：用 zip 读取 `word/document.xml`，剥离标签并解码 XML 实体；
 /// - PDF（`.pdf` 或 `application/pdf`）：用 `pdf-extract` 抽取文本，失败告警返回 `None`；
 /// - 其他格式、空结果或解析失败返回 `None`；输出截断到 `MATERIALIZE_MAX_CHARS`。
 pub fn extract_text_from_attachment(filename: &str, mime: &str, bytes: &[u8]) -> Option<String> {
-    let ext = file_extension_lower(filename);
-    let mime_lower = mime.trim().to_ascii_lowercase();
-    let text = if ext == "docx" || mime_lower == DOCX_MIME {
-        extract_docx_text(bytes)
-    } else if ext == "pdf" || mime_lower == "application/pdf" {
-        extract_pdf_text(bytes)
-    } else {
-        return None;
+    let text = match extractable_document_kind(filename, mime)? {
+        ExtractableDocument::Docx => extract_docx_text(bytes),
+        ExtractableDocument::Pdf => extract_pdf_text(bytes),
     };
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Some(truncate_chars(trimmed, MATERIALIZE_MAX_CHARS))
+    // 复用共享截断实现：不追加省略号，超出时仅保留前 `MATERIALIZE_MAX_CHARS` 个字符。
+    Some(truncate_chars(trimmed, MATERIALIZE_MAX_CHARS, false))
+}
+
+/// 把阻塞解析任务调度到 blocking 线程池并施加超时；超时 / 任务失败只告警返回 `None`。
+///
+/// 超时后底层 blocking 任务无法被强制取消，会自行运行结束并丢弃结果，但调用方立即返回。
+async fn run_extract_blocking<T, F>(label: &str, timeout: Duration, task: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(task)).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(err)) => {
+            tracing::warn!("{label} 任务失败，按二进制附件处理：{err}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                "{label} 超时（{} ms），按二进制附件处理",
+                timeout.as_millis()
+            );
+            None
+        }
+    }
+}
+
+/// 异步版 [`extract_text_from_attachment`]：在 blocking 线程池执行 PDF / DOCX 解析并限制耗时。
+///
+/// 供异步请求路径（上传、删除回收等）调用，避免阻塞 Tokio 工作线程；超时 / 失败只告警并返回 `None`，
+/// 不影响上传本身。同步版本保持签名兼容供纯同步逻辑与测试使用。
+pub async fn extract_text_from_attachment_async(
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Option<String> {
+    // 先按文件名 / MIME 过滤非文档类附件，避免为大数据（图片 / 压缩包等）做无谓拷贝。
+    let kind = extractable_document_kind(filename, mime)?;
+    // PDF 超过输入上限时直接拒绝，避免在 to_vec 前复制大块内存。
+    if matches!(kind, ExtractableDocument::Pdf) && bytes.len() > MAX_PDF_INPUT_BYTES {
+        tracing::warn!(
+            "PDF 附件大小 {} 字节超过抽取上限 {} 字节，按二进制附件处理",
+            bytes.len(),
+            MAX_PDF_INPUT_BYTES
+        );
+        return None;
+    }
+    let filename = filename.to_string();
+    let mime = mime.to_string();
+    let bytes = bytes.to_vec();
+    run_extract_blocking("附件文本抽取", EXTRACT_TIMEOUT, move || {
+        extract_text_from_attachment(&filename, &mime, &bytes)
+    })
+    .await
+    .flatten()
 }
 
 /// 基于会话现有工作区路径为附件生成不重名的 `uploads/<name>` 路径（重名时追加 `-2`、`-3`…）。
@@ -765,6 +841,62 @@ mod tests {
         // DOCX 正文为空（无文本）也不物化。
         let empty = docx_fixture("<w:document><w:body><w:p/></w:body></w:document>");
         assert!(extract_text_from_attachment("empty.docx", DOCX_MIME, &empty).is_none());
+    }
+
+    #[test]
+    fn pdf_extraction_skips_inputs_over_size_limit() {
+        // 恰好等于上限不因大小被拒绝（非合法 PDF 仍按解析失败返回 None）。
+        assert!(
+            extract_text_from_attachment(
+                "at_limit.pdf",
+                "application/pdf",
+                &vec![0u8; MAX_PDF_INPUT_BYTES]
+            )
+            .is_none()
+        );
+        // 超过上限直接告警并按二进制附件处理，不进入 PDF 解析。
+        let oversized = vec![0u8; MAX_PDF_INPUT_BYTES + 1];
+        assert!(extract_text_from_attachment("huge.pdf", "application/pdf", &oversized).is_none());
+    }
+
+    #[tokio::test]
+    async fn blocking_extract_helper_times_out_and_returns_none() {
+        let timed_out = run_extract_blocking("测试抽取", Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(200));
+            "late".to_string()
+        })
+        .await;
+        assert!(timed_out.is_none());
+
+        // 正常完成时返回结果；panic 由任务捕获为 JoinError 返回 None。
+        let ok = run_extract_blocking("测试抽取", Duration::from_secs(1), || 42u8).await;
+        assert_eq!(ok, Some(42));
+        let panicked = run_extract_blocking("测试抽取", Duration::from_secs(1), || -> u8 {
+            panic!("boom");
+        })
+        .await;
+        assert!(panicked.is_none());
+    }
+
+    #[tokio::test]
+    async fn async_extraction_wrapper_matches_sync_results_and_handles_failures() {
+        let pdf = minimal_pdf_fixture("Async PDF");
+        let extracted = extract_text_from_attachment_async("async.pdf", "application/pdf", &pdf)
+            .await
+            .expect("async pdf extracted");
+        assert!(extracted.contains("Async PDF"), "text={extracted}");
+        // 异常 / 超限路径只返回 None，不 panic。
+        assert!(
+            extract_text_from_attachment_async("broken.pdf", "application/pdf", b"not a pdf")
+                .await
+                .is_none()
+        );
+        let oversized = vec![0u8; MAX_PDF_INPUT_BYTES + 1];
+        assert!(
+            extract_text_from_attachment_async("huge.pdf", "application/pdf", &oversized)
+                .await
+                .is_none()
+        );
     }
 
     /// 构造包含单页 Helvetica 文本的最小 PDF（xref 偏移精确计算）。

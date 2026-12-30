@@ -1,19 +1,13 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { deferred } from '../helpers/async';
+import { jsonResponse } from '../helpers/http';
+import { renderWithProviders } from '../helpers/render';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SettingsPage from '@/pages/SettingsPage';
-import { WorkspaceProvider } from '@/lib/workspace';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import { CONNECTION_OVERRIDE_KEY, resetConnectionOverrideCache, saveConnectionOverride } from '@/lib/config';
 import { resetRemoteState, type AgentPromptEntry } from '@/lib/remoteData';
 import { AUTH_TOKEN_KEY, resetAuthTokenCache } from '@/lib/authToken';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 const DEFAULT_PROMPTS: AgentPromptEntry[] = [
   {
@@ -72,14 +66,6 @@ function clonePrompts(): AgentPromptEntry[] {
   return DEFAULT_PROMPTS.map((item) => ({ ...item }));
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
-
 /** 远端工作区水合所需的公共接口响应；其它请求返回 null 交给用例处理。 */
 function workspaceResponse(url: string): Response | null {
   if (url.endsWith('/api/health')) {
@@ -92,16 +78,11 @@ function workspaceResponse(url: string): Response | null {
 }
 
 function renderSettings() {
-  render(
-    <MemoryRouter initialEntries={['/settings']}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <Routes>
-            <Route path="/settings" element={<SettingsPage />} />
-          </Routes>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
+  renderWithProviders(
+    <Routes>
+      <Route path="/settings" element={<SettingsPage />} />
+    </Routes>,
+    { initialEntries: ['/settings'] },
   );
   return within(screen.getByRole('main'));
 }

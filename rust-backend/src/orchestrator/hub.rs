@@ -7,9 +7,12 @@ use std::time::Duration;
 
 use async_stream::stream;
 use futures_util::Stream;
+use sqlx::SqlitePool;
 use tokio::sync::watch;
 
 use crate::models::EngineEvent;
+
+use super::journal::{self, RunJournal};
 
 /// 事件重放历史上限：超出后丢弃最旧事件（订阅者自动跳到窗口起点），避免超长运行无限占用内存。
 pub(super) const MAX_HUB_EVENTS: usize = 20_000;
@@ -104,10 +107,16 @@ pub(super) fn event_approx_bytes(event: &EngineEvent) -> usize {
     EVENT_BASE_BYTES.saturating_add(payload)
 }
 
+/// 事件中心中的单条事件：Arc 共享存放，attach 快照只复制引用，按需在流输出时克隆事件体。
+struct HubEvent {
+    event: EngineEvent,
+    approx_bytes: usize,
+}
+
 /// 单次运行的事件历史与订阅通知：客户端断开不再取消运行，刷新后可从历史起点重放并继续监听。
 struct HubState {
-    /// 事件队列与其近似字节占用成对保存，淘汰时直接扣减计数。
-    events: VecDeque<(EngineEvent, usize)>,
+    /// 事件队列与其近似字节占用成对保存（Arc 共享给多个订阅者），淘汰时直接扣减计数。
+    events: VecDeque<Arc<HubEvent>>,
     /// 当前队列内事件的近似字节总和。
     approx_bytes: usize,
     /// 下一条事件将分配到的绝对序号（含已被丢弃的旧事件），供订阅者计算游标。
@@ -121,11 +130,20 @@ pub(super) struct EventHub {
     version: watch::Sender<u64>,
     max_events: usize,
     max_bytes: usize,
+    /// 可选的运行事件持久化句柄（运行登记成功后启用；单测 / 独立使用可为空）。
+    journal: OnceLock<RunJournal>,
 }
 
 impl EventHub {
     pub(super) fn new() -> Arc<Self> {
         Self::with_limits(MAX_HUB_EVENTS, MAX_HUB_BYTES)
+    }
+
+    /// 运行登记成功后启用事件日志：事件按绝对序号顺序异步落库，用于重启 / 刷新后的重放。
+    pub(super) fn enable_journal(&self, pool: SqlitePool, session_id: String, run_id: String) {
+        let _ = self
+            .journal
+            .set(RunJournal::start(pool, session_id, run_id));
     }
 
     /// 可配置上限的构造器（单测用于缩小窗口验证淘汰与游标语义）。
@@ -142,6 +160,7 @@ impl EventHub {
             version,
             max_events,
             max_bytes,
+            journal: OnceLock::new(),
         })
     }
 
@@ -150,22 +169,42 @@ impl EventHub {
             event,
             EngineEvent::SessionDone { .. } | EngineEvent::Error { .. }
         );
-        let event_bytes = event_approx_bytes(&event);
+        // 事件只序列化一次：序列化后的 JSON 字节长度用作窗口预算，同一份 JSON 直接交给日志落库。
+        let (event_json, event_bytes) = match serde_json::to_string(&event) {
+            Ok(json) => {
+                let len = json.len();
+                (Some(json), len)
+            }
+            Err(err) => {
+                tracing::warn!("运行事件序列化失败：{err}");
+                (None, event_approx_bytes(&event))
+            }
+        };
         let generation = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.finished {
                 return;
             }
-            state.events.push_back((event, event_bytes));
-            state.approx_bytes = state.approx_bytes.saturating_add(event_bytes);
             state.next_index = state.next_index.wrapping_add(1);
+            // 绝对序号与事件中心游标一致（首条事件序号为 1），入队顺序即落库顺序。
+            let seq = state.next_index as i64;
+            if let Some(journal) = self.journal.get()
+                && let Some(json) = event_json
+            {
+                journal.enqueue(seq, json, terminal);
+            }
+            state.events.push_back(Arc::new(HubEvent {
+                event,
+                approx_bytes: event_bytes,
+            }));
+            state.approx_bytes = state.approx_bytes.saturating_add(event_bytes);
             // 同时满足事件数与字节预算，且始终至少保留最新一条事件。
             while state.events.len() > self.max_events || state.approx_bytes > self.max_bytes {
                 if state.events.len() <= 1 {
                     break;
                 }
-                if let Some((_, evicted_bytes)) = state.events.pop_front() {
-                    state.approx_bytes = state.approx_bytes.saturating_sub(evicted_bytes);
+                if let Some(evicted) = state.events.pop_front() {
+                    state.approx_bytes = state.approx_bytes.saturating_sub(evicted.approx_bytes);
                 } else {
                     break;
                 }
@@ -176,7 +215,17 @@ impl EventHub {
             state.generation = state.generation.wrapping_add(1);
             state.generation
         };
+        if terminal && let Some(journal) = self.journal.get() {
+            journal.clear_replay_candidate();
+        }
         self.version.send_replace(generation);
+    }
+
+    /// 等待运行事件日志队列排空：确保此前发布的所有事件已落库后再结束运行 / 允许下一轮 reset。
+    pub(super) async fn flush_journal(&self) {
+        if let Some(journal) = self.journal.get() {
+            journal.flush().await;
+        }
     }
 
     /// 结束本次运行事件流（取消或异常退出且没有终止事件时使用）。
@@ -190,20 +239,44 @@ impl EventHub {
             state.generation = state.generation.wrapping_add(1);
             state.generation
         };
+        // 未收到终止事件即结束：保留可重放标记，下次 attach 可从 run_events 重放最近一轮。
+        if let Some(journal) = self.journal.get() {
+            journal.mark_replay_candidate();
+        }
         self.version.send_replace(generation);
     }
 
-    pub(super) fn snapshot(&self) -> (Vec<EngineEvent>, u64, bool, watch::Receiver<u64>) {
+    /// 本次运行事件流是否已收到终止事件并结束（worker 可能尚在排空日志 / 收尾）。
+    pub(super) fn is_finished(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finished
+    }
+
+    /// 共享快照：只复制事件的 Arc 引用，不在锁内复制事件载荷；订阅流按需克隆事件体。
+    fn snapshot_shared(&self) -> (Vec<Arc<HubEvent>>, u64, bool, watch::Receiver<u64>) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.version.subscribe();
         (
-            state
-                .events
-                .iter()
-                .map(|(event, _)| event.clone())
-                .collect(),
+            state.events.iter().cloned().collect(),
             state.next_index,
             state.finished,
+            rx,
+        )
+    }
+
+    /// 全量克隆快照（仅单测断言数据库事件列表时使用）。
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> (Vec<EngineEvent>, u64, bool, watch::Receiver<u64>) {
+        let (events, next_index, finished, rx) = self.snapshot_shared();
+        (
+            events
+                .into_iter()
+                .map(|stored| stored.event.clone())
+                .collect(),
+            next_index,
+            finished,
             rx,
         )
     }
@@ -220,7 +293,7 @@ pub(super) struct ActiveRun {
 }
 
 /// 启动运行被拒绝的原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStartError {
     /// 同一会话已有活动运行（映射为 HTTP 409）。
     AlreadyActive,
@@ -228,6 +301,10 @@ pub enum RunStartError {
     TooManyActive,
     /// 服务正在优雅退出（映射为 HTTP 503）。
     ShuttingDown,
+    /// 真实模型运行前预算熔断（映射为 HTTP 429，保留原始预算提示消息）。
+    BudgetExceeded(String),
+    /// 运行启动阶段的内部错误（映射为 HTTP 500）。
+    Internal(String),
 }
 
 pub(super) fn active_runs() -> &'static Mutex<HashMap<String, ActiveRun>> {
@@ -243,18 +320,19 @@ pub fn active_run_count() -> usize {
 
 /// 返回指定会话当前活动运行的事件流与运行令牌，并额外返回游标之前被跳过的历史事件，
 /// 用于预热上层映射器状态（例如 AG-UI 重连时从流式消息中间恢复，需让 mapper 知道该消息已开启）。
-pub fn attach_session_events_with_warmup(
+pub async fn attach_session_events_with_warmup(
     session_id: &str,
     after: Option<u64>,
     client_run_id: Option<&str>,
-) -> Option<(
-    Vec<EngineEvent>,
-    impl Stream<Item = EngineEvent> + Send + 'static,
-    String,
-)> {
-    let (hub, after, run_id) = attach_target(session_id, after, client_run_id)?;
-    let (warmup, events) = subscribe_hub_with_warmup(hub, true, after, Some(run_id.clone()));
-    Some((warmup, events, run_id))
+) -> Option<(Vec<EngineEvent>, journal::JournalReplayStream, String)> {
+    if let Some((hub, after, run_id)) = attach_target(session_id, after, client_run_id) {
+        let (warmup, events) = subscribe_hub_with_warmup(hub, true, after, Some(run_id.clone()));
+        let boxed: journal::JournalReplayStream = Box::pin(events);
+        return Some((warmup, boxed, run_id));
+    }
+    // 内存中没有活动运行（例如进程重启后）：若该会话最近一轮运行未正常收尾，
+    // 从 run_events 读取事件重放（按最新 run_id 过滤，并按 after 游标生成 warmup）。
+    journal::attach_journal_replay(session_id, after, client_run_id).await
 }
 
 fn attach_target(
@@ -297,17 +375,21 @@ pub(super) fn subscribe_hub_with_warmup(
     Vec<EngineEvent>,
     impl Stream<Item = EngineEvent> + Send + 'static,
 ) {
-    let (replay, next_index, finished, mut version) = hub.snapshot();
+    let (replay, next_index, finished, mut version) = hub.snapshot_shared();
     let base = next_index.saturating_sub(replay.len() as u64);
     // 游标是「下一条要接收的绝对序号」；窗口溢出时从当前窗口起点开始，避免向已丢弃区间请求。
     let start_cursor = after.unwrap_or(base).clamp(base, next_index);
     let skip = (start_cursor - base) as usize;
-    let warmup: Vec<EngineEvent> = replay.iter().take(skip).cloned().collect();
+    let warmup: Vec<EngineEvent> = replay
+        .iter()
+        .take(skip)
+        .map(|stored| stored.event.clone())
+        .collect();
     let events = stream! {
         let mut cursor = start_cursor;
         let mut emitted_cursor = false;
-        for event in replay.into_iter().skip(skip) {
-            yield event;
+        for stored in replay.into_iter().skip(skip) {
+            yield stored.event.clone();
             cursor += 1;
             if replay_marker {
                 yield EngineEvent::StreamCursor {
@@ -346,11 +428,11 @@ pub(super) fn subscribe_hub_with_warmup(
                     }
                     if cursor < state.next_index {
                         let skip = (cursor - base) as usize;
-                        let events: Vec<EngineEvent> = state
+                        let events: Vec<Arc<HubEvent>> = state
                             .events
                             .iter()
                             .skip(skip)
-                            .map(|(event, _)| event.clone())
+                            .cloned()
                             .collect();
                         Some(events)
                     } else {
@@ -358,8 +440,8 @@ pub(super) fn subscribe_hub_with_warmup(
                     }
                 };
                 let Some(batch) = batch else { break; };
-                for event in batch {
-                    yield event;
+                for stored in batch {
+                    yield stored.event.clone();
                     cursor += 1;
                     if replay_marker {
                         yield EngineEvent::StreamCursor {
@@ -539,6 +621,10 @@ mod tests {
             .approx_bytes
     }
 
+    fn serialized_len(event: &EngineEvent) -> usize {
+        serde_json::to_string(event).expect("serialize event").len()
+    }
+
     async fn collect_replay(stream: impl Stream<Item = EngineEvent>) -> (Vec<String>, Vec<u64>) {
         let mut stream = Box::pin(stream);
         let mut messages = Vec::new();
@@ -605,7 +691,7 @@ mod tests {
 
     #[tokio::test]
     async fn byte_budget_evicts_oldest_and_keeps_latest() {
-        let unit = event_approx_bytes(&warning("e000"));
+        let unit = serialized_len(&warning("e000"));
         let hub = EventHub::with_limits(100, unit * 3);
         for i in 0..5 {
             hub.publish(warning(&format!("e{i:03}")));
@@ -635,7 +721,7 @@ mod tests {
             EngineEvent::Warning { message } => assert_eq!(message, &huge),
             other => panic!("unexpected event: {other:?}"),
         }
-        let huge_bytes = event_approx_bytes(&warning(&huge));
+        let huge_bytes = serialized_len(&warning(&huge));
         assert!(huge_bytes > 128);
         assert_eq!(approx_bytes_in_state(&hub), huge_bytes);
 
@@ -649,7 +735,7 @@ mod tests {
         }
         assert_eq!(
             approx_bytes_in_state(&hub),
-            event_approx_bytes(&warning("small"))
+            serialized_len(&warning("small"))
         );
     }
 
@@ -666,7 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn byte_budget_window_preserves_cursors_and_replay() {
-        let unit = event_approx_bytes(&warning("r000"));
+        let unit = serialized_len(&warning("r000"));
         let hub = EventHub::with_limits(100, unit * 3);
         for i in 0..5u64 {
             hub.publish(warning(&format!("r{i:03}")));
@@ -794,5 +880,33 @@ mod tests {
         unregister_active_run(sid, "run_op_lock");
         drop(restore_again);
         assert!(!has_active_run(sid));
+    }
+
+    #[tokio::test]
+    async fn snapshot_shared_reuses_event_arcs_and_preserves_order_and_cursors() {
+        let hub = EventHub::new();
+        for i in 0..4u64 {
+            hub.publish(warning(&format!("s{i}")));
+        }
+        let (first, next_first, finished, _) = hub.snapshot_shared();
+        let (second, next_second, _, _) = hub.snapshot_shared();
+        assert_eq!(next_first, 4);
+        assert_eq!(next_second, 4);
+        assert!(!finished);
+        assert_eq!(first.len(), 4);
+        // 多次快照共享同一 Arc 事件，避免每次 attach 全量复制事件载荷。
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert!(Arc::ptr_eq(a, b), "snapshot must share event allocation");
+        }
+        // 订阅重放仍按序输出事件与绝对游标。
+        let (messages, cursors) = collect_replay(subscribe_hub(
+            hub.clone(),
+            true,
+            Some(2),
+            Some("run_test".into()),
+        ))
+        .await;
+        assert_eq!(messages, vec!["s2", "s3"]);
+        assert_eq!(cursors, vec![3, 4]);
     }
 }

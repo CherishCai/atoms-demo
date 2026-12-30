@@ -1,9 +1,10 @@
+import { jsonResponse as json } from '../helpers/http';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CheckpointDrawer } from '@/components/panel/CheckpointDrawer';
 import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
-import { resetRemoteState } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import { setEditorDraftState, setEditorLeaveGuard } from '@/lib/editorLeaveGuard';
 import type {
   CheckpointDetail,
@@ -346,21 +347,11 @@ describe('restoreCheckpoint action refreshes session files', () => {
   };
 
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
-
-  function json(body: unknown, status = 200): Response {
-    return new Response(JSON.stringify(body), {
-      status,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
 
   it('calls restore, then refreshes files so updated content is kept and soft-deleted files are removed', async () => {
     let files = [originalFile, extraFile];

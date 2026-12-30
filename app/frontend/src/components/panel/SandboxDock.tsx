@@ -4,22 +4,10 @@ import type { RunRecord, TerminalLine } from '@/lib/types';
 import { sandboxLabel } from '@/lib/sandboxClient';
 import { cn } from '@/lib/utils';
 import { PreviewPanel } from './PreviewPanel';
+import { focusableIn, useModalFocus } from '@/hooks/useModalFocus';
 import { TerminalPanel, type RunCommandControls } from './TerminalPanel';
 
 export type DockTab = 'terminal' | 'preview';
-
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-function focusableIn(root: HTMLElement | null): HTMLElement[] {
-  if (!root) return [];
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
-    if (el.tabIndex < 0) return false;
-    if (el.closest('[hidden]') || el.closest('[aria-hidden="true"]')) return false;
-    const style = window.getComputedStyle(el);
-    return style.display !== 'none' && style.visibility !== 'hidden';
-  });
-}
 
 interface SandboxDockProps {
   tab: DockTab;
@@ -73,55 +61,17 @@ export function SandboxDock({
   const latestRun = runs.length ? runs[runs.length - 1] : null;
   const running = latestRun?.status === 'running';
   const runtimeLabel = latestRun ? sandboxLabel(latestRun) : 'Podman 容器 · 会话隔离';
-  const dockRef = useRef<HTMLElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const fullscreenTriggerRef = useRef<HTMLElement | null>(null);
-
-  // Fullscreen behaves as a modal dialog: move focus into the dock, keep Tab inside it,
-  // and restore focus to the trigger when fullscreen ends (Esc, toggle or close).
-  useEffect(() => {
-    if (!fullscreen) return;
-    const el = dockRef.current;
-    if (!el) return;
-    const active = document.activeElement;
-    if (!fullscreenTriggerRef.current) {
-      fullscreenTriggerRef.current =
-        active instanceof HTMLElement && !el.contains(active) ? active : null;
-    }
-    // The terminal prompt focuses itself when entering fullscreen; only move focus if
-    // nothing inside the dock has claimed it yet.
-    if (!el.contains(document.activeElement)) {
-      const initial = focusableIn(el)[0] ?? el;
-      initial?.focus();
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab') return;
-      const items = focusableIn(el);
-      if (items.length === 0) {
-        e.preventDefault();
-        el.focus();
-        return;
-      }
-      const first = items[0];
-      const last = items[items.length - 1];
-      const focused = document.activeElement;
-      const outside = !(focused instanceof Node) || !el.contains(focused);
-      if (e.shiftKey && (outside || focused === first)) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (outside || focused === last)) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      const trigger = fullscreenTriggerRef.current;
-      fullscreenTriggerRef.current = null;
-      if (trigger && trigger.isConnected) trigger.focus();
-    };
-  }, [fullscreen]);
+  // 全屏视为模态弹层：纳入全局弹层栈（Esc 退出 / 仅栈顶响应 / 关闭归还焦点），
+  // 终端输入框自行聚焦时保留其初始焦点，不覆盖为面板首项。
+  const dockRef = useModalFocus<HTMLElement>({
+    open: fullscreen,
+    onClose: onToggleFullscreen,
+    closeOnEsc: fullscreen && Boolean(onToggleFullscreen),
+    keepExistingFocus: true,
+    returnFocusRef: fullscreenTriggerRef,
+  });
 
   // 全屏切换页签时，旧面板（例如终端输入框）卸载会使焦点悬空；重新聚焦到当前页签面板的首个可聚焦元素。
   useEffect(() => {
@@ -133,9 +83,10 @@ export function SandboxDock({
     const initial =
       (panel ? focusableIn(panel)[0] : undefined) ?? focusableIn(el)[0] ?? el;
     initial?.focus();
-  }, [tab, fullscreen]);
+  }, [tab, fullscreen, dockRef]);
 
   const handleToggleFullscreen = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // 记录触发全屏的按钮，退出时由弹层栈把焦点还给触发器（避免被终端输入框初始聚焦覆盖）。
     if (!fullscreen) fullscreenTriggerRef.current = event.currentTarget;
     onToggleFullscreen?.();
   };

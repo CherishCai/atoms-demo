@@ -55,6 +55,14 @@ pub fn cancel(approval_id: &str) -> bool {
     map.remove(approval_id).is_some()
 }
 
+/// 释放全部内存待审批注册项（启动恢复 / 服务重启时清理进程内残留），返回清理数量。
+pub fn cancel_all() -> usize {
+    let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let count = map.len();
+    map.clear();
+    count
+}
+
 /// 挂起审批的 Drop 守卫：等待 future 被取消 / panic 时自动移除注册项，
 /// 避免 `is_pending` 残留永久挂起。
 pub struct PendingGuard {

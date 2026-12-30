@@ -983,4 +983,55 @@ mod tests {
             ContainerFingerprint::new("rust:1-bookworm", "", "", "", "", "", "")
         );
     }
+
+    #[test]
+    fn build_run_args_always_drops_capabilities_and_blocks_privilege_escalation() {
+        for (read_only, network_enabled, network_label) in [
+            ("true", false, "none"),
+            ("true", true, "default"),
+            ("false", false, "none"),
+            ("false", true, "net:atoms-preview"),
+        ] {
+            let read_only = read_only.to_string();
+            let config = Config::from_lookup(move |key| {
+                (key == "SANDBOX_READ_ONLY_ROOT").then(|| read_only.clone())
+            });
+            let hardened = if config.sandbox_read_only_root {
+                "1"
+            } else {
+                "0"
+            };
+            let fingerprint = ContainerFingerprint::new(
+                "node:24-bookworm",
+                network_label,
+                "",
+                "",
+                hardened,
+                "ses_a",
+                "/host/sandboxes",
+            );
+            let args = build_run_args(
+                &config,
+                "atoms-sbx-ses_a-12345678",
+                "node:24-bookworm",
+                network_label,
+                "/host/sandboxes/ses_a",
+                None,
+                network_enabled,
+                &fingerprint,
+            );
+            assert!(
+                args.iter().any(|arg| arg == "--cap-drop=ALL"),
+                "missing --cap-drop=ALL in {args:?}"
+            );
+            assert!(
+                args.iter()
+                    .any(|arg| arg == "--security-opt=no-new-privileges"),
+                "missing --security-opt=no-new-privileges in {args:?}"
+            );
+            // 仅保留写挂载目录所需的最小能力，其余能力保持丢弃。
+            assert!(args.iter().any(|arg| arg == "--cap-add=DAC_OVERRIDE"));
+            assert!(args.iter().any(|arg| arg == "--cap-add=FOWNER"));
+        }
+    }
 }

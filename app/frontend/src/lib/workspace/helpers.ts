@@ -10,6 +10,26 @@ import type {
   WorkspaceState,
 } from '../types';
 import { nowIso, uid } from '../format';
+import { compareIsoAsc, compareIsoDesc, compareSeqAsc } from '../sort';
+
+/**
+ * 按 id 定位更新列表项：未命中或更新函数未产生新对象时返回原列表（引用稳定），
+ * 命中时仅复制数组并替换目标项，避免高频流式 delta 全量 map 处理无关元素。
+ */
+export function updateById<T extends { id: string }>(
+  list: T[],
+  id: string,
+  update: (item: T) => T,
+): T[] {
+  const idx = list.findIndex((item) => item.id === id);
+  if (idx === -1) return list;
+  const current = list[idx]!;
+  const next = update(current);
+  if (next === current) return list;
+  const result = list.slice();
+  result[idx] = next;
+  return result;
+}
 
 /** Upserts a file artifact by id. */
 export function upsertFile(list: FileArtifact[], file: FileArtifact): FileArtifact[] {
@@ -83,7 +103,7 @@ export function appendTerminalSystem(list: TerminalLine[], sessionId: string, te
 
 export function upsertBySeq<T extends { id: string; seq: number }>(list: T[], item: T): T[] {
   const idx = list.findIndex((x) => x.id === item.id);
-  if (idx === -1) return [...list, item].sort((a, b) => a.seq - b.seq);
+  if (idx === -1) return [...list, item].sort(compareSeqAsc);
   const next = list.slice();
   next[idx] = item;
   return next;
@@ -91,7 +111,7 @@ export function upsertBySeq<T extends { id: string; seq: number }>(list: T[], it
 
 /** 项目按 `updated_at` 降序排列（最近更新在前），与后端 `list_projects` 的排序保持一致。 */
 export function sortProjects(list: Project[]): Project[] {
-  return list.slice().sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
+  return list.slice().sort((a, b) => compareIsoDesc(a.updated_at, b.updated_at));
 }
 
 /** 按 id 合并两组实体：快照中的同 id 项默认覆盖本地，`preferLocal` 为 true 时保留本地较新/乐观项。 */
@@ -111,10 +131,9 @@ function mergeById<T extends { id: string }>(
 
 function sortBySeq<T extends { seq: number; created_at?: string }>(list: T[]): T[] {
   return list.slice().sort((a, b) => {
-    if (a.seq !== b.seq) return a.seq - b.seq;
-    const aTs = a.created_at ?? '';
-    const bTs = b.created_at ?? '';
-    return aTs < bTs ? -1 : aTs > bTs ? 1 : 0;
+    const bySeq = compareSeqAsc(a, b);
+    if (bySeq !== 0) return bySeq;
+    return compareIsoAsc(a.created_at ?? '', b.created_at ?? '');
   });
 }
 

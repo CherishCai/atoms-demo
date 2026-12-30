@@ -90,34 +90,34 @@ pub async fn create_session(pool: &SqlitePool, input: CreateSession) -> Result<S
     Ok(session)
 }
 
+/// 更新会话标题（PATCH 接口语义）：只允许修改 `title`，`status` 为只读字段，
+/// 携带非空 `status` 时返回 400，避免绕过运行状态机把 `status` 改得与内存 `active_runs` 脱节。
 pub async fn update_session(
     pool: &SqlitePool,
     id: &str,
     input: UpdateSession,
 ) -> Result<Session, AppError> {
     let current = get_session(pool, id).await?;
+    let requested_status = input.status.as_deref().map(str::trim).unwrap_or("");
+    if !requested_status.is_empty() {
+        return Err(AppError::BadRequest(
+            "status 为只读字段，不能通过此接口修改".into(),
+        ));
+    }
     let title = input
         .title
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or(current.title);
-    let status = input.status.unwrap_or(current.status);
-    if !matches!(status.as_str(), "idle" | "running" | "done") {
-        return Err(AppError::BadRequest(
-            "status must be idle | running | done".into(),
-        ));
-    }
     let updated_at = now_iso();
-    sqlx::query("UPDATE sessions SET title = ?, status = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?")
         .bind(&title)
-        .bind(&status)
         .bind(&updated_at)
         .bind(id)
         .execute(pool)
         .await?;
     Ok(Session {
         title,
-        status,
         updated_at,
         ..current
     })
@@ -131,6 +131,7 @@ pub(super) async fn delete_session_rows(
 ) -> Result<(), AppError> {
     for table in [
         "attachments",
+        "run_events",
         "file_artifacts",
         "process_steps",
         "tasks",
@@ -158,21 +159,30 @@ pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), AppError>
     Ok(())
 }
 
-/// 更新会话状态并刷新 updated_at。
+/// 更新会话状态并刷新 updated_at（仅供编排器内部状态机与测试使用，不暴露给 PATCH 接口）。
 pub async fn set_session_status(
     pool: &SqlitePool,
     session_id: &str,
     status: &str,
 ) -> Result<Session, AppError> {
-    update_session(
-        pool,
-        session_id,
-        UpdateSession {
-            title: None,
-            status: Some(status.to_string()),
-        },
-    )
-    .await
+    if !matches!(status, "idle" | "running" | "done") {
+        return Err(AppError::BadRequest(
+            "status must be idle | running | done".into(),
+        ));
+    }
+    let current = get_session(pool, session_id).await?;
+    let updated_at = now_iso();
+    sqlx::query("UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?")
+        .bind(status)
+        .bind(&updated_at)
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(Session {
+        status: status.to_string(),
+        updated_at,
+        ..current
+    })
 }
 
 /// 更新会话标题并刷新 updated_at（保留当前状态）。
@@ -260,16 +270,53 @@ fn normalize_fork_segments(segments: &mut Option<serde_json::Value>) {
     }
 }
 
-/// 归一化提问卡片 JSON：`status=waiting` → `skipped`，避免副本停留在等待回答状态。
+/// 归一化提问卡片 JSON：`status=waiting` → `skipped` 并补齐 `answers: []`，避免副本停留在等待回答状态。
 fn normalize_fork_question(question: &mut Option<serde_json::Value>) {
-    if let Some(serde_json::Value::Object(map)) = question
-        && map.get("status").and_then(|status| status.as_str()) == Some("waiting")
-    {
-        map.insert(
-            "status".to_string(),
-            serde_json::Value::String("skipped".to_string()),
-        );
+    if let Some(question) = question.as_mut() {
+        crate::models::normalize_waiting_question(question);
     }
+}
+
+/// 重映射指派卡片中的 `task_ref`：按 `task_id_map` 指向新会话任务，未知 / 缺失映射为 `None`。
+fn normalize_fork_assignment(
+    assignment: &mut Option<serde_json::Value>,
+    task_id_map: &HashMap<String, String>,
+) {
+    if let Some(serde_json::Value::Object(map)) = assignment
+        && let Some(task_ref) = map.get("task_ref")
+    {
+        let mapped = task_ref
+            .as_str()
+            .and_then(|task_id| task_id_map.get(task_id).cloned())
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null);
+        map.insert("task_ref".to_string(), mapped);
+    }
+}
+
+/// 分叉副本文件统一归一化：重建 id / 会话归属，映射 `task_id`，补齐语言、重算大小、
+/// 将 `streaming` 文件归位为 `done` 并刷新创建时间。
+fn normalize_fork_file(
+    mut file: FileArtifact,
+    new_session_id: &str,
+    task_id_map: &HashMap<String, String>,
+    now: &str,
+) -> FileArtifact {
+    file.id = new_id("fil");
+    file.session_id = new_session_id.to_string();
+    file.task_id = file
+        .task_id
+        .as_ref()
+        .and_then(|task_id| task_id_map.get(task_id).cloned());
+    file.size_bytes = byte_len(&file.content);
+    if file.language.is_empty() {
+        file.language = language_from_name(&file.path);
+    }
+    if file.status == "streaming" {
+        file.status = "done".to_string();
+    }
+    file.created_at = now.to_string();
+    file
 }
 
 /// 在单个写事务内分叉会话：新建同项目的 `idle` 会话（标题追加 ` (副本)`），复制消息（可按
@@ -418,6 +465,8 @@ pub async fn fork_session(
         normalize_fork_tools(&mut tools);
         let mut segments = old.segments.clone();
         normalize_fork_segments(&mut segments);
+        let mut assignment = old.assignment.clone();
+        normalize_fork_assignment(&mut assignment, &task_id_map);
         let new_message = Message {
             id: message_id_map[&old.id].clone(),
             session_id: new_session.id.clone(),
@@ -431,9 +480,10 @@ pub async fn fork_session(
                 .task_ref
                 .as_ref()
                 .and_then(|task_id| task_id_map.get(task_id).cloned()),
-            run_ref: old.run_ref.clone(),
+            // 运行记录不随会话复制，副本消息不再引用源会话的 run_ref。
+            run_ref: None,
             question,
-            assignment: old.assignment.clone(),
+            assignment,
             tools,
             segments,
             parent_ref: old
@@ -497,34 +547,21 @@ pub async fn fork_session(
         let checkpoint_label = from_checkpoint_id.as_deref().unwrap_or_default();
         let version_summary = format!("分叉自快照（checkpoint {checkpoint_label}）");
         for cp in snapshot_files {
-            let size_bytes = byte_len(&cp.content);
-            let language = if cp.language.is_empty() {
-                language_from_name(&cp.path)
-            } else {
-                cp.language.clone()
-            };
-            let status = if cp.status == "streaming" {
-                "done".to_string()
-            } else {
-                cp.status.clone()
-            };
             let file = FileArtifact {
-                id: new_id("fil"),
-                session_id: new_session.id.clone(),
-                task_id: cp
-                    .task_id
-                    .as_ref()
-                    .and_then(|task_id| task_id_map.get(task_id).cloned()),
+                id: String::new(),
+                session_id: String::new(),
+                task_id: cp.task_id,
                 agent_id: cp.agent_id,
                 name: cp.name,
                 path: cp.path,
-                language,
-                size_bytes,
+                language: cp.language,
+                size_bytes: 0,
                 summary: cp.summary,
                 content: cp.content,
-                status,
-                created_at: now.clone(),
+                status: cp.status,
+                created_at: String::new(),
             };
+            let file = normalize_fork_file(file, &new_session.id, &task_id_map, &now);
             copy_and_version_file(&mut tx, file, &version_summary).await?;
         }
     } else {
@@ -536,29 +573,7 @@ pub async fn fork_session(
         .fetch_all(&mut *tx)
         .await?;
         for old in old_files {
-            let size_bytes = byte_len(&old.content);
-            let status = if old.status == "streaming" {
-                "done".to_string()
-            } else {
-                old.status
-            };
-            let file = FileArtifact {
-                id: new_id("fil"),
-                session_id: new_session.id.clone(),
-                task_id: old
-                    .task_id
-                    .as_ref()
-                    .and_then(|task_id| task_id_map.get(task_id).cloned()),
-                agent_id: old.agent_id,
-                name: old.name,
-                path: old.path,
-                language: old.language,
-                size_bytes,
-                summary: old.summary,
-                content: old.content,
-                status,
-                created_at: now.clone(),
-            };
+            let file = normalize_fork_file(old, &new_session.id, &task_id_map, &now);
             copy_and_version_file(&mut tx, file, "分叉创建初始版本").await?;
         }
     }

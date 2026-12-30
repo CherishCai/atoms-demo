@@ -523,3 +523,37 @@ async fn build_preview_inner(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npm_install_flags_ignore_scripts_by_default_and_allow_opt_out() {
+        let default_cfg = Config::from_lookup(|_| None);
+        let flags = npm_install_flags(&default_cfg);
+        assert!(flags.contains("--ignore-scripts"), "flags={flags}");
+        assert!(flags.contains("--no-audit"));
+        assert!(flags.contains("--fetch-retries=1"));
+        assert!(flags.contains("--fetch-timeout=20000"));
+
+        let opt_out = Config::from_lookup(|key| {
+            (key == "SANDBOX_NPM_IGNORE_SCRIPTS").then(|| "false".to_string())
+        });
+        let flags = npm_install_flags(&opt_out);
+        assert!(flags.contains("--no-audit"), "flags={flags}");
+        assert!(!flags.contains("--ignore-scripts"), "flags={flags}");
+    }
+
+    #[tokio::test]
+    async fn read_capped_keeps_tail_and_flags_truncation() {
+        let input = b"abcdefghij12345";
+        let (out, truncated) = read_capped(&input[..], 5).await;
+        assert!(truncated);
+        assert_eq!(out, b"12345");
+
+        let (out, truncated) = read_capped(&b"abc"[..], 8).await;
+        assert!(!truncated);
+        assert_eq!(out, b"abc");
+    }
+}

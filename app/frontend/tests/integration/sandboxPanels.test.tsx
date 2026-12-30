@@ -1,3 +1,5 @@
+import { sonnerMock } from '../helpers/mocks';
+import { jsonResponse } from '../helpers/http';
 import { useState } from 'react';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -6,6 +8,7 @@ import { SandboxDock } from '@/components/panel/SandboxDock';
 import { PreviewPanel } from '@/components/panel/PreviewPanel';
 import type { FileArtifact, RunRecord, TerminalLine } from '@/lib/types';
 import { useSandboxActions, type UseSandboxActionsOptions } from '@/pages/session/useSandboxActions';
+import { hasActiveModal } from '@/hooks/useModalFocus';
 
 const runArtifactMock = vi.hoisted(() =>
   vi.fn((_opts?: { onRemoteRejected?: (status: number, message: string) => void }) =>
@@ -28,10 +31,7 @@ vi.mock('@/lib/sandboxClient', async (importOriginal) => {
   };
 });
 
-vi.mock('@/components/ui/sonner', () => ({
-  toast: toastMock,
-  Toaster: () => null,
-}));
+vi.mock('@/components/ui/sonner', () => sonnerMock(toastMock));
 
 const ts = '2026-01-01T00:00:00.000Z';
 
@@ -570,6 +570,8 @@ describe('SandboxDock', () => {
     const dialog = screen.getByRole('dialog', { name: '全屏终端' });
     expect(dialog).toHaveAttribute('aria-modal', 'true');
     expect(dialog).toHaveAttribute('data-fullscreen', 'true');
+    // 全屏终端纳入全局弹层栈。
+    expect(hasActiveModal()).toBe(true);
     // The terminal prompt keeps initial focus instead of being overridden by the dock.
     expect(screen.getByLabelText('终端命令输入')).toHaveFocus();
 
@@ -591,6 +593,32 @@ describe('SandboxDock', () => {
     expect(restored).not.toHaveAttribute('aria-modal');
     expect(restored).not.toHaveAttribute('role');
     expect(restored).toHaveAttribute('aria-label', '运行与终端');
+    expect(hasActiveModal()).toBe(false);
+    expect(screen.getByRole('button', { name: '全屏显示' })).toHaveFocus();
+  });
+
+  it('exits fullscreen on Escape and restores focus to the trigger', () => {
+    function FullscreenHarness() {
+      const [fullscreen, setFullscreen] = useState(false);
+      return (
+        <SandboxDock
+          {...baseProps}
+          fullscreen={fullscreen}
+          onToggleFullscreen={() => setFullscreen((v) => !v)}
+        />
+      );
+    }
+
+    render(<FullscreenHarness />);
+    const fullscreenButton = screen.getByRole('button', { name: '全屏显示' });
+    fullscreenButton.focus();
+    fireEvent.click(fullscreenButton);
+    expect(screen.getByRole('dialog', { name: '全屏终端' })).toBeInTheDocument();
+    expect(hasActiveModal()).toBe(true);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: '全屏终端' })).not.toBeInTheDocument();
+    expect(hasActiveModal()).toBe(false);
     expect(screen.getByRole('button', { name: '全屏显示' })).toHaveFocus();
   });
 
@@ -727,11 +755,11 @@ describe('PreviewPanel', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.endsWith('/preview') && init?.method === 'POST') {
-        return new Response(JSON.stringify(status('building')), { status: 200 });
+        return jsonResponse(status('building'));
       }
       if (url.endsWith('/preview')) {
         getCalls += 1;
-        return new Response(JSON.stringify(status(getCalls === 1 ? 'idle' : getCalls === 2 ? 'building' : 'ready')), { status: 200 });
+        return jsonResponse(status(getCalls === 1 ? 'idle' : getCalls === 2 ? 'building' : 'ready'));
       }
       return new Response(null, { status: 404 });
     });

@@ -1,8 +1,10 @@
+import { jsonResponse as json } from '../helpers/http';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { WorkspaceProvider, useWorkspace } from '@/lib/workspace';
+import { PERSIST_THROTTLE_MS, WorkspaceProvider, useWorkspace } from '@/lib/workspace';
 import { resetRemoteState } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import { STORAGE_KEY } from '@/lib/store';
 import type {
   EngineEvent,
@@ -1158,7 +1160,7 @@ describe('workspace 阶段 1 回归：收尾与隔离', () => {
 });
 
 describe('workspace persistence throttle and actual run source', () => {
-  it('writes localStorage at least once per 500ms during continuous streaming deltas', () => {
+  it(`writes localStorage at least once per ${PERSIST_THROTTLE_MS}ms during continuous streaming deltas`, () => {
     vi.useFakeTimers();
     try {
       window.localStorage.clear();
@@ -1193,7 +1195,7 @@ describe('workspace persistence throttle and actual run source', () => {
       expect(mid).not.toBeNull();
       expect(mid).toContain('msg_persist');
       act(() => {
-        vi.advanceTimersByTime(600);
+        vi.advanceTimersByTime(PERSIST_THROTTLE_MS);
       });
       const finalSaved = window.localStorage.getItem(STORAGE_KEY);
       expect(finalSaved).not.toBeNull();
@@ -1251,20 +1253,16 @@ describe('workspace persistence throttle and actual run source', () => {
     resetRemoteState();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
-      const headers = { 'Content-Type': 'application/json' };
       if (url.endsWith('/api/health')) {
-        return new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers });
+        return json({ status: 'ok' });
       }
       if (url.endsWith('/api/projects') || url.endsWith('/api/sessions')) {
-        return new Response('[]', { status: 200, headers });
+        return json([]);
       }
       if (url.includes('/api/files/fil_demo_research/versions/1')) {
-        return new Response(
-          JSON.stringify({ error: { code: 'internal_error', message: 'version down' } }),
-          { status: 500, headers },
-        );
+        return json({ error: { code: 'internal_error', message: 'version down' } }, 500);
       }
-      return new Response('[]', { status: 200, headers });
+      return json([]);
     });
     try {
       const { result } = renderHook(() => useWorkspace(), { wrapper });
@@ -1272,6 +1270,72 @@ describe('workspace persistence throttle and actual run source', () => {
       const version = await result.current.getFileVersion('fil_demo_research', 1);
       expect(version.content).toContain('建议先完成前端原型与核心对话流程');
       await waitFor(() => expect(result.current.remoteFallback).toBe('version down'));
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllEnvs();
+      resetRemoteState();
+    }
+  });
+
+  it('propagates 429/503 version list and detail rejections without falling back to stale local cache', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    resetRemoteState();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/health')) {
+        return json({ status: 'ok' });
+      }
+      if (url.endsWith('/api/projects') || url.endsWith('/api/sessions')) {
+        return json([]);
+      }
+      if (url.endsWith('/api/files/fil_demo_research/versions')) {
+        return json({ error: { code: 'rate_limited', message: '请求过于频繁' } }, 429);
+      }
+      if (url.endsWith('/api/files/fil_demo_research/versions/1')) {
+        return json({ error: { code: 'unavailable', message: '版本服务暂不可用' } }, 503);
+      }
+      return json([]);
+    });
+    try {
+      const { result } = renderHook(() => useWorkspace(), { wrapper });
+      await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+      await expect(result.current.listFileVersions('fil_demo_research')).rejects.toThrow(
+        '请求过于频繁',
+      );
+      await expect(result.current.getFileVersion('fil_demo_research', 1)).rejects.toThrow(
+        '版本服务暂不可用',
+      );
+      // 业务拒绝不标记后端降级、不展示回退提示。
+      expect(result.current.remoteFallback).toBeNull();
+      expect(result.current.remoteFallbackTitle).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllEnvs();
+      resetRemoteState();
+    }
+  });
+
+  it('reports 401 on version requests as an auth prompt and still rejects the caller', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    resetRemoteState();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/health')) {
+        return json({ status: 'ok' });
+      }
+      if (url.endsWith('/api/projects') || url.endsWith('/api/sessions')) {
+        return json([]);
+      }
+      if (url.includes('/api/files/fil_demo_research/versions')) {
+        return json({ error: { code: 'unauthorized', message: '缺少或无效的访问令牌' } }, 401);
+      }
+      return json([]);
+    });
+    try {
+      const { result } = renderHook(() => useWorkspace(), { wrapper });
+      await waitFor(() => expect(result.current.remoteLoading).toBe(false));
+      await expect(result.current.listFileVersions('fil_demo_research')).rejects.toThrow();
+      await waitFor(() => expect(result.current.remoteFallbackTitle).toBe('需要访问令牌'));
     } finally {
       fetchSpy.mockRestore();
       vi.unstubAllEnvs();
@@ -1297,13 +1361,6 @@ describe('workspace remote write recovery and conflicts', () => {
     created_at: ts,
     updated_at: ts,
   };
-
-  function json(body: unknown, status = 200): Response {
-    return new Response(JSON.stringify(body), {
-      status,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
 
   function mockRemoteBackend() {
     const state = {
@@ -1388,14 +1445,11 @@ describe('workspace remote write recovery and conflicts', () => {
   }
 
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    setupRemoteTestEnv();
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('replays a failed remote create on refresh without losing the local project and session', async () => {

@@ -1,20 +1,10 @@
-import { render, screen, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { renderWithProviders } from '../helpers/render';
+import { screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { AppRoutes } from '@/App';
-import { WorkspaceProvider } from '@/lib/workspace';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
 
 function renderRoute(path: string) {
-  render(
-    <MemoryRouter initialEntries={[path]}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <AppRoutes />
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
-  );
+  renderWithProviders(<AppRoutes />, { initialEntries: [path] });
 }
 
 describe('unknown route fallback', () => {

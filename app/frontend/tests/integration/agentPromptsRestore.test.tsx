@@ -1,3 +1,4 @@
+import { jsonResponse } from '../helpers/http';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentPromptsSection } from '@/components/settings/AgentPromptsSection';
@@ -7,13 +8,6 @@ import {
   saveConnectionOverride,
 } from '@/lib/config';
 import { resetRemoteState } from '@/lib/remoteData';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 const DEFAULT_PROMPT = '你是主控调度 Agent。';
 

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
+use adk_rust::prelude::{Llm, LlmRequest};
 use axum::http::{Method, StatusCode};
 use common::*;
 use multiagent_backend::build_app;
@@ -21,37 +21,6 @@ use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-
-fn join_text(content: &Content) -> String {
-    content
-        .parts
-        .iter()
-        .filter_map(|p| p.text())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn request_text(req: &LlmRequest, role: &str) -> String {
-    req.contents
-        .iter()
-        .filter(|c| c.role == role)
-        .map(join_text)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-fn stream_of(responses: Vec<LlmResponse>) -> adk_rust::LlmResponseStream {
-    Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)))
-}
 
 fn plan_json() -> String {
     json!({
@@ -86,23 +55,29 @@ fn plan_json() -> String {
 }
 
 /// 可探测首轮子 Agent 同时在途模型调用数的 FakeLlm：
-/// 首轮阶段调用先记录并自增计数，随后 `sleep` 让出执行权，确保并行调度时多个任务真正同时在途。
+/// 前 `expected_parallel` 个首轮调用进入后等待彼此到齐（watch 信号 + 超时护栏），确保并行调度时
+/// 多个任务真正同时在途，不依赖固定 sleep 时长。
 struct ProbeLlm {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     first_round_entered: AtomicUsize,
     block_forever: bool,
-    stage_delay: Duration,
+    expected_parallel: usize,
+    entered_tx: tokio::sync::watch::Sender<usize>,
+    entered_rx: tokio::sync::watch::Receiver<usize>,
 }
 
 impl ProbeLlm {
-    fn new(block_forever: bool) -> Self {
+    fn new(block_forever: bool, expected_parallel: usize) -> Self {
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(0);
         Self {
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             first_round_entered: AtomicUsize::new(0),
             block_forever,
-            stage_delay: Duration::from_millis(30),
+            expected_parallel,
+            entered_tx,
+            entered_rx,
         }
     }
 
@@ -148,12 +123,20 @@ impl Llm for ProbeLlm {
         if is_first_round_exec {
             let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(current, Ordering::SeqCst);
-            self.first_round_entered.fetch_add(1, Ordering::SeqCst);
+            let ordinal = self.first_round_entered.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.entered_tx.send(ordinal);
             if self.block_forever {
                 std::future::pending::<()>().await;
                 unreachable!("pending never resolves");
             }
-            tokio::time::sleep(self.stage_delay).await;
+            if ordinal <= self.expected_parallel && current < self.expected_parallel {
+                let mut rx = self.entered_rx.clone();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    rx.wait_for(|count| *count >= self.expected_parallel),
+                )
+                .await;
+            }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             return Ok(stream_of(vec![text_response("（并行阶段）已完成。")]));
         }
@@ -182,7 +165,8 @@ async fn new_probe_app(limit: usize, block_forever: bool) -> (TestApp, Arc<Probe
     config.llm_enabled = true;
     config.llm_model = "probe-model".to_string();
     config.max_parallel_subagents = limit;
-    let llm = Arc::new(ProbeLlm::new(block_forever));
+    let expected_parallel = if block_forever { 0 } else { limit.min(3) };
+    let llm = Arc::new(ProbeLlm::new(block_forever, expected_parallel));
     let trait_llm: Arc<dyn Llm> = llm.clone();
     let state = AppState::new(pool.clone(), config, Some(trait_llm), Runtime::Simulated);
     (
@@ -195,28 +179,9 @@ async fn new_probe_app(limit: usize, block_forever: bool) -> (TestApp, Arc<Probe
 }
 
 async fn setup_session(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "并行测试项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "并行测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
+    create_project_and_session(app, "并行测试项目", "并行测试")
+        .await
+        .1
 }
 
 async fn run_first_turn(app: &axum::Router, sid: &str, prompt: &str) -> Vec<SseFrame> {
@@ -468,15 +433,11 @@ async fn cancelling_parallel_first_round_tasks_does_not_mark_them_done() {
         .await
     });
     // 等待至少两个首轮子 Agent 已同时进入挂起的模型调用（确认确实在并行执行）。
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while llm.entered() < 2 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "expected parallel first-round model calls to start, got {}",
-            llm.entered()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    assert!(
+        wait_until(Duration::from_secs(5), || async { llm.entered() >= 2 }).await,
+        "expected parallel first-round model calls to start, got {}",
+        llm.entered()
+    );
     let (status, _, _) = send(
         &t.app,
         req_json(

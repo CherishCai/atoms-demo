@@ -5,184 +5,31 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
 use axum::http::{Method, StatusCode};
 use common::*;
 use multiagent_backend::approvals;
-use multiagent_backend::build_app;
 use multiagent_backend::repo;
-use multiagent_backend::sandbox::Runtime;
-use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
-
-type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
-
-struct ScriptedLlm {
-    script: ScriptFn,
-    requests: Mutex<Vec<CapturedRequest>>,
-}
-
-#[derive(Debug, Clone)]
-struct CapturedRequest {
-    system: String,
-    function_responses: Vec<Value>,
-}
-
-impl ScriptedLlm {
-    fn new(script: ScriptFn) -> Self {
-        Self {
-            script,
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-fn system_text(req: &LlmRequest) -> String {
-    req.contents
-        .iter()
-        .filter(|c| c.role == "system")
-        .flat_map(|c| c.parts.iter().filter_map(|p| p.text()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn function_responses(req: &LlmRequest) -> Vec<Value> {
-    req.contents
-        .iter()
-        .flat_map(|c| c.parts.iter())
-        .filter_map(|p| match p {
-            adk_rust::Part::FunctionResponse {
-                function_response, ..
-            } => Some(function_response.response.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn has_function_response(req: &LlmRequest) -> bool {
-    !function_responses(req).is_empty()
-}
-
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmResponse {
-    let parts = calls
-        .into_iter()
-        .map(|(id, name, args)| adk_rust::Part::FunctionCall {
-            name: name.to_string(),
-            args,
-            id: Some(id.into()),
-            thought_signature: None,
-        })
-        .collect();
-    LlmResponse {
-        content: Some(Content {
-            role: "model".to_string(),
-            parts,
-        }),
-        partial: false,
-        turn_complete: false,
-        ..Default::default()
-    }
-}
-
-#[adk_rust::async_trait]
-impl Llm for ScriptedLlm {
-    fn name(&self) -> &str {
-        "scripted-command-approval-llm"
-    }
-
-    async fn generate_content(
-        &self,
-        req: LlmRequest,
-        _stream: bool,
-    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(CapturedRequest {
-                system: system_text(&req),
-                function_responses: function_responses(&req),
-            });
-        let responses = (self.script)(&req);
-        let stream: adk_rust::LlmResponseStream =
-            Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)));
-        Ok(stream)
-    }
-}
 
 async fn new_scripted_app(
     script: ScriptFn,
     approval_timeout_ms: u64,
 ) -> (TestApp, Arc<ScriptedLlm>) {
-    let pool = test_pool().await;
     let mut config = test_config();
     config.llm_enabled = true;
     config.llm_model = "scripted-model".to_string();
     config.write_approval_timeout_ms = approval_timeout_ms;
     let llm = Arc::new(ScriptedLlm::new(script));
-    let trait_llm: Arc<dyn Llm> = llm.clone();
-    let state = AppState::new(pool.clone(), config, Some(trait_llm), Runtime::Simulated);
-    (
-        TestApp {
-            app: build_app(state),
-            pool,
-        },
-        llm,
-    )
+    let app = new_app_with_llm(config, llm.clone()).await;
+    (app, llm)
 }
 
 async fn setup_session_with_prior_user(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "命令审批测试项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "命令审批测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let sid = str_field(&parse_json(&body), "id");
-    let (status, _, _) = send(
-        app,
-        req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            &json!({ "role": "user", "content": "先准备一下工作区" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    sid
+    create_session_with_prior_user(app, "命令审批测试项目", "命令审批测试", "先准备一下工作区")
+        .await
 }
 
 async fn set_exec_policy(app: &axum::Router, sid: &str, policy: &str) -> (StatusCode, Value) {
@@ -214,14 +61,14 @@ async fn list_approvals(app: &axum::Router, sid: &str, query: &str) -> Vec<Value
 }
 
 async fn wait_pending_approval(app: &axum::Router, sid: &str) -> Value {
-    for _ in 0..300 {
-        let pending = list_approvals(app, sid, "?status=pending").await;
-        if let Some(first) = pending.first() {
-            return first.clone();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("no pending approval appeared within timeout");
+    wait_for(Duration::from_secs(5), || async {
+        list_approvals(app, sid, "?status=pending")
+            .await
+            .into_iter()
+            .next()
+    })
+    .await
+    .expect("no pending approval appeared within timeout")
 }
 
 async fn post_decision(app: &axum::Router, approval_id: &str, body: Value) -> (StatusCode, Value) {

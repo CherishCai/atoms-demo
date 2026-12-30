@@ -285,7 +285,24 @@ export interface SessionUsageSummary {
   calls: number;
 }
 
-/** 全局模型用量汇总（总计 + 按角色明细 + 会话 Top 列表）。 */
+/** 全局模型用量预算状态（与后端 `models.rs` `UsageBudget` 完全对齐）。 */
+export interface UsageBudget {
+  /** 任一维度阈值大于 0 即启用预算。 */
+  enabled: boolean;
+  tokens_limit: number;
+  cost_limit: number;
+  tokens_used: number;
+  cost_used: number;
+  /** 未启用对应维度预算时为 null；已超限时剩余为 0。 */
+  tokens_remaining: number | null;
+  cost_remaining: number | null;
+  tokens_exceeded: boolean;
+  cost_exceeded: boolean;
+  /** 任一已启用维度达到 / 超过阈值。 */
+  exceeded: boolean;
+}
+
+/** 全局模型用量汇总（总计 + 按角色明细 + 会话 Top 列表 + 预算状态）。 */
 export interface GlobalUsage {
   prompt_tokens: number;
   completion_tokens: number;
@@ -294,6 +311,7 @@ export interface GlobalUsage {
   calls: number;
   by_role: UsageByRole[];
   sessions: SessionUsageSummary[];
+  budget: UsageBudget;
 }
 
 /** 跨会话搜索命中的消息条目。 */

@@ -1,21 +1,16 @@
 import { useCallback, type Dispatch } from 'react';
 import type { FileArtifact, WorkspaceState } from '../types';
 import {
-  RemoteError,
   createFile as createFileRemote,
   deleteFile as deleteFileRemote,
   isRemoteDataEnabled,
   isRemoteNotFound,
-  isRemoteUnauthorized,
-  markBackendDegraded,
-  remoteAuthFailureMessage,
-  remoteErrorMessage,
   remoteOperational,
-  remoteRejectedTitle,
   renameFile as renameFileRemote,
 } from '../remoteData';
 import { byteLength, fileLanguage, nowIso, uid } from '../format';
 import { makeLocalFileVersion } from './helpers';
+import { handleRemoteFailure } from './remoteFailure';
 import type { Action } from './reducer';
 
 export interface CreateFileInput {
@@ -85,23 +80,8 @@ function validateFileName(raw: string): string {
  * 本地模式同步更新 reducer 状态并随工作区快照持久化。
  */
 export function useFileActions({ stateRef, dispatch, notifyRemoteFallback }: FileActionsOptions) {
-  const handleRemoteFailure = useCallback(
-    (err: unknown) => {
-      if (isRemoteUnauthorized(err)) {
-        notifyRemoteFallback(remoteAuthFailureMessage(err), {
-          title: remoteRejectedTitle(401),
-          skipDegrade: true,
-        });
-        return;
-      }
-      const status = err instanceof RemoteError ? err.status : undefined;
-      // 401 / 429 / 503 与其它 4xx 属于业务拒绝：只向调用方抛错，不降级、不回退本地 mock。
-      if (status === undefined || (status >= 500 && status !== 503)) {
-        const reason = remoteErrorMessage(err);
-        markBackendDegraded(reason);
-        notifyRemoteFallback(reason);
-      }
-    },
+  const onRemoteFailure = useCallback(
+    (err: unknown) => handleRemoteFailure(err, notifyRemoteFallback),
     [notifyRemoteFallback],
   );
 
@@ -118,13 +98,16 @@ export function useFileActions({ stateRef, dispatch, notifyRemoteFallback }: Fil
       ) {
         throw new Error(`文件路径已存在：${path}`);
       }
-      if (isRemoteDataEnabled() && remoteOperational()) {
+      if (isRemoteDataEnabled()) {
+        if (!remoteOperational()) {
+          throw new Error('后端暂不可用，无法创建文件，请恢复连接后重试');
+        }
         try {
           const saved = await createFileRemote(sessionId, { name, path, content });
           dispatch({ type: 'sync_file', file: saved });
           return saved;
         } catch (err) {
-          handleRemoteFailure(err);
+          onRemoteFailure(err);
           throw err;
         }
       }
@@ -145,7 +128,7 @@ export function useFileActions({ stateRef, dispatch, notifyRemoteFallback }: Fil
       dispatch({ type: 'create_file', file, version });
       return file;
     },
-    [dispatch, handleRemoteFailure, stateRef],
+    [dispatch, onRemoteFailure, stateRef],
   );
 
   const renameFile = useCallback(
@@ -153,7 +136,10 @@ export function useFileActions({ stateRef, dispatch, notifyRemoteFallback }: Fil
       const rawPath = input.path?.trim();
       const rawName = input.name?.trim();
       if (!rawPath && !rawName) throw new Error('至少需要提供文件名或路径');
-      if (isRemoteDataEnabled() && remoteOperational()) {
+      if (isRemoteDataEnabled()) {
+        if (!remoteOperational()) {
+          throw new Error('后端暂不可用，无法重命名文件，请恢复连接后重试');
+        }
         try {
           const saved = await renameFileRemote(fileId, {
             ...(rawName ? { name: rawName } : {}),
@@ -162,7 +148,7 @@ export function useFileActions({ stateRef, dispatch, notifyRemoteFallback }: Fil
           dispatch({ type: 'sync_file', file: saved });
           return saved;
         } catch (err) {
-          handleRemoteFailure(err);
+          onRemoteFailure(err);
           throw err;
         }
       }
@@ -203,12 +189,15 @@ export function useFileActions({ stateRef, dispatch, notifyRemoteFallback }: Fil
       });
       return updated;
     },
-    [dispatch, handleRemoteFailure, stateRef],
+    [dispatch, onRemoteFailure, stateRef],
   );
 
   const deleteFile = useCallback(
     async (fileId: string): Promise<void> => {
-      if (isRemoteDataEnabled() && remoteOperational()) {
+      if (isRemoteDataEnabled()) {
+        if (!remoteOperational()) {
+          throw new Error('后端暂不可用，无法删除文件，请恢复连接后重试');
+        }
         try {
           await deleteFileRemote(fileId);
           dispatch({ type: 'delete_file', fileId });
@@ -219,14 +208,14 @@ export function useFileActions({ stateRef, dispatch, notifyRemoteFallback }: Fil
             dispatch({ type: 'delete_file', fileId });
             return;
           }
-          handleRemoteFailure(err);
+          onRemoteFailure(err);
           throw err;
         }
       }
       if (!stateRef.current.files.some((f) => f.id === fileId)) return;
       dispatch({ type: 'delete_file', fileId });
     },
-    [dispatch, handleRemoteFailure, stateRef],
+    [dispatch, onRemoteFailure, stateRef],
   );
 
   return { createFile, renameFile, deleteFile };

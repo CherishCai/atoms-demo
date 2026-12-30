@@ -55,59 +55,110 @@ pub(super) async fn delete_project(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
-    // 先取会话列表用于回收沙箱容器，再级联删除数据。
-    let sessions = repo::list_sessions(&st.pool, Some(&id)).await?;
-    let has_building = {
-        let previews = st.previews.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.iter().any(|session| {
-            previews
-                .get(&session.id)
-                .map(|p| p.status == "building")
-                .unwrap_or(false)
-        })
-    };
-    if has_building {
-        return Err(AppError::Conflict(
-            "项目内有会话正在构建预览，请稍后重试".into(),
-        ));
-    }
-    for session in &sessions {
-        if orchestrator::request_cancel(&session.id)
-            && !orchestrator::wait_for_run_exit(&session.id, Duration::from_secs(5)).await
-        {
-            return Err(AppError::Conflict(
-                "项目内有协作运行正在停止，请稍后重试".into(),
-            ));
+    const MAX_ATTEMPTS: usize = 8;
+    // 与 create_session 共享项目级操作锁，串行化「项目内新建会话」与「删除项目」，
+    // 避免删除事务快照后仍插入孤儿会话；锁顺序固定为先项目锁、再会话操作锁。
+    let _project_guard = orchestrator::acquire_session_op_lock(&format!("project:{id}")).await;
+    let _ = repo::get_project(&st.pool, &id).await?;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        // 取会话快照并对每个会话持有操作锁：与运行启动登记互斥，取消后不会再有新运行插入。
+        let sessions = repo::list_sessions(&st.pool, Some(&id)).await?;
+        let mut ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        let mut op_guards = Vec::with_capacity(ids.len());
+        for session_id in &ids {
+            // 按 id 排序获取，避免并发删除项目时交叉加锁产生死锁。
+            op_guards.push(orchestrator::acquire_session_op_lock(session_id).await);
         }
-    }
-    let mut session_guards = Vec::new();
-    for session in &sessions {
-        let Some(guard) =
-            sandbox::try_acquire_session_lock(&session.id, Duration::from_secs(2)).await
-        else {
-            return Err(AppError::Conflict(
-                "项目内有会话正在执行命令或预览构建，请稍后重试".into(),
-            ));
+        // 持锁后重查会话列表：若有并发新建的会话，释放锁并重试直到快照稳定。
+        let sessions = repo::list_sessions(&st.pool, Some(&id)).await?;
+        let mut recheck_ids: Vec<String> =
+            sessions.iter().map(|session| session.id.clone()).collect();
+        recheck_ids.sort();
+        if recheck_ids != ids {
+            drop(op_guards);
+            if attempt >= MAX_ATTEMPTS {
+                return Err(AppError::Conflict(
+                    "项目内会话列表持续变化，请稍后重试".into(),
+                ));
+            }
+            continue;
+        }
+        let has_building = {
+            let previews = st.previews.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.iter().any(|session| {
+                previews
+                    .get(&session.id)
+                    .map(|p| p.status == "building")
+                    .unwrap_or(false)
+            })
         };
-        session_guards.push(guard);
-    }
-    repo::delete_project(&st.pool, &id).await?;
-    for session in sessions {
-        if let Err(err) = sandbox::remove_container(st.runtime, &session.id).await {
-            tracing::warn!("删除项目 {id} 时清理会话 {} 容器失败：{err}", session.id);
+        if has_building {
+            return Err(AppError::Conflict(
+                "项目内有会话正在构建预览，请稍后重试".into(),
+            ));
         }
-        if let Err(err) = sandbox::remove_session_workdir_async(&st.config, &session.id).await {
-            tracing::warn!(
-                "删除项目 {id} 时清理会话 {} 工作目录失败：{err}",
-                session.id
-            );
+        // 先完成全部沙箱锁校验再取消运行：锁冲突时直接返回 409，避免已取消前序会话的运行。
+        let mut session_guards = Vec::with_capacity(sessions.len());
+        for session in &sessions {
+            let Some(guard) =
+                sandbox::try_acquire_session_lock(&session.id, Duration::from_secs(2)).await
+            else {
+                return Err(AppError::Conflict(
+                    "项目内有会话正在执行命令或预览构建，请稍后重试".into(),
+                ));
+            };
+            session_guards.push(guard);
         }
-        st.previews
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&session.id);
+        for session in &sessions {
+            if orchestrator::request_cancel(&session.id)
+                && !orchestrator::wait_for_run_exit(&session.id, Duration::from_secs(5)).await
+            {
+                return Err(AppError::Conflict(
+                    "项目内有协作运行正在停止，请稍后重试".into(),
+                ));
+            }
+        }
+        // 删除前最后确认一次会话列表稳定（覆盖取消 / 加锁期间并发新建的会话）。
+        let latest = repo::list_sessions(&st.pool, Some(&id)).await?;
+        let mut latest_ids: Vec<String> = latest.iter().map(|session| session.id.clone()).collect();
+        latest_ids.sort();
+        if latest_ids != ids {
+            drop(session_guards);
+            drop(op_guards);
+            if attempt >= MAX_ATTEMPTS {
+                return Err(AppError::Conflict(
+                    "项目内会话列表持续变化，请稍后重试".into(),
+                ));
+            }
+            continue;
+        }
+        let deleted_sessions = repo::delete_project_returning_sessions(&st.pool, &id).await?;
+        let mut cleanup_ids = ids;
+        for session_id in deleted_sessions {
+            if !cleanup_ids.contains(&session_id) {
+                cleanup_ids.push(session_id);
+            }
+        }
+        for session_id in cleanup_ids {
+            // 数据库已删除会话：清理内存重放索引，避免残留指向已删除会话的条目。
+            orchestrator::forget_session_journal_state(&session_id);
+            if let Err(err) = sandbox::remove_container(st.runtime, &session_id).await {
+                tracing::warn!("删除项目 {id} 时清理会话 {session_id} 容器失败：{err}");
+            }
+            if let Err(err) = sandbox::remove_session_workdir_async(&st.config, &session_id).await {
+                tracing::warn!("删除项目 {id} 时清理会话 {session_id} 工作目录失败：{err}");
+            }
+            st.previews
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session_id);
+        }
+        return Ok(axum::http::StatusCode::NO_CONTENT);
     }
-    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn list_project_sessions(
@@ -138,6 +189,10 @@ pub(super) async fn create_session(
     State(st): State<AppState>,
     Json(body): Json<CreateSession>,
 ) -> Result<(axum::http::StatusCode, Json<Session>), AppError> {
+    // 先校验项目存在（不存在直接 404），再持项目级操作锁创建会话，与 delete_project 串行化。
+    let _ = repo::get_project(&st.pool, &body.project_id).await?;
+    let project_lock_key = format!("project:{}", body.project_id);
+    let _project_guard = orchestrator::acquire_session_op_lock(&project_lock_key).await;
     let session = repo::create_session(&st.pool, body).await?;
     Ok((axum::http::StatusCode::CREATED, Json(session)))
 }
@@ -172,6 +227,11 @@ pub(super) async fn delete_session(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
+    let _ = repo::get_session(&st.pool, &id).await?;
+    // 与运行启动登记共享会话操作锁：取消 / 等待 / 删除全过程持锁，确保取消后不会又有新运行插入。
+    let _session_op_guard = orchestrator::acquire_session_op_lock(&id).await;
+    // 持锁后复查会话仍存在（可能已被并发删除）。
+    let _ = repo::get_session(&st.pool, &id).await?;
     let building = {
         let previews = st.previews.lock().unwrap_or_else(|e| e.into_inner());
         previews
@@ -196,6 +256,7 @@ pub(super) async fn delete_session(
         ));
     };
     repo::delete_session(&st.pool, &id).await?;
+    orchestrator::forget_session_journal_state(&id);
     // run_records 随会话 ON DELETE CASCADE 清理，这里回收对应的会话容器、宿主机沙箱 / 预览目录与内存态。
     // 清理失败只记录告警，不改变已完成的数据库删除结果。
     if let Err(err) = sandbox::remove_container(st.runtime, &id).await {

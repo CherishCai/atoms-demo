@@ -1,27 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { renderSessionPage } from '../helpers/render';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import SessionPage from '@/pages/SessionPage';
-import { WorkspaceProvider } from '@/lib/workspace';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
-
-function renderSession() {
-  render(
-    <MemoryRouter initialEntries={['/sessions/ses_demo']}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <Routes>
-            <Route path="/sessions/:sessionId" element={<SessionPage />} />
-          </Routes>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
-  );
-}
 
 describe('SessionPage code panel file management', () => {
   it('creates, renames and deletes workspace files from the code panel', async () => {
-    renderSession();
+    renderSessionPage('ses_demo');
     fireEvent.click(screen.getByRole('tab', { name: /文件/ }));
     fireEvent.click(screen.getByRole('button', { name: '在代码面板打开 调研报告.md' }));
     const panel = await screen.findByTestId('code-panel');

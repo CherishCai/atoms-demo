@@ -12,28 +12,9 @@ use multiagent_backend::repo;
 use serde_json::{Value, json};
 
 async fn setup_session(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "快照项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "快照会话" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
+    create_project_and_session(app, "快照项目", "快照会话")
+        .await
+        .1
 }
 
 async fn create_file(app: &axum::Router, sid: &str, path: &str, content: &str) -> String {
@@ -435,7 +416,7 @@ async fn restore_checkpoint_waits_for_session_op_lock_before_restoring() {
     let app = t.app.clone();
     let sid2 = sid.clone();
     let cp2 = cp_id.clone();
-    let restore_task = tokio::spawn(async move {
+    let mut restore_task = tokio::spawn(async move {
         send(
             &app,
             req_json(
@@ -446,9 +427,10 @@ async fn restore_checkpoint_waits_for_session_op_lock_before_restoring() {
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
-        !restore_task.is_finished(),
+        tokio::time::timeout(Duration::from_millis(100), &mut restore_task)
+            .await
+            .is_err(),
         "restore must wait while the session op lock is held"
     );
     drop(guard);

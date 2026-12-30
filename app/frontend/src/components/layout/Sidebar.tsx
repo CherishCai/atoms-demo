@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Bell,
@@ -16,12 +16,14 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/lib/authContext';
 import { cn } from '@/lib/utils';
+import { compareIsoDesc } from '@/lib/sort';
 import { useWorkspaceActions, useWorkspaceProjectsSessions } from '@/lib/workspace';
 import { confirmEditorLeave } from '@/lib/editorLeaveGuard';
 import { relativeTime } from '@/lib/format';
-import { isRemoteDataEnabled } from '@/lib/remoteData';
 import { useComingSoon } from '@/components/common/ComingSoon';
 import { SearchDialog } from '@/components/layout/SearchDialog';
+import { OPEN_GLOBAL_SEARCH_EVENT } from '@/components/common/CommandPalette';
+import { useModalFocus } from '@/hooks/useModalFocus';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   WORKSPACE_AVATAR_TEXT,
@@ -34,6 +36,11 @@ interface SidebarProps {
   onToggleCollapsed: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  /** 可选受控搜索弹层开关（供 AppShell / 命令面板统一触发）。 */
+  searchOpen?: boolean;
+  onSearchOpenChange?: (open: boolean) => void;
+  /** 是否监听全局搜索事件回退（AppShell 已通过 onOpenSearch 直连时传 false，避免重复监听）。 */
+  subscribeGlobalSearch?: boolean;
 }
 
 const NAV_ITEMS = [
@@ -58,60 +65,50 @@ const NAV_ITEMS = [
   },
 ];
 
-export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobile }: SidebarProps) {
+export function Sidebar({
+  collapsed,
+  onToggleCollapsed,
+  mobileOpen,
+  onCloseMobile,
+  searchOpen: searchOpenProp,
+  onSearchOpenChange,
+  subscribeGlobalSearch = true,
+}: SidebarProps) {
   const { projects, sessions, active_project_id } = useWorkspaceProjectsSessions();
   const { setActiveSession, setActiveProject } = useWorkspaceActions();
   const { authEnabled, username, logout } = useAuth();
   const { openComingSoon } = useComingSoon();
   const navigate = useNavigate();
   const location = useLocation();
-  const [searchOpen, setSearchOpen] = useState(false);
-  const globalSearchEnabled = isRemoteDataEnabled();
+  const [localSearchOpen, setLocalSearchOpen] = useState(false);
+  const searchOpen = searchOpenProp ?? localSearchOpen;
+  const setSearchOpen = useCallback(
+    (open: boolean) => {
+      setLocalSearchOpen(open);
+      onSearchOpenChange?.(open);
+    },
+    [onSearchOpenChange],
+  );
+
+  // 独立场景（命令面板未传入 onOpenSearch）通过全局事件回退打开搜索弹层；内嵌场景不重复监听。
+  useEffect(() => {
+    if (!subscribeGlobalSearch) return;
+    const onOpenSearch = () => setSearchOpen(true);
+    window.addEventListener(OPEN_GLOBAL_SEARCH_EVENT, onOpenSearch);
+    return () => window.removeEventListener(OPEN_GLOBAL_SEARCH_EVENT, onOpenSearch);
+  }, [setSearchOpen, subscribeGlobalSearch]);
 
   useEffect(() => {
     onCloseMobile();
     // oxlint-disable-next-line react/exhaustive-deps
   }, [location.pathname]);
 
-  const asideRef = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (!mobileOpen) return;
-    const el = asideRef.current;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusables = () =>
-      el
-        ? Array.from(
-            el.querySelectorAll<HTMLElement>(
-              'a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
-            ),
-          )
-        : [];
-    el?.querySelector<HTMLElement>('[data-sidebar-close]')?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onCloseMobile();
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const items = focusables();
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      previous?.focus();
-    };
-  }, [mobileOpen, onCloseMobile]);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const asideRef = useModalFocus<HTMLElement>({
+    open: mobileOpen,
+    onClose: onCloseMobile,
+    initialFocusRef: closeButtonRef,
+  });
 
   const activeProject = projects.find((p) => p.id === active_project_id) ?? projects[0];
   const projectSessionCounts = useMemo(() => {
@@ -126,7 +123,8 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
     [sessions, activeProject],
   );
   const recentSessions = useMemo(
-    () => [...sessions].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1)).slice(0, 6),
+    () =>
+      [...sessions].sort((a, b) => compareIsoDesc(a.updated_at, b.updated_at)).slice(0, 6),
     [sessions],
   );
 
@@ -168,6 +166,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
       )}
       <aside
         ref={asideRef}
+        tabIndex={mobileOpen ? -1 : undefined}
         id="app-sidebar"
         className={cn(
           'fixed inset-y-0 left-0 z-50 flex w-[264px] shrink-0 flex-col border-r border-line bg-sidebar transition-transform duration-200 ease-out lg:static lg:z-auto lg:visible lg:translate-x-0',
@@ -220,6 +219,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
               <PanelLeftClose className="h-4 w-4" aria-hidden />
             </button>
             <button
+              ref={closeButtonRef}
               type="button"
               data-sidebar-close
               className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-sidebar-accent hover:text-ink lg:hidden"
@@ -267,24 +267,22 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
           </button>
         </div>
 
-        {/* 全局搜索入口（仅远端模式提供；本地 mock 无后端搜索能力） */}
-        {globalSearchEnabled && (
-          <div className={cn('px-3 pb-2', collapsed && 'lg:px-2')}>
-            <button
-              type="button"
-              onClick={() => setSearchOpen(true)}
-              aria-label="全局搜索"
-              title="全局搜索消息与文件"
-              className={cn(
-                'flex w-full items-center gap-2 rounded-xl border border-line bg-surface px-2.5 py-1.5 text-left text-[12.5px] text-ink-muted transition-colors hover:border-ink/20 hover:text-ink',
-                collapsed && 'lg:justify-center lg:px-0',
-              )}
-            >
-              <Search className="h-3.5 w-3.5 shrink-0" aria-hidden />
-              <span className={cn('truncate', collapsed && 'lg:hidden')}>搜索消息与文件…</span>
-            </button>
-          </div>
-        )}
+        {/* 全局搜索入口（远端模式调用后端搜索，本地演示模式检索本地工作区状态） */}
+        <div className={cn('px-3 pb-2', collapsed && 'lg:px-2')}>
+          <button
+            type="button"
+            onClick={() => setSearchOpen(true)}
+            aria-label="全局搜索"
+            title="全局搜索消息与文件"
+            className={cn(
+              'flex w-full items-center gap-2 rounded-xl border border-line bg-surface px-2.5 py-1.5 text-left text-[12.5px] text-ink-muted transition-colors hover:border-ink/20 hover:text-ink',
+              collapsed && 'lg:justify-center lg:px-0',
+            )}
+          >
+            <Search className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            <span className={cn('truncate', collapsed && 'lg:hidden')}>搜索消息与文件…</span>
+          </button>
+        </div>
 
         {/* Nav */}
         <nav className={cn('space-y-0.5 px-3', collapsed && 'lg:px-2')} aria-label="主导航">
@@ -463,7 +461,7 @@ export function Sidebar({ collapsed, onToggleCollapsed, mobileOpen, onCloseMobil
           </div>
         </div>
       </aside>
-      {globalSearchEnabled && searchOpen && (
+      {searchOpen && (
         <SearchDialog onClose={() => setSearchOpen(false)} onSelectSession={openSearchResult} />
       )}
     </>

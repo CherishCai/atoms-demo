@@ -133,6 +133,12 @@ async fn main() {
         }
     }
 
+    if config.sandbox_preview_network.trim().is_empty() {
+        tracing::warn!(
+            "SANDBOX_PREVIEW_NETWORK 未配置：预览容器将使用运行时默认网络，可能访问内网或云元数据地址；建议配置受限网络（如 SANDBOX_PREVIEW_NETWORK=atoms-preview）"
+        );
+    }
+
     // 后台清理上次进程遗留 / 已删除会话的孤儿沙箱容器（按 workdir 隔离、限时执行，不阻塞服务启动）。
     let cleanup_pool = pool.clone();
     let cleanup_config = config.clone();

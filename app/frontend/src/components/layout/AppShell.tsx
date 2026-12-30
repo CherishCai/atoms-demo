@@ -1,15 +1,38 @@
-import { useCallback, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Menu } from 'lucide-react';
+import { CommandPalette } from '@/components/common/CommandPalette';
 import { Sidebar } from './Sidebar';
+import { hasActiveModal } from '@/hooks/useModalFocus';
+import { isPaletteShortcut } from '@/lib/shortcuts';
 import { useWorkspaceRemoteStatus } from '@/lib/workspace';
 
 /** Application frame: left navigation and the main content canvas. */
 export function AppShell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const { remoteFallback, remoteFallbackTitle, dismissRemoteFallback } = useWorkspaceRemoteStatus();
   const handleCloseMobile = useCallback(() => setMobileOpen(false), []);
   const handleToggleCollapsed = useCallback(() => setCollapsed((c) => !c), []);
+  const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
+  const handleOpenSearch = useCallback(() => setSearchOpen(true), []);
+
+  // 全局快捷键：Cmd/Ctrl+K 打开命令面板。输入框内也按平台惯例允许，但忽略 IME 组合输入；
+  // 面板打开时的 Cmd/Ctrl+K 关闭由 CommandPalette 自行处理，避免重复切换。
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isPaletteShortcut(event)) return;
+      if (event.defaultPrevented) return;
+      if (paletteOpen) return;
+      // 已有模态弹层（搜索 / 审批 / 移动侧栏 / 文件弹窗等）打开时不再叠开命令面板。
+      if (hasActiveModal()) return;
+      event.preventDefault();
+      setPaletteOpen(true);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [paletteOpen]);
 
   return (
     <div className="flex h-full min-h-screen flex-col bg-canvas">
@@ -19,6 +42,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           onToggleCollapsed={handleToggleCollapsed}
           mobileOpen={mobileOpen}
           onCloseMobile={handleCloseMobile}
+          searchOpen={searchOpen}
+          onSearchOpenChange={setSearchOpen}
+          subscribeGlobalSearch={false}
         />
 
         <div className="relative flex min-w-0 flex-1 flex-col">
@@ -62,6 +88,11 @@ export function AppShell({ children }: { children: ReactNode }) {
           <main className="min-h-0 flex-1">{children}</main>
         </div>
       </div>
+      <CommandPalette
+        open={paletteOpen}
+        onClose={handleClosePalette}
+        onOpenSearch={handleOpenSearch}
+      />
     </div>
   );
 }

@@ -8,176 +8,20 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
-
-use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
+use adk_rust::prelude::{Content, LlmResponse};
 use axum::http::{Method, StatusCode};
 use common::*;
-use multiagent_backend::build_app;
 use multiagent_backend::sandbox::Runtime;
-use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
 
-type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
-
-struct ScriptedLlm {
-    script: ScriptFn,
-    seen_tool_names: Mutex<Vec<String>>,
-    call_count: Mutex<usize>,
-}
-
-impl ScriptedLlm {
-    fn new(script: ScriptFn) -> Self {
-        Self {
-            script,
-            seen_tool_names: Mutex::new(Vec::new()),
-            call_count: Mutex::new(0),
-        }
-    }
-
-    fn seen_tools(&self) -> Vec<String> {
-        self.seen_tool_names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn calls(&self) -> usize {
-        *self.call_count.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-fn has_function_response(req: &LlmRequest) -> bool {
-    req.contents.iter().any(|c| {
-        c.parts
-            .iter()
-            .any(|p| matches!(p, adk_rust::Part::FunctionResponse { .. }))
-    })
-}
-
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmResponse {
-    let parts = calls
-        .into_iter()
-        .map(|(id, name, args)| adk_rust::Part::FunctionCall {
-            name: name.to_string(),
-            args,
-            id: Some(id.into()),
-            thought_signature: None,
-        })
-        .collect();
-    LlmResponse {
-        content: Some(Content {
-            role: "model".to_string(),
-            parts,
-        }),
-        partial: false,
-        turn_complete: false,
-        ..Default::default()
-    }
-}
-
-#[adk_rust::async_trait]
-impl Llm for ScriptedLlm {
-    fn name(&self) -> &str {
-        "scripted-llm"
-    }
-
-    async fn generate_content(
-        &self,
-        req: LlmRequest,
-        _stream: bool,
-    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
-        let mut count = self.call_count.lock().unwrap_or_else(|e| e.into_inner());
-        *count += 1;
-        drop(count);
-        let names: Vec<String> = req.tools.keys().cloned().collect();
-        if !names.is_empty() {
-            self.seen_tool_names
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(names.join(","));
-        }
-        let responses = (self.script)(&req);
-        let stream: adk_rust::LlmResponseStream =
-            Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)));
-        Ok(stream)
-    }
-}
-
-async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
-    let pool = test_pool().await;
-    let mut config = test_config();
-    config.llm_enabled = true;
-    config.llm_model = "scripted-model".to_string();
-    let llm = Arc::new(ScriptedLlm::new(script));
-    let trait_llm: Arc<dyn Llm> = llm.clone();
-    let state = AppState::new(pool.clone(), config, Some(trait_llm), Runtime::Simulated);
-    (
-        TestApp {
-            app: build_app(state),
-            pool,
-        },
-        llm,
-    )
-}
-
 async fn setup_session_with_prior_user(app: &axum::Router) -> String {
-    let (status, _, body) = send(
+    create_session_with_prior_user(
         app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "工具测试项目" }),
-        ),
+        "工具测试项目",
+        "工具测试",
+        "请用 Python 写一个待办脚本",
     )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "工具测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let sid = str_field(&parse_json(&body), "id");
-    let (status, _, _) = send(
-        app,
-        req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            &json!({ "role": "user", "content": "请用 Python 写一个待办脚本" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    sid
-}
-
-async fn stream_follow_up(app: &axum::Router, sid: &str, prompt: &str) -> Vec<SseFrame> {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/stream"),
-            &json!({ "prompt": prompt }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    parse_sse(core::str::from_utf8(&body).unwrap())
+    .await
 }
 
 #[tokio::test]

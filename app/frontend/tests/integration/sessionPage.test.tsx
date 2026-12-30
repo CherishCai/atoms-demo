@@ -1,28 +1,23 @@
-import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { jsonResponse as json } from '../helpers/http';
+import { renderWithProviders } from '../helpers/render';
+import { act, fireEvent, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { useLayoutEffect } from 'react';
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import SessionPage from '@/pages/SessionPage';
 import HomePage from '@/pages/HomePage';
 import { useSandboxActions } from '@/pages/session/useSandboxActions';
-import { WorkspaceProvider } from '@/lib/workspace';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import { createSeedState } from '@/lib/seed';
 import { saveState } from '@/lib/store';
 import { resetRemoteState } from '@/lib/remoteData';
 import type { EngineEvent, FileArtifact, Project, Session } from '@/lib/types';
 
 function renderSession(path = '/sessions/ses_demo') {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <Routes>
-            <Route path="/sessions/:sessionId" element={<SessionPage />} />
-          </Routes>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
+  return renderWithProviders(
+    <Routes>
+      <Route path="/sessions/:sessionId" element={<SessionPage />} />
+    </Routes>,
+    { initialEntries: [path] },
   );
 }
 
@@ -191,17 +186,12 @@ describe('SessionPage integration', () => {
   });
 
   it('sets the session title from the first user message in the composer', async () => {
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <Routes>
-              <Route path="/" element={<HomePage />} />
-              <Route path="/sessions/:sessionId" element={<SessionPage />} />
-            </Routes>
-          </ComingSoonProvider>
-        </WorkspaceProvider>
-      </MemoryRouter>,
+    renderWithProviders(
+      <Routes>
+        <Route path="/" element={<HomePage />} />
+        <Route path="/sessions/:sessionId" element={<SessionPage />} />
+      </Routes>,
+      { initialEntries: ['/'] },
     );
     const input = document.querySelector('#composer-home') as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: '做一个工作台' } });
@@ -291,18 +281,15 @@ describe('SessionPage integration', () => {
       );
     }
 
-    render(
-      <MemoryRouter initialEntries={['/sessions/ses_demo']}>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <ComposerProbe />
-            <SessionSwitcher />
-            <Routes>
-              <Route path="/sessions/:sessionId" element={<SessionPage />} />
-            </Routes>
-          </ComingSoonProvider>
-        </WorkspaceProvider>
-      </MemoryRouter>,
+    renderWithProviders(
+      <>
+        <ComposerProbe />
+        <SessionSwitcher />
+        <Routes>
+          <Route path="/sessions/:sessionId" element={<SessionPage />} />
+        </Routes>
+      </>,
+      { initialEntries: ['/sessions/ses_demo'] },
     );
 
     const composer = document.querySelector('#composer-compact') as HTMLTextAreaElement;
@@ -439,17 +426,14 @@ describe('SessionPage integration', () => {
       );
     }
 
-    render(
-      <MemoryRouter initialEntries={['/sessions/ses_demo']}>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <SessionSwitcher />
-            <Routes>
-              <Route path="/sessions/:sessionId" element={<SessionPage />} />
-            </Routes>
-          </ComingSoonProvider>
-        </WorkspaceProvider>
-      </MemoryRouter>,
+    renderWithProviders(
+      <>
+        <SessionSwitcher />
+        <Routes>
+          <Route path="/sessions/:sessionId" element={<SessionPage />} />
+        </Routes>
+      </>,
+      { initialEntries: ['/sessions/ses_demo'] },
     );
 
     const composer = document.querySelector('#composer-compact') as HTMLTextAreaElement;
@@ -488,17 +472,14 @@ describe('SessionPage integration', () => {
       );
     }
 
-    render(
-      <MemoryRouter initialEntries={['/sessions/ses_demo']}>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <SessionSwitcher />
-            <Routes>
-              <Route path="/sessions/:sessionId" element={<SessionPage />} />
-            </Routes>
-          </ComingSoonProvider>
-        </WorkspaceProvider>
-      </MemoryRouter>,
+    renderWithProviders(
+      <>
+        <SessionSwitcher />
+        <Routes>
+          <Route path="/sessions/:sessionId" element={<SessionPage />} />
+        </Routes>
+      </>,
+      { initialEntries: ['/sessions/ses_demo'] },
     );
 
     fireEvent.click(screen.getByRole('tab', { name: /文件/ }));
@@ -548,13 +529,6 @@ describe('SessionPage export with pending remote file content', () => {
   };
   const fullContent = '# 导出正文\n完整远端正文内容';
   const fullFile: FileArtifact = { ...metaFile, content: fullContent };
-
-  function json(body: unknown, status = 200): Response {
-    return new Response(JSON.stringify(body), {
-      status,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
 
   function setupBackend(options: { fileGetStatus?: number } = {}) {
     const calls: Array<{ method: string; path: string }> = [];
@@ -628,16 +602,11 @@ describe('SessionPage export with pending remote file content', () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
     try {
       const backend = setupBackend();
-      render(
-        <MemoryRouter initialEntries={[`/sessions/${session.id}`]}>
-          <WorkspaceProvider>
-            <ComingSoonProvider>
-              <Routes>
-                <Route path="/sessions/:sessionId" element={<SessionPage />} />
-              </Routes>
-            </ComingSoonProvider>
-          </WorkspaceProvider>
-        </MemoryRouter>,
+      renderWithProviders(
+        <Routes>
+          <Route path="/sessions/:sessionId" element={<SessionPage />} />
+        </Routes>,
+        { initialEntries: [`/sessions/${session.id}`] },
       );
 
       expect(await screen.findByRole('heading', { name: '远端导出会话' })).toBeInTheDocument();
@@ -658,16 +627,11 @@ describe('SessionPage export with pending remote file content', () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
     try {
       setupBackend({ fileGetStatus: 500 });
-      render(
-        <MemoryRouter initialEntries={[`/sessions/${session.id}`]}>
-          <WorkspaceProvider>
-            <ComingSoonProvider>
-              <Routes>
-                <Route path="/sessions/:sessionId" element={<SessionPage />} />
-              </Routes>
-            </ComingSoonProvider>
-          </WorkspaceProvider>
-        </MemoryRouter>,
+      renderWithProviders(
+        <Routes>
+          <Route path="/sessions/:sessionId" element={<SessionPage />} />
+        </Routes>,
+        { initialEntries: [`/sessions/${session.id}`] },
       );
 
       expect(await screen.findByRole('heading', { name: '远端导出会话' })).toBeInTheDocument();

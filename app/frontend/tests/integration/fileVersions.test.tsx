@@ -1,17 +1,8 @@
+import { deferred } from '../helpers/async';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { CodePanel, type CodeTab } from '@/components/panel/CodePanel';
 import type { FileVersion, FileVersionMeta } from '@/lib/types';
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 const tabs: CodeTab[] = [
   {
@@ -352,6 +343,24 @@ describe('CodePanel file version history', () => {
       />,
     );
     expect(screen.queryByRole('button', { name: '查看历史版本' })).not.toBeInTheDocument();
+  });
+
+  it('surfaces version list errors in the drawer instead of showing stale versions', async () => {
+    render(
+      <CodePanel
+        tabs={tabs}
+        activeId="fil_v"
+        onSelect={vi.fn()}
+        onCloseTab={vi.fn()}
+        onClose={vi.fn()}
+        onListVersions={vi.fn().mockRejectedValue(new Error('请求过于频繁'))}
+        onGetVersion={vi.fn()}
+        onRollbackVersion={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '查看历史版本' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('请求过于频繁');
+    expect(screen.queryByTestId('version-2')).not.toBeInTheDocument();
   });
 
   it('closes the version history drawer when entering edit mode', async () => {

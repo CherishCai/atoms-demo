@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 /// 与前端 `Project` 对齐。
@@ -31,7 +31,7 @@ pub struct Session {
 /// `assignment` 为指派卡片（kind=assignment）内容，与前端 `Assignment` 一致
 /// （`status`: pending | accepted | done | cancelled，追问分派被取消时标记为 `cancelled`）；
 /// `tools` 为工具调用列表（JSON 数组），与前端 `ToolCall[]` 一致；`parent_ref` 指向父消息（嵌套回复）。
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Message {
     pub id: String,
     pub session_id: String,
@@ -60,10 +60,27 @@ pub struct Message {
     pub attachments: Vec<AttachmentMeta>,
 }
 
+/// 归一化提问卡片 JSON：`status=waiting` → `skipped` 并补齐 `answers: []`，
+/// 供启动恢复、失败回收与分叉共用；非等待中的卡片不做修改并返回 `false`。
+pub fn normalize_waiting_question(question: &mut serde_json::Value) -> bool {
+    let Some(map) = question.as_object_mut() else {
+        return false;
+    };
+    if map.get("status").and_then(serde_json::Value::as_str) != Some("waiting") {
+        return false;
+    }
+    map.insert(
+        "status".to_string(),
+        serde_json::Value::String("skipped".to_string()),
+    );
+    map.insert("answers".to_string(), serde_json::Value::Array(Vec::new()));
+    true
+}
+
 /// 附件元数据（列表 / 上传 / 消息内嵌共用；不含原始字节）。
 /// `message_id` 在发送前为 null，运行启动时绑定到对应的用户消息；`materialized_path` 为文本附件物化到
 /// 会话工作区的相对路径（如 `uploads/report.md`），二进制 / 无法按文本处理的附件为 null。
-#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]
 pub struct AttachmentMeta {
     pub id: String,
     pub session_id: String,
@@ -91,7 +108,7 @@ pub struct AttachmentContent {
 
 /// 与前端 `Task` 对齐。status: pending | in_progress | done；
 /// 追问分派被取消时任务回落为 `pending` 且 `result` 记为「已取消」（不新增 `cancelled` 任务状态）。
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Task {
     pub id: String,
     pub session_id: String,
@@ -106,7 +123,7 @@ pub struct Task {
 }
 
 /// 与前端 `FileArtifact` 对齐。status: streaming | done；`agent_id` 为产出该文件的子 Agent。
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct FileArtifact {
     pub id: String,
     pub session_id: String,
@@ -188,7 +205,7 @@ pub struct UpdateFileResponse {
 }
 
 /// 与前端 `ProcessStep` 对齐。key: decompose | dispatch | execute | review | summarize
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ProcessStep {
     pub id: String,
     pub session_id: String,
@@ -204,7 +221,7 @@ pub struct ProcessStep {
 
 /// 沙箱运行记录：在容器内对会话产物执行构建 / 运行命令的结果。
 /// runtime: podman | docker | simulated；status: running | success | failed
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct RunRecord {
     pub id: String,
     pub session_id: String,
@@ -235,7 +252,7 @@ pub struct AgentRole {
 
 /// 会话流式事件。JSON 形如 `{"type":"message_delta","message_id":"...","delta":"..."}`，
 /// 与前端 `EngineEvent` 定义一致；SSE 中同时写入 `event:` 字段。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
     SessionStatus {
@@ -647,7 +664,7 @@ pub struct RestoreCheckpointResponse {
 
 /// 写文件审批记录（数据库落库 + 事件推送 + 审计查询共用）。
 /// status: pending | approved | rejected | expired | cancelled；change_type: create | update。
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct WriteApproval {
     pub id: String,
     pub session_id: String,
@@ -750,7 +767,25 @@ pub struct SessionUsageSummary {
     pub calls: i64,
 }
 
-/// 全局用量汇总：总计 + 按角色 / 模型明细 + 会话 Top 列表。
+/// 全局用量预算状态：配置阈值（0 表示该维度不启用）与已用 / 超限 / 剩余。`cost` 与 `llm_usage.cost` 同单位。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct UsageBudget {
+    /// 任一维度阈值大于 0 即启用预算。
+    pub enabled: bool,
+    pub tokens_limit: i64,
+    pub cost_limit: f64,
+    pub tokens_used: i64,
+    pub cost_used: f64,
+    /// 未启用对应维度预算时为 `None`；已超限时剩余为 `Some(0)`。
+    pub tokens_remaining: Option<i64>,
+    pub cost_remaining: Option<f64>,
+    pub tokens_exceeded: bool,
+    pub cost_exceeded: bool,
+    /// 任一已启用维度达到 / 超过阈值。
+    pub exceeded: bool,
+}
+
+/// 全局用量汇总：总计 + 按角色 / 模型明细 + 会话 Top 列表 + 预算状态。
 #[derive(Debug, Clone, Serialize)]
 pub struct GlobalUsage {
     pub prompt_tokens: i64,
@@ -760,6 +795,7 @@ pub struct GlobalUsage {
     pub calls: i64,
     pub by_role: Vec<UsageByRole>,
     pub sessions: Vec<SessionUsageSummary>,
+    pub budget: UsageBudget,
 }
 
 // ===== 跨会话搜索 =====

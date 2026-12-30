@@ -26,14 +26,20 @@ export function hasCompletedReplyAfterSteps(steps: ProcessStep[], messages: Mess
   const latestStep = latestStepUpdatedAt(steps);
   if (!latestStep) return false;
   const ownerRun = stepRunId(steps);
-  return messages.some(
-    (m) =>
+  // 倒序查找最近一条完成回复，找到即可提前返回，避免正序全量扫描与额外数组分配。
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (
       m.role === 'agent' &&
       m.status === 'done' &&
       (m.kind === 'normal' || m.kind === 'summary' || m.kind === 'dispatch') &&
       m.created_at > latestStep &&
-      (!ownerRun || m.run_ref !== ownerRun),
-  );
+      (!ownerRun || m.run_ref !== ownerRun)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

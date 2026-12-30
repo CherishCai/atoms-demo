@@ -1,207 +1,41 @@
 //! 模型用量统计集成测试：
 //! FakeLlm 带 usage_metadata 时在主工具循环 / 标题总结调用后落库，会话与全局用量接口正确汇总；
-//! 无 usage_metadata 时不插入记录（接口返回 0 与空明细）；新接口受访问令牌鉴权保护。
+//! 无 usage_metadata 时不插入记录（接口返回 0 与空明细）；全局用量返回预算状态与超限标志；
+//! 运行前预算熔断校验函数在超限时返回 429；新接口受访问令牌鉴权保护。
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use adk_rust::UsageMetadata;
-use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
+use adk_rust::prelude::{Content, LlmResponse};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::*;
 use multiagent_backend::build_app;
 use multiagent_backend::config::Config;
+use multiagent_backend::models::LlmUsage;
+use multiagent_backend::repo;
 use multiagent_backend::sandbox::Runtime;
 use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
 
-type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
-
-struct ScriptedLlm {
+async fn new_scripted_app_with_config(
     script: ScriptFn,
-    requests: Mutex<usize>,
-}
-
-impl ScriptedLlm {
-    fn new(script: ScriptFn) -> Self {
-        Self {
-            script,
-            requests: Mutex::new(0),
-        }
-    }
-
-    fn request_count(&self) -> usize {
-        *self.requests.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-fn system_text(req: &LlmRequest) -> String {
-    req.contents
-        .iter()
-        .filter(|c| c.role == "system")
-        .flat_map(|c| c.parts.iter().filter_map(|p| p.text()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn function_responses(req: &LlmRequest) -> Vec<Value> {
-    req.contents
-        .iter()
-        .flat_map(|c| c.parts.iter())
-        .filter_map(|p| match p {
-            adk_rust::Part::FunctionResponse {
-                function_response, ..
-            } => Some(function_response.response.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn has_function_response(req: &LlmRequest) -> bool {
-    !function_responses(req).is_empty()
-}
-
-fn usage_metadata(prompt: i32, candidates: i32, total: i32, cost: Option<f64>) -> UsageMetadata {
-    UsageMetadata {
-        prompt_token_count: prompt,
-        candidates_token_count: candidates,
-        total_token_count: total,
-        cost,
-        ..Default::default()
-    }
-}
-
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-fn text_response_with_usage(
-    text: &str,
-    prompt: i32,
-    candidates: i32,
-    total: i32,
-    cost: Option<f64>,
-) -> LlmResponse {
-    LlmResponse {
-        usage_metadata: Some(usage_metadata(prompt, candidates, total, cost)),
-        ..text_response(text)
-    }
-}
-
-fn tool_call_response_with_usage(
-    calls: Vec<(impl Into<String>, &str, Value)>,
-    prompt: i32,
-    candidates: i32,
-    total: i32,
-    cost: Option<f64>,
-) -> LlmResponse {
-    let parts = calls
-        .into_iter()
-        .map(|(id, name, args)| adk_rust::Part::FunctionCall {
-            name: name.to_string(),
-            args,
-            id: Some(id.into()),
-            thought_signature: None,
-        })
-        .collect();
-    LlmResponse {
-        content: Some(Content {
-            role: "model".to_string(),
-            parts,
-        }),
-        partial: false,
-        turn_complete: false,
-        usage_metadata: Some(usage_metadata(prompt, candidates, total, cost)),
-        ..Default::default()
-    }
-}
-
-/// 不携带内容与用量的末尾响应块：验证流式消费取「最后一次非 None」的 usage_metadata。
-fn empty_trailing_chunk() -> LlmResponse {
-    LlmResponse {
-        partial: true,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-#[adk_rust::async_trait]
-impl Llm for ScriptedLlm {
-    fn name(&self) -> &str {
-        "scripted-usage-llm"
-    }
-
-    async fn generate_content(
-        &self,
-        req: LlmRequest,
-        _stream: bool,
-    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
-        *self.requests.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        let responses = (self.script)(&req);
-        let stream: adk_rust::LlmResponseStream =
-            Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)));
-        Ok(stream)
-    }
-}
-
-async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
-    let pool = test_pool().await;
-    let mut config = test_config();
+    mut config: Config,
+) -> (TestApp, Arc<ScriptedLlm>) {
     config.llm_enabled = true;
     config.llm_model = "scripted-model".to_string();
     let llm = Arc::new(ScriptedLlm::new(script));
-    let trait_llm: Arc<dyn Llm> = llm.clone();
-    let state = AppState::new(pool.clone(), config, Some(trait_llm), Runtime::Simulated);
-    (
-        TestApp {
-            app: build_app(state),
-            pool,
-        },
-        llm,
-    )
+    let app = new_app_with_llm(config, llm.clone()).await;
+    (app, llm)
+}
+
+async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
+    new_scripted_app_with_config(script, test_config()).await
 }
 
 async fn setup_session_with_prior_user(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "用量测试项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "用量测试会话" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let sid = str_field(&parse_json(&body), "id");
-    let (status, _, _) = send(
-        app,
-        req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            &json!({ "role": "user", "content": "先准备一下工作区" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    sid
+    create_session_with_prior_user(app, "用量测试项目", "用量测试会话", "先准备一下工作区").await
 }
 
 async fn get_json(app: &axum::Router, uri: &str) -> Value {
@@ -482,4 +316,333 @@ async fn usage_and_exec_policy_endpoints_require_authentication_when_token_enabl
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn global_usage_reports_budget_status_and_exceeded_flags() {
+    // 默认配置（阈值为 0）：预算未启用，新增字段保持向后兼容。
+    let (t, _llm) = new_scripted_app(usage_script()).await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "运行验证脚本" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let global = get_json(&t.app, "/api/usage").await;
+    let budget = &global["budget"];
+    assert_eq!(budget["enabled"], false, "{global}");
+    assert_eq!(budget["exceeded"], false, "{global}");
+    assert_eq!(budget["tokens_exceeded"], false, "{global}");
+    assert_eq!(budget["cost_exceeded"], false, "{global}");
+    assert_eq!(budget["tokens_limit"], 0);
+    assert_eq!(budget["cost_limit"], 0.0);
+    assert_eq!(budget["tokens_used"], 45);
+    assert!((budget["cost_used"].as_f64().unwrap() - 0.07).abs() < 1e-9);
+    assert!(budget["tokens_remaining"].is_null(), "{global}");
+    assert!(budget["cost_remaining"].is_null(), "{global}");
+
+    // 启用预算且未超限：剩余额度按已用计算。
+    let mut within_config = test_config();
+    within_config.llm_budget_tokens = 100;
+    within_config.llm_budget_cost_usd = 1.0;
+    let (within_app, _llm) =
+        new_scripted_app_with_config(usage_script(), within_config.clone()).await;
+    let sid_within = setup_session_with_prior_user(&within_app.app).await;
+    let (status, _, _) = send(
+        &within_app.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid_within}/stream"),
+            &json!({ "prompt": "运行验证脚本" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let global = get_json(&within_app.app, "/api/usage").await;
+    let budget = &global["budget"];
+    assert_eq!(budget["enabled"], true, "{global}");
+    assert_eq!(budget["exceeded"], false, "{global}");
+    assert_eq!(budget["tokens_limit"], 100);
+    assert_eq!(budget["tokens_used"], 45);
+    assert_eq!(budget["tokens_remaining"], 55);
+    assert!((budget["cost_limit"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!((budget["cost_remaining"].as_f64().unwrap() - 0.93).abs() < 1e-9);
+    // 未超限时运行前预算校验放行。
+    multiagent_backend::repo::ensure_usage_budget_available(&within_app.pool, &within_config)
+        .await
+        .expect("budget within limit should pass");
+
+    // token 预算达到阈值即超限（>=）：剩余夹紧到 0，熔断返回 429。
+    let mut token_config = test_config();
+    token_config.llm_budget_tokens = 45;
+    let (token_app, _llm) =
+        new_scripted_app_with_config(usage_script(), token_config.clone()).await;
+    let sid_token = setup_session_with_prior_user(&token_app.app).await;
+    let (status, _, _) = send(
+        &token_app.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid_token}/stream"),
+            &json!({ "prompt": "运行验证脚本" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let global = get_json(&token_app.app, "/api/usage").await;
+    let budget = &global["budget"];
+    assert_eq!(budget["enabled"], true, "{global}");
+    assert_eq!(budget["exceeded"], true, "{global}");
+    assert_eq!(budget["tokens_exceeded"], true, "{global}");
+    assert_eq!(budget["cost_exceeded"], false, "{global}");
+    assert_eq!(budget["tokens_remaining"], 0, "{global}");
+    assert!(budget["cost_remaining"].is_null(), "{global}");
+    let err =
+        multiagent_backend::repo::ensure_usage_budget_available(&token_app.pool, &token_config)
+            .await
+            .expect_err("exceeded token budget must be rejected");
+    assert!(
+        matches!(err, multiagent_backend::error::AppError::TooManyRequests(_)),
+        "expected 429 error, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("预算已超限"),
+        "error should explain budget exceeded: {err}"
+    );
+
+    // cost 预算超限：仅 cost_exceeded 为 true。
+    let mut cost_config = test_config();
+    cost_config.llm_budget_cost_usd = 0.05;
+    let (cost_app, _llm) = new_scripted_app_with_config(usage_script(), cost_config.clone()).await;
+    let sid_cost = setup_session_with_prior_user(&cost_app.app).await;
+    let (status, _, _) = send(
+        &cost_app.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid_cost}/stream"),
+            &json!({ "prompt": "运行验证脚本" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let global = get_json(&cost_app.app, "/api/usage").await;
+    let budget = &global["budget"];
+    assert_eq!(budget["enabled"], true, "{global}");
+    assert_eq!(budget["exceeded"], true, "{global}");
+    assert_eq!(budget["tokens_exceeded"], false, "{global}");
+    assert_eq!(budget["cost_exceeded"], true, "{global}");
+    assert_eq!(budget["cost_remaining"], 0.0, "{global}");
+    assert!(budget["tokens_remaining"].is_null(), "{global}");
+    let err = multiagent_backend::repo::ensure_usage_budget_available(&cost_app.pool, &cost_config)
+        .await
+        .expect_err("exceeded cost budget must be rejected");
+    assert!(matches!(
+        err,
+        multiagent_backend::error::AppError::TooManyRequests(_)
+    ));
+}
+
+#[tokio::test]
+async fn global_usage_budget_with_no_records_reports_zero_used() {
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.llm_budget_tokens = 500;
+    config.llm_budget_cost_usd = 2.0;
+    let state = AppState::new(pool.clone(), config, None, Runtime::Simulated);
+    let app = build_app(state);
+
+    let global = get_json(&app, "/api/usage").await;
+    assert_eq!(global["total_tokens"], 0);
+    assert_eq!(global["cost"], 0.0);
+    let budget = &global["budget"];
+    assert_eq!(budget["enabled"], true, "{global}");
+    assert_eq!(budget["exceeded"], false, "{global}");
+    assert_eq!(budget["tokens_used"], 0);
+    assert_eq!(budget["tokens_limit"], 500);
+    assert_eq!(budget["tokens_remaining"], 500);
+    assert_eq!(budget["cost_used"], 0.0);
+    assert_eq!(budget["cost_limit"], 2.0);
+    assert_eq!(budget["cost_remaining"], 2.0);
+}
+
+#[tokio::test]
+async fn llm_mode_exceeded_budget_returns_429_on_stream_routes() {
+    let mut config = test_config();
+    config.llm_budget_tokens = 45;
+    config.llm_budget_cost_usd = 0.0;
+    let (t, llm) = new_scripted_app_with_config(usage_script(), config).await;
+    let sid = setup_session_with_prior_user(&t.app).await;
+
+    // 第一次真实模型运行消耗 45 tokens，达到预算阈值（>= 即超限）。
+    let (status, _, _) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "运行验证脚本" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(llm.request_count(), 2);
+
+    // 旧版 SSE 路由：超限返回 429，且不再调用模型。
+    let (status, _, body) = send(
+        &t.app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "再次运行验证脚本" }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "budget exceeded must return 429: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let error = parse_json(&body);
+    assert_eq!(
+        error["error"]["code"], "too_many_requests",
+        "budget rejection must keep too_many_requests error code: {error}"
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("模型用量预算已超限"),
+        "budget rejection must keep original message: {error}"
+    );
+    assert_eq!(
+        llm.request_count(),
+        2,
+        "rejected request must not call the model"
+    );
+
+    // AG-UI 路由同样在预算超限时返回 429。
+    let agui_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/ag-ui/sessions/{sid}/stream"))
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .body(Body::from(
+            json!({
+                "threadId": sid,
+                "runId": "run_budget_exceeded",
+                "messages": [{ "id": "m1", "role": "user", "content": "预算超限 AG-UI 请求" }],
+                "state": {},
+                "tools": [],
+                "context": [],
+                "forwardedProps": {}
+            })
+            .to_string(),
+        ))
+        .expect("build ag-ui request");
+    let (status, _, body) = send(&t.app, agui_req).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "ag-ui budget exceeded must return 429: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        llm.request_count(),
+        2,
+        "rejected ag-ui request must not call the model"
+    );
+}
+
+#[tokio::test]
+async fn mock_mode_bypasses_exceeded_usage_budget_on_stream_routes() {
+    let pool = test_pool().await;
+    let mut config = test_config();
+    config.llm_budget_tokens = 10;
+    config.llm_budget_cost_usd = 0.0;
+    let state = AppState::new(pool.clone(), config.clone(), None, Runtime::Simulated);
+    let app = build_app(state);
+
+    let sid = setup_session_with_prior_user(&app).await;
+    repo::insert_llm_usage(
+        &pool,
+        &sid,
+        "lead",
+        "budgeted-model",
+        &LlmUsage {
+            prompt_tokens: 5,
+            candidates_tokens: 5,
+            total_tokens: 10,
+            cost: None,
+        },
+    )
+    .await
+    .expect("insert usage record");
+
+    // 真实模型路径的预算校验确实已超限（429）。
+    let err = repo::ensure_usage_budget_available(&pool, &config)
+        .await
+        .expect_err("exceeded budget must be rejected");
+    assert!(
+        matches!(err, multiagent_backend::error::AppError::TooManyRequests(_)),
+        "expected 429 error, got {err:?}"
+    );
+
+    // 演示模式（llm = None）：旧版 SSE 路由不应被预算熔断，正常返回 200 并结束。
+    let (status, _, body) = send(
+        &app,
+        req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/stream"),
+            &json!({ "prompt": "演示模式不受预算限制" }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "mock stream must not be rejected by budget: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
+    assert_eq!(
+        frames.last().and_then(|f| f.event.as_deref()),
+        Some("session_done")
+    );
+
+    // AG-UI 路由同样不受演示模式预算熔断影响。
+    let sid_agui = setup_session_with_prior_user(&app).await;
+    let agui_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/ag-ui/sessions/{sid_agui}/stream"))
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .body(Body::from(
+            json!({
+                "threadId": sid_agui,
+                "runId": "run_mock_budget",
+                "messages": [{ "id": "m1", "role": "user", "content": "演示模式 AG-UI 不受预算限制" }],
+                "state": {},
+                "tools": [],
+                "context": [],
+                "forwardedProps": {}
+            })
+            .to_string(),
+        ))
+        .expect("build ag-ui request");
+    let (status, _, body) = send(&app, agui_req).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "mock ag-ui stream must not be rejected by budget: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let frames = parse_sse(core::str::from_utf8(&body).unwrap());
+    let types = agui_types(&frames);
+    assert_eq!(types.first().map(String::as_str), Some("RUN_STARTED"));
+    assert_eq!(types.last().map(String::as_str), Some("RUN_FINISHED"));
 }

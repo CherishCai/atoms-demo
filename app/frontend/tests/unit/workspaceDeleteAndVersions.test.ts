@@ -1,35 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { reducer } from '@/lib/workspace/reducer';
 import { MAX_LOCAL_FILE_VERSIONS, capFileVersions } from '@/lib/workspace/fileVersions';
+import { baseState, fileFixture as file } from '../helpers/workspace';
 import type {
-  FileArtifact,
   FileVersion,
   Project,
   Session,
-  WorkspaceState,
 } from '@/lib/types';
 
 const ts = '2026-01-01T00:00:00.000Z';
-
-function baseState(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
-  return {
-    version: 1,
-    projects: [],
-    sessions: [],
-    messages: [],
-    tasks: [],
-    files: [],
-    file_versions: [],
-    steps: [],
-    queued: [],
-    editor: null,
-    runs: [],
-    terminal: [],
-    active_project_id: null,
-    active_session_id: null,
-    ...overrides,
-  };
-}
 
 function project(id: string): Project {
   return {
@@ -50,22 +29,6 @@ function session(id: string, projectId: string): Session {
     status: 'done',
     created_at: ts,
     updated_at: ts,
-  };
-}
-
-function file(id: string, sessionId: string, overrides: Partial<FileArtifact> = {}): FileArtifact {
-  return {
-    id,
-    session_id: sessionId,
-    name: `${id}.md`,
-    path: `docs/${id}.md`,
-    language: 'markdown',
-    size_bytes: 0,
-    summary: '',
-    content: '',
-    status: 'done',
-    created_at: ts,
-    ...overrides,
   };
 }
 

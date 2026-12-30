@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Play } from 'lucide-react';
 import type {
   ExecPolicy,
@@ -44,7 +45,7 @@ interface SessionComposerProps {
 }
 
 /** Bottom composer area: queue bar, interrupted-run banner, composer and shortcut hint. */
-export function SessionComposer({
+export const SessionComposer = memo(function SessionComposer({
   queued,
   onRemoveQueued,
   unfinishedSteps,
@@ -137,4 +138,4 @@ export function SessionComposer({
       </div>
     </div>
   );
-}
+});

@@ -31,18 +31,29 @@ pub struct Answer {
     pub kind: AnswerKind,
 }
 
-type Registry = Mutex<HashMap<String, oneshot::Sender<Answer>>>;
+struct PendingQuestion {
+    sender: oneshot::Sender<Answer>,
+    session_id: Option<String>,
+}
+
+type Registry = Mutex<HashMap<String, PendingQuestion>>;
 
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 为一条提问消息注册等待通道。
-pub fn register(question_id: &str) -> oneshot::Receiver<Answer> {
+/// 为指定会话的提问消息注册等待通道（用于按会话释放残留等待项）。
+pub fn register_for_session(session_id: &str, question_id: &str) -> oneshot::Receiver<Answer> {
     let (tx, rx) = oneshot::channel();
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-    map.insert(question_id.to_string(), tx);
+    map.insert(
+        question_id.to_string(),
+        PendingQuestion {
+            sender: tx,
+            session_id: Some(session_id.to_string()),
+        },
+    );
     rx
 }
 
@@ -54,12 +65,12 @@ pub fn is_waiting(question_id: &str) -> bool {
 
 /// 提交回答；返回 `false` 表示该提问不存在或已处理（超时 / 重复提交）。
 pub fn answer(question_id: &str, answer: Answer) -> bool {
-    let sender = {
+    let pending = {
         let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(question_id)
     };
-    match sender {
-        Some(tx) => tx.send(answer).is_ok(),
+    match pending {
+        Some(pending) => pending.sender.send(answer).is_ok(),
         None => false,
     }
 }
@@ -68,4 +79,12 @@ pub fn answer(question_id: &str, answer: Answer) -> bool {
 pub fn cancel(question_id: &str) {
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
     map.remove(question_id);
+}
+
+/// 释放指定会话的全部内存提问注册项，返回清理数量。
+pub fn cancel_session(session_id: &str) -> usize {
+    let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let before = map.len();
+    map.retain(|_, pending| pending.session_id.as_deref() != Some(session_id));
+    before - map.len()
 }

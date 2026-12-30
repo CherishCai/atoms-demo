@@ -39,4 +39,4 @@ pnpm run test:e2e     # Playwright 默认 mock 用例
 
 ## 验证状态
 
-`pnpm run lint`、`pnpm run typecheck`、`pnpm run build`、`pnpm run test` 全量通过：Vitest 单元 + 集成 **63 个文件 761 项全部通过**（2026-12-29 全量运行）。
+`pnpm run lint`、`pnpm run typecheck`、`pnpm run build`、`pnpm run test` 全量通过：Vitest 单元 + 集成 **81 个文件 913 项全部通过**（2026-12-29 全量运行）。

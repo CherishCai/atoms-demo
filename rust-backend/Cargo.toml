@@ -54,6 +54,8 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
+# 单测使用 paused tokio time 验证超时/重试等时序逻辑。
+tokio = { version = "1", features = ["test-util"] }
 # 集成测试使用 tower 的 `ServiceExt::oneshot` 直接驱动 axum Router（无需监听端口）。
 tower = { version = "0.5", features = ["util"] }
 

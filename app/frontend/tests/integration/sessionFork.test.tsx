@@ -1,10 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { jsonResponse as json } from '../helpers/http';
+import { renderWithProviders } from '../helpers/render';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SessionPage from '@/pages/SessionPage';
-import { WorkspaceProvider } from '@/lib/workspace';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
-import { resetRemoteState } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import type { Project, Session, WorkspaceCheckpoint } from '@/lib/types';
 
 const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
@@ -35,13 +35,6 @@ const checkpoint: WorkspaceCheckpoint = {
   total_bytes: 10,
   created_at: ts,
 };
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 function mockBackend(options: { forkStatus?: number } = {}) {
   const sessions: Session[] = [baseSession];
@@ -95,29 +88,21 @@ function mockBackend(options: { forkStatus?: number } = {}) {
 }
 
 function renderSession(path = '/sessions/ses_remote') {
-  render(
-    <MemoryRouter initialEntries={[path]}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <Routes>
-            <Route path="/sessions/:sessionId" element={<SessionPage />} />
-          </Routes>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
+  renderWithProviders(
+    <Routes>
+      <Route path="/sessions/:sessionId" element={<SessionPage />} />
+    </Routes>,
+    { initialEntries: [path] },
   );
 }
 
 describe('session fork UI', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('forks the current session from the header and navigates to the new session', async () => {

@@ -137,8 +137,18 @@ pub async fn update_project(
 
 /// 删除项目，并级联删除其会话、消息、任务、文件与步骤。
 pub async fn delete_project(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
+    let _ = delete_project_returning_sessions(pool, id).await?;
+    Ok(())
+}
+
+/// 删除项目并返回事务内实际级联删除的全部会话 id，供调用方回收容器 / 工作目录 / 内存态；
+/// 在写事务内重查会话列表，避免调用方快照后新建的会话漏清理。
+pub async fn delete_project_returning_sessions(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Vec<String>, AppError> {
     let _ = get_project(pool, id).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let session_ids: Vec<(String,)> =
         sqlx::query_as("SELECT id FROM sessions WHERE project_id = ?")
             .bind(id)
@@ -156,5 +166,5 @@ pub async fn delete_project(pool: &SqlitePool, id: &str) -> Result<(), AppError>
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(session_ids.into_iter().map(|(sid,)| sid).collect())
 }

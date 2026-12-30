@@ -1,3 +1,4 @@
+import { jsonResponse } from '../helpers/http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
@@ -14,13 +15,6 @@ import { resetAuthTokenCache, saveAuthToken } from '@/lib/authToken';
 import { clearConnectionOverride, resetConnectionOverrideCache, resetRuntimeConfigForTests } from '@/lib/config';
 import { resetRemoteState } from '@/lib/remoteData';
 import AuthGate from '@/components/auth/AuthGate';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 describe('frontend auth helpers', () => {
   beforeEach(() => {

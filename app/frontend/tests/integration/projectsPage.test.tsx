@@ -1,22 +1,16 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { renderWithProviders } from '../helpers/render';
+import { fireEvent, screen, within } from '@testing-library/react';
+import { Route, Routes } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
 import ProjectsPage from '@/pages/ProjectsPage';
-import { WorkspaceProvider } from '@/lib/workspace';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
 
 function renderProjects() {
-  render(
-    <MemoryRouter initialEntries={['/projects']}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <Routes>
-            <Route path="/projects" element={<ProjectsPage />} />
-            <Route path="/sessions/:sessionId" element={<div data-testid="session-route" />} />
-          </Routes>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
+  renderWithProviders(
+    <Routes>
+      <Route path="/projects" element={<ProjectsPage />} />
+      <Route path="/sessions/:sessionId" element={<div data-testid="session-route" />} />
+    </Routes>,
+    { initialEntries: ['/projects'] },
   );
   // 侧栏「最近」也会展示同名会话，断言统一限定在主内容区。
   return within(screen.getByRole('main'));

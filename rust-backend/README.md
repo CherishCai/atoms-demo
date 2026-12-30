@@ -3,7 +3,7 @@
 「AI Agent 多智能体工作台」的 Rust 后端：**adk-rust + axum + SQLite（sqlx）**。
 提供项目 / 会话 / 消息 / 任务 / 文件 / 过程步骤的 REST CRUD，以及 SSE 流式多智能体协作接口。
 数据模型与前端 `app/frontend/src/lib/types.ts` 一一对应，前端可平滑切换到本后端。
-另支持：项目规范（`projects.instructions`）注入、文件重命名、按角色模型路由（`LLM_MODEL_<ROLE>`）、Agent 写文件 / 命令执行前审批（ask 模式）、模型用量统计（`llm_usage`）、跨会话搜索（`GET /api/search`）、会话分叉（`POST /api/sessions/{id}/fork`）以及 PDF / DOCX 附件文本抽取物化（`uploads/<原名>.extracted.txt`）。
+另支持：项目规范（`projects.instructions`）注入、文件重命名、按角色模型路由（`LLM_MODEL_<ROLE>`）、Agent 写文件 / 命令执行前审批（ask 模式）、模型用量统计与预算阈值（`llm_usage`）、跨会话搜索（`GET /api/search`，FTS5 trigram 索引）、会话分叉（`POST /api/sessions/{id}/fork`）、运行事件日志与启动恢复（`run_events`）以及 PDF / DOCX 附件文本抽取物化（`uploads/<原名>.extracted.txt`）。
 
 默认使用**内置演示编排**（不发起任何外部请求）；设置 `LLM_ENABLED=true` 后，通过 **adk-rust 的 OpenAI 兼容 Chat Completions 客户端**调用真实大模型，两种模式共用同一套编排流程、SSE 协议与落库逻辑。
 
@@ -62,7 +62,11 @@ rust-backend/
 │   ├── 0016_perf_indexes.sql      # write_approvals(status, requested_at DESC) 索引与冗余索引清理
 │   ├── 0017_project_instructions.sql # projects.instructions（项目规范，默认空串）
 │   ├── 0018_llm_usage.sql         # llm_usage（每次真实模型调用的 token / 费用统计）
-│   └── 0019_exec_policy.sql       # sessions.exec_policy（命令执行审批策略 auto | ask）
+│   ├── 0019_exec_policy.sql       # sessions.exec_policy（命令执行审批策略 auto | ask）
+│   ├── 0020_run_journal.sql       # run_events（每会话运行事件日志，供断线 / 重启重放）
+│   ├── 0021_search_fts.sql        # messages_fts / file_artifacts_fts（FTS5 trigram 全文索引）
+│   ├── 0022_usage_budget.sql      # llm_usage(session_id, role, model) 会话用量聚合索引
+│   └── 0023_search_fts_final_only.sql # FTS 索引仅同步终态行（避免流式进度写入放大）
 ├── docs/API.md                    # 接口清单与 curl 示例
 └── src/
     ├── main.rs                    # 入口：配置、CORS、路由、优雅退出（取消活跃运行、关闭沙箱任务闸门、回收残留运行记录、30 秒看门狗）、模式切换、沙箱运行时检测
@@ -72,7 +76,7 @@ rust-backend/
     ├── models.rs                  # 实体、请求体、SSE 事件（EngineEvent）；含项目规范、分叉 / 重命名请求、审批 / 命令策略、用量 / 搜索响应模型
     ├── repo.rs                    # SQL 读写入口（repo/*：files 重命名、projects 规范、search 跨会话搜索、sessions 分叉、usage 用量、approvals 策略与审批、attachments 附件物化 / 抽取、messages / tasks / steps / runs / checkpoints / agent_prompts 等）
     ├── mock.rs                    # 演示编排文案生成（根据用户输入动态生成）
-    ├── orchestrator/              # 编排模块：mod.rs（上下文 / 角色模型路由 / 项目规范注入）/ flow.rs（两轮主流程）/ ask.rs（澄清与评审决策）/ stream.rs（流式与工具循环）/ tools.rs（会话工具分发）/ approval.rs（写文件与命令执行审批）/ context.rs / hub.rs（事件中心、16 MiB 事件预算与活动运行）/ run.rs（恢复与运行入口，含全局活跃会话上限）
+    ├── orchestrator/              # 编排模块：mod.rs（上下文 / 角色模型路由 / 项目规范注入）/ flow.rs（两轮主流程）/ flow_stages.rs（追问历史与收尾）/ ask.rs（澄清与评审决策）/ stream.rs（流式与工具循环）/ stream_tools.rs（工具卡片与工具调用循环）/ tools.rs（会话工具分发）/ approval.rs（写文件与命令执行审批）/ context.rs / hub.rs（事件中心、16 MiB 事件预算与活动运行）/ run.rs（恢复与运行入口，含全局活跃会话上限）
     ├── planner.rs                 # 真实模型：生成任务计划（JSON）与交付文件正文（注入角色历史）、路径清洗、代码块剥离、失败占位、用量上报
     ├── agent_tools.rs             # 真实模型工具：6 个会话工具（list_files / search_files / read_file / write_file / edit_file / run_command）+ 主控专属 dispatch_agent / AskUserQuestion 声明与执行
     ├── agent_history.rs           # 按角色重建历史工作轨迹（任务 / 回复 / 工具 / 文件，4000 字与最近 6 任务预算），供各角色模型调用注入
@@ -120,7 +124,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                                    # 270 单元 + 30 组集成测试（229 项，合计 499 项；内存 SQLite、FakeLlm、模拟沙箱）
+cargo test                                    # 298 单元 + 33 组集成测试（257 项，合计 555 项；内存 SQLite、FakeLlm、模拟沙箱）
 # 可选：真实容器分支（需要 podman/docker 与 SANDBOX_IMAGE，默认 rust:1-bookworm；
 # 未设置 ATOMS_REAL_CONTAINER_TESTS=1、运行时不可用或镜像缺失时打印 skip 并返回）
 ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
@@ -146,6 +150,10 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 - `tests/ops_platform.rs`：验证 `GET /api/metrics` 字段与实时计数、受 `API_TOKEN` 保护、`MAX_ACTIVE_RUNS=1` 时不同会话 429 / 同会话 409 优先、`MAX_CONCURRENT_SANDBOX_TASKS=1` 时终端 / 运行 / 预览 429 且预览不残留 `building` 占位。
 - `tests/parallel_subagents.rs`：验证首轮子 Agent 有界并行（确定性在途计数）、`MAX_PARALLEL_SUBAGENTS` 上限与串行回退、并行流式事件生命周期与稳定排序、取消不写完成态，以及多连接并发事务下消息 seq 唯一。
 - `tests/runtime_recovery.rs`：验证 `fail_stale_running_runs` 只回收 `running` 记录为 `failed`，保留已有 `exit_code` / `finished_at`，缺失时补 130 / 当前时间，并保持幂等。
+- `tests/run_journal.rs`：验证运行事件按会话与绝对序号落库、中断后 attach 重放最近一轮（含游标预热与旧 run 过滤）、重放完成后再次 attach 返回 204 且 `run_events` 保留、启动恢复隔离最新 run 与收束审批 / 提问。
+- `tests/eval_replay.rs`：验证确定性评测回放基线（脚本化模型计划 / 交付文件 / 工具调用 / 评审决策 / 用量汇总与可重复性）。
+- `tests/session_lifecycle.rs`：验证会话 PATCH 仅更新标题、删除会话 / 项目等待会话与项目操作锁、中断兜底回收持锁及 `done` / `idle` 状态保护。
+- 其余集成测试文件（`agent_prompts_api` / `agui_stream` / `attachments_api` / `auth_api` / `auth_login_api` / `context_governance` / `file_versions` / `preview_api` / `rest_api` / `workspace_checkpoints` / `write_approval`）见 `tests/` 目录；测试总数与分组以 `cargo test` 输出及根目录 README 为准。
 
 ## 配置项（.env）
 
@@ -177,6 +185,8 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `LLM_MODEL` | `gpt-4o-mini` | 传给接口的模型名；会话首条消息超过 10 个词时也用它总结会话标题；任务规划与会话标题使用该模型 |
 | `LLM_MODEL_LEAD` / `LLM_MODEL_RESEARCH` / `LLM_MODEL_WRITER` / `LLM_MODEL_CODER` / `LLM_MODEL_REVIEWER` | 空 | 可选，按角色覆盖模型名（trim 后非空生效）；留空 / 未设置回退 `LLM_MODEL`。澄清 / 评审后决策 / 汇总 / 追问主控 / 对话摘要使用 `lead`，首轮各阶段、交付文件生成、修复复检与角色历史摘要使用对应角色模型 |
 | `LLM_PROVIDER_NAME` | `openai-compatible` | 供应商显示名（日志/错误信息） |
+| `LLM_BUDGET_TOKENS` | `0` | 全局模型用量 token 预算上限；`0` 不启用；启用后达到 / 超过阈值时新运行启动返回 429 `too_many_requests` |
+| `LLM_BUDGET_COST_USD` | `0` | 全局模型用量费用预算上限（与 `llm_usage.cost` 同单位）；`0` 不启用；任一启用维度超限即熔断新运行 |
 | `WRITE_APPROVAL_TIMEOUT_MS` | `300000` | ask 模式写文件 / 命令执行审批等待用户决定的最长时间（毫秒），超时置 `expired` 并跳过写入 / 执行 |
 | `SANDBOX_ENABLED` | `true` | 是否启用容器沙箱；`false` 时运行 / 终端直接走模拟模式 |
 | `SANDBOX_RUNTIME` | `auto` | `auto`（优先 podman，回退 docker）/ `podman` / `docker` / `none` |
@@ -201,21 +211,22 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 | `CONTEXT_RECENT_TASK_LIMIT` | `6` | 角色历史保留的最近任务数 |
 | `CONTEXT_FILE_TOP_K` | `4` | 追问 / 修复提示词按相关性注入的文件数量上限 |
 | `CONTEXT_FILE_EXCERPT_CHARS` | `500` | 单文件正文摘录与总预算控制使用的字符预算 |
-| `RUST_LOG` | `multiagent_backend=info` | 日志级别 |
+| `RUST_LOG` | `multiagent_backend=info,tower_http=info` | 日志级别（与 `.env.example` 一致） |
 
 ## 扩展能力接口概览
 
 - **项目规范**：`POST /api/projects` / `PATCH /api/projects/{id}` 支持 `instructions`（trim，最多 8000 字符）；真实模型编排把非空规范追加为各角色系统提示词的 `【项目规范】` 段。
 - **文件重命名**：`POST /api/files/{id}/rename`，请求体 `{name?, path?}`（至少一个），仅更新 `name` / `path` / `language`，不改正文与版本历史；同会话活跃路径冲突 409，非法路径 400，不存在 / 软删除 404。
 - **命令执行审批**：`GET/PUT /api/sessions/{id}/exec-policy`（`auto` 默认 | `ask`）；`ask` 下模型 `run_command` 先经终端白名单校验再落库 `pending` 审批记录（`change_type=command`、`path=command`、`diff=执行命令：<命令>`），复用 `POST /api/approvals/{id}`、`write_approval_update` 事件与 `WRITE_APPROVAL_TIMEOUT_MS`；批准后执行原沙箱 `run_command`，拒绝 / 超时返回失败原因给模型，取消 / 关闭收束为 `cancelled`。
-- **模型用量统计**：`GET /api/sessions/{id}/usage` 与 `GET /api/usage`，返回 token（`prompt_tokens` / `completion_tokens` / `total_tokens`）、`cost`、`calls`、按 `role, model` 分组的 `by_role`，全局另含会话 Top（最多 20 条）；仅在模型返回 `usage_metadata` 时落库 `llm_usage`（迁移 `0018`），随会话级联删除，接口受鉴权保护。
-- **跨会话搜索**：`GET /api/search?q=&limit=`，参数化 `LIKE`（转义 `%` / `_` / `\`）匹配消息与未删除文件正文，返回会话标题与命中片段；`q` 空 400，`limit` 默认 10 clamp 1..=50，鉴权保护。
-- **会话分叉**：`POST /api/sessions/{id}/fork`（请求体可选 `{up_to_message_id?, from_checkpoint_id?}`）→ 201 副本 `Session`（标题追加 ` (副本)`、`status=idle`）；事务内复制消息 / 任务 / 步骤 / 文件（或快照文件）并重建 id、映射引用、追加 `fork` 初始版本；不复制附件关联、运行记录、摘要、快照、预览与审批策略；源会话 / 快照缺失 404，消息不属于源会话 400。
-- **附件文本抽取**：上传的 DOCX（读取 `word/document.xml`）/ PDF（`pdf-extract` 文本层）抽取文本并物化为 `uploads/<原名>.extracted.txt`（截断 500000 字符，写入 `file_artifacts` 与 `upload` 版本），失败仅告警按二进制处理；扫描版 PDF 无文本层保持仅二进制；删除未修改附件时回收抽取副本。
+- **模型用量统计**：`GET /api/sessions/{id}/usage` 与 `GET /api/usage`，返回 token（`prompt_tokens` / `completion_tokens` / `total_tokens`）、`cost`、`calls`、按 `role, model` 分组的 `by_role`，全局另含会话 Top（最多 20 条）与 `budget` 预算状态（`LLM_BUDGET_TOKENS` / `LLM_BUDGET_COST_USD`，默认关闭；仅真实模型模式检查，由编排运行启动入口统一校验，超限时新运行返回 429）；仅在模型返回 `usage_metadata` 时落库 `llm_usage`（迁移 `0018`），随会话级联删除，接口受鉴权保护。
+- **跨会话搜索**：`GET /api/search?q=&limit=`，优先使用 SQLite FTS5 trigram 全文索引（迁移 `0021` 建索引 + 迁移 `0023` 仅终态行入索引，消息与未删除文件正文在离开 `streaming` 后写入并同步；FTS 与 LIKE 均排除 `streaming` 行），查询短于 3 个字符或 FTS 不可用时回退参数化 `LIKE`（转义 `%` / `_` / `\`），返回会话标题与命中片段；`q` 空 400，`limit` 默认 10 clamp 1..=50，鉴权保护。
+- **会话分叉**：`POST /api/sessions/{id}/fork`（请求体可选 `{up_to_message_id?, from_checkpoint_id?}`）→ 201 副本 `Session`（标题追加 ` (副本)`、`status=idle`）；事务内复制消息 / 任务 / 步骤 / 文件（或快照文件）并重建 id、映射引用（消息 `run_ref` 置空、`assignment.task_ref` 按新任务重映射、waiting 提问补齐 `answers: []`）、追加 `fork` 初始版本；不复制附件关联、运行记录、摘要、快照、预览与审批策略；源会话 / 快照缺失 404，消息不属于源会话 400。
+- **附件文本抽取**：上传的 DOCX（读取 `word/document.xml`）/ PDF（`pdf-extract` 文本层）抽取文本并物化为 `uploads/<原名>.extracted.txt`（在 blocking 线程池异步执行，10 秒超时、PDF 输入上限 32 MiB；截断 500000 字符，写入 `file_artifacts` 与 `upload` 版本），失败 / 超时 / 超限仅告警按二进制处理；扫描版 PDF 无文本层保持仅二进制；删除未修改附件时回收抽取副本。
 
 ## 运行指标、并发保护与 HTTP 加固
 
-- **运行指标**：`GET /api/metrics`（受 `API_TOKEN` 鉴权保护，不在公开端点白名单）返回 `service`、`version`、`uptime_seconds`、`active_runs`、`max_active_runs`、`active_sandbox_tasks`、`max_concurrent_sandbox_tasks`、`llm_mode`（`llm` / `mock`）、`sandbox_runtime` 与基础计数 `projects_total` / `sessions_total` / `messages_total` / `files_total`。
+- **运行指标**：`GET /api/metrics`（受 `API_TOKEN` 鉴权保护，不在公开端点白名单）返回 `service`、`version`、`uptime_seconds`、`active_runs`、`max_active_runs`、`active_sandbox_tasks`、`max_concurrent_sandbox_tasks`、`llm_mode`（`llm` / `mock`）、`sandbox_runtime`、基础计数 `projects_total` / `sessions_total` / `messages_total` / `files_total` 与用量预算状态字段 `budget_*`。
+- **运行事件日志与启动恢复**：事件广播路径按会话 / 绝对序号持久化最近一轮 `EngineEvent` 到 `run_events`（迁移 `0020`，每会话最多 2000 条且近似体积上限 16 MiB；有界写入队列 2048，满时丢弃非终止事件并限频告警、终止事件不丢），进程重启后 `GET /api/ag-ui/sessions/{id}/stream` 可重放最近一轮未正常终止的事件，重放完成后清理该会话重放目标（仅当仍指向同一 `run_id`，保留 `run_events` 供排查与新 run reset 清理），无活动运行再次 attach 返回 204；启动恢复同时收束残留 `pending` 审批（`cancelled`）与 `waiting` 提问（`skipped` + `answers: []`），`PATCH /api/sessions/{id}` 不再允许客户端改写运行 `status`（携带非空 status 返回 400）。
 - **首轮子 Agent 并行执行**：首轮执行阶段互不依赖且交付路径不冲突的任务按 `MAX_PARALLEL_SUBAGENTS`（默认 4，范围 1..=8，1 为串行）有界并行执行（演示与真实模型模式均生效）；消息按计划顺序预创建保证 seq 与最终排序稳定，文件按计划顺序预创建后并行流式写入，并行写文件工具经会话内写锁串行且 SQLite 消息 seq / 文件版本事务使用 `BEGIN IMMEDIATE` 避免唯一冲突；事件可交错但按 `message_id` 自洽，取消时并行任务立即停止且不标记 `done`；评审 / 修复复检 / 汇总仍按阶段顺序执行。
 - **并发上限与退出拒绝**：`MAX_ACTIVE_RUNS`（默认 0 不限）在启动 active run 的临界区内原子判定，超限时 AG-UI 与旧版 SSE 启动返回 429 `too_many_requests`，同会话已有运行仍返回 409 `conflict`；`MAX_CONCURRENT_SANDBOX_TASKS`（默认 0 不限）对运行 / 终端 / 预览构建与 Agent `run_command` 共享在途计数，超限返回 429（`run_command` 返回 `ok=false`）。服务进入优雅退出后关闭后台任务闸门，退出等待期间新协作运行 / 运行 / 终端 / 预览构建请求优先返回 503 `unavailable`；退出时取消活跃协作、等待在途后台任务收尾（超时后把残留 `running` 运行记录标记 `failed`），30 秒硬超时看门狗强制退出。启动时也会把残留 `running` 运行记录标记 `failed`（保留已有 `exit_code` / `finished_at`，缺失时补 130 / 当前时间）。
 - **HTTP 响应加固**：所有响应附 `X-Content-Type-Options: nosniff` 与 `Referrer-Policy: strict-origin-when-cross-origin`；非 `/api` 响应在尚未设置 CSP 时附加前端 CSP：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self' http: https:; frame-src 'self' http: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'`（`img` 允许 Markdown 外链图片、`connect` 允许连接任意配置后端、`frame` 允许跨源预览 iframe，不放行 `ws` / `wss`；预览路由自带 CSP `sandbox` 保持不变）；`/api` 响应附 `Cache-Control: no-store` 且不附加静态 CSP；`/api` 下非 JSON 的 400 / 404 / 405 / 413 / 415 / 422 响应统一改写为 `{"error":{"code","message"}}`（保留状态码与 `Allow` / CORS 等响应头，错误体读取上限 64 KiB），401 / 429 / 503 由错误层直接返回同一信封。
@@ -225,7 +236,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 两种模式的编排流程、SSE 事件与数据库写入完全一致，区别只在于「每个阶段的文本从哪里来」：
 
 - **演示模式**（默认）：`src/mock.rs` 依据用户输入动态生成任务计划、调研结论、文档内容、代码契约、评审意见与汇总（关键词识别前端/后端/文档/数据类需求，并嵌入需求原文摘录），文案不写死；
-- **真实模型模式**：`src/orchestrator/`（`mod.rs` / `flow.rs` / `ask.rs` / `stream.rs` / `tools.rs` / `approval.rs` / `context.rs` / `hub.rs` / `run.rs`）把每个阶段的系统提示词（`src/agents.rs` 中的 5 个角色，解析时若所属项目规范非空则追加 `\n\n【项目规范】\n{instructions}`）+ 用户需求 + 前序产出摘要发给 adk-rust 客户端，按模型流式增量推送；角色模型按 `LLM_MODEL_LEAD/RESEARCH/WRITER/CODER/REVIEWER` 路由（任务规划与会话标题保持主模型，澄清 / 评审后决策 / 汇总 / 追问主控 / 对话摘要使用 lead 模型，首轮各阶段 / 交付文件生成 / 修复复检 / 角色历史摘要使用对应角色模型），真实模型调用返回 `usage_metadata` 时逐次记录 `llm_usage`；各角色模型请求还会注入该角色自身的历史工作轨迹（`src/agent_history.rs`：任务说明、该角色回复、工具调用摘要、产出文件清单与原始需求，总长上限 4000 字、最多最近 6 个任务，子 Agent 之间只看自己的轨迹）；任务计划与 4 个交付文件（调研报告 / 方案文档 / 编码产物 / 评审报告）也由模型生成（`src/planner.rs`：主控模型输出 JSON 计划决定文件路径与语言，各角色模型直接产出文件正文），计划解析失败或单个文件生成失败时分别回退演示计划 / 占位内容并发送 `warning`；首轮两处固定提问卡片改为主控按需调用 `AskUserQuestion` 工具发多问题卡片（信息足够时不提问、不产生卡片；演示模式保留两张固定模板卡片不变）；追问阶段主控可通过 `dispatch_agent` 按需分派子 Agent（每次追问最多 3 次），子 Agent 具备 6 个会话工具（`list_files` / `search_files` / `read_file` / `write_file` / `edit_file` / `run_command`）；写文件审批（`write-policy=ask`）与命令执行审批（`exec-policy=ask`）分别拦截 `write_file` / `edit_file` 与 `run_command`（均覆盖首轮、修复复检、追问主控与分派子 Agent）；单个阶段失败会发送非终止的 `warning` 事件（前端以 toast 轻提示展示）并回退到该阶段的演示文案，保证整轮协作仍能完成（只有致命错误才发送终止性的 `error`，并回收会话状态为 `idle`、进行中任务/步骤回落 `pending`、流式消息标记 `error`、流式文件归位 `done`）。
+- **真实模型模式**：`src/orchestrator/`（`mod.rs` / `flow.rs` / `ask.rs` / `stream.rs` / `tools.rs` / `approval.rs` / `context.rs` / `hub.rs` / `run.rs`）把每个阶段的系统提示词（`src/agents.rs` 中的 5 个角色，解析时若所属项目规范非空则追加 `\n\n【项目规范】\n{instructions}`）+ 用户需求 + 前序产出摘要发给 adk-rust 客户端，按模型流式增量推送；角色模型按 `LLM_MODEL_LEAD/RESEARCH/WRITER/CODER/REVIEWER` 路由（任务规划与会话标题保持主模型，澄清 / 评审后决策 / 汇总 / 追问主控 / 对话摘要使用 lead 模型，首轮各阶段 / 交付文件生成 / 修复复检 / 角色历史摘要使用对应角色模型），真实模型调用返回 `usage_metadata` 时逐次记录 `llm_usage`；各角色模型请求还会注入该角色自身的历史工作轨迹（`src/agent_history.rs`：任务说明、该角色回复、工具调用摘要、产出文件清单与原始需求，总长上限 4000 字、最多最近 6 个任务，子 Agent 之间只看自己的轨迹）；任务计划与 4 个交付文件（调研报告 / 方案文档 / 编码产物 / 评审报告）也由模型生成（`src/planner.rs`：主控模型输出 JSON 计划决定文件路径与语言，首轮各角色模型通过会话工具写入交付文件，未写出时回退单文件生成与占位内容），计划解析失败或单个文件生成失败时分别回退演示计划 / 占位内容并发送 `warning`；首轮两处固定提问卡片改为主控按需调用 `AskUserQuestion` 工具发多问题卡片（信息足够时不提问、不产生卡片；演示模式保留两张固定模板卡片不变）；追问阶段主控可通过 `dispatch_agent` 按需分派子 Agent（每次追问最多 3 次），子 Agent 具备 6 个会话工具（`list_files` / `search_files` / `read_file` / `write_file` / `edit_file` / `run_command`）；写文件审批（`write-policy=ask`）与命令执行审批（`exec-policy=ask`）分别拦截 `write_file` / `edit_file` 与 `run_command`（均覆盖首轮、修复复检、追问主控与分派子 Agent）；单个阶段失败会发送非终止的 `warning` 事件（前端以 toast 轻提示展示）并回退到该阶段的演示文案，保证整轮协作仍能完成（只有致命错误才发送终止性的 `error`，并回收会话状态为 `idle`、进行中任务/步骤回落 `pending`、流式消息标记 `error`、流式文件归位 `done`）。
 
 流式输出按大小不等的分块（2–6 字）推送，分块间隔在 `DEMO_DELAY_MS` 基础上上下浮动，阶段之间带短暂停顿，更接近真实协作节奏；真实模型生成的产物文件通常较长，`stream_file` 按内容长度自适应放大分块（4–48 字/块），避免逐字推送拖慢整轮。
 
@@ -280,7 +291,7 @@ ATOMS_REAL_CONTAINER_TESTS=1 cargo test --test sandbox_api \
 
 ### 中断、客户端断开与启动恢复
 
-- `POST /api/sessions/{id}/interrupt`：取消该会话当前运行（`orchestrator::request_cancel` 通过 session → watch 通道通知后台 worker），并立即调用 `recover_after_failure` 回收会话状态（`idle`、streaming 文件归位 `done`、任务 / 步骤回落 `pending`（追问分派任务 id 含 `_fu` 时 `result = "已取消"`）、streaming 消息标记 `error`、等待中的提问置为 `skipped`（多问题卡片 `answers = []`）、未完成指派卡片（`pending` / `accepted` 且关联任务非 `done` 或缺失）标记 `cancelled`），用户可马上发送新消息；旧 worker 检测到取消后在 streaming / 工具循环 / 等待提问 / 停顿处逐处退出，且若已有新运行接替则不再覆盖其状态。
+- `POST /api/sessions/{id}/interrupt`：取消该会话当前运行（`orchestrator::request_cancel` 通过 session → watch 通道通知后台 worker），并在会话仍为 `running`（或无活动运行却残留 `running`）时调用 `recover_after_failure` 回收会话状态（`done` / `idle` 会话保持原状态不变；`idle`、streaming 文件归位 `done`、任务 / 步骤回落 `pending`（追问分派任务 id 含 `_fu` 时 `result = "已取消"`）、streaming 消息标记 `error`、等待中的提问置为 `skipped`（多问题卡片 `answers = []`）、未完成指派卡片（`pending` / `accepted` 且关联任务非 `done` 或缺失）标记 `cancelled`），用户可马上发送新消息；旧 worker 检测到取消后在 streaming / 工具循环 / 等待提问 / 停顿处逐处退出，且若已有新运行接替则不再覆盖其状态。
 - 客户端断开 SSE 流（刷新 / 关闭页面）只结束当前订阅，不会取消后台运行；`GET /api/ag-ui/sessions/{id}/stream` 可重放该轮历史事件并继续监听（EventHub 历史最多 20,000 条事件且近似体积上限 16 MiB，超出从队首淘汰并至少保留最新一条；游标早于窗口起点时从窗口起点重放），只有 `POST /api/sessions/{id}/interrupt` 才会取消并执行 `recover_after_failure`。
 - 服务启动时 `recover_stale_running_sessions` 把数据库中上次进程残留的 `running` 会话全部回收为 `idle`（含清理流式中间态），`fail_stale_running_runs` 把残留的 `running` 运行记录回收为 `failed`；优雅退出时取消活跃运行（等待 5 秒）、关闭沙箱后台任务闸门并等待在途后台任务（10 秒，超时回收残留运行记录），30 秒看门狗强制退出。
 
@@ -410,8 +421,8 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 
 ## 数据表
 
-见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`、`0007_message_segments.sql`、`0008_message_seq_unique.sql`、`0009_file_versions.sql`、`0010_indexes.sql`、`0011_agent_prompts.sql`、`0012_workspace_checkpoints.sql`、`0013_attachments.sql`、`0014_session_summaries.sql`、`0015_auth_sessions.sql`、`0016_perf_indexes.sql`、`0017_project_instructions.sql`、`0018_llm_usage.sql`、`0019_exec_policy.sql`：
-`projects`（含 `instructions` 项目规范）、`sessions`（含 `exec_policy`：auto / ask）、`messages`（含 `kind`、`task_ref`、`run_ref`、`question`、`assignment`、`tools`、`parent_ref`）、`tasks`、`file_artifacts`（含 `agent_id`、`status`：streaming / done）、`file_versions`（文件版本快照：版本号、正文、来源含 `initial` / `api` / `model` / `tool` / `user` / `recovery` / `rollback` / `restore` / `upload` / `fork`、摘要）、`process_steps`、`run_records`（沙箱运行记录）、`agent_prompts`（平台系统配置：各 Agent 角色自定义系统提示词覆盖）、`auth_sessions`（单管理员登录会话令牌哈希、CSRF 令牌与凭据指纹）、`workspace_checkpoints` / `checkpoint_files`、`attachments`（附件字节与工作区物化 / 抽取路径）、`session_summaries`、`write_approvals`（写文件与命令执行审批记录，`change_type=create|update|command`）、`llm_usage`（真实模型调用 token / 费用统计）；`messages.segments` 存储思考 / 消息 / 工具的有序过程分段（JSON）。索引迁移 `0016` 新增 `write_approvals(status, requested_at DESC)` 并清理冗余索引。
+见 `migrations/0001_init.sql`、`0002_message_run_ref.sql`、`0003_message_question.sql`、`0004_message_nested.sql`、`0005_file_streaming.sql`、`0006_run_records.sql`、`0007_message_segments.sql`、`0008_message_seq_unique.sql`、`0009_file_versions.sql`、`0010_indexes.sql`、`0011_agent_prompts.sql`、`0012_workspace_checkpoints.sql`、`0013_attachments.sql`、`0014_session_summaries.sql`、`0015_auth_sessions.sql`、`0016_perf_indexes.sql`、`0017_project_instructions.sql`、`0018_llm_usage.sql`、`0019_exec_policy.sql`、`0020_run_journal.sql`、`0021_search_fts.sql`、`0022_usage_budget.sql`、`0023_search_fts_final_only.sql`：
+`projects`（含 `instructions` 项目规范）、`sessions`（含 `exec_policy`：auto / ask）、`messages`（含 `kind`、`task_ref`、`run_ref`、`question`、`assignment`、`tools`、`parent_ref`）、`run_events`（每会话运行事件日志，迁移 0020）、`messages_fts` / `file_artifacts_fts`（FTS5 trigram 全文索引，迁移 0021；迁移 0023 改为仅在消息 / 文件离开 `streaming` 后写入并同步）、`tasks`、`file_artifacts`（含 `agent_id`、`status`：streaming / done）、`file_versions`（文件版本快照：版本号、正文、来源含 `initial` / `api` / `model` / `tool` / `user` / `recovery` / `rollback` / `restore` / `upload` / `fork`、摘要）、`process_steps`、`run_records`（沙箱运行记录）、`agent_prompts`（平台系统配置：各 Agent 角色自定义系统提示词覆盖）、`auth_sessions`（单管理员登录会话令牌哈希、CSRF 令牌与凭据指纹）、`workspace_checkpoints` / `checkpoint_files`、`attachments`（附件字节与工作区物化 / 抽取路径）、`session_summaries`、`write_approvals`（写文件与命令执行审批记录，`change_type=create|update|command`）、`llm_usage`（真实模型调用 token / 费用统计，迁移 0018；迁移 0022 新增会话 `(session_id, role, model)` 聚合索引）；`messages.segments` 存储思考 / 消息 / 工具的有序过程分段（JSON）。索引迁移 `0016` 新增 `write_approvals(status, requested_at DESC)` 并清理冗余索引。
 外键均为 `ON DELETE CASCADE`（文件到任务、运行记录到文件为 `SET NULL`），删除项目/会话会级联清理子表并回收容器。
 
 ## 接口文档
@@ -423,7 +434,7 @@ curl -N -X POST http://127.0.0.1:8080/api/ag-ui/sessions/ses_xxx/stream \
 - 可选访问控制（单管理员登录 `AUTH_ENABLED=true` + `API_TOKEN` 单令牌 + `RATE_LIMIT_PER_MINUTE` + `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` / `MAX_PARALLEL_SUBAGENTS`，默认关闭 / 不限 / 并行 4）：管理员登录使用 Argon2id 密码哈希、HttpOnly + SameSite=Strict 会话 Cookie、写请求与带副作用流式 GET 校验 `X-CSRF-Token`，会话令牌仅以 SHA-256 落库（迁移 `0015`），可与 `API_TOKEN` 同时使用；所有项目/会话仍属于单一工作空间，无多用户体系与项目级权限，并发计数与限流均为单进程内存态、多实例不共享；`GET /api/metrics` 受保护；公网部署请开启登录或令牌（或前置反向代理鉴权），并注意预览 iframe 静态资源按高熵会话 id 公开读取的例外（后端生成会话 id 为 UUID 级随机值；自定义会话 id 需至少 12 字符且包含至少 6 个不同字符）。
 - 默认演示模式不调用任何模型；真实模型模式需要自行提供 OpenAI 兼容服务的 Key。
 - 后端不托管在 Atoms 平台内，需自行部署运行。
-- 已在 Rust 1.100.1 环境通过 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **499 项（270 单元 + 229 集成、30 组；CI 固定 Rust 1.95.0）**；真实容器分支 `run_python_artifact_in_real_container_when_enabled` 本轮未设置 `ATOMS_REAL_CONTAINER_TESTS=1` 按预期打印 `skip` 并返回（Cargo 计为通过）；历史 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）实机联调通过，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）历史实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载、沙箱网络开关、文件元数据模式、HTTP 加固、并发上限与指标、启动 / 退出回收逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 历史以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖；平台系统配置中的 Agent 系统提示词接口、边界校验、文件库重启持久化与覆盖生效由 `tests/agent_prompts_api.rs` 与 `tests/llm_artifacts.rs::custom_agent_prompts_override_defaults_in_llm_requests` 覆盖；会话附件上传 / 列表 / 下载 / 删除、限制与鉴权、文件名穿越清洗、文本物化到工作区与 Agent 工具可见、消息绑定及首轮 / 追问模型上下文注入由 `tests/attachments_api.rs`（10 项）覆盖，DOCX / PDF 文本抽取物化、唯一路径与非法文件仅二进制由 `tests/attachment_extract.rs`（3 项）覆盖；项目规范与提示词注入 / 文件重命名 / 按角色模型路由、命令执行审批、模型用量统计、跨会话搜索、会话分叉分别由 `tests/features_api.rs`（6 项）/ `tests/command_approval.rs`（7 项）/ `tests/usage_api.rs`（3 项）/ `tests/search_api.rs`（4 项）/ `tests/fork_api.rs`（4 项）覆盖。
+- 已在 Rust 1.100.1 环境通过 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **555 项（298 单元 + 257 集成、33 组；CI 固定 Rust 1.95.0）**；真实容器分支 `run_python_artifact_in_real_container_when_enabled` 已以 `ATOMS_REAL_CONTAINER_TESTS=1` + Podman `rust:1-bookworm` 实机复跑通过（1 passed）；历史 Podman 容器（`rust:1-bookworm`）与真实 OpenAI 兼容模型（`deepseek-v4.1-flash`）实机联调通过，模型生成的 Python 产物可在容器内运行；追问中的真实工具调用（`list_files` / `read_file` / `write_file` / `run_command`）为流程改造前实测、后端直接托管前端构建产物与路线 A 应用预览（Podman + Node 镜像内 `npm install && vite build` 并同源托管）历史实机验证；前端会话 Node 镜像选择、会话级 npm 缓存挂载、沙箱网络开关、文件元数据模式、HTTP 加固、并发上限与指标、启动 / 退出回收逻辑已由单元与集成测试覆盖；真实后端 Node / React 预览 e2e 历史以 mock LLM（`llm_mode=mock`，无 `LLM_API_KEY`）+ Podman + `node:24-slim` 复跑为 3 passed + 1 skipped（两个 2048 fixture 与静态预览隔离 fixture 通过，真实模型用例因未启用真实模型跳过；历史真实模型结果早于 `AskUserQuestion` 流程改造）。Agent 独立历史上下文、追问 `dispatch_agent` 分派与 `AskUserQuestion` 多问题卡片由 `tests/agent_history.rs` / `tests/follow_up_dispatch.rs` / `tests/ask_user.rs` / `tests/llm_artifacts.rs`（FakeLlm）覆盖；平台系统配置中的 Agent 系统提示词接口、边界校验、文件库重启持久化与覆盖生效由 `tests/agent_prompts_api.rs` 与 `tests/llm_artifacts.rs::custom_agent_prompts_override_defaults_in_llm_requests` 覆盖；会话附件上传 / 列表 / 下载 / 删除、限制与鉴权、文件名穿越清洗、文本物化到工作区与 Agent 工具可见、消息绑定及首轮 / 追问模型上下文注入由 `tests/attachments_api.rs`（10 项）覆盖，DOCX / PDF 文本抽取物化、唯一路径与非法文件仅二进制由 `tests/attachment_extract.rs`（3 项）覆盖；项目规范与提示词注入 / 文件重命名 / 按角色模型路由、命令执行审批、模型用量统计、跨会话搜索、会话分叉分别由 `tests/features_api.rs`（6 项）/ `tests/command_approval.rs`（7 项）/ `tests/usage_api.rs`（7 项）/ `tests/search_api.rs`（10 项）/ `tests/fork_api.rs`（7 项）覆盖；运行事件日志重放与启动恢复、确定性评测回放、会话生命周期与删除竞态分别由 `tests/run_journal.rs`（6 项）/ `tests/eval_replay.rs`（1 项）/ `tests/session_lifecycle.rs`（6 项）覆盖。
 - 真实模型模式首轮每个任务可规划 1–5 个交付文件（首个为主交付文件），由角色模型通过会话工具写入并可自验证（模型未写出时回退单文件生成与占位内容）；修复复检轮与后续追问可通过工具修改 / 新增文件并在沙箱执行命令；追问子 Agent 分派上限 3 次、`AskUserQuestion` 每次工具循环最多 2 次（评审后决策循环最多 1 次）；首轮互不依赖的子 Agent 阶段按 `MAX_PARALLEL_SUBAGENTS` 有界并行执行（提问 / 拆解 / 评审 / 修复复检 / 汇总等其余阶段仍顺序执行），整轮耗时取决于模型速度与额度。
 - `run_command` 继承终端白名单（不含 `sh` / `bash` / `cd` 等），模型可能先收到一次白名单拒绝再调整命令；仅模拟运行时下工具命令走模拟执行，真实运行时容器准备 / 启动或执行失败返回 `ok=false` 与失败原因。
 - 前端自动化 Playwright e2e 默认套件覆盖本地演示引擎；真实后端预览 e2e 已纳入 CI `real-backend-e2e` job（mock LLM 下运行 `tests/e2e/react-preview.spec.ts`）；其余真实后端链路由 `tests/llm_artifacts.rs`（FakeLlm）与 `tests/sandbox_api.rs` 真实容器分支做自动化覆盖。

@@ -962,6 +962,40 @@ async fn map_stream_with_warmup_records_saw_started_without_backfilling_run_star
 }
 
 #[tokio::test]
+async fn map_stream_with_warmup_does_not_append_run_error_after_replay_complete() {
+    let warmup = vec![EngineEvent::SessionStatus {
+        session_id: "ses_t".into(),
+        status: "running".into(),
+    }];
+    let live = vec![
+        EngineEvent::Warning {
+            message: "warn".into(),
+        },
+        EngineEvent::ReplayComplete,
+    ];
+    let out: Vec<Event> = map_stream_with_warmup(
+        futures_stream::iter(live),
+        warmup,
+        "ses_t".into(),
+        "run_1".into(),
+    )
+    .collect()
+    .await;
+    // 重放流以 ReplayComplete 正常收尾：不得补发 RUN_ERROR，也不得在其后追加 RUN_STARTED。
+    assert!(
+        out.iter()
+            .all(|ev| ev.event_type() != ag_ui::EventType::RunError),
+        "replay stream must not emit RUN_ERROR: {out:?}"
+    );
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(
+        custom_name(&out[1]).as_deref(),
+        Some(CUSTOM_REPLAY_COMPLETE),
+        "last event must be replay_complete: {out:?}"
+    );
+}
+
+#[tokio::test]
 async fn map_stream_with_warmup_without_history_matches_full_replay() {
     let events = || {
         vec![

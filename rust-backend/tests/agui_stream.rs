@@ -33,29 +33,9 @@ fn agui_request(session_id: &str, prompt: &str) -> Request<Body> {
 }
 
 async fn setup_session(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "AG-UI 项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "AG-UI 测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
+    create_project_and_session(app, "AG-UI 项目", "AG-UI 测试")
+        .await
+        .1
 }
 
 #[tokio::test]
@@ -359,16 +339,9 @@ async fn agui_stream_rejects_missing_session_empty_prompt_and_running_session() 
     assert_eq!(parse_json(&body)["error"]["message"], "prompt is required");
 
     // Running session → 409
-    let (status, _, _) = send(
-        &t.app,
-        req_json(
-            Method::PATCH,
-            &format!("/api/sessions/{sid}"),
-            &json!({ "status": "running" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    multiagent_backend::repo::set_session_status(&t.pool, &sid, "running")
+        .await
+        .expect("seed running session");
     let (status, _, body) = send(&t.app, agui_request(&sid, "你好")).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(parse_json(&body)["error"]["code"], "conflict");
@@ -572,15 +545,9 @@ async fn legacy_stream_get_and_error_branches() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Running session → 409
-    let (_, _, _) = send(
-        &t.app,
-        req_json(
-            Method::PATCH,
-            &format!("/api/sessions/{sid}"),
-            &json!({ "status": "running" }),
-        ),
-    )
-    .await;
+    multiagent_backend::repo::set_session_status(&t.pool, &sid, "running")
+        .await
+        .expect("seed running session");
     let (status, _, body) = send(
         &t.app,
         req_json(
@@ -935,7 +902,11 @@ async fn recover_after_failure_resets_running_session_and_children() {
     let legacy = by_id("msg_recover_q_legacy");
     assert_eq!(legacy.question.as_ref().unwrap()["status"], "skipped");
     assert_eq!(legacy.question.as_ref().unwrap()["prompt"], "旧模板问题");
-    assert!(legacy.question.as_ref().unwrap().get("answers").is_none());
+    assert_eq!(
+        legacy.question.as_ref().unwrap()["answers"],
+        json!([]),
+        "所有等待提问在恢复时统一补 answers: []"
+    );
     let files = repo::list_files(&t.pool, &session.id)
         .await
         .expect("list files");

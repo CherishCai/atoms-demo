@@ -1,3 +1,4 @@
+import { sonnerMock } from '../helpers/mocks';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Clarification, Message, QuestionAnswer, QueuedMessage, Session } from '@/lib/types';
@@ -31,10 +32,7 @@ vi.mock('@/lib/remoteData', async (importOriginal) => {
   };
 });
 
-vi.mock('@/components/ui/sonner', () => ({
-  toast: mocks.toast,
-  Toaster: () => null,
-}));
+vi.mock('@/components/ui/sonner', () => sonnerMock(mocks.toast));
 
 import { useSessionRun } from '@/pages/session/useSessionRun';
 
@@ -323,6 +321,234 @@ describe('useSessionRun actual source and run cleanup', () => {
     unmount();
   });
 
+  it('keeps a queued message when switching sessions before its launch timer fires', async () => {
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+    });
+    const queued: QueuedMessage = {
+      id: 'que_switch',
+      session_id: 'ses_1',
+      content: '切走前的队列消息',
+      created_at: ts,
+    };
+    const removeQueued = vi.fn();
+    const props = makeProps({ queued: [queued], removeQueued });
+    const { rerender, unmount } = renderHook(
+      (current: UseSessionRunOptions) => useSessionRun(current),
+      { initialProps: props },
+    );
+
+    vi.useFakeTimers();
+    try {
+      rerender({
+        ...props,
+        sessionId: 'ses_2',
+        session: { ...session, id: 'ses_2', title: '会话 2' },
+        queued: [],
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(removeQueued).not.toHaveBeenCalled();
+      expect(props.addUserMessage).not.toHaveBeenCalled();
+      expect(mocks.runAgUiSession).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+    unmount();
+  });
+
+  it('keeps a queued message when stopping before its launch timer fires', async () => {
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+    });
+    const queued: QueuedMessage = {
+      id: 'que_stop',
+      session_id: 'ses_1',
+      content: '停止前的队列消息',
+      created_at: ts,
+    };
+    const removeQueued = vi.fn();
+    const props = makeProps({ queued: [queued], removeQueued });
+    const { result, unmount } = renderHook(() => useSessionRun(props));
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await result.current.handleStop();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(removeQueued).not.toHaveBeenCalled();
+      expect(props.addUserMessage).not.toHaveBeenCalled();
+      expect(mocks.runAgUiSession).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+    unmount();
+  });
+
+  it('keeps handleResume stable when streaming message / step / file props update', () => {
+    const props = makeProps();
+    const { result, rerender, unmount } = renderHook(
+      (current: UseSessionRunOptions) => useSessionRun(current),
+      { initialProps: props },
+    );
+    const first = result.current.handleResume;
+    rerender({
+      ...props,
+      messages: [
+        {
+          id: 'msg_delta',
+          session_id: 'ses_1',
+          seq: 2,
+          role: 'agent',
+          content: 'delta',
+          status: 'streaming',
+          created_at: ts,
+        },
+      ],
+      tasks: [],
+      files: [],
+      steps: [],
+    });
+    expect(result.current.handleResume).toBe(first);
+    unmount();
+  });
+
+  it('waits for remote hydration before appending the continue prompt to an existing session', async () => {
+    let resolveRefresh!: (value: boolean) => void;
+    const refreshSession = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+    });
+    const historyUser: Message = {
+      id: 'msg_history_user',
+      session_id: 'ses_1',
+      seq: 1,
+      role: 'user',
+      content: '历史问题',
+      status: 'done',
+      created_at: ts,
+    };
+    const historyAgent: Message = {
+      id: 'msg_history_agent',
+      session_id: 'ses_1',
+      seq: 2,
+      role: 'agent',
+      content: '历史回答',
+      status: 'done',
+      created_at: ts,
+    };
+    const historyTask = {
+      id: 'tsk_history_1',
+      session_id: 'ses_1',
+      seq: 1,
+      title: '历史任务',
+      description: '',
+      assignee_agent_id: 'coder' as const,
+      status: 'done' as const,
+      created_at: ts,
+      updated_at: ts,
+    };
+    const base = makeProps({
+      locationSearch: '?new=1',
+      continuePrompt: '请补充说明',
+      refreshSession,
+    });
+    const { rerender, unmount } = renderHook(
+      (current: UseSessionRunOptions) => useSessionRun(current),
+      { initialProps: base },
+    );
+    // 远端已有会话继续追问不会跳过 refreshSession，也不会在水合前写入新消息。
+    await waitFor(() => expect(refreshSession).toHaveBeenCalledWith('ses_1'));
+    expect(base.addUserMessage).not.toHaveBeenCalled();
+    expect(mocks.runAgUiSession).not.toHaveBeenCalled();
+
+    // 模拟 refreshSession 水合后父级回传历史消息 / 任务。
+    const hydrated = {
+      ...base,
+      messages: [historyUser, historyAgent],
+      tasks: [historyTask],
+      refreshSession,
+    };
+    rerender(hydrated);
+    await act(async () => {
+      resolveRefresh(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1));
+    expect(base.addUserMessage).toHaveBeenCalledWith('ses_1', '请补充说明');
+    const runOpts = mocks.runAgUiSession.mock.calls[0][0];
+    expect(runOpts.prompt).toBe('请补充说明');
+    expect(runOpts.existingMessageCount).toBe(3);
+    expect(runOpts.existingTaskCount).toBe(1);
+    expect(runOpts.firstUserMessage).toBe(false);
+    unmount();
+  });
+
+  it('passes lastUser attachments when restarting a remote round via handleResume', async () => {
+    vi.stubEnv('VITE_AGUI_ENDPOINT', 'http://127.0.0.1:8080/api/ag-ui');
+    try {
+      mocks.aguiSource.mockReturnValue('remote');
+      mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+        opts.onSource?.('remote');
+      });
+      const lastUserMessage: Message = {
+        id: 'msg_user_attach',
+        session_id: 'ses_1',
+        seq: 1,
+        role: 'user',
+        content: '请参考附件',
+        status: 'done',
+        created_at: ts,
+        attachments: [
+          {
+            id: 'att_remote_1',
+            session_id: 'ses_1',
+            filename: 'notes.md',
+            mime: 'text/markdown',
+            size_bytes: 5,
+            created_at: ts,
+            origin: 'remote',
+          },
+          {
+            id: 'att_local_1',
+            session_id: 'ses_1',
+            filename: 'local.txt',
+            mime: 'text/plain',
+            size_bytes: 3,
+            created_at: ts,
+            origin: 'local',
+          },
+        ],
+      };
+      const props = makeProps({
+        messages: [lastUserMessage],
+        lastUserMessage,
+        latestRunKey: 'run_remote_1',
+      });
+      const { result, unmount } = renderHook(() => useSessionRun(props));
+
+      act(() => {
+        result.current.handleResume();
+      });
+      await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1));
+      expect(mocks.runAgUiSession.mock.calls[0][0].attachmentIds).toEqual(['att_remote_1']);
+      unmount();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('starts a pending ?new=1 user message only once across remounts', async () => {
     window.localStorage.clear();
     mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
@@ -600,6 +826,205 @@ describe('useSessionRun actual source and run cleanup', () => {
     unmount();
   });
 
+  it('ignores a stale initial refresh when switching sessions and keeps waiting for the new refresh', async () => {
+    mocks.aguiSource.mockReturnValue('remote');
+    let resolveFirst!: (value: boolean) => void;
+    let resolveSecond!: (value: boolean) => void;
+    const refreshSession = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    mocks.attachAgUiSession.mockImplementation(async () => {
+      return 'finished';
+    });
+    const firstUser: Message = {
+      id: 'msg_old',
+      session_id: 'ses_1',
+      seq: 1,
+      role: 'user',
+      content: '旧会话',
+      status: 'done',
+      created_at: ts,
+    };
+    const props = makeProps({
+      sessionId: 'ses_1',
+      session: { ...session, status: 'done' },
+      messages: [firstUser],
+      refreshSession,
+    });
+    const { rerender, unmount } = renderHook(
+      (current: UseSessionRunOptions) => useSessionRun(current),
+      { initialProps: props },
+    );
+    await waitFor(() => expect(refreshSession).toHaveBeenCalledTimes(1));
+
+    rerender({
+      ...props,
+      sessionId: 'ses_2',
+      session: { ...session, id: 'ses_2', title: '会话 2', status: 'running' },
+      messages: [],
+    });
+    await waitFor(() => expect(refreshSession).toHaveBeenCalledTimes(2));
+
+    // 旧会话刷新迟到完成，不得触发新会话的重连或覆盖其等待 Promise。
+    await act(async () => {
+      resolveFirst(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.attachAgUiSession).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSecond(true);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mocks.attachAgUiSession).toHaveBeenCalledTimes(1));
+    unmount();
+  });
+
+  it('awaits the initial refresh before reattaching and tolerates a rejected refresh', async () => {
+    mocks.aguiSource.mockReturnValue('remote');
+    const refreshSession = vi.fn().mockRejectedValue(new Error('refresh failed'));
+    mocks.attachAgUiSession.mockImplementation(async () => 'finished');
+    const props = makeProps({
+      session: { ...session, status: 'running' },
+      refreshSession,
+    });
+    const { unmount } = renderHook(() => useSessionRun(props));
+
+    await waitFor(() => expect(refreshSession).toHaveBeenCalledWith('ses_1'));
+    await waitFor(() => expect(mocks.attachAgUiSession).toHaveBeenCalledTimes(1));
+    unmount();
+  });
+
+  it('does not double count rapid sendPrompt existingMessageCount when props lag behind', async () => {
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+    });
+    const props = makeProps();
+    const { result, unmount } = renderHook(() => useSessionRun(props));
+
+    act(() => {
+      result.current.sendPrompt('first');
+      result.current.sendPrompt('second');
+    });
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(2));
+    // deferred 消息在真正启动运行时才插入用户消息：首轮启动时只有首条（1），
+    // 第二轮启动时首条仍在乐观快照中 + 新插入第二条（2），不会重复计数。
+    expect(mocks.runAgUiSession.mock.calls[0][0].existingMessageCount).toBe(1);
+    expect(mocks.runAgUiSession.mock.calls[1][0].existingMessageCount).toBe(2);
+    unmount();
+  });
+
+  it('does not leave orphan user messages when stopping with a deferred prompt pending', async () => {
+    let releaseRun: (() => void) | undefined;
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+      await new Promise<void>((resolve) => {
+        releaseRun = resolve;
+      });
+    });
+    const props = makeProps();
+    const { result, unmount } = renderHook(() => useSessionRun(props));
+
+    act(() => {
+      result.current.sendPrompt('first');
+      result.current.sendPrompt('second');
+    });
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1));
+    expect(props.addUserMessage).toHaveBeenCalledTimes(1);
+    expect(props.addUserMessage).toHaveBeenCalledWith('ses_1', 'first', undefined);
+
+    await act(async () => {
+      await result.current.handleStop();
+    });
+    await act(async () => {
+      releaseRun?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1);
+    expect(props.addUserMessage).toHaveBeenCalledTimes(1);
+    expect(props.addUserMessage).not.toHaveBeenCalledWith('ses_1', 'second', expect.anything());
+    unmount();
+  });
+
+  it('does not leave orphan user messages when switching sessions with a deferred prompt pending', async () => {
+    let releaseRun: (() => void) | undefined;
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+      await new Promise<void>((resolve) => {
+        releaseRun = resolve;
+      });
+    });
+    const props = makeProps();
+    const { result, rerender, unmount } = renderHook(
+      (current: UseSessionRunOptions) => useSessionRun(current),
+      { initialProps: props },
+    );
+
+    act(() => {
+      result.current.sendPrompt('first');
+      result.current.sendPrompt('second');
+    });
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1));
+    expect(props.addUserMessage).toHaveBeenCalledTimes(1);
+
+    rerender({
+      ...props,
+      sessionId: 'ses_2',
+      session: { ...session, id: 'ses_2', title: '会话 2', status: 'done' },
+    });
+    await act(async () => {
+      releaseRun?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1);
+    expect(props.addUserMessage).toHaveBeenCalledTimes(1);
+    expect(props.addUserMessage).not.toHaveBeenCalledWith('ses_1', 'second', expect.anything());
+    unmount();
+  });
+
+  it('counts confirmed and optimistic messages exactly once after props catch up', async () => {
+    mocks.runAgUiSession.mockImplementation(async (opts: Parameters<typeof mocks.runAgUiSession>[0]) => {
+      opts.onSource?.('mock');
+    });
+    const props = makeProps();
+    const { result, rerender, unmount } = renderHook(
+      (current: UseSessionRunOptions) => useSessionRun(current),
+      { initialProps: props },
+    );
+
+    act(() => {
+      result.current.sendPrompt('hello');
+    });
+    // 模拟父级把乐观消息回传 props（同一 id），计数不应重复累加成 2。
+    const added: Message = {
+      id: 'msg_user_hello',
+      session_id: 'ses_1',
+      seq: 1,
+      role: 'user',
+      content: 'hello',
+      status: 'done',
+      created_at: ts,
+    };
+    rerender({ ...props, messages: [added] });
+    await waitFor(() => expect(mocks.runAgUiSession).toHaveBeenCalledTimes(1));
+    expect(mocks.runAgUiSession.mock.calls[0][0].existingMessageCount).toBe(1);
+    unmount();
+  });
+
   it('maps remote rejection statuses to distinct toast titles with the server message', async () => {
     const cases: Array<[number, string]> = [
       [401, '需要访问令牌'],
@@ -626,5 +1051,21 @@ describe('useSessionRun actual source and run cleanup', () => {
       expect(mocks.toast).toHaveBeenCalledWith(title, { description: `server-${status}` });
     }
     unmount();
+  });
+});
+
+describe('sonnerMock helper', () => {
+  it('exposes toast methods that forward to the spy', () => {
+    const spy = vi.fn();
+    const { toast } = sonnerMock(spy) as unknown as {
+      toast: Record<string, (...args: unknown[]) => unknown>;
+    };
+    for (const method of ['success', 'error', 'info', 'warning', 'message', 'dismiss']) {
+      expect(typeof toast[method]).toBe('function');
+    }
+    toast.success('已导出', { description: 'ok' });
+    toast.error('导出失败', { description: 'no download' });
+    expect(spy).toHaveBeenNthCalledWith(1, '已导出', { description: 'ok' });
+    expect(spy).toHaveBeenNthCalledWith(2, '导出失败', { description: 'no download' });
   });
 });

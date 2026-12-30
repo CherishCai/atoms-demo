@@ -30,6 +30,8 @@ fn map_run_start_error(err: orchestrator::RunStartError) -> AppError {
         orchestrator::RunStartError::ShuttingDown => {
             AppError::Unavailable("服务正在关闭，无法启动新的协作运行".into())
         }
+        orchestrator::RunStartError::BudgetExceeded(message) => AppError::TooManyRequests(message),
+        orchestrator::RunStartError::Internal(message) => AppError::Internal(message),
     }
 }
 
@@ -234,7 +236,7 @@ pub(super) async fn agui_attach_session(
 ) -> Result<Response, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
     let Some((warmup, events, run_id)) =
-        orchestrator::attach_session_events_with_warmup(&id, q.after, q.run.as_deref())
+        orchestrator::attach_session_events_with_warmup(&id, q.after, q.run.as_deref()).await
     else {
         return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
     };
@@ -255,6 +257,9 @@ pub(super) async fn interrupt_session(
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
     let _ = repo::get_session(&st.pool, &id).await?;
+    // 与运行启动登记共享会话操作锁：先持锁再访问 active_runs，避免兜底回收与并发新运行交错；
+    // 运行启动在登记后即释放该锁，等待旧 worker 退出期间不会与其形成死锁。
+    let _session_op_guard = orchestrator::acquire_session_op_lock(&id).await;
     let signalled = orchestrator::request_cancel(&id);
     if signalled {
         // 等待旧 worker 响应取消并退出（最多 5 秒）；worker 取消分支会自行回收状态，路由不再重复回收以免误伤新运行。
@@ -262,8 +267,12 @@ pub(super) async fn interrupt_session(
             tracing::warn!("会话 {id} 的运行尚未在 5 秒内退出，等待其自行收尾");
         }
     } else if !orchestrator::has_active_run(&id) {
-        // 没有活动运行但会话可能残留在 running（例如上次异常退出）：仅在没有新运行并发注册时兜底回收。
-        orchestrator::recover_after_failure(&st.pool, &id).await;
+        // 没有活动运行但会话可能残留在 running（例如上次异常退出）：持锁回收期间不会有新运行并发注册。
+        // 仅当会话当前确实处于 running 时回收，避免对已完成（done）或空闲（idle）会话误置回 idle。
+        let current = repo::get_session(&st.pool, &id).await?;
+        if current.status == "running" {
+            orchestrator::recover_after_failure(&st.pool, &id).await;
+        }
     }
     tracing::info!("会话 {id} 已请求中断（active_run={signalled}）");
     Ok(axum::http::StatusCode::NO_CONTENT)

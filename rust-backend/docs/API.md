@@ -31,7 +31,7 @@
 | 415 | `unsupported_media_type` | 请求 `Content-Type` 不是 JSON 等 |
 | 422 | `unprocessable_entity` | JSON 缺少必填字段或类型不符 |
 | 429 | `rate_limited` | 超过 `RATE_LIMIT_PER_MINUTE` 限流阈值 |
-| 429 | `too_many_requests` | 达到 `MAX_ACTIVE_RUNS` 或 `MAX_CONCURRENT_SANDBOX_TASKS` 并发上限 |
+| 429 | `too_many_requests` | 达到 `MAX_ACTIVE_RUNS` / `MAX_CONCURRENT_SANDBOX_TASKS` 并发上限，或真实模型模式 `LLM_BUDGET_TOKENS` / `LLM_BUDGET_COST_USD` 预算超限（预算响应仍为统一错误信封，预算状态通过 `/api/usage` 与 `/api/metrics` 查看） |
 | 500 | `internal_error` | 数据库等内部错误 |
 | 503 | `unavailable` | 服务正在退出 / 暂不可用（新协作运行、终端或预览构建被拒绝）；健康检查数据库不可用时返回 `{"status":"degraded","db_ok":false,...}`（非错误信封） |
 
@@ -39,6 +39,7 @@
 
 - `GET` / `HEAD` `/api/health`、`/api/health/live`、`/api/config`；
 - `OPTIONS` 跨域预检；
+- `/api/auth/{login,session,logout}`（管理员登录、登录态探测与登出；需保持公开以便未登录客户端登录与探测）；
 - `GET` / `HEAD` `/api/sessions/{id}/preview/` 与 `/api/sessions/{id}/preview/{*path}`（预览 iframe 只读静态资源；iframe 导航无法附加 Authorization 头，内容经 CSP sandbox 隔离并按高熵会话 id 作为能力凭证；预览状态 `GET /api/sessions/{id}/preview` 与 `POST` / `DELETE` 仍需令牌）。
 
 `RATE_LIMIT_PER_MINUTE>0` 时按客户端 IP 做 60 秒固定窗口限流：默认使用 `ConnectInfo` 中的直接 peer IP 并忽略 `X-Forwarded-For`；仅当 peer IP 命中 `TRUSTED_PROXIES`（逗号分隔 IP / IPv4 CIDR，默认空）时，才从右向左解析 `X-Forwarded-For`，跳过可信代理取第一个非可信合法 IP，取不到则回退 peer IP。除 `OPTIONS` 预检外所有 `/api/*` 请求（含健康检查与公开预览静态资源）均计入窗口，最多跟踪 4096 个客户端键。前端可在「连接设置」保存同名 `API_TOKEN` 并自动注入请求头。
@@ -65,7 +66,7 @@
 |------|------|
 | `Project` | `id, name, description, instructions, created_at, updated_at`（`instructions` 为项目规范文本，默认空串，保存时 trim 且最多 8000 字符） |
 | `Session` | `id, project_id, title, status(idle\|running\|done), created_at, updated_at` |
-| `Message` | `id, session_id, seq, role(user\|agent\|system), agent_id?, content, status(streaming\|done\|error), kind?(normal\|summary\|dispatch\|activity\|question\|assignment), task_ref?, run_ref?, question?, assignment?, tools?, parent_ref?, created_at` |
+| `Message` | `id, session_id, seq, role(user\|agent\|system), agent_id?, content, status(streaming\|done\|error), kind?(normal\|summary\|dispatch\|activity\|question\|assignment), task_ref?, run_ref?, question?, assignment?, tools?, segments?, parent_ref?, created_at` |
 | `Task` | `id, session_id, seq, title, description, assignee_agent_id, status(pending\|in_progress\|done), result?, created_at, updated_at`（追问分派被取消时任务回落 `pending` 且 `result` 记为「已取消」，不新增任务状态） |
 | `FileArtifact` | `id, session_id, task_id?, agent_id?, name, path, language, size_bytes, summary, content, status(streaming\|done), created_at` |
 | `ProcessStep` | `id, session_id, seq, key(decompose\|dispatch\|execute\|review\|summarize), title, detail, agent_id, status, created_at, updated_at` |
@@ -140,13 +141,14 @@
   - `status`: `pending`（待接手）→ `accepted`（已接手）→ `done`（已完成）；追问分派被取消时标记为 `cancelled`（已取消），不标记 `done`，对应任务回落 `pending` 且 `result = "已取消"`。运行失败 / 中断回收（`recover_after_failure`）时：等待中的提问置 `skipped`（多问题卡片 `answers = []`，旧单问题保留旧字段仅置状态）、未完成指派卡片（`pending` / `accepted` 且关联任务非 `done` 或缺失）标记 `cancelled`、进行中任务回落 `pending`（追问分派任务 id 含 `_fu` 时 `result = "已取消"`）。
 
 - `tools` 字段是消息携带的工具调用列表（`ToolCall[]` JSON），按执行顺序保存；每个工具调用包含 `id, name, action, target, note?, input?, output?, status(running|done|error), started_at, finished_at?`，其中 `input` 为 JSON 文本（展开时展示入参）。
+- `segments` 字段是消息的有序过程分段（`MessageSegment[]` JSON：思考 / 消息 / 工具按真实发生顺序交错），供刷新恢复后保持与原流式过程一致的展示顺序。
 - `parent_ref` 指向父消息 id：子 Agent 的执行消息嵌套在对应的指派卡片下，前端据此缩进显示并标注「子任务回复」。
 - 队列（`QueuedMessage`）是前端的会话内状态（`localStorage` 持久化），后端不单独建表。
 
 **附件（`AttachmentMeta`）**：`{id, session_id, message_id?, filename, mime, size_bytes, materialized_path?, created_at}`；`message_id` 在发送前为 `null`，运行启动时绑定到对应用户消息；`GET /api/sessions/{id}/messages` 的每条消息内嵌 `attachments`（无附件时省略）。`materialized_path` 为文本附件（或 DOCX / PDF 抽取文本）物化到会话工作区的相对路径；完整字节仅存于 `attachments.content`，不通过列表接口返回。详见「会话附件 Attachments」小节。
 
 **模型用量与搜索响应**：
-- `SessionUsage`：`{session_id, prompt_tokens, completion_tokens, total_tokens, cost, calls, by_role}`；`GlobalUsage`：`{prompt_tokens, completion_tokens, total_tokens, cost, calls, by_role, sessions}`；`UsageByRole`：`{role, model, prompt_tokens, completion_tokens, total_tokens, cost, calls}`；`SessionUsageSummary`：`{session_id, title, prompt_tokens, completion_tokens, total_tokens, cost, calls}`（全局汇总取用量最高的前 20 个会话）。无记录时计数与 `cost` 均为 0。
+- `SessionUsage`：`{session_id, prompt_tokens, completion_tokens, total_tokens, cost, calls, by_role}`；`GlobalUsage`：`{prompt_tokens, completion_tokens, total_tokens, cost, calls, by_role, sessions, budget}`（`budget` 为 `UsageBudget`：`{enabled, tokens_limit, cost_limit, tokens_used, cost_used, tokens_remaining, cost_remaining, tokens_exceeded, cost_exceeded, exceeded}`）；`UsageByRole`：`{role, model, prompt_tokens, completion_tokens, total_tokens, cost, calls}`；`SessionUsageSummary`：`{session_id, title, prompt_tokens, completion_tokens, total_tokens, cost, calls}`（全局汇总取用量最高的前 20 个会话）。无记录时计数与 `cost` 均为 0。
 - `SearchResponse`：`{query, messages:[SearchMessageHit], files:[SearchFileHit]}`；`SearchMessageHit`：`{session_id, session_title, message_id, role, snippet, created_at}`；`SearchFileHit`：`{session_id, session_title, file_id, path, snippet}`。`snippet` 为命中词前后各最多 60 个字符的上下文（换行 / 制表符折叠为空格，截断处加 `…`）。
 
 ## 2. 接口清单
@@ -158,7 +160,7 @@
 | GET | `/` | 后端托管前端时返回 `dist/index.html`（SPA 路由同样回退到页面）；未找到前端产物时返回服务信息 JSON（`service` / `version` / `api_base`） |
 | GET | `/api/health` | 健康检查：`{"status":"ok","db_ok":true,"service":"multiagent-backend","llm_enabled":false,"llm_mode":"mock","llm_model":null,"sandbox_runtime":"simulated","sandbox_image":"rust:1-bookworm","sandbox_enabled":true,"sandbox_network_enabled":false}`；真实模型生效时 `llm_enabled=true`、`llm_mode="llm"`、`llm_model="gpt-4o-mini"`；`sandbox_runtime` 为实际选用的运行时（`podman` / `docker` / `simulated`）；`PRAGMA quick_check` 结果缓存 30 秒，连接池关闭时立即返回 503 `degraded` |
 | GET | `/api/health/live` | 轻量存活探针：不访问数据库，返回 `{"status":"ok"}` |
-| GET | `/api/metrics` | 运行指标（受 `API_TOKEN` 保护，不在公开白名单）：`{"service":"multiagent-backend","version":"0.2.0","uptime_seconds":12,"active_runs":0,"max_active_runs":0,"active_sandbox_tasks":0,"max_concurrent_sandbox_tasks":0,"llm_mode":"mock","sandbox_runtime":"simulated","projects_total":0,"sessions_total":0,"messages_total":0,"files_total":0}`；`active_runs` / `active_sandbox_tasks` 为当前全局活跃协作运行数 / 沙箱后台任务数，`max_*` 为配置上限（0 表示不限），`*_total` 为对应数据表当前记录数 |
+| GET | `/api/metrics` | 运行指标（受 `API_TOKEN` 保护，不在公开白名单）：`{"service":"multiagent-backend","version":"0.2.0","uptime_seconds":12,"active_runs":0,"max_active_runs":0,"active_sandbox_tasks":0,"max_concurrent_sandbox_tasks":0,"llm_mode":"mock","sandbox_runtime":"simulated","projects_total":0,"sessions_total":0,"messages_total":0,"files_total":0,"usage_tokens_total":0,"usage_cost_total":0.0,"usage_calls_total":0,"budget_enabled":false,"budget_exceeded":false,"budget_tokens_exceeded":false,"budget_cost_exceeded":false,"budget_tokens_used":0,"budget_tokens_limit":0,"budget_tokens_remaining":null,"budget_cost_used":0.0,"budget_cost_limit":0.0,"budget_cost_remaining":null}`；`active_runs` / `active_sandbox_tasks` 为当前全局活跃协作运行数 / 沙箱后台任务数，`max_*` 为配置上限（0 表示不限），`*_total` 为对应数据表当前记录数，`usage_tokens_total` / `usage_cost_total` / `usage_calls_total` 为全局模型用量汇总（tokens / 费用 / 调用次数），`budget_*` 为 `LLM_BUDGET_TOKENS` / `LLM_BUDGET_COST_USD` 预算状态（未启用维度 remaining 为 null） |
 | GET | `/api/agents` | 获取 5 个预置 Agent 角色（`personName` 为 camelCase，与前端 `Agent` 类型一致） |
 | GET | `/api/config` | 前端运行时配置：`{"API_BASE_URL":"http://127.0.0.1:8080","AGUI_ENDPOINT":""}`。`API_BASE_URL` 优先按请求 `X-Forwarded-Host` / `Host` 与 `X-Forwarded-Proto` 推导浏览器可达来源，无法推导时回退配置的 `host:port`；`AGUI_ENDPOINT` 优先取环境变量显式配置；留空且后端托管前端时按同一来源规则推导 `<origin>/api/ag-ui`；留空且未托管前端时为 `""`（前端使用本地 mock 数据源） |
 
@@ -192,15 +194,15 @@
 | GET | `/api/sessions?project_id=` | 会话列表（可按项目过滤） |
 | POST | `/api/sessions` | 新建会话 `{project_id, title?, id?}` → 201（`id` 可选：调用方预先分配时沿用该 id，已存在返回 `409`；缺省由后端生成 `ses_*`；自定义 `id` 仅允许字母 / 数字 / `_` / `-`，且作为预览能力凭证需至少 12 字符并包含至少 6 个不同字符） |
 | GET | `/api/sessions/{id}` | 会话详情 |
-| PATCH | `/api/sessions/{id}` | 更新 `{title?, status?}` |
-| POST | `/api/sessions/{id}/interrupt` | 取消该会话正在进行的协作并立即回收状态（streaming 消息 `error`、等待提问 `skipped`（多问题卡片 `answers = []`）、未完成指派卡片 `cancelled`、任务 / 步骤回落 `pending`（追问分派任务 `result = "已取消"`）、会话 `idle`）→ 204；会话不存在返回 404 |
+| PATCH | `/api/sessions/{id}` | 更新 `{title?}`；`status` 由编排 / 中断 / 启动恢复维护，请求携带非空 `status` 返回 400（不再允许客户端直接修改会话运行状态） |
+| POST | `/api/sessions/{id}/interrupt` | 取消该会话正在进行的协作；仅会话当前为 `running`（或无活动运行残留 `running`）时回收状态（`done` / `idle` 会话保持不变；streaming 消息 `error`、所有等待提问 `skipped` 且 `answers = []`、未完成指派卡片 `cancelled`、任务 / 步骤回落 `pending`（追问分派任务 `result = "已取消"`）、会话 `idle`，并释放内存等待提问注册表）→ 204；会话不存在返回 404 |
 | DELETE | `/api/sessions/{id}` | 删除会话及消息/任务/文件/步骤 → 204 |
 | POST | `/api/sessions/{id}/title` | 按首条用户消息生成并持久化会话标题：请求体 `{"prompt?":"..."}`（省略时取会话第一条 `user` 消息），响应 `{"session_id","title","source"}`；无可用消息返回 `400` |
 | POST | `/api/sessions/{id}/fork` | 分叉会话：请求体可选 `{"up_to_message_id?":"msg_...","from_checkpoint_id?":"cp_..."}`（可省略请求体）→ `201` 新建的 `Session`（同项目、`status="idle"`、标题追加 ` (副本)`，超过 200 字符截断）；详见下方「分叉会话」 |
 | GET | `/api/sessions/{id}/exec-policy` | 读取会话级命令执行审批策略 → `{"session_id","policy":"auto"\|"ask"}`；未配置默认 `auto`；会话不存在 404 |
 | PUT | `/api/sessions/{id}/exec-policy` | 更新命令执行审批策略 `{"policy":"auto"\|"ask"}`（trim 后校验）→ 返回更新后的 `{"session_id","policy"}`；非法值 400，会话不存在 404；其它会话保持独立 |
 | GET | `/api/sessions/{id}/usage` | 会话级模型用量汇总（`SessionUsage`）；会话不存在 404 |
-| GET | `/api/usage` | 全局模型用量汇总（`GlobalUsage`，会话 Top 最多 20 条） |
+| GET | `/api/usage` | 全局模型用量汇总（`GlobalUsage`，会话 Top 最多 20 条；新增 `budget` 预算状态对象） |
 
 **分叉会话（`POST /api/sessions/{id}/fork`）**：
 
@@ -208,12 +210,13 @@
 - 文件来源：默认复制源会话当前未软删除的活跃文件；提供 `from_checkpoint_id` 时改用该快照的 `checkpoint_files` 并忽略当前文件（`streaming` 状态的快照 / 当前文件在副本中归一为 `done`）。每个复制出的文件追加一条 `source="fork"` 的初始版本记录（来源说明为「分叉创建初始版本」或「分叉自快照（checkpoint <id>）」）。
 - 校验与错误：源会话不存在返回 404；`up_to_message_id` 不属于源会话返回 400；`from_checkpoint_id` 不存在或不属于源会话返回 404。
 - 不复制：附件绑定、运行记录 `run_records`、会话摘要 `session_summaries`、工作区快照 `workspace_checkpoints`、预览状态、写文件 / 命令审批策略（副本使用默认策略）与审批记录；分叉后的会话可正常继续追问 / 运行。
+- 引用归一化：消息 `run_ref` 置空，`assignment.task_ref` 与 `messages.task_ref` 按任务 id 映射重映射，`waiting` 提问归一化为 `skipped` 并补 `answers: []`；`from_checkpoint_id` 引用的快照文件归一为 `done`。
 
 **模型用量统计**：
 
 - 落库：仅在真实模型调用返回 `usage_metadata` 时记录一条 `llm_usage`（迁移 `0018`）：`id / session_id / role / model / prompt_tokens / candidates_tokens / total_tokens / cost / created_at`；记录失败仅告警不影响编排。流式调用取最后一条非空 `usage_metadata`（逐次模型调用 / 工具循环每轮分别记录）；`total_tokens_count` 缺失或 <=0 时按 `prompt + candidates` 计算，负数字段按 0；`cost` 仅当供应商返回时记录。
 - 角色口径：`role` 为实际调用的角色 id（`lead` / `research` / `writer` / `coder` / `reviewer`），以及内部阶段 `planner`（任务规划）、`title`（标题总结）、`summary`（滚动上下文摘要）；`model` 为该次请求实际使用的模型名（可因按角色模型路由而不同）。
-- 汇总：`GET /api/sessions/{id}/usage` 与 `GET /api/usage` 返回 `prompt_tokens / completion_tokens / total_tokens / cost / calls`（数据库列 `candidates_tokens` 在接口中映射为 `completion_tokens`）与按 `role, model` 分组的 `by_role`（按总 token 降序，其次调用次数、角色、模型）；全局汇总额外返回按总 token 降序的会话 Top 列表 `sessions`（`title` 取会话当前标题，会话缺失时为空串）。`llm_usage` 随会话删除级联清理；接口受 `/api/*` 鉴权保护。
+- 汇总：`GET /api/sessions/{id}/usage` 与 `GET /api/usage` 返回 `prompt_tokens / completion_tokens / total_tokens / cost / calls`（数据库列 `candidates_tokens` 在接口中映射为 `completion_tokens`）与按 `role, model` 分组的 `by_role`（按总 token 降序，其次调用次数、角色、模型）；全局汇总额外返回按总 token 降序的会话 Top 列表 `sessions`（`title` 取会话当前标题，会话缺失时为空串）与 `budget`：`{enabled, tokens_limit, cost_limit, tokens_used, cost_used, tokens_remaining, cost_remaining, tokens_exceeded, cost_exceeded, exceeded}`（阈值来自 `LLM_BUDGET_TOKENS` / `LLM_BUDGET_COST_USD`，默认 0 不启用；启用维度达到 / 超过阈值即 `exceeded=true`，未启用维度 remaining 为 `null`、已超限剩余为 `0`）。预算超限时启动新运行（AG-UI 与旧版 stream 均经编排入口 `run_session_events_with_attachments` 统一检查；仅真实模型模式检查，演示模式不消耗模型不检查预算）返回 429 `too_many_requests`「模型用量预算已超限（…）」，已在途运行继续完成。`llm_usage` 随会话删除级联清理；接口受 `/api/*` 鉴权保护。
 
 **会话标题规则**：
 
@@ -269,6 +272,7 @@
 | POST | `/api/files/{id}/rollback` | 回滚到指定版本，请求体 `{"version": N}` → 返回 `{file, version}`（更新后的文件与新建的 rollback 版本记录） |
 | POST | `/api/files/{id}/rename` | 重命名 / 移动工作区文件，请求体 `{"name?":"...","path?":"..."}`（至少提供一个非空值）→ 返回更新后的 `FileArtifact`；仅改 `name` / `path` / `language`，不改正文、`size_bytes` 与版本历史；详见下方说明 |
 
+- **新增文件规则**：`POST /api/sessions/{id}/files` 对 `name` 与 `path` 做规范化与校验：`name` trim 后拒绝空串 / 控制字符 / 路径分隔符 / `.`、`..` / 盘符（含 `:`）；`path` trim、反斜杠转正斜杠并去除 `.` 与空段，拒绝空串 / 控制字符 / 绝对路径 / `..` 段 / Windows 盘符；非法输入返回 `400`（`bad_request`），同会话未删除文件占用同一路径返回 `409`（`文件路径已存在：<path>`）；`language` 缺省按 `name` 推断，`size_bytes` 始终由服务端按正文计算（忽略请求值），会话不存在返回 `404`。
 - **重命名规则**：`name` 与 `path` 去首尾空白后至少一个非空，否则 400；仅提供 `name` 时保持原目录，仅提供 `path` 时 `name` 取路径末段，两者都提供时分别按各自规则校验并落库。路径与文件名经清洗校验（相对路径，拒绝空串 / 控制字符 / 绝对路径 / `..` 段 / Windows 盘符 / 路径分隔符出现在 name 中，`.` 与空段被去除）；`language` 按新文件名重新推断。同会话其它未删除文件占用新路径返回 `409`（`文件路径已存在：<path>`）；文件不存在或已软删除返回 `404`。重命名不追加新版本记录，既有版本历史保持原样。
 
 - **元数据模式（懒加载）**：前端远端会话水合使用 `GET /api/sessions/{id}/files?meta=1` 仅拉取文件元数据（不读取正文），打开文件或导出前再调用 `GET /api/files/{id}` 获取完整正文。
@@ -281,7 +285,7 @@
 |------|------|------|
 | GET | `/api/search?q=<关键词>&limit=<N>` | 跨会话搜索消息正文与未删除文件正文，返回 `SearchResponse`；`q` trim 后为空返回 400；`limit` 默认 10 并收敛到 `1..=50`（兼容数字或字符串形式，缺失 / 非数字按默认 10 处理）；受 `/api/*` 鉴权保护 |
 
-- **匹配语义**：`q` 去除首尾空白后在消息 `content` 与 `file_artifacts.content`（`deleted_at IS NULL`）中做参数化 `LIKE '%q%' ESCAPE '\'` 匹配，`%` / `_` / `\` 按字面量转义；SQLite `LIKE` 默认对 ASCII 大小写不敏感（非 ASCII 字符按原样比较）。消息命中按 `m.created_at DESC, m.seq DESC` 取前 `limit` 条，文件命中按 `f.created_at DESC, f.rowid DESC` 各取前 `limit` 条（消息与文件分别受 `limit` 限制）。
+- **匹配语义**：优先使用 FTS5 trigram 索引（迁移 `0021` 建表 / 触发器，迁移 `0023` 调整为仅终态行入索引：`streaming` 中的消息 / 文件进度更新不再反复重建整行索引，FTS 与 `LIKE` 两条路径均排除 `status='streaming'` 行；`messages_fts` / `file_artifacts_fts` 为外部内容表）对 `q` 做短语子串匹配（按字面量转义 FTS 引号 / 语法字符），`file_artifacts` 仍过滤 `deleted_at IS NULL`；查询去除首尾空白后长度不足 3 个字符或 FTS 不可用时回退参数化 `LIKE '%q%' ESCAPE '\'`（`%` / `_` / `\` 按字面量转义，ASCII 大小写不敏感）。消息命中按 `m.created_at DESC, m.seq DESC` 取前 `limit` 条，文件命中按 `f.created_at DESC, f.rowid DESC` 各取前 `limit` 条（消息与文件分别受 `limit` 限制）。
 - **命中片段**：`snippet` 保留命中词原始大小写，取命中位置前后各最多 60 个字符，换行 / 回车 / 制表符折叠为空格并在截断处追加 `…`；返回项内含所属会话 `session_id` 与 `session_title`。
 
 ### 会话附件 Attachments（会话级）
@@ -296,7 +300,7 @@
 - **存储与物化**：字节存 SQLite `attachments.content`（BLOB，迁移 `0013_attachments.sql`），不按用户文件名落宿主机路径；文件名经清洗（剥离 `/`、`\`、`..` 与目录段、控制字符 / 危险字符替换 `_`、裁剪到 80 字符并保留扩展名）。文本类附件（文本 MIME 或常见文本扩展名、合法 UTF-8、无 NUL、≤500000 字符）在同一数据库事务内物化为工作区文件 `uploads/<安全唯一文件名>`（重名追加 `-2`、`-3`，写入 `file_artifacts` 与 `source=upload` 版本快照，可由 `list_files` / `read_file` / `run_command`、代码面板与沙箱 `/workspace` 使用）。
 - **DOCX / PDF 文本抽取**：非文本类附件中，`.docx`（或 DOCX MIME）读取 `word/document.xml` 剥离标签、段落 / 表格行换行并解码 XML 实体（读取上限 8 MiB）；`.pdf`（或 `application/pdf`）用 `pdf-extract` 抽取文本层。抽取结果 trim 后非空且不超过 500000 字符时（超长截断到 500000 字符），以工作区文件 `uploads/<原附件名>.extracted.txt` 物化（重名同样追加 `-2`、`-3`；摘要为「上传附件文本抽取：<原文件名>」，版本来源仍为 `upload`），`materialized_path` 指向该路径；解析失败或 panic 仅记录告警并按二进制附件处理（不阻塞上传）。扫描版 / 纯图片 PDF 没有文本层，抽取为空，保持仅二进制存储。
 - **删除回收**：删除附件时仅移除仍保持上传原样（版本 1 且 `source=upload`、正文与物化 / 抽取文本一致）的工作区文件（含 `.extracted.txt`）；已被模型 / 用户重命名或原位编辑的文件及其版本历史保留。二进制 / 图片仅保存附件与下载能力，`materialized_path` 为 `null`。
-- **限制与错误码**：空文件 400 `bad_request`；单文件超过 `ATTACHMENT_MAX_BYTES`（默认 10 MiB；设为 `0` 表示不限制，受上传请求体硬上限 256 MiB 约束）或会话总大小超过 `ATTACHMENT_MAX_TOTAL_BYTES`（默认 50 MiB）返回 413 `payload_too_large`；会话附件数量达到 `ATTACHMENT_MAX_PER_SESSION`（默认 20）返回 400 `attachment_limit_exceeded`；缺少文件字段 400；会话 / 附件不存在或跨会话访问返回 404；校验失败不残留附件记录 / 工作区文件；所有接口受 `API_TOKEN` 鉴权保护（下载不在公开白名单）。上传与删除按数据库写锁串行化，避免并发超卖。
+- **限制与错误码**：空文件 400 `bad_request`；单文件超过 `ATTACHMENT_MAX_BYTES`（默认 10 MiB；设为 `0` 表示不限制，受上传请求体硬上限 256 MiB 约束）或会话总大小超过 `ATTACHMENT_MAX_TOTAL_BYTES`（默认 50 MiB）返回 413 `payload_too_large`；PDF / DOCX 抽取在 blocking 线程池异步执行并限制 10 秒超时、PDF 输入上限 32 MiB，超时 / 超限仅告警并保持二进制存储；会话附件数量达到 `ATTACHMENT_MAX_PER_SESSION`（默认 20）返回 400 `attachment_limit_exceeded`；缺少文件字段 400；会话 / 附件不存在或跨会话访问返回 404；校验失败不残留附件记录 / 工作区文件；所有接口受 `API_TOKEN` 鉴权保护（下载不在公开白名单）。上传与删除按数据库写锁串行化，避免并发超卖。
 - **消息关联与运行上下文**：发送消息时把附件 id 随运行提交——AG-UI `RunAgentInput.forwardedProps.attachmentIds`（兼容 `attachment_ids` / `attachments: [{id}]`）或旧版 `POST /api/sessions/{id}/stream` 的 `{"prompt":"...","attachment_ids":["att_..."]}`。运行启动时校验附件属于该会话且尚未绑定（否则以 `error` 事件收尾，不创建用户消息），随后绑定到本轮新建的 `user` 消息并内嵌到 `GET /api/sessions/{id}/messages` 的 `message.attachments` 数组；同一附件不可重复绑定到其它消息。真实模型首轮（任务规划 / 澄清 / 规划前与阶段生成 / 交付文件）与多轮追问的提示词都会注入 `【用户上传的附件】` 清单（文件名、MIME、字节数、工作区路径；二进制标记“仅作为附件存储”），追问历史中的用户消息也会附上各轮附件文件名。
 - **危险 MIME**：HTML / SVG / XML / JS 等仍可上传保存为数据，但下载强制 `application/octet-stream` + `attachment` + CSP `sandbox`，浏览器不会内联渲染或执行。
 
@@ -395,7 +399,7 @@
 | 模式 | 触发条件 | 文本来源 |
 |------|----------|----------|
 | 演示编排（默认） | `LLM_ENABLED=false`，或为 `true` 但缺少 `LLM_API_KEY` / 客户端构建失败 | `src/mock.rs` 按用户输入动态生成各阶段文案（不发起外部请求） |
-| 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_MODEL_LEAD` / `LLM_MODEL_RESEARCH` / `LLM_MODEL_WRITER` / `LLM_MODEL_CODER` / `LLM_MODEL_REVIEWER` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions`；任务计划（4 个任务及交付文件路径，如按需求生成 `.py` / `.rs` 等）与各产物文件正文也由模型生成（`src/planner.rs`），计划解析失败回退演示计划、单个文件生成失败回退占位内容并发送 `warning`；各角色模型名按 `LLM_MODEL_<ROLE>` 覆盖，留空 / 未设置回退 `LLM_MODEL`（任务规划与会话标题使用 `LLM_MODEL`；澄清 / 评审后决策 / 汇总 / 追问主控 / 对话摘要使用 `LLM_MODEL_LEAD`；首轮各阶段、交付文件生成、修复复检与角色历史摘要使用对应角色模型）；启用项目规范时各角色系统提示词追加 `【项目规范】` 段；真实模型调用返回 `usage_metadata` 时记录用量（见「模型用量统计」） |
+| 真实模型 | `LLM_ENABLED=true` + `LLM_API_KEY`（可选 `LLM_BASE_URL` / `LLM_MODEL` / `LLM_MODEL_LEAD` / `LLM_MODEL_RESEARCH` / `LLM_MODEL_WRITER` / `LLM_MODEL_CODER` / `LLM_MODEL_REVIEWER` / `LLM_PROVIDER_NAME`） | adk-rust `OpenAICompatible` 客户端流式调用 `{LLM_BASE_URL}/chat/completions`；任务计划（4 个任务及交付文件路径，如按需求生成 `.py` / `.rs` 等）与各产物文件正文也由模型生成（首轮各角色通过会话工具写入交付文件；模型未写出时回退 `src/planner.rs` 的单文件生成与占位内容），计划解析失败回退演示计划、单个文件生成失败回退占位内容并发送 `warning`；各角色模型名按 `LLM_MODEL_<ROLE>` 覆盖，留空 / 未设置回退 `LLM_MODEL`（任务规划与会话标题使用 `LLM_MODEL`；澄清 / 评审后决策 / 汇总 / 追问主控 / 对话摘要使用 `LLM_MODEL_LEAD`；首轮各阶段、交付文件生成、修复复检与角色历史摘要使用对应角色模型）；启用项目规范时各角色系统提示词追加 `【项目规范】` 段；真实模型调用返回 `usage_metadata` 时记录用量（见「模型用量统计」） |
 
 交互式提问与多轮追问：首轮编排发布 `kind=question` 卡片后按消息 id 等待 `POST /api/messages/{id}/answer`（最长 60 秒；`DEMO_DELAY_MS=0` 的全速演示 / 测试模式自动按默认选项继续），回答后广播 `question_update`（`status: answered / skipped / expired`）；演示模式保留首轮与评审后两张固定单问题模板卡片（第一张方向写入规划提示词，第二张选择 `opt_note` / `opt_ship` 时跳过修复复检轮）。真实模型模式改用主控按需调用 `AskUserQuestion`（1–4 题多问题卡片，支持多选与自定义；规划前澄清与评审后决策工具循环只声明 `AskUserQuestion`，每次工具循环最多 2 次、评审后决策循环最多 1 次，信息明确时不提问、不产生卡片），评审后在内部工具循环中解析 `{"action":"fix"|"skip","note":"..."}` 决策 JSON 决定是否修复复检（不创建可见消息、不流式输出，仅按需发布的提问卡片可见；非法 JSON 或调用失败发 `warning` 并按 `fix` 默认继续）。会话已有用户消息时，新的流式请求进入多轮追问：主控结合历史对话（含提问卡片问答摘要）、已产出文件与任务上下文回复（不重跑提问 / 拆解），真实模型模式可调用 6 个会话工具 + `dispatch_agent`（每次追问最多 3 次分派）+ `AskUserQuestion`（每次工具循环最多 2 次），演示模式按关键词路由（`coder → reviewer → research → writer`）命中时走任务 + 指派卡片 + 子 Agent 嵌套消息 + 主控汇总流程，未命中直接回复。
 
@@ -405,10 +409,10 @@
 
 - 发生分派时依次产生 `message_start(主控工作消息)`（叙述文本与工具卡片，含 `dispatch_agent` 卡片）→ `task_update`（新任务 `in_progress`）→ `message_start(kind=assignment)` + `assignment_update(pending → accepted)` → 子 Agent 嵌套消息 `message_start`（`parent_ref` 指向指派卡片）/ `tool_update` / 文件事件 → `task_update(done)` + `assignment_update(done)` → 主控汇总消息 `message_start(kind=normal)`（**在最后一个分派完成后新建**，保证 `seq` 排在子 Agent 消息之后）→ `session_done`。
 - 演示模式关键词命中时先发 `kind=dispatch` 主控分派说明，再按上述任务 / 指派卡片 / 子 Agent 嵌套消息执行，最后新建主控汇总消息；未命中时为单条主控回复。
-- 追问分派不创建 `process_steps`；取消分派时子 Agent 消息以 `error` 收尾、任务回落 `pending`（`result = "已取消"`）并广播 `task_update`、指派卡片标记 `cancelled` 并广播 `assignment_update`（不会标记为 `done`）。
+- 追问分派不创建 `process_steps`；取消分派时子 Agent 消息与分派汇总消息以 `error` 收尾（不遗留 `streaming`）、任务回落 `pending`（`result = "已取消"`）并广播 `task_update`、指派卡片标记 `cancelled` 并广播 `assignment_update`（不会标记为 `done`）。
 - 分派失败（非法角色、缺少参数、超过 3 次）向模型返回 `ok:false` 的 `FunctionResponse`，不建任务、不发指派卡片；主控追问请求已声明 `dispatch_agent`，这类已声明工具的非法调用仍可能生成一张 `error` 状态的工具卡片，而未声明的调用（如子 Agent / 澄清阶段越权调用 `dispatch_agent`）不生成工具卡片。子 Agent 模型调用失败发送 `warning` 并回退演示文案，仍收尾任务并回填结果。
 
-真实模型模式的任务计划与产物（`src/planner.rs`）：主控模型输出 4 个任务及交付文件路径（JSON），`parse_plans` 按固定角色顺序归一化并对路径做去除 `..` / 非法字符清洗；各角色模型直接生成文件正文（`generate_deliverable_content`，注入该角色历史轨迹，代码文件剥离外层代码块围栏），工具调用目标与 `python3 -m py_compile '<path>'` / `node --check '<path>'` 等检查命令随计划替换。计划解析失败回退演示计划、文件生成失败写入对应语言注释的占位内容，均发送非终止 `warning`。
+真实模型模式的任务计划与产物（`src/planner.rs`）：主控模型输出 4 个任务及交付文件路径（JSON），`parse_plans` 按固定角色顺序归一化并对路径做去除 `..` / 非法字符清洗；首轮各角色通过会话工具（`write_file` / `edit_file` / `run_command` 等）写入交付文件，模型未写出计划文件时回退 `generate_deliverable_content`（注入该角色历史轨迹，代码文件剥离外层代码块围栏）生成单文件与占位内容；工具调用目标与 `python3 -m py_compile '<path>'` / `node --check '<path>'` 等检查命令随计划替换。计划解析失败回退演示计划、文件生成失败写入对应语言注释的占位内容，均发送非终止 `warning`。
 
 两种模式的编排流程、事件与落库一致。真实模型模式下某个阶段调用失败时，会发送**非终止**的 `warning` 事件（`CUSTOM name="warning"`）并在该阶段回退为演示文案，整轮协作继续完成；只有致命错误才发送终止性的 `error` 事件（`RUN_ERROR`），并先把会话状态从 `running` 回收为 `idle`、进行中的任务/步骤回落为 `pending`、流式消息标记为 `error`、流式文件归位为 `done`。`warning` 由前端以非阻塞 toast 轻提示展示，不改变会话状态。请求示例：
 
@@ -605,7 +609,7 @@ curl -s -X DELETE http://127.0.0.1:8080/api/projects/prj_xxx -i   # 204，级联
 - `threadId` 可缺省（默认取路径中的会话 id），`runId` 可缺省（服务端生成）；
 - 提示词取自最后一条 `role=user` 消息的文本（`content` 为字符串或文本 parts），也可用 `forwardedProps.prompt`；
 - 会话 `status=running` 时 `POST` 返回 `409 conflict`；全局活跃会话达到 `MAX_ACTIVE_RUNS` 时新会话启动返回 `429 too_many_requests`；服务优雅退出期间返回 `503 unavailable`；HTTP/SSE 连接断开不会取消后台运行；
-- 重连：`GET /api/ag-ui/sessions/{id}/stream`（`Accept: text/event-stream`）先重放当前活动运行已产生的事件（EventHub 历史窗口最多 20,000 条事件且近似体积上限 16 MiB，超限从队首淘汰最旧事件并至少保留最新一条），再下发 `CUSTOM replay_complete` 标记，随后继续推送实时事件直到 `RUN_FINISHED` / `RUN_ERROR`；没有活动运行时返回 `204`；`after` 为下一条期望的绝对事件序号（早于窗口起点时夹到窗口起点，缺省从窗口起点重放；带 `run` 且与当前活动运行不一致时忽略 `after` 从头重放）；
+- 重连：`GET /api/ag-ui/sessions/{id}/stream`（`Accept: text/event-stream`）先重放当前活动运行已产生的事件（EventHub 历史窗口最多 20,000 条事件且近似体积上限 16 MiB，超限从队首淘汰最旧事件并至少保留最新一条），再下发 `CUSTOM replay_complete` 标记，随后继续推送实时事件直到 `RUN_FINISHED` / `RUN_ERROR`；进程重启后没有活动运行但存在未正常收尾的 `run_events` 日志时，重放该会话最近一轮（按 `run_id` 过滤旧 run 残留事件；每会话日志最多保留 2000 条且近似体积上限 16 MiB，有界写入队列 2048 且终止事件不丢）的持久化事件并同样以 `CUSTOM replay_complete` 结束该重放流（不会补发 `RUN_ERROR`），重放完成时清理该会话重放目标（仅当仍指向同一 `run_id`，避免误清新一轮运行；保留 `run_events` 供后续排查与新一轮 reset 清理），重放结束即关闭连接，此后无活动运行再次 attach 返回 `204`；没有活动运行也没有可重放日志时同样返回 `204`；`replay_complete` 只标记重放阶段结束，不是运行终止信号：仅 `session_done` / `error` 视为运行结束，重放流在 `replay_complete` 后无终止事件即结束时客户端会再次重连或刷新会话状态，避免断线后停在前端 `running` 态；`after` 为下一条期望的绝对事件序号（内存重放中早于窗口起点时夹到窗口起点，缺省从窗口起点重放；带 `run` 且与当前活动运行 / 日志所属 `run_id` 不一致时忽略 `after` 从头重放；日志重放续传时 `seq <= after` 的已跳过事件作为 mapper 预热输入以恢复流式消息等中间状态，但不重复下发）；
 - 响应头 `Content-Type: text/event-stream`，SSE 帧形如 `data: {"type":"RUN_STARTED",...}\n\n`，空闲时每 15 秒发送 `: keep-alive` 注释帧；
 - 事件类型与 SSE 编码使用 `ag-ui` crate（`ag_ui::Event`、`ag_ui::axum::SseResponse`）；编排器（演示 / 真实模型两种模式）仍走原有 `EngineEvent` 流程，由 `src/agui.rs` 的 `AgUiMapper` 映射为标准事件。
 
@@ -645,7 +649,7 @@ data: {"type":"RUN_FINISHED","threadId":"ses_xxx","runId":"run_1","outcome":{"ty
 | 用户消息 / `kind=normal\|summary\|dispatch` 文本消息 | `TEXT_MESSAGE_START`（`messageId`,`role`,`name`,`metadata`）→ `TEXT_MESSAGE_CONTENT` × N → `TEXT_MESSAGE_END` | `message`：`{message}`（完整对象，含 `agent_id`/`kind`/`task_ref`/`run_ref`/`parent_ref`） | 流式消息收到首段正文时开启；非流式消息立即 START→CONTENT→END |
 | 提问卡片（`kind=question`）/ 指派卡片（`kind=assignment`）/ 活动卡片（`kind=activity`） | 不发文本流 | `message`：`{message}`（含 `question` / `assignment` 字段） | 卡片类消息无正文，直接由 CUSTOM 下发 |
 | `thinking_delta` | — | `thinking_delta`：`{messageId, delta}` | 模型思考过程增量（`Part::Thinking`），与 `message_delta` / `tool_update` 按发生顺序交错下发，不计入消息正文 |
-| `replay_complete`（仅重连流） | — | `replay_complete`：`{}` | 重连流中历史事件重放结束，其后为实时事件；前端据此结束重放的静默模式 |
+| `replay_complete`（仅重连流） | — | `replay_complete`：`{}` | 重连流中历史事件重放结束（活动运行重放后继续推送实时事件；进程重启后的日志重放则以此收尾结束流，不补发 `RUN_ERROR`）；前端据此结束重放的静默模式，但不将其视为运行终止（之后继续重连 / 刷新状态，等待 `session_done` / `error` 或 204） |
 | `question_update` | — | `question_update`：`{messageId, question}`（完整 Clarification） | 状态：waiting / answered / skipped / expired；多问题卡片同时携带逐题 `answers`（`selected_option_ids`） |
 | `assignment_update` | — | `assignment_update`：`{messageId, assignment}`（完整 Assignment） | 状态：pending → accepted → done；追问分派被取消时标记为 `cancelled` |
 | `tool_update`（running） | `TOOL_CALL_START`（`toolCallId`,`toolCallName`,`parentMessageId`）→ `TOOL_CALL_ARGS`（`delta`=入参 JSON） | `tool_update`：`{messageId, tool}`（完整 ToolCall） | 工具调用前先关闭已打开的文本消息（AG-UI 顺序要求）；`parentMessageId` 为所属 Agent 消息 id |

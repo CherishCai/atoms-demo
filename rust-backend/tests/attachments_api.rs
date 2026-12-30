@@ -7,16 +7,13 @@ mod common;
 
 use std::sync::Arc;
 
-use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::*;
 use multiagent_backend::agent_tools;
-use multiagent_backend::build_app;
 use multiagent_backend::config::Config;
 use multiagent_backend::repo;
 use multiagent_backend::sandbox::Runtime;
-use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
 
 const BOUNDARY: &str = "----atoms-attachment-boundary";
@@ -703,83 +700,7 @@ async fn stream_binds_attachments_to_user_message_and_rejects_reuse() {
     assert_eq!(user_count, 1);
 }
 
-fn join_text(content: &Content) -> String {
-    content
-        .parts
-        .iter()
-        .filter_map(|p| p.text())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-struct CapturingLlm {
-    captured: std::sync::Mutex<Vec<String>>,
-}
-
-#[adk_rust::async_trait]
-impl Llm for CapturingLlm {
-    fn name(&self) -> &str {
-        "capturing-llm"
-    }
-
-    async fn generate_content(
-        &self,
-        req: LlmRequest,
-        _stream: bool,
-    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
-        let system = req
-            .contents
-            .iter()
-            .filter(|c| c.role == "system")
-            .map(join_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let user_text = req
-            .contents
-            .iter()
-            .filter(|c| c.role == "user")
-            .map(join_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.captured
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(user_text);
-        let text = if system.contains("【需求澄清阶段】") {
-            "可以开始拆解。".to_string()
-        } else if system.contains("【评审后的修复决策】") {
-            r#"{"action":"skip","note":"ok"}"#.to_string()
-        } else if system.contains("会话标题生成器") {
-            "附件协作".to_string()
-        } else if system.contains("只输出一个 JSON 对象") {
-            json!({
-                "tasks": [
-                    { "agent": "research", "title": "调研", "description": "d", "deliverable": { "path": "docs/research.md", "summary": "s" } },
-                    { "agent": "writer", "title": "写作", "description": "d", "deliverable": { "path": "docs/usage.md", "summary": "s" } },
-                    { "agent": "coder", "title": "编码", "description": "d", "deliverable": { "path": "scripts/main.py", "summary": "s" } },
-                    { "agent": "reviewer", "title": "评审", "description": "d", "deliverable": { "path": "docs/review.md", "summary": "s" } }
-                ]
-            })
-            .to_string()
-        } else if system.contains("你当前负责产出文件") {
-            "file content\n".to_string()
-        } else {
-            "阶段完成。".to_string()
-        };
-        let stream: adk_rust::LlmResponseStream =
-            Box::pin(futures_util::stream::iter(vec![Ok(text_response(&text))]));
-        Ok(stream)
-    }
-}
+// LLM 假实现复用 `common::ScriptedLlm`。
 
 fn agui_with_attachments(sid: &str, prompt: &str, attachment_ids: &[String]) -> Request<Body> {
     Request::builder()
@@ -804,7 +725,6 @@ fn agui_with_attachments(sid: &str, prompt: &str, attachment_ids: &[String]) -> 
 
 #[tokio::test]
 async fn model_prompts_include_attachment_manifest_in_first_round_and_follow_up() {
-    let pool = test_pool().await;
     let mut config = Config::from_lookup(|_| None);
     config.demo_delay_ms = 0;
     config.llm_enabled = true;
@@ -812,12 +732,32 @@ async fn model_prompts_include_attachment_manifest_in_first_round_and_follow_up(
     config.sandbox_enabled = false;
     config.sandbox_runtime = "simulated".to_string();
     config.frontend_dist = String::new();
-    let fake = Arc::new(CapturingLlm {
-        captured: std::sync::Mutex::new(Vec::new()),
-    });
-    let llm: Arc<dyn Llm> = fake.clone();
-    let state = AppState::new(pool.clone(), config, Some(llm), Runtime::Simulated);
-    let app = build_app(state);
+    let fake = Arc::new(ScriptedLlm::new(Box::new(|req| {
+        let system = system_text(req);
+        let text = if system.contains("【需求澄清阶段】") {
+            "可以开始拆解。".to_string()
+        } else if system.contains("【评审后的修复决策】") {
+            r#"{"action":"skip","note":"ok"}"#.to_string()
+        } else if system.contains("会话标题生成器") {
+            "附件协作".to_string()
+        } else if system.contains("只输出一个 JSON 对象") {
+            json!({
+                "tasks": [
+                    { "agent": "research", "title": "调研", "description": "d", "deliverable": { "path": "docs/research.md", "summary": "s" } },
+                    { "agent": "writer", "title": "写作", "description": "d", "deliverable": { "path": "docs/usage.md", "summary": "s" } },
+                    { "agent": "coder", "title": "编码", "description": "d", "deliverable": { "path": "scripts/main.py", "summary": "s" } },
+                    { "agent": "reviewer", "title": "评审", "description": "d", "deliverable": { "path": "docs/review.md", "summary": "s" } }
+                ]
+            })
+            .to_string()
+        } else if system.contains("你当前负责产出文件") {
+            "file content\n".to_string()
+        } else {
+            "阶段完成。".to_string()
+        };
+        vec![text_response(&text)]
+    })));
+    let app = new_app_with_llm(config, fake.clone()).await.app;
 
     let sid = setup_session(&app).await;
     let (status, meta) = upload(
@@ -841,11 +781,7 @@ async fn model_prompts_include_attachment_manifest_in_first_round_and_follow_up(
         text.contains("RUN_FINISHED"),
         "first run did not finish: {text}"
     );
-    let captured_first = fake
-        .captured
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let captured_first: Vec<String> = fake.requests().iter().map(|r| r.user.clone()).collect();
     assert!(
         captured_first.iter().any(|p| {
             p.contains("【用户上传的附件】")
@@ -880,11 +816,7 @@ async fn model_prompts_include_attachment_manifest_in_first_round_and_follow_up(
         text.contains("RUN_FINISHED"),
         "follow-up did not finish: {text}"
     );
-    let captured_all = fake
-        .captured
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let captured_all: Vec<String> = fake.requests().iter().map(|r| r.user.clone()).collect();
     let follow_up_prompts = &captured_all[captured_first.len()..];
     assert!(
         follow_up_prompts.iter().any(|p| {

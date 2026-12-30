@@ -81,7 +81,10 @@ export async function runAgUiSession(opts: AgUiRunOptions): Promise<void> {
     let terminal = false;
     const emit = (event: EngineEvent) => {
       received = true;
-      if (event.type === 'session_done' || event.type === 'error') terminal = true;
+      // 仅 session_done / error 是运行终止信号；replay_complete 只表示重放阶段结束，其后仍可能有实时事件。
+      if (event.type === 'session_done' || event.type === 'error') {
+        terminal = true;
+      }
       opts.emit(event);
     };
     try {
@@ -192,13 +195,14 @@ export interface AgUiAttachOptions {
   signal: { cancelled: boolean };
 }
 
-export type AgUiAttachResult = 'finished' | 'ended' | 'inactive';
+export type AgUiAttachResult = 'finished' | 'replayed' | 'ended' | 'inactive';
 
 /**
  * 重新连接进行中的远端运行（页面刷新 / 断线恢复）：
  * GET `{endpoint}/sessions/{sessionId}/stream` 会重放当前运行历史并继续推送后续事件。
  * - `finished`：收到 session_done / error 后正常结束；
- * - `ended`：流提前结束（例如被中断）且未收到终止事件；
+ * - `replayed`：流在 replay_complete 之后结束但未收到终止事件（活动运行断线或日志重放收尾），调用方需复核会话状态；
+ * - `ended`：流提前结束且未收到终止事件或重放标记；
  * - `inactive`：后端当前没有活动运行（HTTP 204）。
  */
 export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAttachResult> {
@@ -222,6 +226,7 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
   const suffix = query.toString();
   const url = `${endpoint}/sessions/${encodeURIComponent(opts.sessionId)}/stream${suffix ? `?${suffix}` : ''}`;
   let terminal = false;
+  let replayComplete = false;
   const firstByteMs = opts.timeouts?.firstByteTimeoutMs ?? AGUI_FIRST_BYTE_TIMEOUT_MS;
   try {
     const response = await fetchWithHeaderTimeout(
@@ -247,11 +252,16 @@ export async function attachAgUiSession(opts: AgUiAttachOptions): Promise<AgUiAt
     })) {
       if (opts.signal.cancelled) break;
       for (const mapped of decoder.push(event)) {
-        if (mapped.type === 'session_done' || mapped.type === 'error') terminal = true;
+        if (mapped.type === 'session_done' || mapped.type === 'error') {
+          terminal = true;
+        } else if (mapped.type === 'replay_complete') {
+          replayComplete = true;
+        }
         opts.emit(mapped);
       }
     }
-    return terminal ? 'finished' : 'ended';
+    if (terminal) return 'finished';
+    return replayComplete ? 'replayed' : 'ended';
   } finally {
     window.clearInterval(watcher);
   }

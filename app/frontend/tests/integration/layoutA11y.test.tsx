@@ -1,21 +1,13 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { renderWithProviders } from '../helpers/render';
+import { fireEvent, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { AppShell } from '@/components/layout/AppShell';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
-import { WorkspaceProvider } from '@/lib/workspace';
 
 function renderShell() {
-  return render(
-    <MemoryRouter>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <AppShell>
-            <div data-testid="shell-content" />
-          </AppShell>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
+  return renderWithProviders(
+    <AppShell>
+      <div data-testid="shell-content" />
+    </AppShell>,
   );
 }
 
@@ -32,6 +24,27 @@ describe('layout accessibility and branding', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(open).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getByLabelText('侧边导航')).not.toHaveAttribute('role');
+  });
+
+  it('traps focus in the mobile drawer, focuses the close button and restores focus on close', () => {
+    renderShell();
+    const open = screen.getByRole('button', { name: '打开导航' });
+    open.focus();
+    fireEvent.click(open);
+    const dialog = screen.getByRole('dialog', { name: '侧边导航' });
+    expect(screen.getByRole('button', { name: '关闭侧边栏' })).toHaveFocus();
+
+    const first = within(dialog).getByRole('button', { name: '返回首页' });
+    const last = within(dialog).getByRole('button', { name: '通知' });
+    last.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(last).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(open).toHaveAttribute('aria-expanded', 'false');
+    expect(open).toHaveFocus();
   });
 
   it('does not render a hard-coded personal name in the workspace chrome', () => {

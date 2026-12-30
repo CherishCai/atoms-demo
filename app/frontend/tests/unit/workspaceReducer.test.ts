@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { reducer } from '@/lib/workspace/reducer';
 import { MAX_LOCAL_FILE_VERSIONS } from '@/lib/workspace/events';
+import { baseState, fileFixture as file } from '../helpers/workspace';
 import type {
-  FileArtifact,
   FileVersion,
   Message,
   ProcessStep,
@@ -10,30 +10,9 @@ import type {
   RunRecord,
   Session,
   Task,
-  WorkspaceState,
 } from '@/lib/types';
 
 const ts = '2026-01-01T00:00:00.000Z';
-
-function baseState(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
-  return {
-    version: 1,
-    projects: [],
-    sessions: [],
-    messages: [],
-    tasks: [],
-    files: [],
-    file_versions: [],
-    steps: [],
-    queued: [],
-    editor: null,
-    runs: [],
-    terminal: [],
-    active_project_id: null,
-    active_session_id: null,
-    ...overrides,
-  };
-}
 
 function project(id: string, overrides: Partial<Project> = {}): Project {
   return {
@@ -83,22 +62,6 @@ function task(id: string, sessionId: string, seq: number, updatedAt: string, ove
     status: 'pending',
     created_at: ts,
     updated_at: updatedAt,
-    ...overrides,
-  };
-}
-
-function file(id: string, sessionId: string, overrides: Partial<FileArtifact> = {}): FileArtifact {
-  return {
-    id,
-    session_id: sessionId,
-    name: `${id}.md`,
-    path: `docs/${id}.md`,
-    language: 'markdown',
-    size_bytes: 0,
-    summary: '',
-    content: '',
-    status: 'done',
-    created_at: ts,
     ...overrides,
   };
 }
@@ -252,6 +215,33 @@ describe('reducer remote write sync and pending protection', () => {
       origin: 'remote',
     });
     expect(updated.sessions).toHaveLength(2);
+  });
+
+  it('preserves locally evolved status and title when a queued create sync resolves', () => {
+    const state = baseState({
+      sessions: [
+        session('ses_created', 'prj_1', {
+          origin: 'remote',
+          status: 'running',
+          title: '生成后的标题',
+        }),
+      ],
+    });
+    const saved = session('ses_created', 'prj_1', {
+      origin: 'remote',
+      status: 'idle',
+      title: '创建时标题',
+    });
+    const next = reducer(state, {
+      type: 'sync_session',
+      session: saved,
+      preserveLocal: true,
+    });
+    expect(next.sessions[0]).toMatchObject({
+      status: 'running',
+      title: '生成后的标题',
+      origin: 'remote',
+    });
   });
 
   it('preserves pending optimistic entities and hides pending deletes during hydrate_remote', () => {
@@ -594,14 +584,16 @@ describe('reducer file content hydration', () => {
     expect(afterLoaded.files[0]).toMatchObject({ content: 'local content', size_bytes: 13 });
   });
 
-  it('adds a file hydrated for an unknown id', () => {
-    const state = baseState();
+  it('ignores late content hydration for an already-deleted file', () => {
+    const state = baseState({
+      files: [file('fil_remaining', 'ses_1', { content: 'keep', size_bytes: 4 })],
+    });
     const next = reducer(state, {
       type: 'hydrate_file_content',
-      file: file('fil_new', 'ses_1', { content: 'new', size_bytes: 3 }),
+      file: file('fil_deleted', 'ses_1', { content: 'late', size_bytes: 4 }),
     });
-    expect(next.files).toHaveLength(1);
-    expect(next.files[0]).toMatchObject({ id: 'fil_new', content: 'new', size_bytes: 3 });
+    expect(next).toBe(state);
+    expect(next.files.map((f) => f.id)).toEqual(['fil_remaining']);
   });
 
   it('preserves loaded content when a same-size meta snapshot is hydrated', () => {

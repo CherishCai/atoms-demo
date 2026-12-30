@@ -1,12 +1,14 @@
-import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { jsonResponse as json } from '../helpers/http';
+import { renderWithProviders } from '../helpers/render';
+import { act, fireEvent, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { WorkspaceProvider, isFileContentPending, useWorkspace } from '@/lib/workspace';
 import { WRITE_RETRY_BASE_MS } from '@/lib/workspace/remoteSync';
-import { remoteOperational, resetRemoteState } from '@/lib/remoteData';
+import { remoteOperational } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import SessionPage from '@/pages/SessionPage';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
 import type {
   FileArtifact,
   Message,
@@ -97,13 +99,6 @@ const run: RunRecord = {
   created_at: ts,
   finished_at: ts,
 };
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 interface BackendState {
   projects: Project[];
@@ -279,17 +274,23 @@ const wrapper = ({ children }: { children: ReactNode }) => (
   <WorkspaceProvider>{children}</WorkspaceProvider>
 );
 
+function renderSessionPage(sessionId: string) {
+  return renderWithProviders(
+    <Routes>
+      <Route path="/sessions/:sessionId" element={<SessionPage />} />
+    </Routes>,
+    { initialEntries: [`/sessions/${sessionId}`] },
+  );
+}
+
 describe('remote workspace data layer', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
     vi.useRealTimers();
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('hydrates projects and sessions from the backend on mount while keeping local demo entities', async () => {
@@ -695,29 +696,16 @@ describe('remote workspace data layer', () => {
 
 describe('SessionPage remote hydration', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('loads the remote session timeline from the backend when opened directly', async () => {
     mockBackend({ projects: [project], sessions: [session] });
-    render(
-      <MemoryRouter initialEntries={[`/sessions/${session.id}`]}>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <Routes>
-              <Route path="/sessions/:sessionId" element={<SessionPage />} />
-            </Routes>
-          </ComingSoonProvider>
-        </WorkspaceProvider>
-      </MemoryRouter>,
-    );
+    renderSessionPage(session.id);
 
     expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
     expect(await screen.findByText('远端历史消息')).toBeInTheDocument();
@@ -726,17 +714,7 @@ describe('SessionPage remote hydration', () => {
 
   it('loads the full body on demand when opening a meta-hydrated file in the code panel', async () => {
     const backend = mockBackend({ projects: [project], sessions: [session] });
-    render(
-      <MemoryRouter initialEntries={[`/sessions/${session.id}`]}>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <Routes>
-              <Route path="/sessions/:sessionId" element={<SessionPage />} />
-            </Routes>
-          </ComingSoonProvider>
-        </WorkspaceProvider>
-      </MemoryRouter>,
-    );
+    renderSessionPage(session.id);
 
     expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('tab', { name: /文件/ }));
@@ -760,17 +738,15 @@ describe('SessionPage remote hydration', () => {
 
 describe('SessionPage remote reconnect on refresh', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('reattaches to a running session instead of interrupting and applies replayed events', async () => {
+    const timeoutSpy = vi.spyOn(window, 'setTimeout');
     const runningSession: Session = { ...session, status: 'running' };
     const calls: Array<{ method: string; path: string }> = [];
     const sse = [
@@ -808,42 +784,42 @@ describe('SessionPage remote reconnect on refresh', () => {
       return json({ error: { code: 'not_found', message: `unhandled ${method} ${path}` } }, 404);
     });
 
-    render(
-      <MemoryRouter initialEntries={[`/sessions/${runningSession.id}`]}>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <Routes>
-              <Route path="/sessions/:sessionId" element={<SessionPage />} />
-            </Routes>
-          </ComingSoonProvider>
-        </WorkspaceProvider>
-      </MemoryRouter>,
-    );
+    renderSessionPage(runningSession.id);
 
     expect(await screen.findByText('重连后的回复')).toBeInTheDocument();
     expect(screen.getByText('重新连接后继续思考')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByText('协作中')).not.toBeInTheDocument());
 
-    // Give the old 400ms "settle stuck running" timer time to fire if it still existed.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // 确定性触发「卡在 running 自动中断」的 400ms 定时器（若被错误调度），代替真实等待 500ms。
+    for (const [handler, delay] of timeoutSpy.mock.calls) {
+      if (delay === 400 && typeof handler === 'function') handler();
+    }
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(calls.some((c) => c.method === 'GET' && c.path === '/api/ag-ui/sessions/ses_remote/stream')).toBe(true);
     expect(calls.some((c) => c.path.endsWith('/interrupt'))).toBe(false);
   });
 
-  it('retries attaching when the stream ends without a terminal event instead of settling', async () => {
+  it('reconnects after replay_complete and settles via refresh when the backend is inactive', async () => {
     const runningSession: Session = { ...session, status: 'running' };
+    const replayMessage: Message = {
+      id: 'msg_replay',
+      session_id: 'ses_remote',
+      seq: 2,
+      role: 'agent',
+      agent_id: 'lead',
+      content: '重放完成后的回复',
+      status: 'done',
+      kind: 'normal',
+      created_at: '2026-01-01T00:00:00.000Z',
+    };
     let streamCalls = 0;
     const calls: Array<{ method: string; path: string }> = [];
-    const replayEnded = [
+    const replayFinished = [
       'data: {"type":"RUN_STARTED","threadId":"ses_remote","runId":"run_1"}\n\n',
+      'data: {"type":"CUSTOM","name":"message","value":{"message":{"id":"msg_replay","session_id":"ses_remote","seq":2,"role":"agent","agent_id":"lead","content":"重放完成后的回复","status":"done","kind":"normal","created_at":"2026-01-01T00:00:00.000Z"}}}\n\n',
       'data: {"type":"CUSTOM","name":"replay_complete","value":{}}\n\n',
-    ].join('');
-    const finished = [
-      'data: {"type":"RUN_STARTED","threadId":"ses_remote","runId":"run_1"}\n\n',
-      'data: {"type":"CUSTOM","name":"replay_complete","value":{}}\n\n',
-      'data: {"type":"CUSTOM","name":"message","value":{"message":{"id":"msg_retry","session_id":"ses_remote","seq":2,"role":"agent","agent_id":"lead","content":"重试后的回复","status":"done","kind":"normal","created_at":"2026-01-01T00:00:00.000Z"}}}\n\n',
-      'data: {"type":"CUSTOM","name":"session_done","value":{"sessionId":"ses_remote"}}\n\n',
-      'data: {"type":"RUN_FINISHED","threadId":"ses_remote","runId":"run_1"}\n\n',
     ].join('');
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const path = new URL(String(input)).pathname;
@@ -852,50 +828,51 @@ describe('SessionPage remote reconnect on refresh', () => {
       if (path === '/api/health') return json({ status: 'ok' });
       if (path === '/api/projects') return json([project]);
       if (path === '/api/sessions') return json([runningSession]);
-      if (path === '/api/sessions/ses_remote/messages') return json([message]);
+      if (path === '/api/sessions/ses_remote/messages') {
+        return json(streamCalls >= 1 ? [message, replayMessage] : [message]);
+      }
       if (path === '/api/sessions/ses_remote/tasks') return json([]);
       if (path === '/api/sessions/ses_remote/files') return json([]);
       if (path === '/api/sessions/ses_remote/steps') return json([]);
       if (path === '/api/sessions/ses_remote/runs') return json([]);
+      if (
+        (path.endsWith('/approvals') || path.endsWith('/write-policy') || path.endsWith('/exec-policy')) &&
+        method === 'GET'
+      ) {
+        return json([]);
+      }
       if (path === '/api/ag-ui/sessions/ses_remote/stream' && method === 'GET') {
         streamCalls += 1;
-        return new Response(streamCalls === 1 ? replayEnded : finished, {
-          status: 200,
-          headers: { 'Content-Type': 'text/event-stream' },
-        });
+        // 第一次返回日志重放（仅 replay_complete 收尾）；重连时后端已无活动运行，返回 204。
+        if (streamCalls === 1) {
+          return new Response(replayFinished, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+        return new Response(null, { status: 204 });
       }
       return json({ error: { code: 'not_found', message: `unhandled ${method} ${path}` } }, 404);
     });
 
-    render(
-      <MemoryRouter initialEntries={[`/sessions/${runningSession.id}`]}>
-        <WorkspaceProvider>
-          <ComingSoonProvider>
-            <Routes>
-              <Route path="/sessions/:sessionId" element={<SessionPage />} />
-            </Routes>
-          </ComingSoonProvider>
-        </WorkspaceProvider>
-      </MemoryRouter>,
-    );
+    renderSessionPage(runningSession.id);
 
-    expect(await screen.findByText('重试后的回复', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(await screen.findByText('重放完成后的回复')).toBeInTheDocument();
+    await waitFor(() => expect(streamCalls).toBe(2));
     await waitFor(() => expect(screen.queryByText('协作中')).not.toBeInTheDocument());
-    expect(streamCalls).toBeGreaterThanOrEqual(2);
     expect(calls.some((c) => c.path.endsWith('/interrupt'))).toBe(false);
+    expect(screen.getByText('重放完成后的回复')).toBeInTheDocument();
+    expect(screen.queryByTestId('backend-fallback-notice')).not.toBeInTheDocument();
   });
 });
 
 describe('remote file save degradation rules', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('saves through PATCH and caches the returned user version locally', async () => {
@@ -992,14 +969,11 @@ describe('remote file save degradation rules', () => {
 
 describe('remote file content on-demand loading', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   const fileGetCalls = (backend: ReturnType<typeof mockBackend>) =>

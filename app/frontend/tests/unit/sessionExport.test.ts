@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createSeedState } from '@/lib/seed';
+import {
+  expiredQuestionMessage,
+  legacySkippedQuestionMessage,
+  multiQuestionMessage,
+  seedExportData,
+} from '../helpers/exportFixtures';
 import {
   buildSessionExport,
+  buildSessionExportModel,
   buildSessionJson,
   buildSessionMarkdown,
   downloadText,
@@ -9,21 +15,34 @@ import {
   sessionExportFilename,
 } from '@/lib/sessionExport';
 
-function seedExportData(overrides: Partial<Parameters<typeof buildSessionMarkdown>[0]> = {}) {
-  const state = createSeedState();
-  const session = state.sessions[0];
-  return {
-    session,
-    project: state.projects[0],
-    messages: state.messages.filter((m) => m.session_id === session.id),
-    tasks: state.tasks.filter((t) => t.session_id === session.id),
-    files: state.files.filter((f) => f.session_id === session.id),
-    steps: state.steps.filter((s) => s.session_id === session.id),
-    runs: [],
-    exportedAt: '2026-12-22T08:00:00.000Z',
-    ...overrides,
-  };
-}
+describe('sessionExport shared model', () => {
+  it('sorts collections and builds shared summary and stats for markdown / html / json', () => {
+    const base = seedExportData();
+    const model = buildSessionExportModel({
+      ...base,
+      messages: [...base.messages].reverse(),
+      tasks: [...base.tasks].reverse(),
+      files: [...base.files].reverse(),
+      steps: [...base.steps].reverse(),
+    });
+    expect(model.messages.map((m) => m.seq)).toEqual(
+      [...base.messages].map((m) => m.seq).sort((a, b) => a - b),
+    );
+    expect(model.tasks.map((t) => t.seq)).toEqual([...base.tasks].map((t) => t.seq).sort((a, b) => a - b));
+    expect(model.stats).toBe(
+      `${model.messages.length} 条消息 · ${model.tasks.length} 个任务 · ${model.files.length} 个产出文件 · ${model.steps.length} 个步骤`,
+    );
+    expect(model.summary).toEqual([
+      ['项目', 'AI 多智能体工程'],
+      ['会话状态', '已完成'],
+      ['会话 ID', base.session.id],
+      ['创建时间', model.summary[3][1]],
+      ['导出时间', '2026-12-22T08:00:00.000Z'],
+      ['统计', model.stats],
+      ['项目说明', base.project?.description],
+    ]);
+  });
+});
 
 describe('sessionExport markdown', () => {
   it('renders session meta, tasks, deliverables with fenced code, steps and timeline', () => {
@@ -90,86 +109,8 @@ describe('sessionExport markdown', () => {
   it('renders multi-question cards with per-question selections, custom text and status', () => {
     const base = seedExportData();
     const messages = [
-      {
-        id: 'msg_q_multi',
-        session_id: base.session.id,
-        seq: 1,
-        role: 'agent' as const,
-        agent_id: 'lead' as const,
-        content: '',
-        status: 'done' as const,
-        kind: 'question' as const,
-        question: {
-          questions: [
-            {
-              id: 'q1',
-              prompt: '初版希望优先交付什么？',
-              header: '交付重点',
-              multi_select: false,
-              options: [
-                { id: 'opt_1', label: '前端原型', description: '先出可交互原型' },
-                { id: 'opt_2', label: '后端接口', description: '先定义接口契约' },
-              ],
-            },
-            {
-              id: 'q2',
-              prompt: '需要哪些配套产出？',
-              header: '配套产出',
-              multi_select: true,
-              options: [
-                { id: 'opt_1', label: '设计文档', description: '架构与接口说明' },
-                { id: 'opt_2', label: '测试用例', description: '核心流程测试' },
-              ],
-            },
-            {
-              id: 'q3',
-              prompt: '还有补充说明吗？',
-              header: '补充',
-              multi_select: false,
-              options: [
-                { id: 'opt_1', label: '没有' },
-                { id: 'opt_2', label: '有' },
-              ],
-            },
-          ],
-          answers: [
-            { question_id: 'q1', selected_option_ids: ['opt_1'], custom_text: null },
-            { question_id: 'q2', selected_option_ids: ['opt_1', 'opt_2'], custom_text: null },
-            { question_id: 'q3', selected_option_ids: [], custom_text: '希望兼容旧数据' },
-          ],
-          allow_custom: true,
-          status: 'answered' as const,
-        },
-        created_at: '2026-12-22T07:00:00.000Z',
-      },
-      {
-        id: 'msg_q_expired',
-        session_id: base.session.id,
-        seq: 2,
-        role: 'agent' as const,
-        agent_id: 'lead' as const,
-        content: '',
-        status: 'done' as const,
-        kind: 'question' as const,
-        question: {
-          questions: [
-            {
-              id: 'q1',
-              prompt: '评审发现的问题是否立即修复？',
-              header: '修复确认',
-              multi_select: false,
-              options: [
-                { id: 'opt_1', label: '立即修复' },
-                { id: 'opt_2', label: '暂不修复' },
-              ],
-            },
-          ],
-          answers: [],
-          allow_custom: true,
-          status: 'expired' as const,
-        },
-        created_at: '2026-12-22T07:01:00.000Z',
-      },
+      multiQuestionMessage(base.session.id, '2026-12-22T07:00:00.000Z'),
+      expiredQuestionMessage(base.session.id, '2026-12-22T07:01:00.000Z'),
     ];
     const md = buildSessionMarkdown({ ...base, messages });
 
@@ -192,32 +133,11 @@ describe('sessionExport markdown', () => {
     const base = seedExportData();
     const md = buildSessionMarkdown({
       ...base,
-      messages: [
-        {
-          id: 'msg_q_legacy',
-          session_id: base.session.id,
-          seq: 1,
-          role: 'agent',
-          agent_id: 'lead',
-          content: '',
-          status: 'done',
-          kind: 'question',
-          question: {
-            prompt: '初版希望优先交付什么？',
-            options: [
-              { id: 'opt_1', label: '前端原型' },
-              { id: 'opt_2', label: '后端接口' },
-            ],
-            custom_text: '先做命令行版本',
-            status: 'skipped',
-          },
-          created_at: '2026-12-22T07:00:00.000Z',
-        },
-      ],
+      messages: [legacySkippedQuestionMessage(base.session.id, '2026-12-22T07:00:00.000Z')],
     });
-    expect(md).toContain('初版希望优先交付什么？');
-    expect(md).toContain('- [ ] 前端原型');
-    expect(md).toContain('- [ ] 后端接口');
+    expect(md).toContain('旧版单题？');
+    expect(md).toContain('- [ ] 选项一');
+    expect(md).toContain('- [ ] 选项二');
     expect(md).toContain('- 自定义回答：先做命令行版本');
     expect(md).toContain('- 状态：已跳过');
   });

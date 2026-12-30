@@ -119,6 +119,13 @@ async fn metrics_reports_service_version_limits_and_live_counts() {
     assert_eq!(metrics["sessions_total"], 0);
     assert_eq!(metrics["messages_total"], 0);
     assert_eq!(metrics["files_total"], 0);
+    assert_eq!(metrics["usage_tokens_total"], 0);
+    assert_eq!(metrics["usage_cost_total"], 0.0);
+    assert_eq!(metrics["usage_calls_total"], 0);
+    assert_eq!(metrics["budget_enabled"], false);
+    assert_eq!(metrics["budget_exceeded"], false);
+    assert_eq!(metrics["budget_tokens_limit"], 0);
+    assert_eq!(metrics["budget_cost_limit"], 0.0);
 
     // 持有后台任务守卫后计数实时反映在 metrics 中。
     let guard = sandbox::track_background_task_with_limit(0).expect("track background task");
@@ -329,4 +336,54 @@ async fn sandbox_task_limit_returns_429_and_releases_preview_placeholder() {
     assert_eq!(sandbox::background_task_count(), 1);
     drop(legacy);
     assert_eq!(sandbox::background_task_count(), 0);
+}
+
+#[tokio::test]
+async fn metrics_reports_usage_totals_and_budget_exceeded() {
+    let _serial = TEST_LOCK.lock().await;
+    let mut config = test_config();
+    config.llm_budget_tokens = 10;
+    config.llm_budget_cost_usd = 0.01;
+    let t = new_app_with_config(config).await;
+    let sessions = setup_project_and_sessions(&t.app, 1).await;
+    let sid = sessions[0].clone();
+
+    // 直接落库一条超出两项阈值的用量记录。
+    multiagent_backend::repo::insert_llm_usage(
+        &t.pool,
+        &sid,
+        "lead",
+        "metrics-model",
+        &multiagent_backend::models::LlmUsage {
+            prompt_tokens: 12,
+            candidates_tokens: 8,
+            total_tokens: 20,
+            cost: Some(0.02),
+        },
+    )
+    .await
+    .expect("insert usage row");
+
+    let (status, _, body) = send(&t.app, req_get("/api/metrics")).await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = parse_json(&body);
+    assert_eq!(metrics["usage_tokens_total"], 20, "{metrics}");
+    assert!(
+        (metrics["usage_cost_total"].as_f64().unwrap() - 0.02).abs() < 1e-9,
+        "{metrics}"
+    );
+    assert_eq!(metrics["usage_calls_total"], 1);
+    assert_eq!(metrics["budget_enabled"], true);
+    assert_eq!(metrics["budget_exceeded"], true);
+    assert_eq!(metrics["budget_tokens_exceeded"], true);
+    assert_eq!(metrics["budget_cost_exceeded"], true);
+    assert_eq!(metrics["budget_tokens_used"], 20);
+    assert_eq!(metrics["budget_tokens_limit"], 10);
+    assert_eq!(metrics["budget_tokens_remaining"], 0);
+    assert!(
+        (metrics["budget_cost_used"].as_f64().unwrap() - 0.02).abs() < 1e-9,
+        "{metrics}"
+    );
+    assert!((metrics["budget_cost_limit"].as_f64().unwrap() - 0.01).abs() < 1e-9);
+    assert_eq!(metrics["budget_cost_remaining"], 0.0);
 }

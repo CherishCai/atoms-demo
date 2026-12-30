@@ -1,3 +1,4 @@
+import { jsonResponse } from '../helpers/http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   answerQuestion,
@@ -40,19 +41,13 @@ import {
   updateProject,
   updateSession,
 } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import type { Project, Session } from '@/lib/types';
 
 const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
 const BASE = 'http://127.0.0.1:8080';
 
 const ts = '2026-01-01T00:00:00.000Z';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 function project(overrides: Partial<Project> = {}): Project {
   return {
@@ -118,14 +113,11 @@ describe('remoteData switches and base url', () => {
 
 describe('remoteData health probe', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('probes /api/health once and caches the result', async () => {
@@ -195,14 +187,11 @@ describe('remoteData health probe', () => {
 
 describe('remoteData REST mapping', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('lists projects and sessions with snake_case fields passed through', async () => {
@@ -365,7 +354,7 @@ describe('remoteData REST mapping', () => {
 
     expect((await updateProject('prj_remote', { name: '新名称' })).name).toBe('新名称');
     await deleteProject('prj_remote');
-    expect((await updateSession('ses_remote', { title: '新标题', status: 'running' })).title).toBe('新标题');
+    expect((await updateSession('ses_remote', { title: '新标题' })).title).toBe('新标题');
     await deleteSession('ses_remote');
 
     const calls = fetchCalls(fetchSpy);
@@ -375,6 +364,7 @@ describe('remoteData REST mapping', () => {
     expect(calls[1].init?.method).toBe('DELETE');
     expect(calls[2].url).toBe(`${BASE}/api/sessions/ses_remote`);
     expect(calls[2].init?.method).toBe('PATCH');
+    expect(JSON.parse(String(calls[2].init?.body))).toEqual({ title: '新标题' });
     expect(calls[3].url).toBe(`${BASE}/api/sessions/ses_remote`);
     expect(calls[3].init?.method).toBe('DELETE');
   });
@@ -585,14 +575,11 @@ describe('remoteData Task 6 endpoints', () => {
   const ts = '2026-01-01T00:00:00.000Z';
 
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('sends instructions when creating / updating projects', async () => {

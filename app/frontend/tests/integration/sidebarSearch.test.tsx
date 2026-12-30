@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
+import { jsonResponse as json } from '../helpers/http';
+import { renderWithProviders } from '../helpers/render';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { Route, Routes, useParams } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from '@/components/layout/AppShell';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
-import { WorkspaceProvider, useWorkspaceState } from '@/lib/workspace';
-import { resetRemoteState } from '@/lib/remoteData';
+import { useWorkspaceState } from '@/lib/workspace';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import type { Project, Session } from '@/lib/types';
 
 const ENDPOINT = 'http://127.0.0.1:8080/api/ag-ui';
@@ -26,13 +27,6 @@ const session: Session = {
   created_at: ts,
   updated_at: ts,
 };
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 function mockBackend() {
   const searchCalls: string[] = [];
@@ -90,39 +84,52 @@ function SessionProbe() {
 }
 
 function renderApp() {
-  return render(
-    <MemoryRouter initialEntries={['/']}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <AppShell>
-            <Routes>
-              <Route path="/" element={<div data-testid="home-route">首页</div>} />
-              <Route path="/sessions/:sessionId" element={<SessionProbe />} />
-            </Routes>
-          </AppShell>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
+  return renderWithProviders(
+    <AppShell>
+      <Routes>
+        <Route path="/" element={<div data-testid="home-route">首页</div>} />
+        <Route path="/sessions/:sessionId" element={<SessionProbe />} />
+      </Routes>
+    </AppShell>,
+    { initialEntries: ['/'] },
   );
 }
 
 describe('Sidebar global search', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
-  it('hides the global search entry in local mock mode', () => {
+  it('searches local workspace data in local mock mode and navigates to the clicked session', async () => {
     vi.stubEnv('VITE_AGUI_ENDPOINT', '');
     vi.stubEnv('VITE_REMOTE_DATA', '0');
     renderApp();
-    expect(screen.queryByRole('button', { name: '全局搜索' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '全局搜索' }));
+    expect(await screen.findByTestId('global-search-dialog')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('全局搜索关键词'), {
+      target: { value: '智能体' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '搜索' }));
+
+    const messageResults = await screen.findByTestId('search-message-results');
+    expect(messageResults).toHaveTextContent('多智能体协作初版方案');
+    expect(messageResults).toHaveTextContent('用户');
+    expect(messageResults).toHaveTextContent('智能体');
+    expect(screen.getByTestId('search-file-results')).toHaveTextContent('docs/');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: '打开会话 多智能体协作初版方案 的消息结果' }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId('session-route')).toHaveTextContent('当前会话 ses_demo'),
+    );
+    expect(screen.getByTestId('session-route')).toHaveTextContent('活跃 ses_demo');
+    expect(screen.queryByTestId('global-search-dialog')).not.toBeInTheDocument();
   });
 
   it('searches messages and files and navigates to the clicked session', async () => {
@@ -167,6 +174,82 @@ describe('Sidebar global search', () => {
     fireEvent.click(screen.getByRole('button', { name: '搜索' }));
     expect(await screen.findByText(/没有找到匹配「missing」/)).toBeInTheDocument();
     expect(screen.getByTestId('global-search-dialog')).toBeInTheDocument();
+  });
+
+  it('keeps the latest search result when an older request resolves late and clears results on query change', async () => {
+    let resolveSlow!: (response: Response) => void;
+    const queries: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/health') return json({ status: 'ok' });
+      if (url.pathname === '/api/projects') return json([]);
+      if (url.pathname === '/api/sessions') return json([]);
+      if (url.pathname === '/api/search') {
+        const q = url.searchParams.get('q') ?? '';
+        queries.push(q);
+        if (q === 'slow') {
+          return new Promise<Response>((resolve) => {
+            resolveSlow = resolve;
+          });
+        }
+        return json({
+          query: q,
+          messages: [
+            {
+              session_id: session.id,
+              session_title: session.title,
+              message_id: `msg_${q}`,
+              role: 'user',
+              snippet: `快结果 ${q}`,
+              created_at: ts,
+            },
+          ],
+          files: [],
+        });
+      }
+      return json({}, 404);
+    });
+    renderApp();
+    fireEvent.click(screen.getByRole('button', { name: '全局搜索' }));
+    const input = screen.getByLabelText('全局搜索关键词');
+    fireEvent.change(input, { target: { value: 'slow' } });
+    fireEvent.click(screen.getByRole('button', { name: '搜索' }));
+    await waitFor(() => expect(queries).toEqual(['slow']));
+    expect(screen.getByText('正在搜索…')).toBeInTheDocument();
+
+    // 加载期间改关键词提交新请求：旧请求结果返回时按 generation 丢弃。
+    fireEvent.change(input, { target: { value: 'fast' } });
+    expect(screen.queryByText('正在搜索…')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '搜索' }));
+    expect(await screen.findByTestId('search-message-results')).toHaveTextContent('快结果 fast');
+
+    await act(async () => {
+      resolveSlow(
+        json({
+          query: 'slow',
+          messages: [
+            {
+              session_id: session.id,
+              session_title: session.title,
+              message_id: 'msg_slow',
+              role: 'user',
+              snippet: '旧结果 slow',
+              created_at: ts,
+            },
+          ],
+          files: [],
+        }),
+      );
+      await Promise.resolve();
+    });
+    const results = screen.getByTestId('search-message-results');
+    expect(results).toHaveTextContent('快结果 fast');
+    expect(results).not.toHaveTextContent('旧结果 slow');
+
+    // query 变化立即清空旧结果 / 错误。
+    fireEvent.change(input, { target: { value: 'next' } });
+    expect(screen.queryByTestId('search-message-results')).not.toBeInTheDocument();
+    expect(screen.getByText(/输入关键词/)).toBeInTheDocument();
   });
 
   it('shows an error state when search fails and closes with Escape', async () => {

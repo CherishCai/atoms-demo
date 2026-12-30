@@ -10,6 +10,7 @@ mod ask;
 mod context;
 mod flow;
 mod hub;
+mod journal;
 mod run;
 mod stream;
 mod tools;
@@ -23,6 +24,11 @@ pub use hub::{
     cancel_all_active_runs, has_active_run, is_shutting_down, request_cancel,
     wait_for_all_active_runs, wait_for_run_exit,
 };
+
+/// 清理会话在进程内的运行日志重放索引（删除会话 / 项目后调用）。
+pub fn forget_session_journal_state(session_id: &str) {
+    journal::forget_session_journal_state(session_id);
+}
 pub use run::{
     recover_after_failure, recover_stale_running_sessions, run_session_events,
     run_session_events_with_attachments, run_session_stream, run_session_stream_with_attachments,
@@ -190,9 +196,74 @@ struct RunContext {
     write_lock: tokio::sync::Mutex<()>,
     /// 本轮用户消息绑定的附件元数据（首轮 / 追问上下文注入清单）。
     attachments: Vec<AttachmentMeta>,
+    /// 单测专用：首个文本分块发出后的同步栅栏，用于确定性验证并行任务交错输出。
+    #[cfg(test)]
+    stream_gate: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl RunContext {
+    /// 构造运行上下文：集中维护全部字段的初始状态，供 `execute_run` 与单测共用。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        pool: SqlitePool,
+        hub: Arc<EventHub>,
+        delay_ms: u64,
+        session_id: String,
+        prompt: String,
+        run_id: String,
+        steps: Vec<ProcessStep>,
+        backend: TextBackend,
+        config: Config,
+        runtime: Runtime,
+        cancel: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            pool,
+            hub,
+            delay_ms,
+            session_id,
+            prompt,
+            steps: Mutex::new(steps),
+            tasks: Mutex::new(Vec::new()),
+            backend,
+            config,
+            runtime,
+            cancel,
+            segments: Mutex::new(HashMap::new()),
+            run_id,
+            dispatches: AtomicUsize::new(0),
+            asks: AtomicUsize::new(0),
+            ask_limit: AtomicUsize::new(crate::agent_tools::MAX_ASK_USER),
+            asked_outputs: Mutex::new(Vec::new()),
+            write_lock: tokio::sync::Mutex::new(()),
+            attachments: Vec::new(),
+            #[cfg(test)]
+            stream_gate: None,
+        }
+    }
+
+    /// 单测共用构造器：固定测试会话 `ses_t` / 运行 `run_t` 与演示后端。
+    #[cfg(test)]
+    pub(super) fn test_context(
+        pool: SqlitePool,
+        delay_ms: u64,
+        cancel: watch::Receiver<bool>,
+    ) -> Self {
+        Self::new(
+            pool,
+            EventHub::new(),
+            delay_ms,
+            "ses_t".to_string(),
+            String::new(),
+            "run_t".to_string(),
+            Vec::new(),
+            TextBackend::Mock,
+            Config::from_lookup(|_| None),
+            Runtime::Simulated,
+            cancel,
+        )
+    }
+
     /// 解析角色系统提示词，并在项目规范非空时追加 `\n\n【项目规范】\n{instructions}`。
     pub(super) async fn instruction_for(&self, role_id: &str) -> String {
         let base = crate::agents::resolve_instruction(&self.pool, role_id).await;

@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
 import { Activity, Loader2 } from 'lucide-react';
 import { getAuthToken } from '@/lib/authToken';
 import { formatCost, formatTokens } from '@/lib/format';
 import { getGlobalUsage, isRemoteDataEnabled, remoteApiBase } from '@/lib/remoteData';
+import { useRemoteQuery } from '@/hooks/useRemoteQuery';
 import type { GlobalUsage } from '@/lib/types';
 
 /**
@@ -13,41 +13,13 @@ export function UsageSection() {
   const remoteEnabled = isRemoteDataEnabled();
   const apiBase = remoteApiBase();
   const authToken = getAuthToken();
-  const requestGenRef = useRef(0);
-  const [usage, setUsage] = useState<GlobalUsage | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [unavailable, setUnavailable] = useState(false);
-
-  useEffect(() => {
-    const generation = ++requestGenRef.current;
-    if (!remoteEnabled || !apiBase) {
-      setUsage(null);
-      setLoading(false);
-      setUnavailable(false);
-      return;
-    }
-    let cancelled = false;
-    const isCurrent = () => !cancelled && requestGenRef.current === generation;
-    setLoading(true);
-    setUnavailable(false);
-    getGlobalUsage()
-      .then((data) => {
-        if (isCurrent()) setUsage(data);
-      })
-      .catch(() => {
-        // 失败静默：不显示错误弹窗或告警，仅呈现为空态提示。
-        if (isCurrent()) {
-          setUsage(null);
-          setUnavailable(true);
-        }
-      })
-      .finally(() => {
-        if (isCurrent()) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [remoteEnabled, apiBase, authToken]);
+  const { data: usage, loading } = useRemoteQuery<GlobalUsage>({
+    enabled: remoteEnabled && Boolean(apiBase),
+    fetcher: getGlobalUsage,
+    // 失败静默：不显示错误弹窗或告警，仅呈现为空态提示。
+    silentError: true,
+    deps: [remoteEnabled, apiBase, authToken],
+  });
 
   return (
     <section
@@ -73,7 +45,7 @@ export function UsageSection() {
           <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
           正在加载模型用量统计…
         </p>
-      ) : unavailable || !usage ? (
+      ) : !usage ? (
         <p className="mt-3 text-[12.5px] text-ink-muted" data-testid="usage-unavailable">
           暂无用量数据。
         </p>
@@ -170,6 +142,52 @@ export function UsageSection() {
                   </li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {usage.budget && (
+            <div data-testid="usage-budget">
+              <div className="flex items-center gap-2">
+                <h3 className="text-[13px] font-bold text-ink">用量预算</h3>
+                <span
+                  data-testid="usage-budget-status"
+                  className={
+                    !usage.budget.enabled
+                      ? 'rounded-full bg-canvas px-2 py-0.5 text-[11px] font-semibold text-ink-muted'
+                      : usage.budget.exceeded
+                        ? 'rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-semibold text-red-600'
+                        : 'rounded-full bg-ok/10 px-2 py-0.5 text-[11px] font-semibold text-ok'
+                  }
+                >
+                  {!usage.budget.enabled ? '未启用' : usage.budget.exceeded ? '已超限' : '已启用'}
+                </span>
+              </div>
+              {!usage.budget.enabled ? (
+                <p className="mt-1.5 text-[12px] text-ink-muted">
+                  未启用用量预算（LLM_BUDGET_TOKENS / LLM_BUDGET_COST_USD 均为 0）。
+                </p>
+              ) : (
+                <dl className="mt-1.5 space-y-1 text-[12px] text-ink" data-testid="usage-budget-detail">
+                  {usage.budget.tokens_limit > 0 && (
+                    <div data-testid="usage-budget-tokens">
+                      Token：已用 {formatTokens(usage.budget.tokens_used)} / 上限{' '}
+                      {formatTokens(usage.budget.tokens_limit)} ·{' '}
+                      {usage.budget.tokens_exceeded
+                        ? '已超限'
+                        : `剩余 ${formatTokens(usage.budget.tokens_remaining ?? 0)}`}
+                    </div>
+                  )}
+                  {usage.budget.cost_limit > 0 && (
+                    <div data-testid="usage-budget-cost">
+                      费用：已用 {formatCost(usage.budget.cost_used)} / 上限{' '}
+                      {formatCost(usage.budget.cost_limit)} ·{' '}
+                      {usage.budget.cost_exceeded
+                        ? '已超限'
+                        : `剩余 ${formatCost(usage.budget.cost_remaining ?? 0)}`}
+                    </div>
+                  )}
+                </dl>
+              )}
             </div>
           )}
 

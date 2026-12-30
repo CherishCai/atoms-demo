@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -56,14 +57,7 @@ import {
   deleteSession as deleteSessionRemote,
   getFile as getFileRemote,
   isFileContentPending,
-  isRemoteConflict,
   isRemoteDataEnabled,
-  isRemoteNotFound,
-  isRemoteUnauthorized,
-  markBackendDegraded,
-  remoteAuthFailureMessage,
-  remoteErrorMessage,
-  remoteRejectedTitle,
   setWritePolicy as setWritePolicyRemote,
   updateProject as updateProjectRemote,
   updateSession as updateSessionRemote,
@@ -73,6 +67,7 @@ import { useFileVersionActions } from './workspace/fileVersions';
 import { useFileActions } from './workspace/fileActions';
 import { useSessionFork } from './workspace/fork';
 import { useWorkspaceExtras } from './workspace/checkpoints';
+import { handleRemoteFailure } from './workspace/remoteFailure';
 import { useRemoteSync, type NotifyRemoteFallbackOptions } from './workspace/remoteSync';
 import type { AgUiSource } from './aguiClient';
 
@@ -94,8 +89,8 @@ export interface WorkspaceActions {
     status?: SessionStatus,
     options?: { writePolicy?: WriteApprovalPolicy },
   ) => Session;
-  /** Updates a session's title or status (remote mode also PATCHes `/api/sessions/{id}`). */
-  updateSession: (id: string, patch: Partial<Pick<Session, 'title' | 'status'>>) => void;
+  /** Updates a session's title (remote mode also PATCHes `/api/sessions/{id}`). */
+  updateSession: (id: string, patch: Partial<Pick<Session, 'title'>>) => void;
   deleteSession: (id: string) => void;
   setActiveSession: (id: string | null) => void;
   /**
@@ -187,6 +182,8 @@ export interface WorkspaceRemoteStatus {
   remoteFallbackTitle: string | null;
   /** 远端模式初始水合是否进行中（用于页面显示加载占位，避免闪现空状态）。 */
   remoteLoading: boolean;
+  /** 远端恢复代数：每次恢复 / 手动刷新成功后递增，驱动会话详情与策略 / 用量等查询重新加载。 */
+  recoveryGeneration: number;
   /** 记录一次后端回退：显示提示条并弹出 toast；`options.title` 可自定义标题。 */
   notifyRemoteFallback: (reason: string, options?: NotifyRemoteFallbackOptions) => void;
   dismissRemoteFallback: () => void;
@@ -250,15 +247,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const userChangedRef = useRef(false);
   // 是否存在需要落盘的状态变更；仅 hydrate_persisted 不触发保存。
   const stateDirtyRef = useRef(false);
+  // 单调递增的状态修订号：保存成功后仅当期间没有更新的变更才清除脏标记，避免重复整包序列化。
+  const stateRevisionRef = useRef(0);
+  const savedRevisionRef = useRef(0);
   const dispatch = useCallback<typeof rawDispatch>(
     (action) => {
-      if (action.type !== 'hydrate_persisted') stateDirtyRef.current = true;
+      if (action.type !== 'hydrate_persisted') {
+        stateDirtyRef.current = true;
+        stateRevisionRef.current += 1;
+      }
       if (!NON_USER_ACTION_TYPES.has(action.type)) userChangedRef.current = true;
       rawDispatch(action);
     },
     [rawDispatch],
   );
   const stateRef = useRef(state);
+  /** stateRef 当前对应的修订号：与 stateRef 原子同步，避免旧快照配新 revision 误清 dirty。 */
+  const stateSnapshotRevisionRef = useRef(0);
   // 同一 tick 连续本地插入消息时 stateRef 尚未同步，用该表保证 seq 单调且不重复。
   const lastAssignedSeqRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
@@ -272,6 +277,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     remoteFallback,
     remoteFallbackTitle,
     remoteLoading,
+    recoveryGeneration,
     notifyRemoteFallback,
     dismissRemoteFallback,
     runRemoteWrite,
@@ -328,17 +334,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           dispatch({ type: 'hydrate_file_content', file: loaded });
           return loaded;
         } catch (err) {
-          if (isRemoteUnauthorized(err)) {
-            notifyRemoteFallback(remoteAuthFailureMessage(err), {
-              title: remoteRejectedTitle(401),
-              skipDegrade: true,
-            });
-          } else if (!isRemoteNotFound(err) && !isRemoteConflict(err)) {
-            // 404 / 409 是明确的业务结果（资源不存在 / 冲突），只向调用方抛错，不降级也不提示回退。
-            const reason = remoteErrorMessage(err);
-            markBackendDegraded(reason);
-            notifyRemoteFallback(reason);
-          }
+          // 统一策略：401 鉴权提示不降级；404/409/4xx/429/503 业务拒绝静默抛错；网络/其它 5xx 标记降级。
+          handleRemoteFailure(err, notifyRemoteFallback);
           throw err;
         } finally {
           fileLoadInFlightRef.current.delete(fileId);
@@ -350,9 +347,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [dispatch, notifyRemoteFallback],
   );
 
-  // 在提交后的 effect 中同步 stateRef，避免在 render 期间产生副作用。
-  useEffect(() => {
+  // 用 layout effect 在 DOM 提交后、被动 effect / 定时器 / pagehide 之前同步 stateRef 与修订号，
+  // 避免旧 snapshot 配新 revision 被保存并误清 dirty。
+  useLayoutEffect(() => {
     stateRef.current = state;
+    stateSnapshotRevisionRef.current = stateRevisionRef.current;
   }, [state]);
 
   // 损坏快照恢复提示只在加载时消费一次。
@@ -518,6 +517,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const markRevisionSaved = useCallback((revision: number) => {
+    if (revision > savedRevisionRef.current) savedRevisionRef.current = revision;
+    if (stateRevisionRef.current <= savedRevisionRef.current) stateDirtyRef.current = false;
+  }, []);
+
   const saveStateToIndexedDb = useCallback(
     async (snapshot: WorkspaceState): Promise<StorageSaveStatus | 'unavailable'> => {
       try {
@@ -550,14 +554,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       try {
         do {
           idbSavePendingRef.current = false;
+          const snapshot = stateRef.current;
+          const revision = stateSnapshotRevisionRef.current;
           const status: StorageSaveStatus | 'unavailable' = idbWriteBrokenRef.current
             ? 'unavailable'
-            : await saveStateToIndexedDb(stateRef.current);
+            : await saveStateToIndexedDb(snapshot);
           if (status === 'unavailable') {
             // IndexedDB 非配额错误（打开/写入失败）立即回退 localStorage，避免丢失未保存改动。
             idbWriteBrokenRef.current = true;
-            const fallback = saveStateWithStatus(stateRef.current);
-            if (fallback.status !== 'failed') markLocalStorageFallback();
+            const fallbackSnapshot = stateRef.current;
+            const fallbackRevision = stateSnapshotRevisionRef.current;
+            const fallback = saveStateWithStatus(fallbackSnapshot);
+            if (fallback.status !== 'failed') {
+              markLocalStorageFallback();
+              markRevisionSaved(fallbackRevision);
+            }
             if (mountedRef.current) {
               reportStorageStatus(
                 fallback.status,
@@ -565,14 +576,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
               );
             }
           } else {
-            if (status !== 'failed') clearLegacySnapshotStorage();
+            if (status !== 'failed') {
+              clearLegacySnapshotStorage();
+              markRevisionSaved(revision);
+            }
             if (mountedRef.current) reportStorageStatus(status);
           }
         } while (idbSavePendingRef.current);
       } catch {
         idbWriteBrokenRef.current = true;
-        const fallback = saveStateWithStatus(stateRef.current);
-        if (fallback.status !== 'failed') markLocalStorageFallback();
+        const fallbackSnapshot = stateRef.current;
+        const fallbackRevision = stateSnapshotRevisionRef.current;
+        const fallback = saveStateWithStatus(fallbackSnapshot);
+        if (fallback.status !== 'failed') {
+          markLocalStorageFallback();
+          markRevisionSaved(fallbackRevision);
+        }
         if (mountedRef.current) {
           reportStorageStatus(
             fallback.status,
@@ -583,7 +602,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         idbSaveInFlightRef.current = false;
       }
     })();
-  }, [reportStorageStatus, saveStateToIndexedDb]);
+  }, [markRevisionSaved, reportStorageStatus, saveStateToIndexedDb]);
 
   const persist = useCallback(() => {
     if (!stateDirtyRef.current) return;
@@ -597,10 +616,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     // IndexedDB 不可用/非配额失败，或启动水合尚未完成（如 pagehide 提前关闭）时写入 localStorage 并标记，
     // 下次启动优先使用该回退快照，避免被旧 IDB 快照覆盖。
-    const result = saveStateWithStatus(stateRef.current);
-    if (result.status !== 'failed') markLocalStorageFallback();
+    const snapshot = stateRef.current;
+    const revision = stateSnapshotRevisionRef.current;
+    const result = saveStateWithStatus(snapshot);
+    if (result.status !== 'failed') {
+      markLocalStorageFallback();
+      markRevisionSaved(revision);
+    }
     reportStorageStatus(result.status);
-  }, [persistToIndexedDb, reportStorageStatus]);
+  }, [markRevisionSaved, persistToIndexedDb, reportStorageStatus]);
 
   // Throttled persistence: streaming deltas arrive every ~30ms, so never reset the timer on each delta.
   // The first change schedules a write within PERSIST_THROTTLE_MS; the latest state is read via stateRef.
@@ -726,7 +750,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           });
           // 后端 `create_session` 固定以 idle 落库，运行态由流式端点接管；本地保留调用方期望的状态，
           // 避免 sync 后把 `?new=1` 待启动的会话重置为 idle。
-          dispatch({ type: 'sync_session', session: { ...saved, status } });
+          dispatch({ type: 'sync_session', session: { ...saved, status }, preserveLocal: true });
         },
         { entity: 'session', id: session.id, operation: 'create' },
       );
@@ -743,7 +767,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const updateSession = useCallback(
-    (id: string, patch: Partial<Pick<Session, 'title' | 'status'>>) => {
+    (id: string, patch: Partial<Pick<Session, 'title'>>) => {
       dispatch({ type: 'update_session', id, patch });
       runRemoteWrite(
         async () => {
@@ -967,6 +991,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       remoteFallback,
       remoteFallbackTitle,
       remoteLoading,
+      recoveryGeneration,
       notifyRemoteFallback,
       dismissRemoteFallback,
       refreshSession,
@@ -976,6 +1001,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       remoteFallback,
       remoteFallbackTitle,
       remoteLoading,
+      recoveryGeneration,
       notifyRemoteFallback,
       dismissRemoteFallback,
       refreshSession,

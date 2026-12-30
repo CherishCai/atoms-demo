@@ -1,14 +1,11 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { jsonResponse as json } from '../helpers/http';
+import { renderSessionPage, renderWithProviders } from '../helpers/render';
+import { screen, waitFor, within } from '@testing-library/react';
+import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import SessionPage from '@/pages/SessionPage';
 import SettingsPage from '@/pages/SettingsPage';
-import { WorkspaceProvider } from '@/lib/workspace';
-import { ComingSoonProvider } from '@/components/common/ComingSoon';
-import {
-  resetRemoteState,
-  type AgentPromptEntry,
-} from '@/lib/remoteData';
+import type { AgentPromptEntry } from '@/lib/remoteData';
+import { setupRemoteTestEnv, teardownRemoteTestEnv } from '../helpers/remote';
 import type {
   GlobalUsage,
   Project,
@@ -93,14 +90,19 @@ const globalUsage: GlobalUsage = {
       calls: 2,
     },
   ],
+  budget: {
+    enabled: true,
+    tokens_limit: 5000,
+    cost_limit: 1,
+    tokens_used: 3000,
+    cost_used: 0.0456,
+    tokens_remaining: 2000,
+    cost_remaining: 0.9544,
+    tokens_exceeded: false,
+    cost_exceeded: false,
+    exceeded: false,
+  },
 };
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 const PROMPTS: AgentPromptEntry[] = [
   {
@@ -118,6 +120,7 @@ const PROMPTS: AgentPromptEntry[] = [
 interface BackendOptions {
   usageStatus?: number;
   sessionUsageStatus?: number;
+  usage?: GlobalUsage;
 }
 
 function mockBackend(options: BackendOptions = {}) {
@@ -145,7 +148,7 @@ function mockBackend(options: BackendOptions = {}) {
       if (options.usageStatus && options.usageStatus >= 400) {
         return json({ error: { code: 'internal_error', message: 'usage down' } }, options.usageStatus);
       }
-      return json(globalUsage);
+      return json(options.usage ?? globalUsage);
     }
     if (path === '/api/settings/agent-prompts') return json(PROMPTS);
     if (path === '/api/approvals') return json([]);
@@ -154,49 +157,27 @@ function mockBackend(options: BackendOptions = {}) {
 }
 
 function renderSettings() {
-  render(
-    <MemoryRouter initialEntries={['/settings']}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <Routes>
-            <Route path="/settings" element={<SettingsPage />} />
-          </Routes>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
+  renderWithProviders(
+    <Routes>
+      <Route path="/settings" element={<SettingsPage />} />
+    </Routes>,
+    { initialEntries: ['/settings'] },
   );
   return within(screen.getByRole('main'));
 }
 
-function renderSession() {
-  render(
-    <MemoryRouter initialEntries={['/sessions/ses_remote']}>
-      <WorkspaceProvider>
-        <ComingSoonProvider>
-          <Routes>
-            <Route path="/sessions/:sessionId" element={<SessionPage />} />
-          </Routes>
-        </ComingSoonProvider>
-      </WorkspaceProvider>
-    </MemoryRouter>,
-  );
-}
-
 describe('usage display', () => {
   beforeEach(() => {
-    resetRemoteState();
-    vi.stubEnv('VITE_AGUI_ENDPOINT', ENDPOINT);
+    setupRemoteTestEnv(ENDPOINT);
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    resetRemoteState();
+    teardownRemoteTestEnv();
   });
 
   it('shows the session usage chip in the session header in remote mode', async () => {
     mockBackend();
-    renderSession();
+    renderSessionPage('ses_remote');
     expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
     const chip = await screen.findByTestId('session-usage-chip');
     expect(chip).toHaveTextContent('用量 1.2k tokens');
@@ -205,7 +186,7 @@ describe('usage display', () => {
 
   it('hides the session usage chip silently when usage loading fails', async () => {
     mockBackend({ sessionUsageStatus: 500 });
-    renderSession();
+    renderSessionPage('ses_remote');
     expect(await screen.findByRole('heading', { name: '远端会话标题' })).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByTestId('session-usage-chip')).not.toBeInTheDocument());
   });
@@ -225,6 +206,68 @@ describe('usage display', () => {
     expect(within(content).getByTestId('usage-session-ses_remote')).toHaveTextContent(
       '远端会话标题',
     );
+    // 预算状态：启用 / 已用与上限 / 剩余。
+    expect(within(content).getByTestId('usage-budget-status')).toHaveTextContent('已启用');
+    expect(within(content).getByTestId('usage-budget-tokens')).toHaveTextContent(
+      '已用 3k / 上限 5k · 剩余 2k',
+    );
+    expect(within(content).getByTestId('usage-budget-cost')).toHaveTextContent(
+      '已用 $0.0456 / 上限 $1.0000 · 剩余 $0.9544',
+    );
+  });
+
+  it('shows an exceeded budget state with used and limit details', async () => {
+    mockBackend({
+      usage: {
+        ...globalUsage,
+        budget: {
+          enabled: true,
+          tokens_limit: 2000,
+          cost_limit: 0.04,
+          tokens_used: 3000,
+          cost_used: 0.0456,
+          tokens_remaining: 0,
+          cost_remaining: 0,
+          tokens_exceeded: true,
+          cost_exceeded: true,
+          exceeded: true,
+        },
+      },
+    });
+    const main = renderSettings();
+    const budget = await main.findByTestId('usage-budget');
+    expect(within(budget).getByTestId('usage-budget-status')).toHaveTextContent('已超限');
+    expect(within(budget).getByTestId('usage-budget-tokens')).toHaveTextContent(
+      '已用 3k / 上限 2k · 已超限',
+    );
+    expect(within(budget).getByTestId('usage-budget-cost')).toHaveTextContent(
+      '已用 $0.0456 / 上限 $0.0400 · 已超限',
+    );
+  });
+
+  it('shows a disabled budget state when no threshold is configured', async () => {
+    mockBackend({
+      usage: {
+        ...globalUsage,
+        budget: {
+          enabled: false,
+          tokens_limit: 0,
+          cost_limit: 0,
+          tokens_used: 3000,
+          cost_used: 0.0456,
+          tokens_remaining: null,
+          cost_remaining: null,
+          tokens_exceeded: false,
+          cost_exceeded: false,
+          exceeded: false,
+        },
+      },
+    });
+    const main = renderSettings();
+    const budget = await main.findByTestId('usage-budget');
+    expect(within(budget).getByTestId('usage-budget-status')).toHaveTextContent('未启用');
+    expect(within(budget).queryByTestId('usage-budget-tokens')).not.toBeInTheDocument();
+    expect(within(budget).queryByTestId('usage-budget-cost')).not.toBeInTheDocument();
   });
 
   it('shows the global usage section empty state silently when loading fails', async () => {

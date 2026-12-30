@@ -20,8 +20,7 @@
     "test": "vitest run",
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
-    "test:e2e": "playwright test tests/e2e",
-    "postinstall": "echo 'Dependencies installed successfully'"
+    "test:e2e": "playwright test tests/e2e"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

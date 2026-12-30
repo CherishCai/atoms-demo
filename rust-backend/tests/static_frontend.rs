@@ -18,21 +18,6 @@ use multiagent_backend::state::AppState;
 
 const INDEX_MARKER: &str = "Atoms 静态前端";
 
-fn make_dist(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "atoms-static-{label}-{}",
-        multiagent_backend::repo::new_id("t")
-    ));
-    fs::create_dir_all(dir.join("assets")).expect("create dist assets dir");
-    fs::write(
-        dir.join("index.html"),
-        format!("<!doctype html><html><body><div id=\"root\">{INDEX_MARKER}</div></body></html>"),
-    )
-    .expect("write index.html");
-    fs::write(dir.join("assets/app.js"), "console.log('atoms-static');").expect("write asset");
-    dir
-}
-
 async fn app_with_frontend_dist(dist: Option<&PathBuf>, agui_endpoint: &str) -> TestApp {
     let pool = test_pool().await;
     let mut config = test_config();
@@ -64,7 +49,7 @@ fn header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> &'a str {
 
 #[tokio::test]
 async fn backend_serves_frontend_dist_with_spa_fallback_and_api_404() {
-    let dir = make_dist("spa");
+    let dir = make_dist("static-spa", INDEX_MARKER);
     let t = app_with_frontend_dist(Some(&dir), "").await;
 
     // 根路径托管 index.html。
@@ -105,7 +90,7 @@ async fn backend_serves_frontend_dist_with_spa_fallback_and_api_404() {
 
 #[tokio::test]
 async fn runtime_config_derives_same_origin_agui_endpoint_when_serving_frontend() {
-    let dir = make_dist("config");
+    let dir = make_dist("static-config", INDEX_MARKER);
     let t = app_with_frontend_dist(Some(&dir), "").await;
 
     // 反代场景：公网域名 + HTTPS 协议头。
@@ -180,7 +165,7 @@ async fn runtime_config_derives_same_origin_agui_endpoint_when_serving_frontend(
 
 #[tokio::test]
 async fn runtime_config_rejects_malformed_host_headers() {
-    let dir = make_dist("bad-host");
+    let dir = make_dist("static-bad-host", INDEX_MARKER);
     let t = app_with_frontend_dist(Some(&dir), "").await;
 
     // 非法 Host（斜杠 / @ / 空白 / 逗号后多余内容）不生成端点，保持留空让前端回退。
@@ -226,7 +211,7 @@ async fn runtime_config_rejects_malformed_host_headers() {
 
 #[tokio::test]
 async fn explicit_agui_endpoint_overrides_derived_and_absent_dist_keeps_mock_default() {
-    let dir = make_dist("override");
+    let dir = make_dist("static-override", INDEX_MARKER);
     let t = app_with_frontend_dist(Some(&dir), "http://127.0.0.1:8080/api/ag-ui/").await;
     let (_, _, body) = send(
         &t.app,

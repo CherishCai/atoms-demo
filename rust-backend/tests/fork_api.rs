@@ -11,28 +11,7 @@ use multiagent_backend::repo;
 use serde_json::{Value, json};
 
 async fn setup_session(app: &axum::Router, title: &str) -> (String, String) {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "分叉项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": title }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    (pid, str_field(&parse_json(&body), "id"))
+    create_project_and_session(app, "分叉项目", title).await
 }
 
 async fn create_message(app: &axum::Router, sid: &str, body: &Value) -> String {
@@ -510,6 +489,108 @@ async fn fork_normalizes_in_flight_states_and_preserves_timestamps() {
     // 二次校验源任务状态仍为 in_progress。
     let source_tasks = list_json(&t.app, &format!("/api/sessions/{sid}/tasks")).await;
     assert_eq!(source_tasks.as_array().unwrap()[0]["status"], "in_progress");
+}
+
+#[tokio::test]
+async fn fork_remaps_assignment_task_ref_and_clears_run_ref_and_normalizes_question_answers() {
+    let t = new_app().await;
+    let (_, sid) = setup_session(&t.app, "分叉归一化会话").await;
+    let task_id = create_task(&t.app, &sid, "分叉任务").await;
+
+    // 多问题等待卡片：分叉后 skipped 且补齐 answers: []；消息 run_ref 指向源会话运行。
+    let _question_msg = create_message(
+        &t.app,
+        &sid,
+        &json!({
+            "role": "agent",
+            "agent_id": "lead",
+            "content": "请回答问题",
+            "kind": "question",
+            "run_ref": "run_source",
+            "question": {
+                "status": "waiting",
+                "questions": [{ "id": "q1", "question": "目标平台？", "options": [] }],
+                "answers": []
+            }
+        }),
+    )
+    .await;
+    // 指派卡片：assignment.task_ref 指向源任务；另有一条未知任务引用。
+    let _assignment_msg = create_message(
+        &t.app,
+        &sid,
+        &json!({
+            "role": "agent",
+            "agent_id": "lead",
+            "content": "指派给 coder",
+            "kind": "assignment",
+            "task_ref": task_id,
+            "run_ref": "run_source",
+            "assignment": {
+                "from": "lead",
+                "to": "coder",
+                "title": "实现",
+                "detail": "实现任务",
+                "task_ref": task_id,
+                "status": "accepted"
+            }
+        }),
+    )
+    .await;
+    let _unknown_assignment_msg = create_message(
+        &t.app,
+        &sid,
+        &json!({
+            "role": "agent",
+            "agent_id": "lead",
+            "content": "未知任务引用",
+            "kind": "assignment",
+            "assignment": {
+                "from": "lead",
+                "to": "coder",
+                "title": "未知",
+                "detail": "未知任务",
+                "task_ref": "tsk_unknown",
+                "status": "pending"
+            }
+        }),
+    )
+    .await;
+
+    let (status, target) = fork_session(&t.app, &sid, None).await;
+    assert_eq!(status, StatusCode::CREATED, "fork: {target}");
+    let new_sid = str_field(&target, "id");
+
+    let target_tasks = list_json(&t.app, &format!("/api/sessions/{new_sid}/tasks")).await;
+    let new_task_id = str_field(&target_tasks.as_array().unwrap()[0], "id");
+    assert_ne!(new_task_id, task_id);
+
+    let target_messages = list_json(&t.app, &format!("/api/sessions/{new_sid}/messages")).await;
+    let msgs = target_messages.as_array().unwrap();
+    assert_eq!(msgs.len(), 3, "messages={target_messages}");
+
+    // run_ref 不随分叉复制（无运行记录映射）。
+    assert!(msgs[0]["run_ref"].is_null(), "question msg={}", msgs[0]);
+    assert_eq!(msgs[0]["question"]["status"], "skipped");
+    assert_eq!(msgs[0]["question"]["answers"], json!([]));
+
+    assert!(msgs[1]["run_ref"].is_null(), "assignment msg={}", msgs[1]);
+    assert_eq!(msgs[1]["task_ref"], new_task_id);
+    assert_eq!(msgs[1]["assignment"]["task_ref"], new_task_id);
+    assert_eq!(msgs[1]["assignment"]["status"], "accepted");
+
+    // 未知任务引用映射为 None。
+    assert!(
+        msgs[2]["assignment"]["task_ref"].is_null(),
+        "msg={}",
+        msgs[2]
+    );
+
+    // 源消息保持原有 run_ref 与 task_ref。
+    let source_messages = list_json(&t.app, &format!("/api/sessions/{sid}/messages")).await;
+    let source_msgs = source_messages.as_array().unwrap();
+    assert_eq!(source_msgs[0]["run_ref"], "run_source");
+    assert_eq!(source_msgs[1]["assignment"]["task_ref"], task_id);
 }
 
 #[tokio::test]

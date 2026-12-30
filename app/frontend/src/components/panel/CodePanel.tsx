@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { useModalFocus } from '@/hooks/useModalFocus';
 import { cn } from '@/lib/utils';
 import { setEditorDraftState, setEditorLeaveGuard } from '@/lib/editorLeaveGuard';
 import { canFormat, formatCode } from '@/lib/formatter';
@@ -44,9 +45,6 @@ function useIsMobileCodePanel(): boolean {
   return isMobile;
 }
 
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
-
 interface EditorNavigateEvent extends Event {
   navigationType?: string;
   destination?: { url?: string };
@@ -57,22 +55,12 @@ function confirmDiscard(message: string): boolean {
   return window.confirm(message);
 }
 
-function focusableIn(root: HTMLElement | null): HTMLElement[] {
-  if (!root) return [];
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
-    if (el.tabIndex < 0) return false;
-    if (el.closest('[hidden]') || el.closest('[aria-hidden="true"]')) return false;
-    const style = window.getComputedStyle(el);
-    return style.display !== 'none' && style.visibility !== 'hidden';
-  });
-}
-
 /**
  * Dark code viewer for agent deliverables: file tree, file tabs, line numbers, syntax
  * highlighting, basic formatting and markdown preview. The active file is read from workspace
  * state, so streaming `file_delta` events show up live while the agent writes.
  */
-export function CodePanel({
+export const CodePanel = memo(function CodePanel({
   tabs,
   activeId,
   onSelect,
@@ -119,10 +107,18 @@ export function CodePanel({
   const mountedRef = useRef(true);
   const isMobile = useIsMobileCodePanel();
   const overlayActive = fullscreen || isMobile;
-  const panelRef = useRef<HTMLDivElement>(null);
   const fullscreenRef = useRef(fullscreen);
   fullscreenRef.current = fullscreen;
   const onCloseRef = useRef<() => void>(onClose);
+  // 全屏 / 窄屏浮层按模态对话框管理焦点：Esc 优先退出全屏，否则关闭面板；关闭后归还焦点。
+  const panelRef = useModalFocus<HTMLDivElement>({
+    open: overlayActive,
+    stopEscImmediatePropagation: true,
+    onClose: () => {
+      if (fullscreenRef.current) setFullscreen(false);
+      else onCloseRef.current?.();
+    },
+  });
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
   const activeIdRef = useRef(active?.id);
@@ -399,49 +395,6 @@ export function CodePanel({
       setSaveError(null);
     }
   }, [canEdit, editing, editingFileId, active?.id]);
-
-  // Fullscreen and the narrow-view overlay behave as a modal dialog: Esc exits,
-  // Tab stays inside the panel, and focus returns to the previous control on close.
-  useEffect(() => {
-    if (!overlayActive) return;
-    const el = panelRef.current;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const initial = focusableIn(el)[0] ?? el;
-    initial?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        // 捕获阶段处理并阻止其它 Esc 监听（例如底部停靠区全屏）同时触发。
-        e.stopImmediatePropagation();
-        if (fullscreenRef.current) setFullscreen(false);
-        else onCloseRef.current?.();
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const items = focusableIn(el);
-      if (items.length === 0) {
-        e.preventDefault();
-        el?.focus();
-        return;
-      }
-      const first = items[0];
-      const last = items[items.length - 1];
-      const active = document.activeElement;
-      const outside = !(active instanceof Node) || !el?.contains(active);
-      if (e.shiftKey && (outside || active === first)) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (outside || active === last)) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      if (previous && previous.isConnected) previous.focus();
-    };
-  }, [overlayActive]);
 
   useEffect(() => {
     if (!formatted) return;
@@ -818,4 +771,4 @@ export function CodePanel({
       )}
     </div>
   );
-}
+});

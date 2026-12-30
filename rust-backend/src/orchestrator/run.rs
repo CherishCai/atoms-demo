@@ -33,10 +33,30 @@ use super::{RunStartError, TextBackend, execute_run, to_sse};
 /// - 未完成的指派卡片（`pending` / `accepted`，且关联任务非 `done` 或不存在）标记为 `cancelled`；
 /// - 等待中的多问题卡片置为 `skipped` 且 `answers = []`。
 pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
+    // 仅在会话确实处于 running 时回收；done / idle 会话保持原状态，避免中断已完成会话倒退状态。
+    match repo::get_session(pool, session_id).await {
+        Ok(session) if session.status == "running" => {}
+        Ok(_) => return,
+        Err(err) => {
+            tracing::warn!("读取会话状态失败，跳过状态回收（{session_id}）：{err}");
+            return;
+        }
+    }
     if let Err(err) = repo::set_session_status(pool, session_id, "idle").await {
         tracing::warn!("会话状态回收失败（{session_id}）：{err}");
     }
-    // 回收残留的等待中写文件审批，避免会话中断 / 服务重启后永久停在 pending。
+    recover_session_approvals(pool, session_id).await;
+    let messages = recover_message_tools(pool, session_id).await;
+    recover_session_files(pool, session_id).await;
+    let task_statuses = recover_session_tasks(pool, session_id).await;
+    recover_session_steps(pool, session_id).await;
+    if let Some(messages) = messages {
+        recover_finalize_messages(pool, &messages, &task_statuses).await;
+    }
+}
+
+/// 回收残留的等待中写文件审批与内存等待提问注册项。
+async fn recover_session_approvals(pool: &SqlitePool, session_id: &str) {
     if let Err(err) = repo::cancel_pending_approvals_for_session(
         pool,
         session_id,
@@ -46,34 +66,59 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
     {
         tracing::warn!("收束等待中写文件审批失败（{session_id}）：{err}");
     }
-    if let Ok(messages) = repo::list_messages(pool, session_id).await {
-        let now = repo::now_iso();
-        for message in messages {
-            let Some(serde_json::Value::Array(items)) = message.tools.clone() else {
-                continue;
-            };
-            let mut changed = false;
-            let next: Vec<serde_json::Value> = items
-                .into_iter()
-                .map(|mut tool| {
-                    if tool.get("status").and_then(serde_json::Value::as_str)
-                        == Some("awaiting_approval")
-                    {
-                        tool["status"] = serde_json::json!("error");
-                        tool["output"] = serde_json::json!("审批已取消");
-                        tool["finished_at"] = serde_json::json!(now);
-                        changed = true;
-                    }
-                    tool
-                })
-                .collect();
-            if changed {
-                let _ =
-                    repo::save_message_tools(pool, &message.id, &serde_json::Value::Array(next))
-                        .await;
+    let released_questions = crate::questions::cancel_session(session_id);
+    if released_questions > 0 {
+        tracing::warn!("会话恢复释放了 {released_questions} 条内存等待提问注册项（{session_id}）");
+    }
+}
+
+/// 把仍在等待审批的工具卡片标记为 error，返回本次读取到的消息列表供后续收尾。
+async fn recover_message_tools(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Option<Vec<crate::models::Message>> {
+    match repo::list_messages(pool, session_id).await {
+        Ok(messages) => {
+            let now = repo::now_iso();
+            for message in &messages {
+                let Some(serde_json::Value::Array(items)) = message.tools.clone() else {
+                    continue;
+                };
+                let mut changed = false;
+                let next: Vec<serde_json::Value> = items
+                    .into_iter()
+                    .map(|mut tool| {
+                        if tool.get("status").and_then(serde_json::Value::as_str)
+                            == Some("awaiting_approval")
+                        {
+                            tool["status"] = serde_json::json!("error");
+                            tool["output"] = serde_json::json!("审批已取消");
+                            tool["finished_at"] = serde_json::json!(now);
+                            changed = true;
+                        }
+                        tool
+                    })
+                    .collect();
+                if changed {
+                    let _ = repo::save_message_tools(
+                        pool,
+                        &message.id,
+                        &serde_json::Value::Array(next),
+                    )
+                    .await;
+                }
             }
+            Some(messages)
+        }
+        Err(err) => {
+            tracing::warn!("读取消息失败（{session_id}）：{err}");
+            None
         }
     }
+}
+
+/// 把仍在 streaming 的文件归位为 done（保留已写入内容），写入 recovery 版本。
+async fn recover_session_files(pool: &SqlitePool, session_id: &str) {
     match repo::list_files(pool, session_id).await {
         Ok(files) => {
             for file in files.into_iter().filter(|f| f.status == "streaming") {
@@ -94,6 +139,10 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
         }
         Err(err) => tracing::warn!("读取文件失败（{session_id}）：{err}"),
     }
+}
+
+/// 把进行中的任务回落为 pending，返回回收前的任务状态快照（供指派卡片判断关联任务是否已完成）。
+async fn recover_session_tasks(pool: &SqlitePool, session_id: &str) -> HashMap<String, String> {
     let mut task_statuses: HashMap<String, String> = HashMap::new();
     match repo::list_tasks(pool, session_id).await {
         Ok(tasks) => {
@@ -121,6 +170,11 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
         }
         Err(err) => tracing::warn!("读取任务失败（{session_id}）：{err}"),
     }
+    task_statuses
+}
+
+/// 把进行中的步骤回落为 pending。
+async fn recover_session_steps(pool: &SqlitePool, session_id: &str) {
     match repo::list_steps(pool, session_id).await {
         Ok(steps) => {
             for step in steps.into_iter().filter(|s| s.status == "in_progress") {
@@ -131,65 +185,147 @@ pub async fn recover_after_failure(pool: &SqlitePool, session_id: &str) {
         }
         Err(err) => tracing::warn!("读取步骤失败（{session_id}）：{err}"),
     }
-    match repo::list_messages(pool, session_id).await {
-        Ok(messages) => {
-            for message in messages {
-                if message.status == "streaming"
-                    && let Err(err) = repo::finish_message(
-                        pool,
-                        &message.id,
-                        &message.content,
-                        "error",
-                        message.kind.as_deref(),
-                    )
-                    .await
-                {
-                    tracing::warn!("消息状态回收失败（{}）：{err}", message.id);
-                }
-                if message.kind.as_deref() == Some("question")
-                    && let Some(mut question) = message.question.clone()
-                    && question.get("status").and_then(serde_json::Value::as_str) == Some("waiting")
-                {
-                    question["status"] = serde_json::json!("skipped");
-                    // 多问题卡片按文档约定在 skipped 时落库空数组；旧单问题卡片保留旧字段不变。
-                    if question.get("questions").is_some() {
-                        question["answers"] = serde_json::json!([]);
-                    }
-                    let _ = repo::save_message_question(pool, &message.id, &question).await;
-                }
-                if message.kind.as_deref() == Some("assignment")
-                    && let Some(mut assignment) = message.assignment.clone()
-                {
-                    let status = assignment
-                        .get("status")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    if status == "pending" || status == "accepted" {
-                        // 关联任务已完成（done）时保留卡片；任务进行中 / 缺失 / 未关联任务都视为未完成并取消。
-                        let backed_by_done_task = message
-                            .task_ref
-                            .as_deref()
-                            .and_then(|task_id| task_statuses.get(task_id))
-                            .map(|status| status == "done")
-                            .unwrap_or(false);
-                        if !backed_by_done_task {
-                            assignment["status"] = serde_json::json!("cancelled");
-                            if let Err(err) =
-                                repo::save_message_assignment(pool, &message.id, &assignment).await
-                            {
-                                tracing::warn!("指派卡片状态回收失败（{}）：{err}", message.id);
-                            }
-                        }
+}
+
+/// 收尾流式消息状态、归一化等待中的提问卡片并取消未完成指派卡片。
+async fn recover_finalize_messages(
+    pool: &SqlitePool,
+    messages: &[crate::models::Message],
+    task_statuses: &HashMap<String, String>,
+) {
+    for message in messages {
+        if message.status == "streaming"
+            && let Err(err) = repo::finish_message(
+                pool,
+                &message.id,
+                &message.content,
+                "error",
+                message.kind.as_deref(),
+            )
+            .await
+        {
+            tracing::warn!("消息状态回收失败（{}）：{err}", message.id);
+        }
+        if message.kind.as_deref() == Some("question")
+            && let Some(mut question) = message.question.clone()
+            && crate::models::normalize_waiting_question(&mut question)
+        {
+            // 所有等待中的提问卡片统一归一化为 skipped 并补 answers: []（与启动恢复 / 分叉一致）。
+            let _ = repo::save_message_question(pool, &message.id, &question).await;
+        }
+        if message.kind.as_deref() == Some("assignment")
+            && let Some(mut assignment) = message.assignment.clone()
+        {
+            let status = assignment
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if status == "pending" || status == "accepted" {
+                // 关联任务已完成（done）时保留卡片；任务进行中 / 缺失 / 未关联任务都视为未完成并取消。
+                let backed_by_done_task = message
+                    .task_ref
+                    .as_deref()
+                    .and_then(|task_id| task_statuses.get(task_id))
+                    .map(|status| status == "done")
+                    .unwrap_or(false);
+                if !backed_by_done_task {
+                    assignment["status"] = serde_json::json!("cancelled");
+                    if let Err(err) =
+                        repo::save_message_assignment(pool, &message.id, &assignment).await
+                    {
+                        tracing::warn!("指派卡片状态回收失败（{}）：{err}", message.id);
                     }
                 }
             }
         }
-        Err(err) => tracing::warn!("读取消息失败（{session_id}）：{err}"),
     }
 }
 
-/// 服务启动时回收上次进程残留的 running 会话（运行中被重启 / 崩溃导致无法收尾）。
+/// 启动恢复：把残留的 pending 写文件 / 命令审批收束为 cancelled，并释放进程内待审批注册表。
+async fn recover_pending_approvals(pool: &SqlitePool) {
+    let now = repo::now_iso();
+    match sqlx::query(
+        "UPDATE write_approvals SET status = 'cancelled', reason = ?, decided_by = 'system', decided_at = ? \
+         WHERE status = 'pending'",
+    )
+    .bind("服务重启恢复，审批已失效")
+    .bind(&now)
+    .execute(pool)
+    .await
+    {
+        Ok(result) => {
+            let changed = result.rows_affected() as usize;
+            if changed > 0 {
+                tracing::warn!("启动恢复收束了 {changed} 条残留 pending 审批");
+            }
+        }
+        Err(err) => tracing::warn!("启动恢复收束 pending 审批失败：{err}"),
+    }
+    let released = crate::approvals::cancel_all();
+    if released > 0 {
+        tracing::warn!("启动恢复释放了 {released} 条内存待审批注册项");
+    }
+}
+
+/// 启动恢复：把所有等待中的提问卡片（kind=question、status=waiting）归一化为 skipped 并补 answers: []，
+/// 同时按会话释放进程内残留的等待提问注册项。
+async fn recover_waiting_questions(pool: &SqlitePool) {
+    let rows = match sqlx::query_as::<_, (String, String, String)>(
+        "SELECT id, session_id, question FROM messages \
+         WHERE kind = 'question' AND question IS NOT NULL AND json_valid(question) \
+           AND CASE WHEN json_valid(question) THEN json_extract(question, '$.status') END = 'waiting'",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!("启动恢复读取提问卡片失败：{err}");
+            return;
+        }
+    };
+    let mut changed = 0usize;
+    let mut released = 0usize;
+    for (message_id, session_id, raw) in rows {
+        let Ok(mut question) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if !crate::models::normalize_waiting_question(&mut question) {
+            continue;
+        }
+        released += crate::questions::cancel_session(&session_id);
+        let serialized = match serde_json::to_string(&question) {
+            Ok(serialized) => serialized,
+            Err(err) => {
+                tracing::warn!("启动恢复序列化提问卡片失败（{message_id}）：{err}");
+                continue;
+            }
+        };
+        if let Err(err) = sqlx::query("UPDATE messages SET question = ? WHERE id = ?")
+            .bind(&serialized)
+            .bind(&message_id)
+            .execute(pool)
+            .await
+        {
+            tracing::warn!("启动恢复归一化提问卡片失败（{message_id}）：{err}");
+            continue;
+        }
+        changed += 1;
+    }
+    if released > 0 {
+        tracing::warn!("启动恢复释放了 {released} 条内存等待提问注册项");
+    }
+    if changed > 0 {
+        tracing::warn!("启动恢复归一化了 {changed} 张等待中的提问卡片");
+    }
+}
+
+/// 服务启动时回收上次进程残留的 running 会话（运行中被重启 / 崩溃导致无法收尾），
+/// 同时收束残留待审批记录、归一化等待中的提问卡片，并装载可重放的运行事件日志。
 pub async fn recover_stale_running_sessions(pool: &SqlitePool) -> usize {
+    super::journal::recover_startup(pool).await;
+    recover_pending_approvals(pool).await;
+    recover_waiting_questions(pool).await;
     let ids =
         match sqlx::query_scalar::<_, String>("SELECT id FROM sessions WHERE status = 'running'")
             .fetch_all(pool)
@@ -311,6 +447,9 @@ impl WorkerExitGuard {
 
     async fn finish(&mut self) {
         self.run_recovery().await;
+        // 先等待异步事件日志 writer 排空，再结束事件流并通知等待方：
+        // 确保 finish 后立即 attach 能读到全部事件，且下一轮运行 reset 不会与旧 writer 交错。
+        self.hub.flush_journal().await;
         self.finalize();
     }
 }
@@ -349,26 +488,32 @@ impl Drop for WorkerExitGuard {
                 RecoveryMode::IfActive => is_active_run(&self.session_id, &self.run_id),
                 RecoveryMode::Always => true,
             };
-        if should_recover && let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // 兜底：若 panic 发生在正常收尾前，在异步恢复完成后才注销运行并通知 done，
-            // 避免新运行接管时旧运行的回收仍在操作同一会话状态。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // 兜底：若 panic / abort 发生在正常收尾前，在异步恢复（按需）与日志排空完成后
+            // 才注销运行并通知 done，避免新运行 reset 后旧 writer 仍回写旧事件或回收操作交错。
             let pool = self.pool.clone();
             let session_id = self.session_id.clone();
             let run_id = self.run_id.clone();
             let hub = Arc::clone(&self.hub);
             let done_tx = self.done_tx.clone();
             handle.spawn(async move {
-                let outcome =
-                    std::panic::AssertUnwindSafe(recover_after_failure(&pool, &session_id))
-                        .catch_unwind()
-                        .await;
-                if outcome.is_err() {
-                    tracing::error!("会话状态回收异常终止（会话 {session_id}）");
+                if should_recover {
+                    let outcome =
+                        std::panic::AssertUnwindSafe(recover_after_failure(&pool, &session_id))
+                            .catch_unwind()
+                            .await;
+                    if outcome.is_err() {
+                        tracing::error!("会话状态回收异常终止（会话 {session_id}）");
+                    }
                 }
+                // 兜底异步路径同样先排空日志队列，再收尾 / 通知 done。
+                hub.flush_journal().await;
                 finalize_run(&session_id, &run_id, &hub, &done_tx);
             });
             return;
         }
+        // 极端情况下 Drop 发生在无 Tokio 运行时的线程，无法等待异步 writer 排空：
+        // 保留同步收尾回退，至少保证事件流结束与活动运行登记被注销，避免后续运行永久等待。
         finalize_run(&self.session_id, &self.run_id, &self.hub, &self.done_tx);
     }
 }
@@ -420,6 +565,16 @@ pub async fn run_session_events_with_attachments(
     if is_shutting_down() {
         return Err(RunStartError::ShuttingDown);
     }
+    // 预算熔断仅针对真实模型调用；演示模式不消耗模型预算，不受已超限预算限制。
+    if llm.is_some() {
+        match repo::ensure_usage_budget_available(&pool, &config).await {
+            Ok(()) => {}
+            Err(crate::error::AppError::TooManyRequests(message)) => {
+                return Err(RunStartError::BudgetExceeded(message));
+            }
+            Err(err) => return Err(RunStartError::Internal(err.to_string())),
+        }
+    }
     let max_active_runs = config.max_active_runs;
     let backend = match llm {
         Some(client) => TextBackend::Llm { client, model },
@@ -443,9 +598,14 @@ pub async fn run_session_events_with_attachments(
         let step = {
             let mut runs = active_runs().lock().unwrap_or_else(|e| e.into_inner());
             match runs.get(&session_id) {
-                Some(existing) if !existing.cancelled.load(Ordering::SeqCst) => {
+                // 运行中且未取消 / 未结束：拒绝并发启动。
+                Some(existing)
+                    if !existing.cancelled.load(Ordering::SeqCst)
+                        && !existing.hub.is_finished() =>
+                {
                     return Err(RunStartError::AlreadyActive);
                 }
+                // 已取消或已发出终止事件但 worker 尚未完成收尾（含日志排空）：等待其真正退出后再接管。
                 Some(existing) if !*existing.done.borrow() => {
                     Step::Wait(existing.done.clone(), existing.run_id.clone())
                 }
@@ -503,6 +663,9 @@ pub async fn run_session_events_with_attachments(
     }
     // 登记已完成：释放会话操作锁，恢复请求此后会通过 has_active_run 看到本次运行并拒绝恢复。
     drop(session_op_guard);
+    // 仅在确认登记新运行后清理旧日志并启用日志写入，避免被拒绝的并发启动清掉活动运行的事件。
+    super::journal::reset_session_journal(&pool, &session_id).await;
+    hub.enable_journal(pool.clone(), session_id.clone(), run_token.clone());
 
     let worker_session = session_id.clone();
     let worker_token = run_token.clone();
@@ -620,4 +783,71 @@ pub async fn run_session_stream_with_attachments(
             yield Ok::<Event, Infallible>(to_sse(&event));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    #[tokio::test]
+    async fn worker_exit_guard_drop_flushes_journal_before_finalize() {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .expect("valid sqlite url")
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("connect in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+        sqlx::query(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES ('prj_drop', 'd', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert project");
+        sqlx::query(
+            "INSERT INTO sessions (id, project_id, title, status, created_at, updated_at) VALUES ('ses_drop', 'prj_drop', 'd', 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert session");
+
+        let hub = EventHub::new();
+        hub.enable_journal(pool.clone(), "ses_drop".into(), "run_drop".into());
+        hub.publish(EngineEvent::Warning {
+            message: "drop-flush-marker".into(),
+        });
+        let (done_tx, mut done_rx) = watch::channel(false);
+        {
+            let guard = WorkerExitGuard::new(
+                pool.clone(),
+                "ses_drop".into(),
+                "run_drop".into(),
+                hub.clone(),
+                done_tx,
+            );
+            // 不调用 finish 直接 drop，模拟 worker 被 abort / panic 绕过正常收尾。
+            drop(guard);
+        }
+        tokio::time::timeout(Duration::from_secs(5), done_rx.wait_for(|done| *done))
+            .await
+            .expect("guard drop should finalize promptly")
+            .expect("done channel stays open");
+
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT event_json FROM run_events WHERE session_id = 'ses_drop'")
+                .fetch_all(&pool)
+                .await
+                .expect("query run_events");
+        assert_eq!(rows.len(), 1, "drop 兜底路径必须先排空日志再通知 done");
+        assert!(rows[0].0.contains("drop-flush-marker"));
+    }
 }

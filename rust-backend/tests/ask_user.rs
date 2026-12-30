@@ -9,42 +9,18 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use adk_rust::prelude::{Content, Llm, LlmRequest, LlmResponse};
 use axum::http::{Method, StatusCode};
 use common::*;
-use multiagent_backend::build_app;
 use multiagent_backend::questions::{self, AnswerKind};
-use multiagent_backend::sandbox::Runtime;
-use multiagent_backend::state::AppState;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 async fn setup_session(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "多问题测试项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "多问题测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
+    create_project_and_session(app, "多问题测试项目", "多问题测试")
+        .await
+        .1
 }
 
 fn multi_question() -> Value {
@@ -113,7 +89,7 @@ async fn insert_waiting_card(
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let id = str_field(&parse_json(&body), "id");
-    let rx = questions::register(&id);
+    let rx = questions::register_for_session(sid, &id);
     (id, rx)
 }
 
@@ -344,201 +320,8 @@ async fn answer_unknown_message_returns_not_found() {
 // 真实模型工具循环执行 AskUserQuestion 的集成测试。
 // ---------------------------------------------------------------------------
 
-type ScriptFn = Box<dyn Fn(&LlmRequest) -> Vec<LlmResponse> + Send + Sync>;
-
-/// 单次模型请求快照：工具声明名与已回传的 FunctionResponse。
-#[derive(Debug, Clone)]
-struct CapturedRequest {
-    tool_names: Vec<String>,
-    function_responses: Vec<(String, Value)>,
-}
-
-struct ScriptedLlm {
-    script: ScriptFn,
-    requests: Mutex<Vec<CapturedRequest>>,
-    call_count: Mutex<usize>,
-}
-
-impl ScriptedLlm {
-    fn new(script: ScriptFn) -> Self {
-        Self {
-            script,
-            requests: Mutex::new(Vec::new()),
-            call_count: Mutex::new(0),
-        }
-    }
-
-    fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn calls(&self) -> usize {
-        *self.call_count.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-fn has_function_response(req: &LlmRequest) -> bool {
-    req.contents.iter().any(|c| {
-        c.parts
-            .iter()
-            .any(|p| matches!(p, adk_rust::Part::FunctionResponse { .. }))
-    })
-}
-
-fn capture_request(req: &LlmRequest) -> CapturedRequest {
-    let tool_names = req.tools.keys().cloned().collect();
-    let function_responses = req
-        .contents
-        .iter()
-        .flat_map(|c| c.parts.iter())
-        .filter_map(|p| match p {
-            adk_rust::Part::FunctionResponse {
-                function_response, ..
-            } => Some((
-                function_response.name.clone(),
-                function_response.response.clone(),
-            )),
-            _ => None,
-        })
-        .collect();
-    CapturedRequest {
-        tool_names,
-        function_responses,
-    }
-}
-
-fn text_response(text: &str) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content::new("model").with_text(text)),
-        partial: false,
-        turn_complete: true,
-        ..Default::default()
-    }
-}
-
-fn tool_call_response(calls: Vec<(impl Into<String>, &str, Value)>) -> LlmResponse {
-    let parts = calls
-        .into_iter()
-        .map(|(id, name, args)| adk_rust::Part::FunctionCall {
-            name: name.to_string(),
-            args,
-            id: Some(id.into()),
-            thought_signature: None,
-        })
-        .collect();
-    LlmResponse {
-        content: Some(Content {
-            role: "model".to_string(),
-            parts,
-        }),
-        partial: false,
-        turn_complete: false,
-        ..Default::default()
-    }
-}
-
-#[adk_rust::async_trait]
-impl Llm for ScriptedLlm {
-    fn name(&self) -> &str {
-        "scripted-llm"
-    }
-
-    async fn generate_content(
-        &self,
-        req: LlmRequest,
-        _stream: bool,
-    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
-        {
-            let mut count = self.call_count.lock().unwrap_or_else(|e| e.into_inner());
-            *count += 1;
-        }
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(capture_request(&req));
-        let responses = (self.script)(&req);
-        let stream: adk_rust::LlmResponseStream =
-            Box::pin(futures_util::stream::iter(responses.into_iter().map(Ok)));
-        Ok(stream)
-    }
-}
-
-async fn new_scripted_app(script: ScriptFn) -> (TestApp, Arc<ScriptedLlm>) {
-    new_scripted_app_with_delay(script, 0).await
-}
-
-async fn new_scripted_app_with_delay(
-    script: ScriptFn,
-    delay_ms: u64,
-) -> (TestApp, Arc<ScriptedLlm>) {
-    let pool = test_pool().await;
-    let mut config = test_config();
-    config.llm_enabled = true;
-    config.llm_model = "scripted-model".to_string();
-    config.demo_delay_ms = delay_ms;
-    let llm = Arc::new(ScriptedLlm::new(script));
-    let trait_llm: Arc<dyn Llm> = llm.clone();
-    let state = AppState::new(pool.clone(), config, Some(trait_llm), Runtime::Simulated);
-    (
-        TestApp {
-            app: build_app(state),
-            pool,
-        },
-        llm,
-    )
-}
-
 async fn setup_session_with_prior_user(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "提问工具测试项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "提问工具测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let sid = str_field(&parse_json(&body), "id");
-    let (status, _, _) = send(
-        app,
-        req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            &json!({ "role": "user", "content": "先做一版演示" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    sid
-}
-
-async fn stream_follow_up(app: &axum::Router, sid: &str, prompt: &str) -> Vec<SseFrame> {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/stream"),
-            &json!({ "prompt": prompt }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    parse_sse(core::str::from_utf8(&body).unwrap())
+    create_session_with_prior_user(app, "提问工具测试项目", "提问工具测试", "先做一版演示").await
 }
 
 fn two_question_args() -> Value {
@@ -597,7 +380,7 @@ async fn tool_loop_ask_user_question_creates_multi_question_card_and_auto_answer
     );
 
     // 第二轮请求的 FunctionResponse 携带首选项的 label / description。
-    let responses = &requests[1].function_responses;
+    let responses = &requests[1].named_function_responses;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].0, "AskUserQuestion");
     assert_eq!(responses[0].1["ok"], true);
@@ -709,7 +492,7 @@ async fn invalid_ask_user_question_args_return_error_without_card() {
     assert_eq!(llm.calls(), 2);
     let requests = llm.requests();
     assert_eq!(requests.len(), 2);
-    let resp = &requests[1].function_responses[0].1;
+    let resp = &requests[1].named_function_responses[0].1;
     assert_eq!(resp["ok"], false);
     assert!(resp["output"].as_str().unwrap().contains("questions"));
 
@@ -754,7 +537,7 @@ async fn ask_user_question_is_rejected_after_max_asks_per_tool_loop() {
     assert_eq!(llm.calls(), 2);
     let requests = llm.requests();
     assert_eq!(requests.len(), 2);
-    let responses = &requests[1].function_responses;
+    let responses = &requests[1].named_function_responses;
     assert_eq!(responses.len(), 3);
     assert_eq!(responses[0].1["ok"], true);
     assert_eq!(responses[1].1["ok"], true);
@@ -792,19 +575,20 @@ async fn ask_user_question_is_rejected_after_max_asks_per_tool_loop() {
 
 /// 轮询等待会话中出现一张 `status=waiting` 的多问题卡片，返回其 message_id。
 async fn wait_waiting_multi_question_card(app: &axum::Router, sid: &str) -> String {
-    for _ in 0..300 {
+    wait_for(Duration::from_secs(5), || async {
         let (_, _, body) = send(app, req_get(&format!("/api/sessions/{sid}/messages"))).await;
         let messages = parse_json(&body);
-        if let Some(card) = messages.as_array().unwrap().iter().rev().find(|m| {
-            m["kind"] == "question"
+        messages.as_array().unwrap().iter().rev().find_map(|m| {
+            (m["kind"] == "question"
                 && m["question"]["status"] == "waiting"
-                && m["question"].get("questions").is_some()
-        }) {
-            return str_field(card, "id");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting for a waiting multi-question card in session {sid}");
+                && m["question"].get("questions").is_some())
+            .then(|| str_field(m, "id"))
+        })
+    })
+    .await
+    .unwrap_or_else(|| {
+        panic!("timed out waiting for a waiting multi-question card in session {sid}")
+    })
 }
 
 #[tokio::test]
@@ -883,7 +667,7 @@ async fn ask_user_question_waits_for_answers_and_feeds_them_back_to_model() {
     // 第二轮模型请求的 FunctionResponse 包含用户实际选择的 label / description 与自定义文本。
     let requests = llm.requests();
     assert_eq!(requests.len(), 2);
-    let output = requests[1].function_responses[0].1["output"]
+    let output = requests[1].named_function_responses[0].1["output"]
         .as_str()
         .expect("tool output text");
     assert!(output.contains("后端接口"), "{output}");
@@ -935,7 +719,7 @@ async fn ask_user_question_skip_marks_card_skipped_and_tells_model() {
 
     let requests = llm.requests();
     assert_eq!(requests.len(), 2);
-    let output = requests[1].function_responses[0].1["output"]
+    let output = requests[1].named_function_responses[0].1["output"]
         .as_str()
         .expect("tool output text");
     assert_eq!(output.matches("已跳过").count(), 2, "{output}");
@@ -1005,7 +789,7 @@ async fn ask_user_question_is_gated_to_requests_declaring_the_tool() {
     let sneaky = requests
         .iter()
         .find_map(|r| {
-            r.function_responses
+            r.named_function_responses
                 .iter()
                 .find(|(name, _)| name == "AskUserQuestion")
         })

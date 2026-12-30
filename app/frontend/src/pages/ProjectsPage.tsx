@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, FolderKanban, FolderPlus, MessagesSquare, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
 import { useWorkspaceActions, useWorkspaceState } from '@/lib/workspace';
+import { isRemoteDataEnabled } from '@/lib/remoteData';
 import type { Project } from '@/lib/types';
 import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -196,6 +197,12 @@ export default function ProjectsPage() {
   };
 
   const continueConversation = (sessionId: string, prompt: string) => {
+    if (isRemoteDataEnabled()) {
+      // 远端已有会话：交由会话页先完成远端水合（加载历史消息 / 任务 / 文件），
+      // 再基于历史计算 seq / firstUserMessage 写入本轮用户消息，避免跳过刷新导致数据错乱。
+      navigate(`/sessions/${sessionId}?new=1`, { state: { continuePrompt: prompt } });
+      return;
+    }
     addUserMessage(sessionId, prompt);
     navigate(`/sessions/${sessionId}?new=1`);
   };

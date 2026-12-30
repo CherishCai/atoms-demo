@@ -13,29 +13,7 @@ use multiagent_backend::state::AppState;
 use serde_json::json;
 
 async fn setup_session_with_file(app: &axum::Router, file_body: serde_json::Value) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "沙箱项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "沙箱测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let sid = str_field(&parse_json(&body), "id");
+    let (_, sid) = create_project_and_session(app, "沙箱项目", "沙箱测试").await;
 
     if !file_body.is_null() {
         let (status, _, body) = send(
@@ -72,28 +50,9 @@ async fn failing_real_sandbox_app() -> (TestApp, std::path::PathBuf) {
 }
 
 async fn setup_session(app: &axum::Router) -> String {
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/projects",
-            &json!({ "name": "沙箱项目" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pid = str_field(&parse_json(&body), "id");
-    let (status, _, body) = send(
-        app,
-        req_json(
-            Method::POST,
-            "/api/sessions",
-            &json!({ "project_id": pid, "title": "终端测试" }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    str_field(&parse_json(&body), "id")
+    create_project_and_session(app, "沙箱项目", "终端测试")
+        .await
+        .1
 }
 
 #[tokio::test]

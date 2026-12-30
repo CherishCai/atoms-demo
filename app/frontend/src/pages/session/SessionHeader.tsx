@@ -10,6 +10,7 @@ import {
   FileText,
   FolderKanban,
   GitBranch,
+  Globe,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
@@ -242,6 +243,16 @@ export const SessionHeader = memo(function SessionHeader({
               <div className="flex flex-col">
                 <span className="font-semibold text-ink">导出为 JSON</span>
                 <span className="text-[11.5px] text-ink-muted">完整结构化数据，便于迁移或其他工具消费</span>
+              </div>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              className="gap-2 text-[13px] focus:bg-secondary"
+              onSelect={() => onExport('html')}
+            >
+              <Globe className="h-3.5 w-3.5 text-brand" aria-hidden />
+              <div className="flex flex-col">
+                <span className="font-semibold text-ink">导出为 HTML</span>
+                <span className="text-[11.5px] text-ink-muted">自包含离线页面，可直接在浏览器打开或分享</span>
               </div>
             </DropdownMenuItem>
           </DropdownMenuContent>
