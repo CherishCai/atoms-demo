@@ -30,10 +30,10 @@ async-stream = "0.3"
 futures-util = "0.3"
 
 # 管理员登录：Argon2id 密码哈希、随机会话令牌（getrandom）、令牌哈希（sha2 + hex）。
-argon2 = "0.5"
-sha2 = "0.10"
+argon2 = "0.6"
+sha2 = "0.11"
 hex = "0.4"
-getrandom = "0.2"
+getrandom = "0.4"
 
 # AG-UI 协议（1.0）Rust SDK：提供标准事件类型（Event）、SSE 编码（SseFormatter）与 axum 0.8 集成（SseResponse）。
 # adk-rust 3.1.0 未提供 AG-UI 能力（无 ag-ui 特性/模块），故协议层使用独立的 ag-ui crate。
